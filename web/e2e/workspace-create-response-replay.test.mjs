@@ -69,7 +69,7 @@ test("retry after a lost create response shows the one workspace already saved",
     await page.getByRole("button", { name: messages.newWorkspace, exact: true }).click();
     const nameInput = page.getByRole("textbox", { name: messages.name, exact: true });
     await nameInput.fill(name);
-    await page.getByRole("combobox", { name: messages.template, exact: true }).click();
+    await page.getByRole("combobox", { name: messages.template }).click();
     await page.getByRole("option", { name: "CI Replay Template", exact: true }).click();
     const submit = page.getByRole("button", { name: messages.submitCreate, exact: true });
     const matchesCreate = (request) => request.method() === "POST" && sameEndpoint(new URL(request.url()));
