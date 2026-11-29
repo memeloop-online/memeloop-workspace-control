@@ -113,7 +113,7 @@ if [[ $mode == workspace ]]; then
     extra=("$RUNNER_TEMP/product-storage-bin/mwc-runsc-wrapper" "$dir/gvisor.tar.gz")
   fi
   scp -q "${options[@]}" -P 22345 "$vm_tests/"{workspace-reboot-guest.sh,topolvm-values.yaml} "$fixture" \
-    "$RUNNER_TEMP/product-storage-bin/"{mwc-runtime-wrapper,containerd-shim-cleanup} \
+    "$RUNNER_TEMP/product-storage-bin/"{mwc-runtime-wrapper,containerd-shim-cleanup,mwc-budget-probe} \
     "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
     "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "${extra[@]}" ubuntu@127.0.0.1:mwc-ci/
   workspace_step install

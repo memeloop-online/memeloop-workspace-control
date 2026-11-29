@@ -236,24 +236,24 @@ case $1 in
     before=$(pod_identity)
     test "$(jq -r .ready <<< "$before")" = true
     address=$(pod_json | jq -er .status.podIP)
-    coproc GROW_SSH { SSH_TIMEOUT=170 workspace_ssh "$address" 'exec sh -s'; }
+    probe=/home/user/.ci-reboot-budget-probe
+    workspace_ssh "$address" "cat > '$probe' && chmod 0700 '$probe'" < "$src/mwc-budget-probe"
+    coproc GROW_SSH { SSH_TIMEOUT=400 workspace_ssh "$address" 'exec sh -s'; }
     ssh_pid=$GROW_SSH_PID
     exec {send}>&"${GROW_SSH[1]}" {recv}<&"${GROW_SSH[0]}"
     ask() {
       printf '%s\n' "$1" >&"$send"
-      IFS= read -r -t 10 -u "$recv" answer
+      IFS= read -r -t "${2:-10}" -u "$recv" answer
     }
     measure='df -B1 --output=size /home/user /tmp | awk "NR>1" | xargs'
     check_files='test "$(cat /home/user/ci-home-reboot)" = home-before-reboot &&
       test "$(cat /var/lib/mwc/build-scratch/ci-scratch-reboot)" = scratch-before-reboot'
     ask "$check_files && $measure"
     read -r initial_home initial_scratch <<< "$answer"
-    ask 'export LC_ALL=C
-      free=$(df -B1 --output=avail /tmp | tail -1)
-      test "$free" -gt 134217728 && fallocate -l "$((free-16777216))" /tmp/ci-grow-fill &&
-        error=$(fallocate -l 33554432 /tmp/ci-grow-write 2>&1) || :
-      case "$error" in *"No space left on device"*) echo ENOSPC;; *) echo no_ENOSPC;; esac'
-    test "$answer" = ENOSPC
+    # Exercise real writes. A sandbox's fallocate behavior is not evidence that
+    # an ordinary writing process sees the filesystem's ENOSPC.
+    ask "timeout 150 '$probe' fill /tmp/ci-grow-fill" 160
+    pressure=$(jq -ce 'select(.write_errno==28 and .written_bytes>0)' <<< "$answer")
     grow() {
       local claim=$1 role=$2 pvc uid pv size target amount patch started
       pvc=$(w get pvc "$claim" -o json)
@@ -291,21 +291,22 @@ case $1 in
     grow "$scratch" scratch
     grown_scratch=$measured_scratch
     scratch_ms=$elapsed_ms
-    ask 'fallocate -l 33554432 /tmp/ci-grow-write && rm /tmp/ci-grow-write /tmp/ci-grow-fill && echo writable'
-    test "$answer" = writable
+    ask "result=\$('$probe' write /tmp/ci-grow-write 33554432) &&
+      rm /tmp/ci-grow-write /tmp/ci-grow-fill && printf '%s\\n' \"\$result\""
+    jq -e '.written_bytes==33554432 and .fsync_result==0' <<< "$answer" >/dev/null
     grow "$home" home
     home_ms=$elapsed_ms
-    ask "$check_files && printf writable > /home/user/.ci-grow-writable && echo writable"
+    ask "$check_files && rm '$probe' && printf writable > /home/user/.ci-grow-writable && echo writable"
     test "$answer" = writable
     printf '%s\n' 'exit 0' >&"$send"
     wait "$ssh_pid"
     exec {send}>&- {recv}<&-
     test "$(pod_identity)" = "$before"
     workspace_ssh "$address" "$check_files && test \"\$(cat /home/user/.ci-grow-writable)\" = writable" </dev/null
-    jq -n --argjson scratch_ms "$scratch_ms" --argjson home_ms "$home_ms" '
+    jq -n --argjson scratch_ms "$scratch_ms" --argjson home_ms "$home_ms" --argjson pressure "$pressure" '
       {same_pod_and_containers:true,continuous_strict_ssh:true,new_strict_ssh:true,
        both_claims_retain_identity:true,isolated_growth:true,write_after_ENOSPC:true,
-       scratch_expand_ms:$scratch_ms,home_expand_ms:$home_ms}'
+       scratch_pressure:$pressure,scratch_expand_ms:$scratch_ms,home_expand_ms:$home_ms}'
     ;;
   reclaim)
     uid=$(pod_json | jq -er .metadata.uid)
