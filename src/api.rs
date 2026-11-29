@@ -2,6 +2,7 @@ use std::{collections::BTreeMap, sync::Arc};
 
 use axum::Router;
 use sha2::{Digest, Sha256};
+use tokio::sync::Notify;
 
 use crate::{
     config::{AppConfig, valid_ssh_host},
@@ -72,6 +73,7 @@ pub struct AppState {
     ssh_node_hosts: Option<Arc<SshNodeHosts>>,
     jump_host_public_key: Option<crate::storage::WorkspaceSshPublicIdentity>,
     pub(super) plugins: PluginRuntime,
+    job_wakeup: Option<Arc<Notify>>,
     organization_metrics: runtime::organization_metrics::OrganizationMetricsCache,
     storage_metrics: runtime::storage_metrics::StorageMetricsCache,
     pod_metrics: runtime::pod_metrics::PodMetricsCache,
@@ -97,6 +99,7 @@ impl AppState {
             ssh_node_hosts: None,
             jump_host_public_key: None,
             plugins,
+            job_wakeup: None,
             organization_metrics: Default::default(),
             pod_metrics: Default::default(),
         }
@@ -121,6 +124,7 @@ impl AppState {
             ssh_node_hosts: None,
             jump_host_public_key: None,
             plugins,
+            job_wakeup: None,
             organization_metrics: Default::default(),
             pod_metrics: Default::default(),
         }
@@ -152,6 +156,10 @@ impl AppState {
 
     pub fn set_kubernetes_client(&mut self, client: kube::Client) {
         self.kubernetes_client = Some(client);
+    }
+
+    pub fn set_job_wakeup(&mut self, wakeup: Arc<Notify>) {
+        self.job_wakeup = Some(wakeup);
     }
 
     /// Publish configured direct SSH hosts for nodes seen by the existing Pod watch.

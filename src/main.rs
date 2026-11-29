@@ -75,6 +75,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         diagnostics_enabled,
         plugins,
     )?;
+    state.set_job_wakeup(job_wakeup.clone());
     configure_ssh_node_hosts(&mut state, observations)?;
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
