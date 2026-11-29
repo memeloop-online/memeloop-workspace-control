@@ -6,6 +6,8 @@ test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 umask 077
 dir=$1
 mode=${2:-ordinary}
+runtime=${3:-mwc-native}
+case "$runtime" in mwc-native|mwc-runsc) ;; *) exit 2 ;; esac
 mkdir -p "$dir"
 src=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)
 fetch() {
@@ -65,7 +67,7 @@ cleanup() {
   local status=$?
   if [[ $status != 0 && $mode == workspace ]]; then
     timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
-      sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh diagnostics || true
+      sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
   fi
   kill "$vm_pid" 2>/dev/null || true
   wait "$vm_pid" 2>/dev/null || true
@@ -89,7 +91,7 @@ boot_id() {
   return 1
 }
 step() { guest sudo bash /home/ubuntu/mwc-ci/guest.sh "$@"; }
-workspace_step() { guest sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$@"; }
+workspace_step() { guest sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" "$@"; }
 reboot_guest() {
   guest sudo systemd-run --quiet --on-active=2s /usr/bin/systemctl reboot --no-wall
   boot_id "$1"
@@ -100,13 +102,17 @@ guest 'cloud-init status --wait && mkdir -m 0755 ~/mwc-ci'
 scp -q "${options[@]}" -P 22345 "$dir/k3s" "$src"/{mwc-scratch-mounts.sh,mwc-scratch-mounts.service,30-mwc-scratch-mounts.conf} \
   "$src/ci/guest.sh" ubuntu@127.0.0.1:mwc-ci/
 if [[ $mode == workspace ]]; then
-  fixture="$RUNNER_TEMP/product-storage-fixtures/mwc-native-buildkit-true.json"
+  fixture="$RUNNER_TEMP/product-storage-fixtures/$runtime-buildkit-true.json"
   vm_tests="$GITHUB_WORKSPACE/tests/runtime-product-vm"
   (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
+  extra=()
+  if [[ $runtime == mwc-runsc ]]; then
+    extra=("$RUNNER_TEMP/product-storage-bin/mwc-runsc-wrapper" "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2")
+  fi
   scp -q "${options[@]}" -P 22345 "$vm_tests/"{workspace-reboot-guest.sh,topolvm-values.yaml} "$fixture" \
     "$RUNNER_TEMP/product-storage-bin/"{mwc-runtime-wrapper,containerd-shim-cleanup} \
     "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
-    "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" ubuntu@127.0.0.1:mwc-ci/
+    "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "${extra[@]}" ubuntu@127.0.0.1:mwc-ci/
   workspace_step install
 fi
 step install
@@ -121,10 +127,10 @@ second=$(reboot_guest "$first")
 step mounted ordinary-before-reboot "$first_container" | tee -a "$dir/boot-evidence.jsonl"
 if [[ $mode == workspace ]]; then
   workspace_step observe "$(jq -er .container_id "$dir/workspace-before.json")" > "$dir/workspace-after.json"
-  jq -es --arg first "$first" --arg second "$second" '
+  jq -es --arg first "$first" --arg second "$second" --arg runtime "$runtime" '
     length == 2 and map(.boot_id) == [$first,$second] and .[0].pod_uid == .[1].pod_uid and
     .[0].container_id != .[1].container_id and .[0].volumes == .[1].volumes and
-    all(.[]; .strict_ssh and .buildkit and (.volumes|length)==2 and
+    all(.[]; .strict_ssh and .buildkit and .runtime==$runtime and (.volumes|length)==2 and
       (.cri_version | test("^v?2[.]3[.]2-k3s2-shim-cleanup$")))
   ' "$dir/workspace-before.json" "$dir/workspace-after.json"
   workspace_step reclaim > "$dir/workspace-reclaimed.json"
@@ -136,6 +142,7 @@ step unmounted ordinary-after-rollback | tee -a "$dir/boot-evidence.jsonl"
 if [[ $mode == workspace ]]; then
   guest sudo k3s crictl version > "$dir/containerd-after-rollback.txt"
   grep -Eq '^RuntimeVersion:[[:space:]]+v?2\.3\.2-k3s2$' "$dir/containerd-after-rollback.txt"
+  guest sudo k3s crictl info | jq -e '.config.containerd.runtimes | has("runc") and (has("mwc-native") or has("mwc-runsc") | not)'
 fi
 jq -es --arg first "$first" --arg second "$second" --arg third "$third" '
   length == 3 and map(.boot_id) == [$first,$second,$third] and

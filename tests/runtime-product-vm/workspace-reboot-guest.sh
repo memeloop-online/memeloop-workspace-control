@@ -9,7 +9,10 @@ templates=/var/lib/rancher/k3s/agent/etc/containerd
 runtime=/run/k3s/containerd
 kubelet=/var/lib/kubelet
 namespace=memeloop-workspace-control
-fixture="$src/mwc-native-buildkit-true.json"
+variant=${1:?workspace runtime}
+shift
+case "$variant" in mwc-native|mwc-runsc) ;; *) exit 2 ;; esac
+fixture="$src/$variant-buildkit-true.json"
 k() { /usr/local/bin/k3s kubectl "$@"; }
 w() { k -n "$namespace" "$@"; }
 
@@ -63,6 +66,35 @@ if [[ $1 == install ]]; then
   BinaryName = '/usr/local/libexec/mwc-runtime-wrapper'
   SystemdCgroup = true
 TOML
+  if [[ $variant == mwc-runsc ]]; then
+    install -Dm 0755 "$src/mwc-runsc-wrapper" /usr/local/libexec/mwc-runsc-wrapper
+    install -d -m 0700 "$state/gvisor" "$state/runsc"
+    tar -xjf "$src/gvisor.tar.bz2" -C "$state/gvisor"
+    "$state/gvisor/runsc" --version | grep -Fx 'runsc version release-20261116.0'
+    test -x "$state/gvisor/containerd-shim-runsc-v1"
+    jq --arg real "$state/gvisor/runsc" '.real_runtime=$real' \
+      /etc/mwc-runtime-wrapper.json > /etc/mwc-runsc-wrapper.json
+    cat > "$state/runsc.toml" <<TOML
+binary_name = '/usr/local/libexec/mwc-runsc-wrapper'
+root = '$state/runsc'
+grouping = true
+[runsc_config]
+  systemd-cgroup = 'true'
+  platform = 'systrap'
+  overlay2 = 'none'
+  file-access = 'shared'
+  file-access-mounts = 'shared'
+  oci-seccomp = 'true'
+  gvisor-marker-file = 'true'
+TOML
+    cat >> "$templates/config-v3.toml.tmpl" <<TOML
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.mwc-runsc]
+  runtime_type = 'io.containerd.runsc.v1'
+  runtime_path = '$state/gvisor/containerd-shim-runsc-v1'
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.mwc-runsc.options]
+  ConfigPath = '$state/runsc.toml'
+TOML
+  fi
   if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
     printf '%s\n' 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/90-mwc-ci-rootless.conf
     sysctl -p /etc/sysctl.d/90-mwc-ci-rootless.conf >&2
@@ -73,6 +105,7 @@ fi
 if [[ $1 == restore-daemon ]]; then
   daemon=$(<"$state/daemon-path")
   mv -fT "$daemon.mwc-ci-original" "$daemon"
+  rm -f "$templates/config-v3.toml.tmpl" /etc/mwc-runtime-wrapper.json /etc/mwc-runsc-wrapper.json
   exit
 fi
 
@@ -111,7 +144,7 @@ case $1 in
     tar -xf "$src/helm.tgz" -C "$state"
     KUBECONFIG=/etc/rancher/k3s/k3s.yaml "$state/linux-amd64/helm" install topolvm "$src/topolvm.tgz" \
       -n topolvm-system --create-namespace -f "$src/topolvm-values.yaml" --wait --timeout 5m >&2
-    printf '%s\n' '{"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"mwc-native"},"handler":"mwc-native"}' |
+    jq -n --arg variant "$variant" '{apiVersion:"node.k8s.io/v1",kind:"RuntimeClass",metadata:{name:$variant},handler:$variant}' |
       k apply -f - >&2
     ssh-keygen -q -t ed25519 -N '' -f "$state/client"
     ssh-keygen -q -t ed25519 -N '' -f "$state/host"
@@ -157,6 +190,12 @@ case $1 in
       sleep 2
     done
     test "$ready" = true
+    test "$(jq -er '.spec.runtimeClassName' <<< "$doc")" = "$variant"
+    cri_runtime=$(k3s ctr -n k8s.io containers info "${id#containerd://}" | jq -er '.Runtime.Name')
+    case "$variant" in
+      mwc-native) test "$cri_runtime" = io.containerd.runc.v2 ;;
+      mwc-runsc) test "$cri_runtime" = io.containerd.runsc.v1 ;;
+    esac
     uid=$(jq -er .metadata.uid <<< "$doc")
     volume_rows=()
     for claim in "$home" "$scratch"; do
@@ -183,9 +222,9 @@ case $1 in
     cri_version=$(k3s crictl version | awk '/^RuntimeVersion:/ {print $2}')
     [[ $cri_version =~ ^v?2\.3\.2-k3s2-shim-cleanup$ ]]
     volumes=$(printf '%s\n' "${volume_rows[@]}" | jq -s .)
-    jq -n --arg boot "$(cat /proc/sys/kernel/random/boot_id)" --arg cid "$id" --arg pod "$uid" \
+    jq -n --arg boot "$(cat /proc/sys/kernel/random/boot_id)" --arg cid "$id" --arg pod "$uid" --arg runtime "$variant" \
       --arg version "$cri_version" --argjson volumes "$volumes" \
-      '{boot_id:$boot,container_id:$cid,pod_uid:$pod,volumes:$volumes,cri_version:$version,strict_ssh:true,buildkit:true}'
+      '{boot_id:$boot,container_id:$cid,pod_uid:$pod,runtime:$runtime,volumes:$volumes,cri_version:$version,strict_ssh:true,buildkit:true}'
     ;;
   expand)
     pod_identity() {
@@ -285,6 +324,7 @@ case $1 in
     for handle in "${handles[@]}"; do
       if grep -Fxq "$handle" <<< "$remaining"; then exit 1; fi
     done
+    k delete runtimeclass "$variant" >&2
     jq -n '{node_unpublish_observed:true,pv_and_lv_reclaimed:true}'
     ;;
   *) exit 2 ;;

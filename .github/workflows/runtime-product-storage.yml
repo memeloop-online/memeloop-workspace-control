@@ -165,16 +165,19 @@ jobs:
         run: |
           bash tests/runtime-product-vm/prepare-public-inputs.sh "$RUNNER_TEMP/product-storage-inputs"
           echo "MWC_PRODUCT_STORAGE_INPUTS=$RUNNER_TEMP/product-storage-inputs" >> "$GITHUB_ENV"
-      - name: Expand both workspace PVCs online and boot again with the same volumes
+      - name: Verify native and gVisor workspace storage across cold boot
         run: |
-          proof="$RUNNER_TEMP/workspace-node-reboot"
-          mkdir -p artifacts/workspace-node-reboot
           status=0
-          bash ops/scratch-runtime/ci/reboot.sh "$proof" workspace || status=$?
-          for file in boot-evidence.jsonl k3s-guest.log workspace-before.json workspace-grow.json workspace-after.json workspace-reclaimed.json containerd-after-rollback.txt; do
-            if [[ -f "$proof/$file" ]]; then cp "$proof/$file" artifacts/workspace-node-reboot/; fi
+          for runtime in mwc-native mwc-runsc; do
+            proof="$RUNNER_TEMP/workspace-node-reboot/$runtime"
+            output="artifacts/workspace-node-reboot/$runtime"
+            mkdir -p "$output"
+            bash ops/scratch-runtime/ci/reboot.sh "$proof" workspace "$runtime" || status=$?
+            for file in boot-evidence.jsonl k3s-guest.log workspace-before.json workspace-grow.json workspace-after.json workspace-reclaimed.json containerd-after-rollback.txt; do
+              if [[ -f "$proof/$file" ]]; then cp "$proof/$file" "$output/"; fi
+            done
+            rm -f "$proof/"{noble.img,home.raw,scratch.raw}
           done
-          rm -f "$proof/"{noble.img,home.raw,scratch.raw}
           exit "$status"
       - name: Actual Rust product and TopoLVM lifecycle
         run: |
