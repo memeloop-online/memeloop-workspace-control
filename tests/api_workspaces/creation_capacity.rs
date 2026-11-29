@@ -11,7 +11,9 @@ use std::{
 
 use futures::FutureExt;
 use memeloop_workspace_control::{
-    kubernetes::OWNER_INSTALLATION_LABEL, storage::CreateOrganization,
+    injections::{InjectionItem, InjectionKind, InjectionValue},
+    kubernetes::OWNER_INSTALLATION_LABEL,
+    storage::CreateOrganization,
 };
 use sqlx::Row;
 use tokio::{sync::Barrier, task::JoinSet};
@@ -115,7 +117,41 @@ async fn exercise(url: &str, stages: &mut Vec<Value>) {
         .set_user_quota(quota_owner, quota(5), 2)
         .await
         .unwrap();
-    let payload = scope_payload(&database, quota_owner, "quota", 8).await;
+    let mut payload = scope_payload(&database, quota_owner, "quota", 8).await;
+    let organization_id = serde_json::from_value(payload["organization_id"].clone()).unwrap();
+    let environment_item = |name: &str| InjectionItem {
+        key: name.to_owned(),
+        kind: InjectionKind::EnvironmentVariable,
+        target: name.to_owned(),
+        value: InjectionValue::Utf8("fixture-value".to_owned()),
+        sensitive: true,
+        locked: false,
+        version: 0,
+        file_mode: None,
+        owner: None,
+        group: None,
+        template_selector: None,
+        labels: Default::default(),
+    };
+    let cipher = test_cipher();
+    for (scope, scope_id, name) in [
+        (InjectionScope::Organization, organization_id, "FIXTURE_ORG"),
+        (InjectionScope::User, quota_owner, "FIXTURE_OWNER"),
+        (InjectionScope::User, owner, "FIXTURE_OTHER_USER"),
+    ] {
+        database
+            .replace_injection(
+                &cipher,
+                InjectionScopeRef { scope, scope_id },
+                environment_item(name),
+                owner,
+                2,
+            )
+            .await
+            .unwrap();
+    }
+    payload["organization_injection_refs"] = json!(["FIXTURE_ORG"]);
+    payload["inline_workspace_injections"] = json!([environment_item("FIXTURE_WORKSPACE")]);
     exercise_batch(&database, &http, payload, 32, &mut accepted_ids, stages).await;
     let before = queue_evidence(&database, &accepted_ids).await;
     stages.push(json!({"phase": "before_reconnect", "queue": before}));
@@ -419,6 +455,29 @@ async fn exercise_batch(
             assert!(accepted_ids.insert(value["workspace"]["id"].as_str().unwrap().to_owned()));
             assert_eq!(value["workspace"]["state"], "provisioning");
             assert_eq!(value["workspace"]["generation"], 1);
+            if is_quota {
+                let mut sources: Vec<_> = value["injection_sources"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|item| {
+                        assert!(item.get("value").is_none());
+                        (
+                            item["key"].as_str().unwrap(),
+                            item["source"].as_str().unwrap(),
+                        )
+                    })
+                    .collect();
+                sources.sort_unstable();
+                assert_eq!(
+                    sources,
+                    [
+                        ("FIXTURE_ORG", "organization"),
+                        ("FIXTURE_OWNER", "user"),
+                        ("FIXTURE_WORKSPACE", "workspace"),
+                    ]
+                );
+            }
         } else {
             assert_eq!(value["error"]["code"], "quota_exceeded");
         }

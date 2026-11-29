@@ -444,36 +444,13 @@ impl WorkspaceReconcileHandler {
         &self,
         workspace: &Workspace,
     ) -> Result<Vec<crate::injections::ResolvedInjection>, JobHandlerError> {
-        let organization = self
+        let [organization, user, workspace_items] = self
             .database
-            .load_injections(
+            .load_workspace_injection_scopes(
                 &self.cipher,
-                InjectionScopeRef {
-                    scope: InjectionScope::Organization,
-                    scope_id: workspace.organization_id,
-                },
-            )
-            .await
-            .map_err(job_error)?;
-        let user = self
-            .database
-            .load_injections(
-                &self.cipher,
-                InjectionScopeRef {
-                    scope: InjectionScope::User,
-                    scope_id: workspace.owner_id,
-                },
-            )
-            .await
-            .map_err(job_error)?;
-        let workspace_items = self
-            .database
-            .load_injections(
-                &self.cipher,
-                InjectionScopeRef {
-                    scope: InjectionScope::Workspace,
-                    scope_id: workspace.id,
-                },
+                workspace.organization_id,
+                workspace.owner_id,
+                Some(workspace.id),
             )
             .await
             .map_err(job_error)?;

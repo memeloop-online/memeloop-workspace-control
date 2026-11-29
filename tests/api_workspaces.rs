@@ -28,6 +28,10 @@ use uuid::Uuid;
 const ADMIN_TOKEN: &str = "api-admin-000000000000000000000000000000";
 const OUTSIDER_TOKEN: &str = "api-outsider-0000000000000000000000000000";
 
+fn test_cipher() -> EnvelopeCipher {
+    EnvelopeCipher::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap()
+}
+
 async fn test_app() -> (Router, Database, Uuid) {
     let installation_id = "api-test".parse().unwrap();
     let database = Database::connect("sqlite::memory:", installation_id)
@@ -83,11 +87,7 @@ async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) 
         plugin_dir: None,
     };
     (
-        AppState::with_cipher(
-            config,
-            database.clone(),
-            EnvelopeCipher::from_base64("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=").unwrap(),
-        ),
+        AppState::with_cipher(config, database.clone(), test_cipher()),
         admin.user_id,
     )
 }

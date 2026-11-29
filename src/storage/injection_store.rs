@@ -5,6 +5,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -21,7 +22,7 @@ mod write;
 
 use persistence::{
     decode_summary_postgres, decode_summary_sqlite, decrypt_postgres, decrypt_sqlite,
-    encrypted_sql, readable_item_sql, summary, summary_sql,
+    encrypted_sql, readable_item_sql, summary, summary_sql, workspace_scopes_sql,
 };
 pub(super) use write::{
     insert_initial_workspace_injection_postgres, insert_initial_workspace_injection_sqlite,
@@ -236,6 +237,71 @@ impl Database {
             );
         }
         result
+    }
+
+    /// Returns organization, user and workspace items in precedence order.
+    pub(crate) async fn load_workspace_injection_scopes(
+        &self,
+        cipher: &EnvelopeCipher,
+        organization_id: Uuid,
+        user_id: Uuid,
+        workspace_id: Option<Uuid>,
+    ) -> Result<[Vec<InjectionItem>; 3], StorageError> {
+        macro_rules! load {
+            ($pool:expr, $installation:expr, $decrypt:ident, $params:expr) => {{
+                let rows = sqlx::query(&workspace_scopes_sql($params))
+                    .bind($installation.as_str())
+                    .bind(organization_id.to_string())
+                    .bind(user_id.to_string())
+                    .bind(workspace_id.map(|id| id.to_string()))
+                    .fetch_all($pool)
+                    .await?;
+                let mut items = [Vec::new(), Vec::new(), Vec::new()];
+                for row in rows {
+                    let scope: String = row.try_get("scope")?;
+                    let scope = InjectionScope::from_database(&scope)
+                        .ok_or(StorageError::UnknownInjectionScope(scope))?;
+                    let slot = match scope {
+                        InjectionScope::Organization => 0,
+                        InjectionScope::User => 1,
+                        InjectionScope::Workspace => 2,
+                    };
+                    let scope_id: String = row.try_get("scope_id")?;
+                    let scope_id = Uuid::parse_str(&scope_id)?;
+                    items[slot].push($decrypt(
+                        cipher,
+                        $installation.as_str(),
+                        InjectionScopeRef { scope, scope_id },
+                        row,
+                    )?);
+                }
+                Ok(items)
+            }};
+        }
+        match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => {
+                load!(
+                    pool,
+                    installation_id,
+                    decrypt_sqlite,
+                    ["?1", "?2", "?3", "?4"]
+                )
+            }
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => {
+                load!(
+                    pool,
+                    installation_id,
+                    decrypt_postgres,
+                    ["$1", "$2", "$3", "$4"]
+                )
+            }
+        }
     }
 
     pub async fn load_readable_injection(
