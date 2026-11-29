@@ -9,7 +9,10 @@ templates=/var/lib/rancher/k3s/agent/etc/containerd
 runtime=/run/k3s/containerd
 kubelet=/var/lib/kubelet
 namespace=memeloop-workspace-control
-fixture="$src/mwc-native-buildkit-true.json"
+variant=${1:?workspace runtime}
+shift
+case "$variant" in mwc-native|mwc-runsc) ;; *) exit 2 ;; esac
+fixture="$src/$variant-buildkit-true.json"
 k() { /usr/local/bin/k3s kubectl "$@"; }
 w() { k -n "$namespace" "$@"; }
 
@@ -63,6 +66,36 @@ if [[ $1 == install ]]; then
   BinaryName = '/usr/local/libexec/mwc-runtime-wrapper'
   SystemdCgroup = true
 TOML
+  if [[ $variant == mwc-runsc ]]; then
+    install -Dm 0755 "$src/mwc-runsc-wrapper" /usr/local/libexec/mwc-runsc-wrapper
+    install -d -m 0700 "$state/gvisor" "$state/runsc"
+    tar -xzf "$src/gvisor.tar.gz" -C "$state/gvisor"
+    "$state/gvisor/runsc" --version | grep -Fx 'runsc version release-20261116.0'
+    test -x "$state/gvisor/containerd-shim-runsc-v1"
+    test -x "$state/gvisor/gvisor-bin/gvisor_sentry"
+    jq --arg real "$state/gvisor/runsc" '.real_runtime=$real' \
+      /etc/mwc-runtime-wrapper.json > /etc/mwc-runsc-wrapper.json
+    cat > "$state/runsc.toml" <<TOML
+binary_name = '/usr/local/libexec/mwc-runsc-wrapper'
+root = '$state/runsc'
+grouping = true
+[runsc_config]
+  systemd-cgroup = 'true'
+  platform = 'systrap'
+  overlay2 = 'none'
+  file-access = 'shared'
+  file-access-mounts = 'shared'
+  oci-seccomp = 'true'
+  gvisor-marker-file = 'true'
+TOML
+    cat >> "$templates/config-v3.toml.tmpl" <<TOML
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.mwc-runsc]
+  runtime_type = 'io.containerd.runsc.v1'
+  runtime_path = '$state/gvisor/containerd-shim-runsc-v1'
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.mwc-runsc.options]
+  ConfigPath = '$state/runsc.toml'
+TOML
+  fi
   if [[ -e /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]]; then
     printf '%s\n' 'kernel.apparmor_restrict_unprivileged_userns=0' > /etc/sysctl.d/90-mwc-ci-rootless.conf
     sysctl -p /etc/sysctl.d/90-mwc-ci-rootless.conf >&2
@@ -73,6 +106,7 @@ fi
 if [[ $1 == restore-daemon ]]; then
   daemon=$(<"$state/daemon-path")
   mv -fT "$daemon.mwc-ci-original" "$daemon"
+  rm -f "$templates/config-v3.toml.tmpl" /etc/mwc-runtime-wrapper.json /etc/mwc-runsc-wrapper.json
   exit
 fi
 
@@ -111,7 +145,7 @@ case $1 in
     tar -xf "$src/helm.tgz" -C "$state"
     KUBECONFIG=/etc/rancher/k3s/k3s.yaml "$state/linux-amd64/helm" install topolvm "$src/topolvm.tgz" \
       -n topolvm-system --create-namespace -f "$src/topolvm-values.yaml" --wait --timeout 5m >&2
-    printf '%s\n' '{"apiVersion":"node.k8s.io/v1","kind":"RuntimeClass","metadata":{"name":"mwc-native"},"handler":"mwc-native"}' |
+    jq -n --arg variant "$variant" '{apiVersion:"node.k8s.io/v1",kind:"RuntimeClass",metadata:{name:$variant},handler:$variant}' |
       k apply -f - >&2
     ssh-keygen -q -t ed25519 -N '' -f "$state/client"
     ssh-keygen -q -t ed25519 -N '' -f "$state/host"
@@ -157,6 +191,12 @@ case $1 in
       sleep 2
     done
     test "$ready" = true
+    test "$(jq -er '.spec.runtimeClassName' <<< "$doc")" = "$variant"
+    cri_runtime=$(k3s ctr -n k8s.io containers info "${id#containerd://}" | jq -er '.Runtime.Name')
+    case "$variant" in
+      mwc-native) test "$cri_runtime" = io.containerd.runc.v2 ;;
+      mwc-runsc) test "$cri_runtime" = io.containerd.runsc.v1 ;;
+    esac
     uid=$(jq -er .metadata.uid <<< "$doc")
     volume_rows=()
     for claim in "$home" "$scratch"; do
@@ -183,9 +223,9 @@ case $1 in
     cri_version=$(k3s crictl version | awk '/^RuntimeVersion:/ {print $2}')
     [[ $cri_version =~ ^v?2\.3\.2-k3s2-shim-cleanup$ ]]
     volumes=$(printf '%s\n' "${volume_rows[@]}" | jq -s .)
-    jq -n --arg boot "$(cat /proc/sys/kernel/random/boot_id)" --arg cid "$id" --arg pod "$uid" \
+    jq -n --arg boot "$(cat /proc/sys/kernel/random/boot_id)" --arg cid "$id" --arg pod "$uid" --arg runtime "$variant" \
       --arg version "$cri_version" --argjson volumes "$volumes" \
-      '{boot_id:$boot,container_id:$cid,pod_uid:$pod,volumes:$volumes,cri_version:$version,strict_ssh:true,buildkit:true}'
+      '{boot_id:$boot,container_id:$cid,pod_uid:$pod,runtime:$runtime,volumes:$volumes,cri_version:$version,strict_ssh:true,buildkit:true}'
     ;;
   expand)
     pod_identity() {
@@ -196,24 +236,24 @@ case $1 in
     before=$(pod_identity)
     test "$(jq -r .ready <<< "$before")" = true
     address=$(pod_json | jq -er .status.podIP)
-    coproc GROW_SSH { SSH_TIMEOUT=170 workspace_ssh "$address" 'exec sh -s'; }
+    probe=/home/user/.ci-reboot-budget-probe
+    workspace_ssh "$address" "cat > '$probe' && chmod 0700 '$probe'" < "$src/mwc-budget-probe"
+    coproc GROW_SSH { SSH_TIMEOUT=400 workspace_ssh "$address" 'exec sh -s'; }
     ssh_pid=$GROW_SSH_PID
     exec {send}>&"${GROW_SSH[1]}" {recv}<&"${GROW_SSH[0]}"
     ask() {
       printf '%s\n' "$1" >&"$send"
-      IFS= read -r -t 10 -u "$recv" answer
+      IFS= read -r -t "${2:-10}" -u "$recv" answer
     }
     measure='df -B1 --output=size /home/user /tmp | awk "NR>1" | xargs'
     check_files='test "$(cat /home/user/ci-home-reboot)" = home-before-reboot &&
       test "$(cat /var/lib/mwc/build-scratch/ci-scratch-reboot)" = scratch-before-reboot'
     ask "$check_files && $measure"
     read -r initial_home initial_scratch <<< "$answer"
-    ask 'export LC_ALL=C
-      free=$(df -B1 --output=avail /tmp | tail -1)
-      test "$free" -gt 134217728 && fallocate -l "$((free-16777216))" /tmp/ci-grow-fill &&
-        error=$(fallocate -l 33554432 /tmp/ci-grow-write 2>&1) || :
-      case "$error" in *"No space left on device"*) echo ENOSPC;; *) echo no_ENOSPC;; esac'
-    test "$answer" = ENOSPC
+    # Exercise real writes. A sandbox's fallocate behavior is not evidence that
+    # an ordinary writing process sees the filesystem's ENOSPC.
+    ask "timeout 150 '$probe' fill /tmp/ci-grow-fill" 160
+    pressure=$(jq -ce 'select(.write_errno==28 and .written_bytes>0)' <<< "$answer")
     grow() {
       local claim=$1 role=$2 pvc uid pv size target amount patch started
       pvc=$(w get pvc "$claim" -o json)
@@ -251,21 +291,22 @@ case $1 in
     grow "$scratch" scratch
     grown_scratch=$measured_scratch
     scratch_ms=$elapsed_ms
-    ask 'fallocate -l 33554432 /tmp/ci-grow-write && rm /tmp/ci-grow-write /tmp/ci-grow-fill && echo writable'
-    test "$answer" = writable
+    ask "result=\$('$probe' write /tmp/ci-grow-write 33554432) &&
+      rm /tmp/ci-grow-write /tmp/ci-grow-fill && printf '%s\\n' \"\$result\""
+    jq -e '.written_bytes==33554432 and .fsync_result==0' <<< "$answer" >/dev/null
     grow "$home" home
     home_ms=$elapsed_ms
-    ask "$check_files && printf writable > /home/user/.ci-grow-writable && echo writable"
+    ask "$check_files && rm '$probe' && printf writable > /home/user/.ci-grow-writable && echo writable"
     test "$answer" = writable
     printf '%s\n' 'exit 0' >&"$send"
     wait "$ssh_pid"
     exec {send}>&- {recv}<&-
     test "$(pod_identity)" = "$before"
     workspace_ssh "$address" "$check_files && test \"\$(cat /home/user/.ci-grow-writable)\" = writable" </dev/null
-    jq -n --argjson scratch_ms "$scratch_ms" --argjson home_ms "$home_ms" '
+    jq -n --argjson scratch_ms "$scratch_ms" --argjson home_ms "$home_ms" --argjson pressure "$pressure" '
       {same_pod_and_containers:true,continuous_strict_ssh:true,new_strict_ssh:true,
        both_claims_retain_identity:true,isolated_growth:true,write_after_ENOSPC:true,
-       scratch_expand_ms:$scratch_ms,home_expand_ms:$home_ms}'
+       scratch_pressure:$pressure,scratch_expand_ms:$scratch_ms,home_expand_ms:$home_ms}'
     ;;
   reclaim)
     uid=$(pod_json | jq -er .metadata.uid)
@@ -285,6 +326,7 @@ case $1 in
     for handle in "${handles[@]}"; do
       if grep -Fxq "$handle" <<< "$remaining"; then exit 1; fi
     done
+    k delete runtimeclass "$variant" >&2
     jq -n '{node_unpublish_observed:true,pv_and_lv_reclaimed:true}'
     ;;
   *) exit 2 ;;
