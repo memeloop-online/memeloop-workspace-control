@@ -69,9 +69,10 @@ TOML
   if [[ $variant == mwc-runsc ]]; then
     install -Dm 0755 "$src/mwc-runsc-wrapper" /usr/local/libexec/mwc-runsc-wrapper
     install -d -m 0700 "$state/gvisor" "$state/runsc"
-    install -m 0755 "$src/"{runsc,containerd-shim-runsc-v1} "$state/gvisor/"
+    tar -xzf "$src/gvisor.tar.gz" -C "$state/gvisor"
     "$state/gvisor/runsc" --version | grep -Fx 'runsc version release-20261116.0'
     test -x "$state/gvisor/containerd-shim-runsc-v1"
+    test -x "$state/gvisor/gvisor-bin/gvisor_sentry"
     jq --arg real "$state/gvisor/runsc" '.real_runtime=$real' \
       /etc/mwc-runtime-wrapper.json > /etc/mwc-runsc-wrapper.json
     cat > "$state/runsc.toml" <<TOML

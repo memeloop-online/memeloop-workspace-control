@@ -107,10 +107,10 @@ if [[ $mode == workspace ]]; then
   (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
   extra=()
   if [[ $runtime == mwc-runsc ]]; then
-    # The pinned guest has no bzip2. Extract the verified input on the runner.
-    mkdir "$dir/gvisor"
-    tar -xjf "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" -C "$dir/gvisor"
-    extra=("$RUNNER_TEMP/product-storage-bin/mwc-runsc-wrapper" "$dir/gvisor/"{runsc,containerd-shim-runsc-v1})
+    # Preserve the complete release, including the sidecars next to runsc.
+    # The guest has gzip but not bzip2.
+    bzip2 -dc "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" | gzip -n > "$dir/gvisor.tar.gz"
+    extra=("$RUNNER_TEMP/product-storage-bin/mwc-runsc-wrapper" "$dir/gvisor.tar.gz")
   fi
   scp -q "${options[@]}" -P 22345 "$vm_tests/"{workspace-reboot-guest.sh,topolvm-values.yaml} "$fixture" \
     "$RUNNER_TEMP/product-storage-bin/"{mwc-runtime-wrapper,containerd-shim-cleanup} \
