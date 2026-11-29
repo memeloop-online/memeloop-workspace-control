@@ -101,6 +101,10 @@ async fn exercise(url: &str, stages: &mut Vec<Value>) {
         )
         .await;
     }
+    for delay_ms in [0, 100] {
+        exercise_offered_load(&database, &http, owner, delay_ms, &mut accepted_ids, stages).await;
+    }
+    http.namespace_delay_ms.store(0, Ordering::Relaxed);
     let quota_owner = database
         .authenticate(OUTSIDER_TOKEN)
         .await
@@ -126,9 +130,10 @@ async fn exercise(url: &str, stages: &mut Vec<Value>) {
     assert_eq!(before, after, "durable queue changed on reconnect");
 }
 
-fn namespace_client(requests: Arc<AtomicUsize>) -> kube::Client {
+fn namespace_client(requests: Arc<AtomicUsize>, delay_ms: Arc<AtomicUsize>) -> kube::Client {
     let service = service_fn(move |request: Request<kube::client::Body>| {
         let requests = requests.clone();
+        let delay = delay_ms.load(Ordering::Relaxed);
         async move {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(
@@ -136,6 +141,9 @@ fn namespace_client(requests: Arc<AtomicUsize>) -> kube::Client {
                 format!("/api/v1/namespaces/{NAMESPACE}")
             );
             requests.fetch_add(1, Ordering::Relaxed);
+            if delay > 0 {
+                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
+            }
             let value = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {
                 "name": NAMESPACE,
                 "labels": {(OWNER_INSTALLATION_LABEL): "creation-acceptance"}
@@ -155,6 +163,7 @@ struct AcceptanceHttp {
     url: String,
     client: reqwest::Client,
     namespace_requests: Arc<AtomicUsize>,
+    namespace_delay_ms: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -162,7 +171,11 @@ struct AcceptanceHttp {
 impl AcceptanceHttp {
     async fn start(mut state: AppState) -> Self {
         let namespace_requests = Arc::new(AtomicUsize::new(0));
-        state.set_kubernetes_client(namespace_client(namespace_requests.clone()));
+        let namespace_delay_ms = Arc::new(AtomicUsize::new(0));
+        state.set_kubernetes_client(namespace_client(
+            namespace_requests.clone(),
+            namespace_delay_ms.clone(),
+        ));
         let app = router(Arc::new(state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
@@ -187,6 +200,7 @@ impl AcceptanceHttp {
             url,
             client,
             namespace_requests,
+            namespace_delay_ms,
             shutdown: Some(shutdown),
             task,
         }
@@ -266,6 +280,8 @@ struct PostResult {
     status: u16,
     body: Vec<u8>,
     seconds: f64,
+    started_at: Instant,
+    finished_at: Instant,
     complete: bool,
 }
 
@@ -294,11 +310,14 @@ async fn post(
         }
         Err(_) => (0, Vec::new(), false),
     };
+    let finished_at = Instant::now();
     PostResult {
         index,
         status,
         body,
-        seconds: started.elapsed().as_secs_f64(),
+        seconds: finished_at.duration_since(started).as_secs_f64(),
+        started_at: started,
+        finished_at,
         complete,
     }
 }
@@ -441,6 +460,77 @@ async fn verify_replay(
     );
     assert_eq!(before, queue_evidence(database, accepted_ids).await);
     before
+}
+
+async fn exercise_offered_load(
+    database: &Database,
+    http: &AcceptanceHttp,
+    owner: Uuid,
+    delay_ms: usize,
+    accepted_ids: &mut HashSet<String>,
+    stages: &mut Vec<Value>,
+) {
+    const RATE: usize = 100;
+    const SECONDS: usize = 3;
+    const COUNT: usize = RATE * SECONDS;
+    let prefix = format!("offered-{RATE}-ns-{delay_ms}ms");
+    let payload = scope_payload(database, owner, &prefix, COUNT as u64).await;
+    http.namespace_delay_ms.store(delay_ms, Ordering::Relaxed);
+    let requests_before = http.namespace_requests.load(Ordering::Relaxed);
+    let start = Instant::now() + Duration::from_millis(100);
+    let window_end = start + Duration::from_secs(SECONDS as u64);
+    let appointment = |index| start + Duration::from_millis((index * 1000 / RATE) as u64);
+    let mut tasks = JoinSet::new();
+    // Fixed arrival schedule: each request is offered even while older ones wait.
+    for index in 0..COUNT {
+        let planned = appointment(index);
+        let key = format!("{prefix}-{index}");
+        let mut request = payload.clone();
+        request["name"] = json!(key);
+        let (client, url) = (http.client.clone(), http.url.clone());
+        tasks.spawn(async move {
+            tokio::time::sleep_until(planned.into()).await;
+            post(&client, &url, &key, &request, index).await
+        });
+    }
+    let mut results = Vec::with_capacity(COUNT);
+    while let Some(result) = tasks.join_next().await {
+        results.push(result.expect("scheduled HTTP create task failed"));
+    }
+    let accepted = |r: &&PostResult| r.complete && r.status == 201;
+    let all_accepted = results.iter().filter(accepted).count();
+    let stats = |mut values: Vec<f64>| {
+        values.sort_by(f64::total_cmp);
+        let percentile = |p: usize| values[(values.len() * p).div_ceil(100) - 1];
+        json!({"p50": percentile(50), "p95": percentile(95), "p99": percentile(99), "max": values.last()})
+    };
+    stages.push(json!({
+        "phase": "offered_load", "target_requests_per_second": RATE, "window_seconds": SECONDS,
+        "simulated_namespace_delay_ms": delay_ms,
+        "attempted": results.len(), "accepted": all_accepted,
+        "started_per_second": (0..SECONDS).map(|i| results.iter().filter(|r|
+            r.started_at.duration_since(start).as_secs() == i as u64).count()).collect::<Vec<_>>(),
+        "accepted_per_second": (0..SECONDS).map(|i| results.iter().filter(accepted).filter(|r|
+            r.finished_at.duration_since(start).as_secs() == i as u64).count()).collect::<Vec<_>>(),
+        "accepted_after_window": results.iter().filter(accepted).filter(|r| r.finished_at >= window_end).count(),
+        "drain_seconds": results.iter().map(|r| r.finished_at.saturating_duration_since(window_end))
+            .max().unwrap().as_secs_f64(),
+        "latency_seconds": stats(results.iter().map(|r| r.seconds).collect()),
+        "client_start_lag_seconds": stats(results.iter().map(|r|
+            r.started_at.saturating_duration_since(appointment(r.index)).as_secs_f64()).collect()),
+        "namespace_gets": http.namespace_requests.load(Ordering::Relaxed) - requests_before,
+        "non_201_statuses": results.iter().filter(|r| !accepted(r)).map(|r| r.status).collect::<Vec<_>>(),
+    }));
+    assert_eq!(all_accepted, COUNT);
+    for r in &results {
+        let workspace: Value =
+            serde_json::from_slice(&r.body).expect("decode HTTP create response");
+        assert_eq!(workspace["workspace"]["state"], "provisioning");
+        assert_eq!(workspace["workspace"]["generation"], 1);
+        assert!(accepted_ids.insert(workspace["workspace"]["id"].as_str().unwrap().to_owned()));
+    }
+    let queue = verify_replay(database, http, &payload, &prefix, &results[0], accepted_ids).await;
+    stages.last_mut().unwrap()["queue"] = queue;
 }
 
 async fn queue_evidence(database: &Database, accepted_ids: &HashSet<String>) -> Value {
