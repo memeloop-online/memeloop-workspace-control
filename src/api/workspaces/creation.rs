@@ -65,7 +65,7 @@ pub(super) async fn create_admitted_workspace(
             request.inline_workspace_injections.as_slice(),
         ))
     };
-    Ok(state
+    let workspace = state
         .database
         .create_workspace_with_admitted_template(AdmittedWorkspaceCreation {
             command: command.clone(),
@@ -77,7 +77,12 @@ pub(super) async fn create_admitted_workspace(
             actor_user_id: actor.user_id,
             now,
         })
-        .await?)
+        .await?;
+    if let Some(wakeup) = &state.job_wakeup {
+        // The job is committed. Wake one idle worker and keep polling as a fallback.
+        wakeup.notify_one();
+    }
+    Ok(workspace)
 }
 
 async fn preflight_product_namespace(state: &AppState) -> Result<(), ApiError> {
@@ -149,6 +154,9 @@ mod tests {
         body::Body,
         http::{Method, Request, Response, StatusCode},
     };
+    use futures::FutureExt;
+    use std::sync::Arc;
+    use tokio::sync::Notify;
     use tower::service_fn;
 
     use super::*;
@@ -180,9 +188,19 @@ mod tests {
             NamespaceFixture::WorkspaceLabel,
             NamespaceFixture::Terminating,
         ] {
-            let (state, actor, request, template, organization_id) = setup(fixture).await;
+            let (mut state, actor, request, template, organization_id) = setup(fixture).await;
+            let wakeup = Arc::new(Notify::new());
+            state.set_job_wakeup(wakeup.clone());
+            let first = wakeup.notified();
+            let second = wakeup.notified();
+            tokio::pin!(first, second);
+            first.as_mut().enable();
+            second.as_mut().enable();
             let result = create_admitted_workspace(&state, &actor, &request, &template, 10).await;
             let allowed = matches!(fixture, NamespaceFixture::Absent | NamespaceFixture::Owned);
+            let awakened = usize::from(first.now_or_never().is_some())
+                + usize::from(second.now_or_never().is_some());
+            assert_eq!(awakened, usize::from(allowed), "fixture {fixture:?}");
             if allowed {
                 assert!(result.is_ok(), "fixture {fixture:?} should be accepted");
             } else {
