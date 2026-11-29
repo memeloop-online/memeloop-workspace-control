@@ -1,0 +1,77 @@
+name: Workspace injection query paired measurement
+
+on:
+  push:
+    branches: [measure/workspace-injection-paired-20261129]
+
+permissions:
+  contents: read
+
+jobs:
+  same-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_DB: mwc_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mwc_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: rust-1.98.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
+      - name: Build the two exact revisions before measuring
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=8da6cdaa9c8904a794d69de37d25f34b9d836ad8
+          candidate=f51c8e170fccb1dfe8a77f9eae72fc4248789224
+          git diff --quiet "$baseline" "$candidate" -- Cargo.lock Cargo.toml web
+          for variant in baseline candidate; do
+            revision=${!variant}
+            git checkout --detach "$revision"
+            cargo test --locked --all-features --test api_workspaces --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
+            executable=$(jq -ers '
+              map(select(.reason == "compiler-artifact" and .target.name == "api_workspaces" and .executable))
+              | map(.executable) | unique
+              | if length == 1 then .[0] else error("expected one test executable") end
+            ' "$RUNNER_TEMP/build.jsonl")
+            cp "$executable" "$RUNNER_TEMP/$variant"
+            printf 'MWC_PAIRED_REVISION %s %s\n' "$variant" "$revision"
+          done
+      - name: Counterbalance request tests on the same runner
+        shell: bash
+        run: |
+          set -euo pipefail
+          for engine in sqlite postgres; do
+            for variant in baseline candidate; do
+              "$RUNNER_TEMP/$variant" "creation_capacity::${engine}_http_acceptance_and_quota_preserve_durable_queue" --exact --test-threads=1 > "$RUNNER_TEMP/warmup.log"
+              grep -q '1 passed' "$RUNNER_TEMP/warmup.log"
+            done
+            sample=0
+            for variant in baseline candidate candidate baseline; do
+              sample=$((sample + 1))
+              printf 'MWC_PAIRED_SAMPLE %s %s %d\n' "$engine" "$variant" "$sample"
+              "$RUNNER_TEMP/$variant" "creation_capacity::${engine}_http_acceptance_and_quota_preserve_durable_queue" --exact --test-threads=1 --nocapture
+            done
+          done
