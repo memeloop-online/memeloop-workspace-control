@@ -42,4 +42,20 @@ without elevated capabilities and must not be present under this policy. The
 helper deliberately receives no `SYS_ADMIN` capability. This is not a generic
 full-filesystem backup tool for arbitrary security/xattr configurations.
 
+Cross-node moves use the same pinned image with the `storage_move.py` helper.
+The two Pods exchange Home and, if present, temporary storage over a direct
+mutual TLS connection on port 7443. Each receives only its role's certificate
+and the operation CA. The exporter mounts the original claims read-only; the
+importer writes fresh destination claims. The TLS stream carries bounded archive
+frames and metadata for offline UNIX socket nodes that GNU tar skips. No archive
+is staged on disk. Each Pod independently computes a canonical filesystem
+SHA-256 and entry count; the controller compares both proofs before switching
+bindings. No paths or raw subprocess errors appear in status or helper logs.
+
+The existing GitHub Actions helper verification steps also exercise the direct
+transport on an isolated Docker network. They reject a client certificate with
+the wrong role, verify both volume proofs and filesystem metadata, and confirm
+that a same-size content change with unchanged mtime changes only the affected
+volume's proof. This does not replace the disposable workspace canary.
+
 See `docs/storage-shrink.md` for the API, retained-volume confirmation and recovery.

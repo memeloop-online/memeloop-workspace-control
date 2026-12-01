@@ -98,10 +98,11 @@ pub use web_shell::{IssuedWebShellTicket, WebShellIdentity};
 pub use webhook_store::{CreateWebhookSubscription, WebhookDelivery, WebhookSubscriptionSummary};
 pub use workspace_injection_refs::WorkspaceInjectionRefs;
 pub use workspace_placement_update::WorkspacePlacementUpdate;
-pub(crate) use workspace_storage_shrink::ShrinkWorkspaceUpdate;
 pub use workspace_storage_shrink::StorageVolumeIdentity;
+pub(crate) use workspace_storage_shrink::{ShrinkWorkspaceUpdate, StorageMaintenanceAccess};
 pub use workspace_storage_shrink::{
-    StorageShrinkOperation, StorageShrinkPhase, StorageShrinkRequest, StorageShrinkVolume,
+    StorageMoveRequest, StorageShrinkOperation, StorageShrinkPhase, StorageShrinkRequest,
+    StorageShrinkVolume,
 };
 pub use workspace_store::{
     AdmittedWorkspaceCreation, CreateWorkspace, WorkspacePage, WorkspaceSort, WorkspaceUsageSummary,

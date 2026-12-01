@@ -16,7 +16,7 @@ RUN cargo build --locked --release
 
 FROM debian:bookworm-slim
 RUN apt-get update \
-    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates \
+    && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends ca-certificates openssl \
     && groupadd --gid 19000 mwc \
     && useradd --uid 19000 --gid 19000 --no-create-home --home-dir /var/lib/mwc mwc \
     && install -d -m 0750 -o mwc -g mwc /var/lib/mwc \

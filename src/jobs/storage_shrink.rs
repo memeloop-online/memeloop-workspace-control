@@ -10,6 +10,9 @@ use crate::{
 
 use super::{WorkspaceReconcileHandler, job_error, unix_timestamp};
 
+#[path = "storage_move.rs"]
+mod storage_move;
+
 impl WorkspaceReconcileHandler {
     pub(super) async fn handle_storage_shrink(
         &self,
@@ -43,8 +46,12 @@ impl WorkspaceReconcileHandler {
                 .finish_preflight_failure(&workspace, &mut operation, now)
                 .await;
         }
+        let move_runtime_restored = operation.request.move_to.is_some()
+            && operation.phase == StorageShrinkPhase::Resuming
+            && (!operation.resume || workspace.state == WorkspaceState::Ready);
         let result = if now.saturating_sub(operation.updated_at) > 86_400
             && operation.phase != StorageShrinkPhase::RollingBack
+            && !move_runtime_restored
         {
             Err(job_error(
                 "storage migration phase exceeded its 24-hour deadline",
@@ -69,6 +76,11 @@ impl WorkspaceReconcileHandler {
             Err(JobHandlerError::Failed(error))
                 if operation.phase != StorageShrinkPhase::RollingBack =>
             {
+                if operation.request.move_to.is_some() {
+                    return self
+                        .recover_failed_storage_move(&workspace, &mut operation, error, now)
+                        .await;
+                }
                 operation.error = Some(error);
                 operation.updated_at = now;
                 if operation.phase == StorageShrinkPhase::Queued {
@@ -100,9 +112,15 @@ impl WorkspaceReconcileHandler {
     ) -> Result<(), JobHandlerError> {
         use StorageShrinkPhase as Phase;
         match operation.phase {
+            Phase::Queued if operation.request.move_to.is_some() => {
+                self.prepare_storage_move(workspace, operation, now).await
+            }
             Phase::Queued => self.advance_queued(workspace, operation, now).await,
             Phase::Stopping => self.advance_stopping(workspace, operation, now).await,
             Phase::Measuring => self.advance_measuring(workspace, operation, now).await,
+            Phase::Copying if operation.request.move_to.is_some() => {
+                self.copy_storage_move(workspace, operation, now).await
+            }
             Phase::Copying | Phase::Verifying => {
                 self.advance_copying_or_verifying(workspace, operation, now)
                     .await
@@ -169,10 +187,15 @@ impl WorkspaceReconcileHandler {
         {
             return pending("waiting for workspace Pod termination and volume exclusivity");
         }
-        operation.phase = StorageShrinkPhase::Measuring;
-        operation.updated_at = now;
+        let mut stopped = operation.clone();
+        stopped.phase = if operation.request.move_to.is_some() {
+            StorageShrinkPhase::Copying
+        } else {
+            StorageShrinkPhase::Measuring
+        };
+        stopped.updated_at = now;
         self.database
-            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::Stopped)
+            .save_storage_shrink(&stopped, ShrinkWorkspaceUpdate::Stopped)
             .await
             .map_err(job_error)?;
         pending("storage migration advanced to its next durable phase")
@@ -318,11 +341,18 @@ impl WorkspaceReconcileHandler {
         {
             return pending("waiting for exclusive offline claims before switching");
         }
-        operation.switched = true;
-        operation.phase = StorageShrinkPhase::Resuming;
-        operation.updated_at = now;
+        if operation.request.move_to.is_some() {
+            self.coordinator
+                .verify_move_destination_bindings(workspace, operation)
+                .await
+                .map_err(job_error)?;
+        }
+        let mut replacement = operation.clone();
+        replacement.switched = true;
+        replacement.phase = StorageShrinkPhase::Resuming;
+        replacement.updated_at = now;
         self.database
-            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::Switch)
+            .save_storage_shrink(&replacement, ShrinkWorkspaceUpdate::Switch)
             .await
             .map_err(job_error)?;
         pending("storage migration advanced to its next durable phase")
@@ -348,20 +378,27 @@ impl WorkspaceReconcileHandler {
                 self.reconcile_workspace(workspace, job).await?;
                 return pending("waiting for workspace recovery readiness");
             }
-        } else {
+        } else if operation.request.move_to.is_none() {
             self.reconcile_workspace(workspace, job).await?;
         }
-        operation.phase = StorageShrinkPhase::Completed;
-        operation.reclaimable = true;
-        if operation.request.reclaim_source {
-            operation.phase = StorageShrinkPhase::Reclaiming;
+        let mut finished = operation.clone();
+        finished.phase = StorageShrinkPhase::Completed;
+        finished.reclaimable = true;
+        if finished.request.reclaim_source {
+            finished.phase = StorageShrinkPhase::Reclaiming;
         }
-        operation.updated_at = now;
-        self.database
-            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
-            .await
-            .map_err(job_error)?;
-        if operation.phase == StorageShrinkPhase::Reclaiming {
+        finished.updated_at = now;
+        let result = self
+            .database
+            .save_storage_shrink(&finished, ShrinkWorkspaceUpdate::None)
+            .await;
+        if operation.request.move_to.is_some() && result.is_err() {
+            return pending(
+                "recording the completed move; verified replacement storage is in place",
+            );
+        }
+        result.map_err(job_error)?;
+        if finished.phase == StorageShrinkPhase::Reclaiming {
             return pending(
                 "recovered workspace is ready; reclaiming sources under the original explicit consent",
             );
@@ -391,6 +428,16 @@ impl WorkspaceReconcileHandler {
         {
             return pending(
                 "waiting for offline recovery; source and destination claims are retained",
+            );
+        }
+        if operation.request.move_to.is_some()
+            && !operation.switched
+            && !self
+                .clean_failed_move_destinations(workspace, operation)
+                .await?
+        {
+            return pending(
+                "removing unreferenced replacement volumes; original volumes are retained",
             );
         }
         operation.phase = StorageShrinkPhase::Failed;
@@ -451,6 +498,15 @@ impl WorkspaceReconcileHandler {
         {
             return pending(
                 "cleaning preflight helpers; the workspace remains in its original state",
+            );
+        }
+        if operation.request.move_to.is_some()
+            && !self
+                .clean_failed_move_destinations(workspace, operation)
+                .await?
+        {
+            return pending(
+                "removing unreferenced replacement volumes; the workspace remains in its original state",
             );
         }
         operation.phase = StorageShrinkPhase::Failed;

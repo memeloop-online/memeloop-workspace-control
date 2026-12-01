@@ -20,7 +20,10 @@ use super::{
 };
 use crate::{
     auth::{Permission, Role},
-    storage::{IdempotencyDecision, Principal, StorageShrinkOperation, StorageShrinkRequest},
+    storage::{
+        IdempotencyDecision, IdempotencyReplay, Principal, StorageMaintenanceAccess,
+        StorageShrinkOperation, StorageShrinkRequest,
+    },
     workspaces::Workspace,
 };
 
@@ -44,6 +47,36 @@ fn authorize(actor: &Principal, workspace: &Workspace, write: bool) -> Result<()
     Ok(())
 }
 
+fn may_move(actor: &Principal) -> bool {
+    actor.may_manage_system() && !actor.has_template_restriction()
+}
+
+fn maintenance_access(
+    actor: &Principal,
+    workspace: &Workspace,
+) -> Result<StorageMaintenanceAccess, ApiError> {
+    let access = StorageMaintenanceAccess {
+        shrink: authorize(actor, workspace, true).is_ok(),
+        move_node: may_move(actor),
+    };
+    if !access.shrink && !access.move_node {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(access)
+}
+
+fn replay_maintenance(
+    replay: IdempotencyReplay,
+    access: StorageMaintenanceAccess,
+) -> Result<Response, ApiError> {
+    if !serde_json::from_str::<StorageShrinkOperation>(&replay.response_json)
+        .is_ok_and(|operation| access.allows(&operation))
+    {
+        return Err(ApiError::Forbidden);
+    }
+    replay_response(replay)
+}
+
 #[derive(Debug, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ConfirmStorageShrinkRequest {
@@ -65,7 +98,7 @@ pub(super) async fn retry(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
-    authorize(&actor, &workspace, true)?;
+    let access = maintenance_access(&actor, &workspace)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
@@ -84,14 +117,20 @@ pub(super) async fn retry(
         )
         .await?
     {
-        IdempotencyDecision::Replay(replay) => return replay_response(replay),
+        IdempotencyDecision::Replay(replay) => return replay_maintenance(replay, access),
         IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
     }
     let operation = match state
         .database
-        .retry_storage_shrink_resume(workspace_id, request.operation_id, actor.user_id, now)
+        .retry_storage_shrink_resume(
+            workspace_id,
+            request.operation_id,
+            actor.user_id,
+            access,
+            now,
+        )
         .await
     {
         Ok(operation) => operation,
@@ -103,7 +142,7 @@ pub(super) async fn retry(
             return Err(error.into());
         }
     };
-    let json = serde_json::to_string(&operation)
+    let json = serde_json::to_string(&operation.public_status())
         .map_err(|_| ApiError::BadRequest("response serialization failed"))?;
     state
         .database
@@ -133,7 +172,7 @@ pub(super) async fn confirm(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
-    authorize(&actor, &workspace, true)?;
+    let access = maintenance_access(&actor, &workspace)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
@@ -152,14 +191,20 @@ pub(super) async fn confirm(
         )
         .await?
     {
-        IdempotencyDecision::Replay(replay) => return replay_response(replay),
+        IdempotencyDecision::Replay(replay) => return replay_maintenance(replay, access),
         IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
     }
     let operation = match state
         .database
-        .confirm_storage_shrink(workspace_id, request.operation_id, actor.user_id, now)
+        .confirm_storage_shrink(
+            workspace_id,
+            request.operation_id,
+            actor.user_id,
+            access,
+            now,
+        )
         .await
     {
         Ok(operation) => operation,
@@ -171,7 +216,7 @@ pub(super) async fn confirm(
             return Err(error.into());
         }
     };
-    let json = serde_json::to_string(&operation)
+    let json = serde_json::to_string(&operation.public_status())
         .map_err(|_| ApiError::BadRequest("response serialization failed"))?;
     state
         .database
@@ -201,7 +246,13 @@ pub(super) async fn create(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
-    authorize(&actor, &workspace, true)?;
+    if request.move_to.is_some() {
+        if !may_move(&actor) {
+            return Err(ApiError::Forbidden);
+        }
+    } else {
+        authorize(&actor, &workspace, true)?;
+    }
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
@@ -240,7 +291,7 @@ pub(super) async fn create(
             return Err(error.into());
         }
     };
-    let json = serde_json::to_string(&operation)
+    let json = serde_json::to_string(&operation.public_status())
         .map_err(|_| ApiError::BadRequest("response serialization failed"))?;
     state
         .database
@@ -270,7 +321,11 @@ pub(super) async fn get(
     let workspace = state.database.get_workspace(workspace_id).await?;
     authorize(&actor, &workspace, false)?;
     Ok(Json(
-        state.database.latest_storage_shrink(workspace_id).await?,
+        state
+            .database
+            .latest_storage_shrink(workspace_id)
+            .await?
+            .map(StorageShrinkOperation::public_status),
     ))
 }
 
@@ -301,5 +356,19 @@ mod tests {
             )
             .is_ok()
         );
+        assert!(
+            serde_json::from_str::<StorageShrinkRequest>(
+                r#"{"expected_generation":1,"move_to":{"node_pool":"dev","node_name":"east"}}"#
+            )
+            .unwrap()
+            .move_to
+            .is_some()
+        );
+        for invalid in [
+            r#"{"expected_generation":1,"move_to":{"node_pool":"dev"}}"#,
+            r#"{"expected_generation":1,"move_to":{"node_pool":"dev","node_name":"east","claim":"other"}}"#,
+        ] {
+            assert!(serde_json::from_str::<StorageShrinkRequest>(invalid).is_err());
+        }
     }
 }
