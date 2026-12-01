@@ -15,8 +15,7 @@ import {
 import { useI18n } from "../i18n";
 import { useAdminStyles } from "../admin/fluentAdmin";
 import { AllowedNodePoolsPicker, NodePoolSelect } from "../forms/NodePoolPicker";
-import { TEMPLATE_NUMBER_POLICIES } from "./templateDraft";
-import type { NumericPolicy, TemplateDraft } from "./templateDraft";
+import type { TemplateDraft } from "./templateDraft";
 import type { AccessMode, AvailableNodePool, EgressPolicy } from "../types";
 
 export function TemplateForm({ draft, setDraft, canGrantClusterAccess, nodePools, nodePoolsError, saving, t, styles }: { draft: TemplateDraft; setDraft: (value: TemplateDraft) => void; canGrantClusterAccess: boolean; nodePools: AvailableNodePool[]; nodePoolsError: boolean; saving: boolean; t: ReturnType<typeof useI18n>["t"]; styles: ReturnType<typeof useAdminStyles> }) {
@@ -29,19 +28,19 @@ export function TemplateForm({ draft, setDraft, canGrantClusterAccess, nodePools
     <fieldset className={`${styles.full} ${styles.group}`}>
       <legend className={styles.groupLegend}><Text weight="semibold">{t("resources")}</Text></legend>
       <div className={styles.formGrid}>
-        <NumberField label={`${t("cpuLimit")} (m)`} value={draft.cpu} policy={TEMPLATE_NUMBER_POLICIES.cpu} update={(cpu) => setDraft({ ...draft, cpu })} />
-        <NumberField label={`${t("memoryLimit")} (MiB)`} value={draft.memory} policy={TEMPLATE_NUMBER_POLICIES.memory} update={(memory) => setDraft({ ...draft, memory })} />
-        <NumberField label={`${t("cpuRequest")} (m)`} value={draft.requestCpu} policy={TEMPLATE_NUMBER_POLICIES.requestCpu} update={(requestCpu) => setDraft({ ...draft, requestCpu })} />
-        <NumberField label={`${t("memoryRequest")} (MiB)`} value={draft.requestMemory} policy={TEMPLATE_NUMBER_POLICIES.requestMemory} update={(requestMemory) => setDraft({ ...draft, requestMemory })} />
-        <NumberField label="GPU" value={draft.gpu} policy={TEMPLATE_NUMBER_POLICIES.gpu} update={(gpu) => setDraft({ ...draft, gpu })} />
-        <NumberField label={`${t("disk")} (GiB)`} value={draft.disk} policy={TEMPLATE_NUMBER_POLICIES.disk} update={(disk) => setDraft({ ...draft, disk })} />
+        <NumberField label={`${t("cpuLimit")} (m)`} value={draft.cpu} update={(cpu) => setDraft({ ...draft, cpu })} />
+        <NumberField label={`${t("memoryLimit")} (MiB)`} value={draft.memory} update={(memory) => setDraft({ ...draft, memory })} />
+        <NumberField label={`${t("cpuRequest")} (m)`} value={draft.requestCpu} update={(requestCpu) => setDraft({ ...draft, requestCpu })} />
+        <NumberField label={`${t("memoryRequest")} (MiB)`} value={draft.requestMemory} update={(requestMemory) => setDraft({ ...draft, requestMemory })} />
+        <NumberField label="GPU" value={draft.gpu} update={(gpu) => setDraft({ ...draft, gpu })} />
+        <NumberField label={`${t("disk")} (GiB)`} value={draft.disk} update={(disk) => setDraft({ ...draft, disk })} />
       </div>
     </fieldset>
     <fieldset className={`${styles.full} ${styles.group}`}>
       <legend className={styles.groupLegend}><Text weight="semibold">{t("storagePolicyTitle")}</Text></legend>
       <Caption1 className={styles.muted}>{t("storagePolicyHelp")}</Caption1>
       <div className={styles.formGrid}>
-        <NumberField label={`${t("temporaryStorage")} (GiB)`} help={t("temporaryStorageHelp")} value={draft.storagePolicy.temporary_storage_gib} policy={TEMPLATE_NUMBER_POLICIES.temporaryStorage} update={(temporary_storage_gib) => setDraft({ ...draft, storagePolicy: { ...draft.storagePolicy, temporary_storage_gib } })} />
+        <NumberField label={`${t("temporaryStorage")} (GiB)`} help={t("temporaryStorageHelp")} value={draft.storagePolicy.temporary_storage_gib} update={(temporary_storage_gib) => setDraft({ ...draft, storagePolicy: { ...draft.storagePolicy, temporary_storage_gib } })} />
       </div>
     </fieldset>
     <Field className={styles.full} hint={t("imageBuildServiceHelp")}><Checkbox checked={draft.buildkit} onChange={(_, data) => setDraft({ ...draft, buildkit: Boolean(data.checked) })} label={t("imageBuildService")} /></Field>
@@ -62,7 +61,7 @@ export function TemplateForm({ draft, setDraft, canGrantClusterAccess, nodePools
       <legend className={styles.groupLegend}><Text weight="semibold">{t("browserDesktop")}</Text></legend>
       <div className={styles.formGrid}>
         <Field hint={t("enableBrowserDesktopHelp")}><Checkbox checked={draft.desktopEnabled} onChange={(_, data) => setDraft({ ...draft, desktopEnabled: Boolean(data.checked) })} label={t("enableBrowserDesktop")} /></Field>
-        {draft.desktopEnabled && <NumberField label={t("desktopInternalPort")} help={t("desktopInternalPortHelp")} value={draft.desktopPort} policy={TEMPLATE_NUMBER_POLICIES.desktopPort} update={(desktopPort) => setDraft({ ...draft, desktopPort })} />}
+        {draft.desktopEnabled && <NumberField label={t("desktopInternalPort")} help={t("desktopInternalPortHelp")} value={draft.desktopPort} update={(desktopPort) => setDraft({ ...draft, desktopPort })} />}
         {draft.desktopEnabled && <Field validationState={Array.from(draft.desktopDisplayName.trim()).length > 80 ? "error" : undefined} validationMessage={Array.from(draft.desktopDisplayName.trim()).length > 80 ? t("portMappingNameTooLong") : undefined} label={t("desktopDisplayName")} hint={t("desktopDisplayNameHelp")}><Input value={draft.desktopDisplayName} onChange={(event) => setDraft({ ...draft, desktopDisplayName: event.target.value })} placeholder={t("desktopDisplayNamePlaceholder")} /></Field>}
       </div>
     </fieldset>
@@ -86,6 +85,6 @@ export function TemplateForm({ draft, setDraft, canGrantClusterAccess, nodePools
   </div>;
 }
 
-function NumberField({ label, help, value, policy, optional = false, update }: { label: string; help?: string; value: string; policy: NumericPolicy; optional?: boolean; update: (value: string) => void }) {
-  return <Field label={label} hint={help} required={!optional}><Input type="number" inputMode="numeric" min={policy.min} step={policy.step} max={policy.max} value={value} onChange={(event) => update(event.target.value)} /></Field>;
+function NumberField({ label, help, value, update }: { label: string; help?: string; value: string; update: (value: string) => void }) {
+  return <Field label={label} hint={help} required><Input type="number" inputMode="numeric" step={1} value={value} onChange={(event) => update(event.target.value)} /></Field>;
 }

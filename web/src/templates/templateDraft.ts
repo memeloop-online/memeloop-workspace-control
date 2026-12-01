@@ -12,23 +12,6 @@ export const DEFAULT_PLACEMENT: WorkspacePlacement = {
   default_node_pool: "default",
 };
 
-export interface NumericPolicy {
-  min: number;
-  step: number;
-  max: number;
-}
-
-export const TEMPLATE_NUMBER_POLICIES = {
-  cpu: { min: 100, step: 100, max: 256_000 },
-  memory: { min: 128, step: 128, max: 1_048_576 },
-  requestCpu: { min: 100, step: 100, max: 256_000 },
-  requestMemory: { min: 128, step: 128, max: 1_048_576 },
-  gpu: { min: 0, step: 1, max: 64 },
-  disk: { min: 1, step: 1, max: 16_384 },
-  temporaryStorage: { min: 1, step: 1, max: 2_048 },
-  desktopPort: { min: 1_024, step: 1, max: 65_535 },
-} as const satisfies Record<string, NumericPolicy>;
-
 export interface TemplateStoragePolicyDraft {
   temporary_storage_gib: string;
   use_longhorn: boolean;
@@ -142,15 +125,15 @@ export function emptyTemplateDraft(): TemplateDraft {
 }
 
 export function templateDraftToYaml(draft: TemplateDraft): string {
-  const cpu = parseRequiredNumber(draft.cpu, TEMPLATE_NUMBER_POLICIES.cpu);
-  const memory = parseRequiredNumber(draft.memory, TEMPLATE_NUMBER_POLICIES.memory);
-  const gpu = parseRequiredNumber(draft.gpu, TEMPLATE_NUMBER_POLICIES.gpu);
-  const disk = parseRequiredNumber(draft.disk, TEMPLATE_NUMBER_POLICIES.disk);
-  const requestCpu = parseRequiredNumber(draft.requestCpu, TEMPLATE_NUMBER_POLICIES.requestCpu);
-  const requestMemory = parseRequiredNumber(draft.requestMemory, TEMPLATE_NUMBER_POLICIES.requestMemory);
+  const cpu = parseRequiredNumber(draft.cpu);
+  const memory = parseRequiredNumber(draft.memory);
+  const gpu = parseRequiredNumber(draft.gpu, 0);
+  const disk = parseRequiredNumber(draft.disk);
+  const requestCpu = parseRequiredNumber(draft.requestCpu);
+  const requestMemory = parseRequiredNumber(draft.requestMemory);
   const desktopPort = draft.desktopEnabled ? parseDesktopPort(draft.desktopPort) : null;
   const storagePolicy: WorkspaceStoragePolicy = {
-    temporary_storage_gib: parseRequiredNumber(draft.storagePolicy.temporary_storage_gib, TEMPLATE_NUMBER_POLICIES.temporaryStorage),
+    temporary_storage_gib: parseRequiredNumber(draft.storagePolicy.temporary_storage_gib, 1, 2_048),
     use_longhorn: draft.storagePolicy.use_longhorn,
   };
   const placement = placementFromDraft(draft);
@@ -283,14 +266,14 @@ function parseCpuOvercommitRatio(value: unknown): number {
 }
 
 function parseDesktopPort(value: string): number {
-  const port = parseRequiredNumber(value, TEMPLATE_NUMBER_POLICIES.desktopPort);
+  const port = parseRequiredNumber(value);
   if (!isDesktopPort(port)) throw new TemplateDraftError("invalid_template_number");
   return port;
 }
 
 function isDesktopPort(port: number): boolean {
-  return port >= TEMPLATE_NUMBER_POLICIES.desktopPort.min
-    && port <= TEMPLATE_NUMBER_POLICIES.desktopPort.max
+  return port >= 1_024
+    && port <= 65_535
     && ![22, 2222, 7681, 8080, 8081, 8443, 3389].includes(port);
 }
 
@@ -336,9 +319,9 @@ export function templateDraftFromTemplate(template: WorkspaceTemplate): Template
   return templateDraftFromYaml(template.yaml);
 }
 
-function parseRequiredNumber(value: string, policy: NumericPolicy): number {
+function parseRequiredNumber(value: string, min = 1, max = Number.MAX_SAFE_INTEGER): number {
   const parsed = Number(value);
-  if (!value || !Number.isSafeInteger(parsed) || parsed < policy.min || parsed > policy.max || (parsed - policy.min) % policy.step !== 0) {
+  if (!value.trim() || !Number.isSafeInteger(parsed) || parsed < min || parsed > max) {
     throw new TemplateDraftError("invalid_template_number");
   }
   return parsed;

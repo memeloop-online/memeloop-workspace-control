@@ -214,7 +214,7 @@ export function AdminPanel({ api, principal, organizationId, onError, onOrganiza
       setEditingQuota(false);
       await refresh();
     } catch (error) {
-      onError(error instanceof InvalidResourceDraft ? t("invalidTemplateNumber") : message(error, t("requestFailed")));
+      onError(error instanceof InvalidResourceDraft ? t("invalidQuotaNumber") : message(error, t("requestFailed")));
     }
   }
 
@@ -260,7 +260,7 @@ export function AdminPanel({ api, principal, organizationId, onError, onOrganiza
       setUserQuotaTarget(null);
       await refresh();
     } catch (error) {
-      onError(error instanceof InvalidResourceDraft ? t("invalidTemplateNumber") : message(error, t("requestFailed")));
+      onError(error instanceof InvalidResourceDraft ? t("invalidQuotaNumber") : message(error, t("requestFailed")));
     } finally {
       setDialogBusy(false);
     }
@@ -308,7 +308,7 @@ export function AdminPanel({ api, principal, organizationId, onError, onOrganiza
     </div>
 
     <ConfirmDialog open={confirmOrganizationDelete} title={t("deleteOrganization")} description={t("deleteOrganizationConfirm")} confirmLabel={t("deleteOrganization")} cancelLabel={t("cancel")} busy={dialogBusy} danger details={currentOrganization && <strong>{currentOrganization.name}</strong>} onClose={() => setConfirmOrganizationDelete(false)} onConfirm={() => void deleteOrganization()} />
-    <Dialog open={userQuotaTarget !== null} onOpenChange={(_, data) => { if (!data.open && !dialogBusy) setUserQuotaTarget(null); }}><DialogSurface><DialogBody><DialogTitle>{t("editUserQuota")}</DialogTitle><DialogContent className={styles.dialogBody}><div className={styles.formGrid}><ResourceInput label={t("userCpuQuotaPrompt")} value={userQuotaDraft.cpu_millis} min={100} step={100} onChange={(cpu_millis) => setUserQuotaDraft({ ...userQuotaDraft, cpu_millis })} /><ResourceInput label={t("userMemoryQuotaPrompt")} value={userQuotaDraft.memory_mib} min={128} step={128} onChange={(memory_mib) => setUserQuotaDraft({ ...userQuotaDraft, memory_mib })} /><ResourceInput label={t("userGpuQuotaPrompt")} value={userQuotaDraft.gpu_count} min={0} step={1} onChange={(gpu_count) => setUserQuotaDraft({ ...userQuotaDraft, gpu_count })} /><ResourceInput label={t("userDiskQuotaPrompt")} value={userQuotaDraft.disk_gib} min={1} step={1} onChange={(disk_gib) => setUserQuotaDraft({ ...userQuotaDraft, disk_gib })} /></div></DialogContent><DialogActions><Button appearance="secondary" disabled={dialogBusy} onClick={() => setUserQuotaTarget(null)}>{t("cancel")}</Button><SaveButton disabled={dialogBusy} onClick={() => void saveUserQuota()}>{dialogBusy ? t("saving") : t("saveQuota")}</SaveButton></DialogActions></DialogBody></DialogSurface></Dialog>
+    <Dialog open={userQuotaTarget !== null} onOpenChange={(_, data) => { if (!data.open && !dialogBusy) setUserQuotaTarget(null); }}><DialogSurface><DialogBody><DialogTitle>{t("editUserQuota")}</DialogTitle><DialogContent className={styles.dialogBody}><div className={styles.formGrid}><ResourceInput label={t("userCpuQuotaPrompt")} value={userQuotaDraft.cpu_millis} onChange={(cpu_millis) => setUserQuotaDraft({ ...userQuotaDraft, cpu_millis })} /><ResourceInput label={t("userMemoryQuotaPrompt")} value={userQuotaDraft.memory_mib} onChange={(memory_mib) => setUserQuotaDraft({ ...userQuotaDraft, memory_mib })} /><ResourceInput label={t("userGpuQuotaPrompt")} value={userQuotaDraft.gpu_count} onChange={(gpu_count) => setUserQuotaDraft({ ...userQuotaDraft, gpu_count })} /><ResourceInput label={t("userDiskQuotaPrompt")} value={userQuotaDraft.disk_gib} onChange={(disk_gib) => setUserQuotaDraft({ ...userQuotaDraft, disk_gib })} /></div></DialogContent><DialogActions><Button appearance="secondary" disabled={dialogBusy} onClick={() => setUserQuotaTarget(null)}>{t("cancel")}</Button><SaveButton disabled={dialogBusy} onClick={() => void saveUserQuota()}>{dialogBusy ? t("saving") : t("saveQuota")}</SaveButton></DialogActions></DialogBody></DialogSurface></Dialog>
     <Dialog open={showWebhookForm} onOpenChange={(_, data) => setShowWebhookForm(data.open)}><DialogSurface><DialogBody><DialogTitle>{t("addWebhook")}</DialogTitle><DialogContent className={styles.dialogBody}><Field label={t("webhookUrlPrompt")} required><Input type="url" value={webhookUrl} onChange={(event) => setWebhookUrl(event.target.value)} placeholder="https://example.com/hooks/workspace" /></Field><Field label={t("webhookSecretPrompt")} required><Input type="password" minLength={32} autoComplete="new-password" value={webhookSecret} onChange={(event) => setWebhookSecret(event.target.value)} /></Field></DialogContent><DialogActions><Button appearance="secondary" disabled={dialogBusy} onClick={() => setShowWebhookForm(false)}>{t("cancel")}</Button><SaveButton icon={<SaveRegular />} disabled={dialogBusy || !webhookUrl.trim() || webhookSecret.length < 32} onClick={() => void newWebhook()}>{dialogBusy ? t("saving") : t("addWebhook")}</SaveButton></DialogActions></DialogBody></DialogSurface></Dialog>
   </>;
   return embedded ? content : <Page title={t("administrationTitle")} description={currentOrganization?.name} actions={<>{loading && <Spinner size="tiny" label={t("loading")} />}<Button as="a" href="/api/v1/openapi.json" target="_blank" rel="noreferrer" icon={<OpenRegular />}>{t("openApi")}</Button></>}>{content}</Page>;
@@ -317,11 +317,11 @@ export function AdminPanel({ api, principal, organizationId, onError, onOrganiza
 function IdentityQuotaCard({ principal, quota, canManageQuota, editingQuota, quotaDraft, onEdit, onCancel, onSave, onDraftChange }: { principal: Principal; quota: QuotaResources | null; canManageQuota: boolean; editingQuota: boolean; quotaDraft: ResourceDraft; onEdit: () => void; onCancel: () => void; onSave: () => void; onDraftChange: (draft: ResourceDraft) => void }) {
   const { t } = useI18n();
   const styles = useAdminStyles();
-  return <AdminCard title={t("identityQuota")}><dl className={styles.definitionList}><div className={styles.definitionItem}><dt className={styles.definitionTerm}>{t("user")}</dt><dd className={styles.definitionValue}>{principal.display_name}</dd></div><div className={styles.definitionItem}><dt className={styles.definitionTerm}>{t("systemAdmin")}</dt><dd className={styles.definitionValue}>{principal.system_admin ? t("enabled") : t("disabled")}</dd></div><div className={styles.definitionItem}><dt className={styles.definitionTerm}>{t("orgQuota")}</dt><dd className={styles.definitionValue}>{quota ? `${quota.cpu_millis}m / ${quota.memory_mib}Mi / ${quota.disk_gib}Gi / ${quota.gpu_count} ${t("gpu")}` : t("notEnabled")}</dd></div></dl>{editingQuota ? <div className={styles.stack}><div className={styles.formGrid}><ResourceInput label={`${t("cpu")} (m)`} value={quotaDraft.cpu_millis} min={100} step={100} onChange={(cpu_millis) => onDraftChange({ ...quotaDraft, cpu_millis })} /><ResourceInput label={`${t("memory")} (MiB)`} value={quotaDraft.memory_mib} min={128} step={128} onChange={(memory_mib) => onDraftChange({ ...quotaDraft, memory_mib })} /><ResourceInput label={t("gpu")} value={quotaDraft.gpu_count} min={0} step={1} onChange={(gpu_count) => onDraftChange({ ...quotaDraft, gpu_count })} /><ResourceInput label={`${t("disk")} (GiB)`} value={quotaDraft.disk_gib} min={1} step={1} onChange={(disk_gib) => onDraftChange({ ...quotaDraft, disk_gib })} /></div><div className={styles.actions}><SaveButton onClick={onSave}>{t("saveQuota")}</SaveButton><Button appearance="secondary" onClick={onCancel}>{t("cancel")}</Button></div></div> : <Button disabled={!canManageQuota} title={canManageQuota ? undefined : t("noQuotaPermission")} onClick={onEdit}>{t("editQuota")}</Button>}</AdminCard>;
+  return <AdminCard title={t("identityQuota")}><dl className={styles.definitionList}><div className={styles.definitionItem}><dt className={styles.definitionTerm}>{t("user")}</dt><dd className={styles.definitionValue}>{principal.display_name}</dd></div><div className={styles.definitionItem}><dt className={styles.definitionTerm}>{t("systemAdmin")}</dt><dd className={styles.definitionValue}>{principal.system_admin ? t("enabled") : t("disabled")}</dd></div><div className={styles.definitionItem}><dt className={styles.definitionTerm}>{t("orgQuota")}</dt><dd className={styles.definitionValue}>{quota ? `${quota.cpu_millis}m / ${quota.memory_mib}Mi / ${quota.disk_gib}Gi / ${quota.gpu_count} ${t("gpu")}` : t("notEnabled")}</dd></div></dl>{editingQuota ? <div className={styles.stack}><div className={styles.formGrid}><ResourceInput label={`${t("cpu")} (m)`} value={quotaDraft.cpu_millis} onChange={(cpu_millis) => onDraftChange({ ...quotaDraft, cpu_millis })} /><ResourceInput label={`${t("memory")} (MiB)`} value={quotaDraft.memory_mib} onChange={(memory_mib) => onDraftChange({ ...quotaDraft, memory_mib })} /><ResourceInput label={t("gpu")} value={quotaDraft.gpu_count} onChange={(gpu_count) => onDraftChange({ ...quotaDraft, gpu_count })} /><ResourceInput label={`${t("disk")} (GiB)`} value={quotaDraft.disk_gib} onChange={(disk_gib) => onDraftChange({ ...quotaDraft, disk_gib })} /></div><div className={styles.actions}><SaveButton onClick={onSave}>{t("saveQuota")}</SaveButton><Button appearance="secondary" onClick={onCancel}>{t("cancel")}</Button></div></div> : <Button disabled={!canManageQuota} title={canManageQuota ? undefined : t("noQuotaPermission")} onClick={onEdit}>{t("editQuota")}</Button>}</AdminCard>;
 }
 
-function ResourceInput({ label, value, min, step, onChange }: { label: string; value: string; min: number; step: number; onChange: (value: string) => void }) {
-  return <Field label={label} required><Input type="number" inputMode="numeric" min={min} step={step} value={value} onChange={(event) => onChange(event.target.value)} /></Field>;
+function ResourceInput({ label, value, onChange }: { label: string; value: string; onChange: (value: string) => void }) {
+  return <Field label={label} required><Input type="number" inputMode="numeric" value={value} onChange={(event) => onChange(event.target.value)} /></Field>;
 }
 
 function ScalingCard({ scaling, editing, draft, saving, onEdit, onCancel, onSave, onDraftChange }: { scaling: ScalingStatus; editing: boolean; draft: ScalingDraft; saving: boolean; onEdit: () => void; onCancel: () => void; onSave: () => void; onDraftChange: (value: ScalingDraft) => void }) {
@@ -374,11 +374,11 @@ function resourceDraft(resources: QuotaResources): ResourceDraft {
 }
 
 function parseResourceDraft(draft: ResourceDraft): QuotaResources {
-  return { cpu_millis: parseResourceValue(draft.cpu_millis, 100, 100), memory_mib: parseResourceValue(draft.memory_mib, 128, 128), gpu_count: parseResourceValue(draft.gpu_count, 0, 1), disk_gib: parseResourceValue(draft.disk_gib, 1, 1) };
+  return { cpu_millis: parseResourceValue(draft.cpu_millis), memory_mib: parseResourceValue(draft.memory_mib), gpu_count: parseResourceValue(draft.gpu_count), disk_gib: parseResourceValue(draft.disk_gib) };
 }
 
-function parseResourceValue(value: string, min: number, step: number) {
+function parseResourceValue(value: string) {
   const parsed = Number(value);
-  if (!value || !Number.isSafeInteger(parsed) || parsed < min || (parsed - min) % step !== 0) throw new InvalidResourceDraft();
+  if (!value.trim() || !Number.isSafeInteger(parsed) || parsed < 0) throw new InvalidResourceDraft();
   return parsed;
 }
