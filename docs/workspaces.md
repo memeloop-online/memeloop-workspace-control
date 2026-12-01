@@ -76,14 +76,19 @@ MWC separates durable user data from regenerable data:
 
 - **Durable home** — a persistent volume mounted at the template's
   `workspace_home`. It survives stop/start and is sized independently.
-- **Temporary storage** — when a scratch StorageClass is configured,
-  `temporary_storage_gib` becomes the request for a Pod-owned generic
-  ephemeral PVC named `workspace-scratch`. The selected class should enforce
-  capacity; containers also keep small local `ephemeral-storage` requests and
-  limits so writable-layer or log pressure cannot silently consume PVC
-  capacity. A system administrator can resize this regenerable storage on a
-  stopped workspace through `PUT /api/v1/workspaces/{workspace_id}/temporary-storage`;
-  the updated snapshot and capacity accounting apply on its next start.
+- **Temporary storage** — `temporary_storage_gib` sizes the scratch PVC used by
+  `TMPDIR`, `/tmp`, `/var/tmp`, build output and shared build caches. Filesystem
+  capacity is enforced by the storage class. When the class supports expansion,
+  the workspace storage settings can grow the disk without restarting. Shrinking
+  pauses a running workspace to copy the data, then starts it again.
+
+On the standard container runtime, writes outside these volumes and container
+logs use node storage. Exceeding the workspace container's separate 2 GiB local
+storage limit can cause Kubernetes to evict the Pod even if both disks have
+space. On nodes configured for `mwc-native` or `mwc-runsc`, the workspace's
+writable layer and logs use its temporary disk. Writes that reach that disk's
+capacity get a filesystem error. Kubernetes can still evict Pods for pressure on
+the node itself, such as a full image filesystem.
 
 ## Placement and node pools
 
