@@ -46,7 +46,7 @@ export function WorkspacePanel(props: Props) {
   const [nodePoolsStatus, setNodePoolsStatus] = useState<"loading" | "ready" | "failed">("loading");
   const [nodePoolsRetry, setNodePoolsRetry] = useState(0);
   const [nodePool, setNodePool] = useState("");
-  const [resourceDraft, setResourceDraft] = useState<Resources | null>(null);
+  const [resourceDraft, setResourceDraft] = useState<Record<keyof Resources, string> | null>(null);
   const [temporaryStorageGiB, setTemporaryStorageGiB] = useState("");
   const [useLonghorn, setUseLonghorn] = useState(false);
   const [organizationInjections, setOrganizationInjections] = useState<StoredInjection[]>([]);
@@ -265,18 +265,26 @@ export function WorkspacePanel(props: Props) {
       }
       if (requestedNodePool && !selectable.some((pool) => pool.name === requestedNodePool)) return props.onError(t("workspaceRunLocationInvalid"));
     }
-    if (selectedTemplate && resourceDraft && (
-      resourceDraft.cpu_millis < selectedTemplate.pod_requests.cpu_millis
-      || resourceDraft.memory_mib < selectedTemplate.pod_requests.memory_mib
-      || resourceDraft.disk_gib < 1
-      || resourceDraft.gpu_count < 0
+    const resources = resourceDraft && {
+      cpu_millis: Number(resourceDraft.cpu_millis),
+      memory_mib: Number(resourceDraft.memory_mib),
+      disk_gib: Number(resourceDraft.disk_gib),
+      gpu_count: Number(resourceDraft.gpu_count),
+    };
+    if (resources && selectedTemplate && (
+      Object.values(resourceDraft ?? {}).some((value) => value.trim() === "")
+      || !Object.values(resources).every(Number.isSafeInteger)
+      || resources.cpu_millis < selectedTemplate.pod_requests.cpu_millis
+      || resources.memory_mib < selectedTemplate.pod_requests.memory_mib
+      || resources.disk_gib < 1
+      || resources.gpu_count < 0
     )) return props.onError(t("workspaceResourcesInvalid"));
     const temporaryStorage = Number(temporaryStorageGiB);
     if (!Number.isInteger(temporaryStorage) || temporaryStorage < 1 || temporaryStorage > 2048) return props.onError(t("workspaceTemporaryStorageInvalid"));
     const command: CreateWorkspace = {
       organization_id: props.organizationId, owner_id: props.principal.user_id, name: trimmedName, template_id: templateId,
       node_pool: requestedNodePool || null,
-      resources: resourceDraft && selectedTemplate && !sameResources(resourceDraft, selectedTemplate.resources) ? resourceDraft : null,
+      resources: resources && selectedTemplate && !sameResources(resources, selectedTemplate.resources) ? resources : null,
       ...(selectedTemplate && temporaryStorage !== selectedTemplate.storage_policy.temporary_storage_gib ? { temporary_storage_gib: temporaryStorage } : {}),
       use_longhorn: useLonghorn,
       organization_injection_refs: explicitInjectionRefs ? organizationInjections.filter((item) => item.locked || organizationRefs.includes(item.key)).map((item) => item.key) : null,
@@ -335,7 +343,13 @@ export function WorkspacePanel(props: Props) {
     setTemplateId(id);
     setNodePool("");
     const template = templates.find((item) => item.id === id);
-    setResourceDraft(template ? { ...template.resources } : null);
+    const resources = template?.resources;
+    setResourceDraft(resources ? {
+      cpu_millis: String(resources.cpu_millis),
+      memory_mib: String(resources.memory_mib),
+      disk_gib: String(resources.disk_gib),
+      gpu_count: String(resources.gpu_count),
+    } : null);
     setTemporaryStorageGiB(template ? String(template.storage_policy.temporary_storage_gib) : "");
   }
 
@@ -357,8 +371,7 @@ export function WorkspacePanel(props: Props) {
   }
 
   function updateResource(key: keyof Resources, value: string) {
-    const parsed = Number(value);
-    setResourceDraft((current) => current ? { ...current, [key]: Number.isFinite(parsed) ? Math.max(0, Math.trunc(parsed)) : 0 } : current);
+    setResourceDraft((current) => current ? { ...current, [key]: value } : current);
   }
 
   // A settings save returns the authoritative workspace; swap it into the page
