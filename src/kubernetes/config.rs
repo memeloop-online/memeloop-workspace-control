@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, io, time::Duration};
+use std::{collections::BTreeMap, io, sync::Arc, time::Duration};
 
 use ipnet::IpNet;
 
@@ -8,7 +8,16 @@ use super::{
 };
 use crate::config::AppConfig;
 
-pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error> {
+pub fn manual_only_workspace_nodes() -> Result<Arc<Vec<String>>, io::Error> {
+    Ok(Arc::new(
+        optional_json_strings("MWC_MANUAL_ONLY_WORKSPACE_NODES_JSON")?.unwrap_or_default(),
+    ))
+}
+
+pub fn resource_builder(
+    config: &AppConfig,
+    manual_only_workspace_nodes: Arc<Vec<String>>,
+) -> Result<ResourceBuilder, io::Error> {
     let ttyd_image = std::env::var("MWC_TTYD_IMAGE").map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -104,6 +113,7 @@ pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error
         higress_https_section_name: std::env::var("MWC_HIGRESS_HTTPS_SECTION_NAME")
             .unwrap_or_else(|_| "https".to_owned()),
         internal_ssh_node_port_enabled: config.internal_ssh_host.is_some(),
+        manual_only_workspace_nodes,
     })
 }
 

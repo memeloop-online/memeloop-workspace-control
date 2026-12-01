@@ -41,6 +41,9 @@ pub(super) struct CreateWorkspaceRequest {
     pub workspace: CreateWorkspace,
     #[serde(default)]
     pub node_pool: Option<String>,
+    /// Optional hostname from the explicitly selected node pool.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_name: Option<String>,
     #[serde(default)]
     pub inline_workspace_injections: Vec<InjectionItem>,
 }

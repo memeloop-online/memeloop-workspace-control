@@ -122,6 +122,10 @@ spec:
             - name: MWC_INTERNAL_SSH_NODE_HOSTS_JSON
               value: {{ . | toJson | quote }}
             {{- end }}
+            {{- with .Values.workspace.manualOnlyNodes }}
+            - name: MWC_MANUAL_ONLY_WORKSPACE_NODES_JSON
+              value: {{ . | toJson | quote }}
+            {{- end }}
             {{- if .Values.monitoring.prometheusUrl }}
             - name: MWC_PROMETHEUS_URL
               value: {{ .Values.monitoring.prometheusUrl | quote }}

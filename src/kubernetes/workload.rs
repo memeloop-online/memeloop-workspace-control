@@ -115,7 +115,11 @@ fn pod_spec(
         runtime_class_name: workspace.template.runtime_class_name.clone(),
         init_containers: Some(init_containers),
         containers,
-        affinity: placement_affinity(placement),
+        affinity: placement_affinity(
+            placement,
+            workspace.node_name.as_deref(),
+            &builder.manual_only_workspace_nodes,
+        ),
         node_selector: (!placement.selector.is_empty()).then(|| placement.selector.clone()),
         security_context: pod.pod_security_context(),
         image_pull_secrets: pod.image_pull_secrets(),
@@ -129,19 +133,41 @@ fn pod_spec(
     }
 }
 
-fn placement_affinity(placement: &ResolvedPlacement) -> Option<Affinity> {
-    if placement.required_hosts.is_empty() && placement.preferred_hosts.is_empty() {
-        return None;
+fn placement_affinity(
+    placement: &ResolvedPlacement,
+    node_name: Option<&str>,
+    manual_only_nodes: &[String],
+) -> Option<Affinity> {
+    let mut requirements = Vec::new();
+    if !placement.required_hosts.is_empty() {
+        requirements.push(hostname_requirement("In", placement.required_hosts.clone()));
     }
-    let required = (!placement.required_hosts.is_empty()).then(|| NodeSelector {
-        node_selector_terms: vec![hostname_term(&placement.required_hosts)],
+    if let Some(name) = node_name {
+        requirements.push(hostname_requirement("In", vec![name.to_owned()]));
+    } else if !manual_only_nodes.is_empty() {
+        requirements.push(hostname_requirement("NotIn", manual_only_nodes.to_vec()));
+    }
+    let required = (!requirements.is_empty()).then(|| NodeSelector {
+        node_selector_terms: vec![NodeSelectorTerm {
+            match_expressions: Some(requirements),
+            ..NodeSelectorTerm::default()
+        }],
     });
     let preferred = (!placement.preferred_hosts.is_empty()).then(|| {
         vec![PreferredSchedulingTerm {
             weight: 100,
-            preference: hostname_term(&placement.preferred_hosts),
+            preference: NodeSelectorTerm {
+                match_expressions: Some(vec![hostname_requirement(
+                    "In",
+                    placement.preferred_hosts.clone(),
+                )]),
+                ..NodeSelectorTerm::default()
+            },
         }]
     });
+    if required.is_none() && preferred.is_none() {
+        return None;
+    }
     Some(Affinity {
         node_affinity: Some(NodeAffinity {
             required_during_scheduling_ignored_during_execution: required,
@@ -151,14 +177,11 @@ fn placement_affinity(placement: &ResolvedPlacement) -> Option<Affinity> {
     })
 }
 
-fn hostname_term(values: &[String]) -> NodeSelectorTerm {
-    NodeSelectorTerm {
-        match_expressions: Some(vec![NodeSelectorRequirement {
-            key: "kubernetes.io/hostname".to_owned(),
-            operator: "In".to_owned(),
-            values: Some(values.to_vec()),
-        }]),
-        ..NodeSelectorTerm::default()
+fn hostname_requirement(operator: &str, values: Vec<String>) -> NodeSelectorRequirement {
+    NodeSelectorRequirement {
+        key: "kubernetes.io/hostname".to_owned(),
+        operator: operator.to_owned(),
+        values: Some(values),
     }
 }
 

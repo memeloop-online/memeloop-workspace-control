@@ -2,8 +2,8 @@ use memeloop_workspace_control::{
     injections::{InjectionItem, InjectionKind, InjectionValue, resolve_injections},
     kubernetes::{
         BuildError, InternetEgressConfig, ORGANIZATION_ID_LABEL, OWNER_INSTALLATION_LABEL,
-        OWNER_USER_ID_LABEL, OwnershipError, ResourceBuilder, STORAGE_ROLE_LABEL,
-        TEMPLATE_ID_LABEL, TtydMtlsConfig, WORKSPACE_ID_LABEL,
+        OWNER_USER_ID_LABEL, OwnershipError, ResolvedPlacement, ResourceBuilder,
+        STORAGE_ROLE_LABEL, TEMPLATE_ID_LABEL, TtydMtlsConfig, WORKSPACE_ID_LABEL,
     },
     quota::Resources,
     templates::{EgressPolicy, WorkspaceTemplateSpec},
@@ -45,6 +45,7 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress-gateway".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        manual_only_workspace_nodes: Default::default(),
     }
 }
 
@@ -61,6 +62,7 @@ fn workspace(state: WorkspaceState) -> Workspace {
         home_volume_binding: None,
         scratch_volume_binding: None,
         node_pool: "default".to_owned(),
+        node_name: None,
         runtime: WorkspaceRuntimeIdentity::new(id, &short_id).unwrap(),
         template: WorkspaceTemplateSpec::standard(
             "registry.example/workspace:1",
@@ -100,6 +102,65 @@ fn runtime_names(workspace: &Workspace) -> WorkspaceRuntimeNames {
 
 fn metadata_name(metadata: &k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta) -> &str {
     metadata.name.as_deref().unwrap()
+}
+
+#[test]
+fn manual_only_hosts_are_available_only_for_an_explicit_node_choice() {
+    let mut workspace = workspace(WorkspaceState::Ready);
+    let builder = ResourceBuilder {
+        manual_only_workspace_nodes: vec!["westlake".to_owned()].into(),
+        ..builder()
+    };
+    let pool = ResolvedPlacement {
+        selector: BTreeMap::from([("workspace-pool".to_owned(), "dev".to_owned())]),
+        required_hosts: vec!["haixia".to_owned(), "westlake".to_owned()],
+        preferred_hosts: vec!["haixia".to_owned()],
+    };
+    let render = |workspace: &Workspace, placement: &ResolvedPlacement| {
+        let pod = builder
+            .build_with_placement(workspace, placement)
+            .unwrap()
+            .stateful_set
+            .spec
+            .unwrap()
+            .template
+            .spec
+            .unwrap();
+        // The scheduler must still place the Pod and bind its local PVCs.
+        assert!(pod.node_name.is_none());
+        serde_json::to_value(pod).unwrap()
+    };
+    let required = |pod: serde_json::Value| {
+        pod["affinity"]["nodeAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"]
+            ["nodeSelectorTerms"]
+            .clone()
+    };
+    let pool_pod = render(&workspace, &pool);
+    assert_eq!(pool_pod["nodeSelector"], serde_json::json!(pool.selector));
+    assert_eq!(
+        required(pool_pod),
+        serde_json::json!([{"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["haixia", "westlake"]},
+            {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["westlake"]}
+        ]}])
+    );
+    assert_eq!(
+        required(render(&workspace, &ResolvedPlacement::default())),
+        serde_json::json!([{"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["westlake"]}
+        ]}])
+    );
+
+    workspace.node_name = Some("westlake".to_owned());
+    let node_pod = render(&workspace, &pool);
+    assert_eq!(node_pod["nodeSelector"], serde_json::json!(pool.selector));
+    assert_eq!(
+        required(node_pod),
+        serde_json::json!([{"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["haixia", "westlake"]},
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["westlake"]}
+        ]}])
+    );
 }
 
 #[test]

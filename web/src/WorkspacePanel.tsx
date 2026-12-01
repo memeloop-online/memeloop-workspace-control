@@ -14,10 +14,11 @@ import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { aggregateRuntimeUsage } from "./workspaceMetrics";
 import { WorkspaceCreationForm } from "./workspaces/WorkspaceCreationForm";
+import type { NodePoolCatalogStatus } from "./forms/WorkspaceLocationPicker";
 import { WorkspaceStats } from "./workspaces/WorkspaceStats";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { Page } from "./design-system/Page";
-import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceResponse, WorkspaceRuntime, WorkspaceSort, WorkspaceSummary, WorkspaceTemplate } from "./types";
+import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntime, WorkspaceSort, WorkspaceSummary, WorkspaceTemplate } from "./types";
 
 const PAGE_SIZE = 50;
 const EMPTY_WORKSPACES: WorkspaceResponse[] = [];
@@ -43,9 +44,9 @@ export function WorkspacePanel(props: Props) {
   const [templateId, setTemplateId] = useState("");
   const [name, setName] = useState("");
   const [nodePools, setNodePools] = useState<AvailableNodePool[]>([]);
-  const [nodePoolsStatus, setNodePoolsStatus] = useState<"loading" | "ready" | "failed">("loading");
+  const [nodePoolsStatus, setNodePoolsStatus] = useState<NodePoolCatalogStatus>("loading");
   const [nodePoolsRetry, setNodePoolsRetry] = useState(0);
-  const [nodePool, setNodePool] = useState("");
+  const [location, setLocation] = useState<WorkspaceLocationChoice>({});
   const [resourceDraft, setResourceDraft] = useState<Record<keyof Resources, string> | null>(null);
   const [temporaryStorageGiB, setTemporaryStorageGiB] = useState("");
   const [useLonghorn, setUseLonghorn] = useState(false);
@@ -106,6 +107,7 @@ export function WorkspacePanel(props: Props) {
   activeIdsRef.current = workspaces.map(({ workspace }) => workspace.id);
   const runtimeHasData = Object.keys(runtime).length > 0;
   const selectedTemplate = templates.find((template) => template.id === templateId);
+  const placementTemplate = templates.find((template) => template.id === placementTarget?.workspace.template_id);
   const canCreate = hasApiKeyScope(props.principal, "create_workspace");
   const canConnect = hasApiKeyScope(props.principal, "connect_workspace");
   const canChangeState = hasApiKeyScope(props.principal, "change_workspace_state");
@@ -248,23 +250,6 @@ export function WorkspacePanel(props: Props) {
     if (!templateId) return props.onError(t("chooseTemplateError"));
     const trimmedName = name.trim();
     if (!trimmedName || [...trimmedName].length > 120) return props.onError(t("workspaceNameInvalid"));
-    let requestedNodePool = nodePool;
-    if (selectedTemplate) {
-      // The create handler enforces the same location rule as the form: without
-      // the public list, or with no allowed-and-enabled location, there is
-      // nothing usable to schedule onto.
-      if (nodePoolsStatus !== "ready") return props.onError(t("workspaceRunLocationUnavailable"));
-      const selectable = nodePools.filter((pool) => selectedTemplate.placement.allowed_node_pools.includes(pool.name));
-      if (selectable.length === 0) return props.onError(t("workspaceRunLocationNone"));
-      const defaultAvailable = selectable.some((pool) => pool.name === selectedTemplate.placement.default_node_pool);
-      if (!requestedNodePool && !defaultAvailable) {
-        // A disabled or removed template default is never submitted as null: pin the
-        // single remaining location explicitly, or demand a choice among several.
-        if (selectable.length === 1) requestedNodePool = selectable[0]?.name ?? "";
-        else return props.onError(t("workspaceRunLocationInvalid"));
-      }
-      if (requestedNodePool && !selectable.some((pool) => pool.name === requestedNodePool)) return props.onError(t("workspaceRunLocationInvalid"));
-    }
     const resources = resourceDraft && {
       cpu_millis: Number(resourceDraft.cpu_millis),
       memory_mib: Number(resourceDraft.memory_mib),
@@ -283,7 +268,7 @@ export function WorkspacePanel(props: Props) {
     if (!Number.isInteger(temporaryStorage) || temporaryStorage < 1 || temporaryStorage > 2048) return props.onError(t("workspaceTemporaryStorageInvalid"));
     const command: CreateWorkspace = {
       organization_id: props.organizationId, owner_id: props.principal.user_id, name: trimmedName, template_id: templateId,
-      node_pool: requestedNodePool || null,
+      ...location,
       resources: resources && selectedTemplate && !sameResources(resources, selectedTemplate.resources) ? resources : null,
       ...(selectedTemplate && temporaryStorage !== selectedTemplate.storage_policy.temporary_storage_gib ? { temporary_storage_gib: temporaryStorage } : {}),
       use_longhorn: useLonghorn,
@@ -305,7 +290,7 @@ export function WorkspacePanel(props: Props) {
       // The user may have switched organization while the POST was in flight;
       // the form and list then belong to the new organization, so leave them alone.
       if (organizationRef.current !== command.organization_id) return;
-      setName(""); setTemplateId(""); setNodePool(""); setResourceDraft(null); setTemporaryStorageGiB(""); setUseLonghorn(false); setShowCreate(false); setPendingCreate(null);
+      setName(""); setTemplateId(""); setLocation({}); setResourceDraft(null); setTemporaryStorageGiB(""); setUseLonghorn(false); setShowCreate(false); setPendingCreate(null);
       // The confirmed POST already settles the submission; the page-one reload
       // runs detached so a slow list fetch never holds submitting open.
       void showCreated(created);
@@ -339,9 +324,13 @@ export function WorkspacePanel(props: Props) {
     if (sort === "newest") await resetPage(); else setSort("newest");
   }
 
+  function retryNodePools() {
+    setNodePoolsRetry((value) => value + 1);
+  }
+
   function chooseTemplate(id: string) {
     setTemplateId(id);
-    setNodePool("");
+    setLocation({});
     const template = templates.find((item) => item.id === id);
     const resources = template?.resources;
     setResourceDraft(resources ? {
@@ -353,16 +342,15 @@ export function WorkspacePanel(props: Props) {
     setTemporaryStorageGiB(template ? String(template.storage_policy.temporary_storage_gib) : "");
   }
 
-  async function submitPlacement(target: WorkspaceResponse, nextNodePool: string) {
+  async function submitPlacement(target: WorkspaceResponse, nextLocation: WorkspaceLocationChoice) {
     setPlacementBusy(true);
     try {
-      await props.api.updateWorkspacePlacement(target.workspace.id, {
-        node_pool: nextNodePool,
+      const updated = await props.api.updateWorkspacePlacement(target.workspace.id, {
+        ...nextLocation,
         expected_generation: target.workspace.generation,
       });
       setPlacementTarget(null);
-      await props.onRefresh();
-      await loadPage(cursorRef.current, scopeRef.current);
+      applyWorkspaceUpdate(updated);
     } catch (error) {
       props.onError(errorMessage(error, t("operationFailed")));
     } finally {
@@ -467,7 +455,7 @@ export function WorkspacePanel(props: Props) {
   const styles = useWorkspaceStyles();
   return <Page title={t("workspaces")} wide actions={canCreate ? <Button appearance="primary" icon={<AddRegular />} aria-expanded={showCreate} onClick={() => setShowCreate((current) => !current)}>{t("newWorkspace")}</Button> : undefined}>
     <WorkspaceStats summary={usageSummaryOrganization === props.organizationId ? usageSummary : null} quota={quota} stale={usageSummaryStale} />
-    {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} nodePool={nodePool} resourceDraft={resourceDraft} temporaryStorageGiB={temporaryStorageGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={organizationInjections} userInjections={userInjections} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onNodePoolChange={setNodePool} onNodePoolsRetry={() => setNodePoolsRetry((value) => value + 1)} onResourceChange={updateResource} onTemporaryStorageChange={setTemporaryStorageGiB} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
+    {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} location={location} resourceDraft={resourceDraft} temporaryStorageGiB={temporaryStorageGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={organizationInjections} userInjections={userInjections} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onLocationChange={setLocation} onNodePoolsRetry={retryNodePools} onResourceChange={updateResource} onTemporaryStorageChange={setTemporaryStorageGiB} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
     <div className={styles.filters}><Field className={styles.searchField} label={t("searchWorkspaces")}><Input type="search" contentBefore={<SearchRegular aria-hidden="true" />} contentAfter={search ? <Button appearance="transparent" size="small" icon={<DismissRegular aria-hidden="true" />} aria-label={t("clearSearch")} onClick={() => setSearch("")} /> : undefined} value={search} onChange={(_, data) => setSearch(data.value)} placeholder={t("searchWorkspacesHint")} /></Field><Field className={styles.sortField} label={t("sortWorkspaces")}><Dropdown value={sort === "newest" ? t("sortNewestFirst") : t("sortOldestFirst")} selectedOptions={[sort]} onOptionSelect={(_, data) => { if (data.optionValue === "newest" || data.optionValue === "oldest") setSort(data.optionValue); }}><Option value="newest" text={t("sortNewestFirst")}>{t("sortNewestFirst")}</Option><Option value="oldest" text={t("sortOldestFirst")}>{t("sortOldestFirst")}</Option></Dropdown></Field><div className={styles.pagination} role="group" aria-label={t("workspacePagination")}><Button icon={<ChevronLeftRegular />} aria-label={t("previousPage")} disabled={page <= 1 || loading} onClick={() => void previousPage()}>{t("previousPage")}</Button><Text className={styles.paginationStatus} role="status">{t("workspacePageStatus")} {page}</Text><Button icon={<ChevronRightRegular />} iconPosition="after" aria-label={t("nextPage")} disabled={!nextCursor || loading} onClick={() => void nextPage()}>{t("nextPage")}</Button></div></div>
     {runtimeError && workspaces.length > 0 && <MessageBar intent="warning"><MessageBarBody>{runtimeHasData ? t("runtimeDataStale", { message: runtimeError }) : t("runtimeDataUnavailable", { message: runtimeError })}</MessageBarBody><Button appearance="subtle" onClick={() => setRuntimeRetry((value) => value + 1)}>{t("retryRuntime")}</Button></MessageBar>}
     <div ref={listAnchorRef} className={styles.list} aria-busy={props.busy || loading}>
@@ -475,7 +463,7 @@ export function WorkspacePanel(props: Props) {
       {workspaces.length === 0 && !loading && scopeIsCurrent && <div className={styles.empty}>{debouncedSearch.trim() ? t("noMatchingWorkspaces") : t("noWorkspaces")}</div>}
       {workspaces.map((item) => <WorkspaceCard key={item.workspace.id} api={props.api} item={item} runtime={runtime[item.workspace.id]} nodePools={nodePools} busyAction={activeAction?.workspaceId === item.workspace.id ? activeAction.action : null} onAction={requestAction} onOpenShell={openShell} onRequestRuntime={refreshRuntime} onError={props.onError} canConnect={canConnect} canChangeState={canChangeState} canDelete={canDelete} canChangePlacement={canManagePlacementAndTemporaryStorage} canShrinkStorage={canShrinkWorkspaceStorage(props.principal, item.workspace)} onChangePlacement={setPlacementTarget} onShrinkStorage={(target) => setShrinkTargetId(target.workspace.id)} onEditSettings={(target) => setSettingsTargetId(target.workspace.id)} templateName={templates.find((template) => template.id === item.workspace.template_id)?.name} />)}
     </div>
-    <WorkspacePlacementDialog item={placementTarget} nodePools={nodePools} busy={placementBusy} onClose={() => !placementBusy && setPlacementTarget(null)} onConfirm={(nextNodePool) => placementTarget && void submitPlacement(placementTarget, nextNodePool)} />
+    <WorkspacePlacementDialog key={placementTarget?.workspace.id} item={placementTarget} templatePlacement={placementTemplate?.placement} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} onNodePoolsRetry={retryNodePools} busy={placementBusy} onClose={() => !placementBusy && setPlacementTarget(null)} onConfirm={(nextLocation) => placementTarget && void submitPlacement(placementTarget, nextLocation)} />
     <StorageShrinkDialog api={props.api} item={shrinkItem} runtime={shrinkItem ? runtime[shrinkItem.workspace.id] : undefined} onClose={() => setShrinkTargetId(null)} onSettled={refreshAfterShrink} />
     <WorkspaceSettingsDialog
       api={props.api}

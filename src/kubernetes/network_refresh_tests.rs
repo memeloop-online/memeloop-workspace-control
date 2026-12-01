@@ -49,6 +49,7 @@ fn fixture() -> (ResourceBuilder, Workspace) {
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        manual_only_workspace_nodes: Default::default(),
     };
     let workspace = Workspace {
         id: Uuid::parse_str("018f0000-0000-7000-8000-000000000001").unwrap(),
@@ -60,6 +61,7 @@ fn fixture() -> (ResourceBuilder, Workspace) {
         home_volume_binding: None,
         scratch_volume_binding: None,
         node_pool: "default".to_owned(),
+        node_name: None,
         runtime: WorkspaceRuntimeIdentity,
         template: WorkspaceTemplateSpec::standard(
             "example/workspace:1",

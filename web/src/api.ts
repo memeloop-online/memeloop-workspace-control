@@ -34,6 +34,7 @@ import type {
   UserPage,
   WebShellTicket,
   WebhookSubscription,
+  WorkspaceLocationChoice,
   WorkspaceResponse,
   WorkspacePage,
   WorkspaceRuntime,
@@ -241,7 +242,7 @@ export class ApiClient {
     return this.request(`/api/v1/admin/node-pools/${encodeURIComponent(name)}`, { method: "DELETE", idempotent: true });
   }
 
-  updateWorkspacePlacement(workspaceId: string, input: { node_pool: string; expected_generation: number }): Promise<WorkspaceResponse> {
+  updateWorkspacePlacement(workspaceId: string, input: WorkspaceLocationChoice & { expected_generation: number }): Promise<WorkspaceResponse> {
     return this.request(`/api/v1/workspaces/${workspaceId}/placement`, {
       method: "PUT", body: JSON.stringify(input), idempotent: true,
     });

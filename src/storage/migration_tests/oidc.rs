@@ -421,7 +421,10 @@ async fn sqlite_v32_new_oidc_does_not_remap_users_and_preserves_cli_access() {
         .await
         .unwrap();
     for statement in schema::BASELINE {
-        sqlx::query(statement).execute(pool).await.unwrap();
+        sqlx::query(&statement.replace(", node_name TEXT", ""))
+            .execute(pool)
+            .await
+            .unwrap();
     }
     sqlx::query("INSERT INTO schema_migrations VALUES (32, 5)")
         .execute(pool)
@@ -478,7 +481,10 @@ async fn postgres_v32_new_oidc_does_not_remap_users_and_preserves_cli_access() {
         unreachable!()
     };
     for statement in schema::BASELINE {
-        sqlx::query(statement).execute(pool).await.unwrap();
+        sqlx::query(&statement.replace(", node_name TEXT", ""))
+            .execute(pool)
+            .await
+            .unwrap();
     }
     assert!(assert_v32_upgrade_and_oidc(&database).await.is_none());
     drop_schema(database, &name).await;

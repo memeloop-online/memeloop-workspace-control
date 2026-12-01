@@ -11,7 +11,7 @@ function item(id, state) {
   return { workspace: {
     id, short_id: id, name: id, state, resources: { ...resources },
     organization_id: organizationId, owner_id: "fixture-user", template_id: "fixture-template",
-    node_pool: "default", image: "example.invalid/dev:latest", access_mode: "internal",
+    node_pool: "default", node_name: null, image: "example.invalid/dev:latest", access_mode: "internal",
     pod_requests: { cpu_millis: 100, memory_mib: 128 }, workspace_user: "user", workspace_home: "/home/user",
     buildkit: false, storage_policy: { temporary_storage_gib: 10, use_longhorn: false }, cluster_access: false,
     egress_policy: "internet_only", runtime_class_name: null,
@@ -24,6 +24,7 @@ function item(id, state) {
 test("workspace settings and mapping editing retain drafts, stable addresses and current generations", { timeout: 120_000 }, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped")];
+  const currentPlacement = { allowed_node_pools: ["replacement"], default_node_pool: "replacement" };
   const mappings = [{ id: "mapping-one", internal_port: 3000, display_name: "Application", subdomain: "mapping-one", status: "stopped", managed: false, purpose: "user", https_url: "https://p-mapping-one.example.test" }];
   const writes = [];
   const detailReads = [];
@@ -69,8 +70,11 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         else if (path === "/api/v1/workspace-runtimes") body = [];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
         else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 2, state_counts: { ready: 1, stopped: 1 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 2, eligible_workspaces: 1, template_label_coverage: "complete" } };
-        else if (path === "/api/v1/templates") body = [{ id: "fixture-template", name: "Fixture", enabled: true }];
-        else if (path === "/api/v1/node-pools") body = [{ name: "default", display_name: "Default" }];
+        else if (path === "/api/v1/templates") body = [{ id: "fixture-template", name: "Fixture", enabled: true, placement: currentPlacement }];
+        else if (path === "/api/v1/node-pools") body = [
+          { name: "default", display_name: "Default", selectable: true, nodes: [] },
+          { name: "replacement", display_name: "Replacement", selectable: true, nodes: [{ name: "test-worker", manual_only: false }] },
+        ];
         else if (path.endsWith("/port-mappings")) body = mappings;
         else if (path.startsWith("/api/v1/injections/") || path === "/api/v1/me/api-keys") body = [];
       } else if (request.method() === "POST") {
@@ -98,7 +102,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         const input = request.postDataJSON();
         writes.push({ path, input });
         assert.ok(request.headers()["idempotency-key"]);
-        const match = /^\/api\/v1\/workspaces\/([^/]+)\/(settings|temporary-storage)$/.exec(path);
+        const match = /^\/api\/v1\/workspaces\/([^/]+)\/(settings|temporary-storage|placement)$/.exec(path);
         if (match) {
           const target = workspaces.find(({ workspace }) => workspace.id === match[1]);
           if (match[2] === "settings" && failNextSettings) {
@@ -111,6 +115,12 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
             if (match[2] === "settings") {
               target.workspace.name = input.name;
               Object.assign(target.workspace.resources, { cpu_millis: input.cpu_millis, memory_mib: input.memory_mib, gpu_count: input.gpu_count });
+            } else if (match[2] === "placement") {
+              assert.equal(target.workspace.state, "stopped");
+              target.workspace.node_pool = input.node_pool ?? currentPlacement.default_node_pool;
+              assert.ok(currentPlacement.allowed_node_pools.includes(target.workspace.node_pool));
+              target.workspace.node_name = input.node_name ?? null;
+              target.workspace.placement = currentPlacement;
             } else target.workspace.storage_policy.temporary_storage_gib = input.temporary_storage_gib;
             target.workspace.generation += 1;
             body = target;
@@ -200,7 +210,44 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "another unsaved rename");
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
-    await page.getByRole("group", { name: "stopped-workspace", exact: true }).getByRole("button", { name: messages.portMappings, exact: true }).click();
+    const stoppedCard = page.getByRole("group", { name: "stopped-workspace", exact: true });
+    const openPlacement = async () => {
+      await stoppedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+      await dialog.getByRole("button", { name: messages.changeLocation, exact: true }).click();
+      await dialog.getByRole("heading", { name: messages.changeLocationTitle, exact: true }).waitFor();
+    };
+    await openPlacement();
+    const location = dialog.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
+    const saveLocation = dialog.getByRole("button", { name: messages.saveLocation, exact: true });
+    assert.equal(await location.inputValue(), "Default", "the current location stays visible even after the template changes");
+    await location.click();
+    await page.getByRole("option", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
+    assert.equal(await saveLocation.isEnabled(), true, "Automatic now resolves to a different pool");
+    await saveLocation.click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(stopped.node_pool, "replacement");
+    await openPlacement();
+    await location.fill("test-worker");
+    await page.getByRole("option", { name: "test-worker", exact: true }).click();
+    await saveLocation.click();
+    await dialog.waitFor({ state: "hidden" });
+    await openPlacement();
+    assert.equal(await location.inputValue(), "test-worker · Replacement", "a saved pin is selected when editing again");
+    await location.click();
+    await page.getByRole("option", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
+    await saveLocation.click();
+    await dialog.waitFor({ state: "hidden" });
+    assert.deepEqual(writes.filter(({ path }) => path.endsWith("/placement")).map(({ input }) => input), [
+      { expected_generation: 4 },
+      { node_pool: "replacement", node_name: "test-worker", expected_generation: 5 },
+      { expected_generation: 6 },
+    ]);
+    assert.equal(stopped.node_name, null);
+    await openPlacement();
+    assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
+    await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+
+    await stoppedCard.getByRole("button", { name: messages.portMappings, exact: true }).click();
     dialog = page.getByRole("dialog");
     await dialog.getByText("stopped-workspace", { exact: true }).waitFor();
     assert.equal(await dialog.getByLabel(messages.internalPort, { exact: true }).count(), 0);

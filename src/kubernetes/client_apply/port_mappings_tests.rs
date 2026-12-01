@@ -161,6 +161,7 @@ fn setup(
         home_volume_binding: None,
         scratch_volume_binding: None,
         node_pool: "default".to_owned(),
+        node_name: None,
         runtime: WorkspaceRuntimeIdentity,
         template: WorkspaceTemplateSpec::standard(
             "example/workspace:1",
@@ -195,6 +196,7 @@ fn setup(
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        manual_only_workspace_nodes: Default::default(),
     };
     let mock = Arc::new(PruneMock {
         workspace_id: workspace.id,

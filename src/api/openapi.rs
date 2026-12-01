@@ -125,6 +125,7 @@ use super::{
         crate::storage::ApiKeyPage,
         crate::storage::JobCounts,
         crate::storage::AvailableNodePool,
+        crate::storage::AvailableWorkspaceNode,
         crate::storage::NodePool,
         crate::storage::PutNodePool,
         crate::storage::PortMapping,

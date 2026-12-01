@@ -30,7 +30,7 @@ async fn migrate_sqlite(pool: &SqlitePool, applied_at: i64) -> Result<(), Storag
         .fetch_one(&mut *transaction)
         .await?;
     match version {
-        Some(schema::SCHEMA_VERSION) | Some(32) => {}
+        Some(schema::SCHEMA_VERSION) | Some(32 | 33) => {}
         Some(31) => {
             sqlx::query(
                 "ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT NOT NULL DEFAULT ''",
@@ -54,10 +54,17 @@ async fn migrate_sqlite(pool: &SqlitePool, applied_at: i64) -> Result<(), Storag
         }
         _ => return Err(StorageError::UnsupportedDatabaseVersion),
     }
-    if version != Some(schema::SCHEMA_VERSION) {
+    if matches!(version, None | Some(31 | 32)) {
         for statement in schema::OIDC_SCHEMA {
             sqlx::query(statement).execute(&mut *transaction).await?;
         }
+    }
+    if matches!(version, Some(31..=33)) {
+        sqlx::query("ALTER TABLE workspaces ADD COLUMN node_name TEXT")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if version != Some(schema::SCHEMA_VERSION) {
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)")
             .bind(schema::SCHEMA_VERSION)
             .bind(applied_at)
@@ -95,7 +102,7 @@ async fn migrate_postgres(
         .fetch_one(&mut *transaction)
         .await?;
     match version {
-        Some(schema::SCHEMA_VERSION) | Some(32) => {}
+        Some(schema::SCHEMA_VERSION) | Some(32 | 33) => {}
         Some(31) => {
             sqlx::query("ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT")
                 .execute(&mut *transaction)
@@ -120,10 +127,17 @@ async fn migrate_postgres(
         }
         _ => return Err(StorageError::UnsupportedDatabaseVersion),
     }
-    if version != Some(schema::SCHEMA_VERSION) {
+    if matches!(version, None | Some(31 | 32)) {
         for statement in schema::OIDC_SCHEMA {
             sqlx::query(statement).execute(&mut *transaction).await?;
         }
+    }
+    if matches!(version, Some(31..=33)) {
+        sqlx::query("ALTER TABLE workspaces ADD COLUMN node_name TEXT")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if version != Some(schema::SCHEMA_VERSION) {
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
             .bind(schema::SCHEMA_VERSION)
             .bind(applied_at)

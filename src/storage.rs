@@ -67,7 +67,9 @@ pub use image_policy_store::ImagePolicy;
 pub use injection_store::{InjectionScopeRef, StoredInjectionSummary};
 pub use job_types::{ClaimedJob, NewJob, ParkedWorkspaceJob, ParkedWorkspaceJobsPage};
 pub use metrics_store::{JobCounts, UserWorkspaceMetrics, WorkspaceMetrics};
-pub use node_pool_store::{AvailableNodePool, NodePool, PutNodePool};
+pub use node_pool_store::{
+    AvailableNodePool, AvailableWorkspaceNode, NodePool, PutNodePool, WorkspacePlacementChoice,
+};
 pub use oidc::OidcBindingResult;
 pub use plugin_package_store::{
     ConfirmPluginInstall, CreatePluginUiSession, PluginAssetBlob, PluginInstallInspection,
@@ -95,6 +97,7 @@ pub use user_settings::{
 pub use web_shell::{IssuedWebShellTicket, WebShellIdentity};
 pub use webhook_store::{CreateWebhookSubscription, WebhookDelivery, WebhookSubscriptionSummary};
 pub use workspace_injection_refs::WorkspaceInjectionRefs;
+pub use workspace_placement_update::WorkspacePlacementUpdate;
 pub(crate) use workspace_storage_shrink::ShrinkWorkspaceUpdate;
 pub use workspace_storage_shrink::StorageVolumeIdentity;
 pub use workspace_storage_shrink::{

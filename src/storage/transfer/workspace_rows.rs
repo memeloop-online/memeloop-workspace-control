@@ -27,6 +27,7 @@ const WORKSPACE_COLUMNS: &[&str] = &[
     "disk_gib",
     "temporary_storage_gib",
     "node_pool",
+    "node_name",
     "generation",
     "created_at",
     "updated_at",

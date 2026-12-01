@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row, SqliteConnection};
 use utoipa::ToSchema;
@@ -10,6 +12,21 @@ use super::{Database, StorageError};
 pub struct AvailableNodePool {
     pub name: String,
     pub display_name: String,
+    pub selectable: bool,
+    pub nodes: Vec<AvailableWorkspaceNode>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
+pub struct AvailableWorkspaceNode {
+    pub name: String,
+    pub manual_only: bool,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct WorkspacePlacementChoice<'a> {
+    pub node_pool: Option<&'a str>,
+    pub node_name: Option<&'a str>,
+    pub manual_only_nodes: &'a [String],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, ToSchema)]
@@ -37,36 +54,33 @@ fn enabled_by_default() -> bool {
 }
 
 impl Database {
-    pub async fn list_available_node_pools(&self) -> Result<Vec<AvailableNodePool>, StorageError> {
-        let rows = match self {
+    pub async fn list_available_node_pools(
+        &self,
+        manual_only_nodes: &[String],
+    ) -> Result<Vec<AvailableNodePool>, StorageError> {
+        let sql = "SELECT name, display_name, placement_json FROM node_pools WHERE installation_id = {installation} AND enabled = 1 ORDER BY name";
+        match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => {
-                return sqlx::query("SELECT name, display_name FROM node_pools WHERE installation_id = ?1 AND enabled = 1 ORDER BY name")
-                    .bind(installation_id.as_str())
-                    .fetch_all(pool)
-                    .await?
-                    .into_iter()
-                    .map(|row| Ok(AvailableNodePool { name: row.try_get("name")?, display_name: row.try_get("display_name")? }))
-                    .collect();
-            }
+            } => sqlx::query(&sql.replace("{installation}", "?1"))
+                .bind(installation_id.as_str())
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(|row| decode_available_node_pool(row, manual_only_nodes))
+                .collect(),
             Self::Postgres {
                 pool,
                 installation_id,
-            } => sqlx::query("SELECT name, display_name FROM node_pools WHERE installation_id = $1 AND enabled = 1 ORDER BY name")
+            } => sqlx::query(&sql.replace("{installation}", "$1"))
                 .bind(installation_id.as_str())
                 .fetch_all(pool)
-                .await?,
-        };
-        rows.into_iter()
-            .map(|row| {
-                Ok(AvailableNodePool {
-                    name: row.try_get("name")?,
-                    display_name: row.try_get("display_name")?,
-                })
-            })
-            .collect()
+                .await?
+                .into_iter()
+                .map(|row| decode_available_node_pool(row, manual_only_nodes))
+                .collect(),
+        }
     }
 
     pub async fn list_node_pools(&self) -> Result<Vec<NodePool>, StorageError> {
@@ -215,34 +229,101 @@ pub(super) async fn select_node_pool_sqlite(
     connection: &mut SqliteConnection,
     installation_id: &str,
     placement: &WorkspacePlacement,
-    requested: Option<&str>,
-) -> Result<String, StorageError> {
-    let name = selected_name(placement, requested)?;
-    let enabled: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM node_pools WHERE installation_id = ?1 AND name = ?2 AND enabled = 1",
+    choice: WorkspacePlacementChoice<'_>,
+) -> Result<(String, ResolvedPlacement), StorageError> {
+    let name = selected_name(placement, choice.node_pool)?;
+    let placement_json: String = sqlx::query_scalar(
+        "SELECT placement_json FROM node_pools WHERE installation_id = ?1 AND name = ?2 AND enabled = 1",
     )
     .bind(installation_id)
     .bind(name)
-    .fetch_one(&mut *connection)
-    .await?;
-    (enabled == 1)
-        .then(|| name.to_owned())
-        .ok_or(StorageError::NodePoolUnavailable)
+    .fetch_optional(&mut *connection)
+    .await?
+    .ok_or(StorageError::NodePoolUnavailable)?;
+    Ok((name.to_owned(), resolve_choice(&placement_json, choice)?))
 }
 
 pub(super) async fn select_node_pool_postgres(
     connection: &mut PgConnection,
     installation_id: &str,
     placement: &WorkspacePlacement,
-    requested: Option<&str>,
-) -> Result<String, StorageError> {
-    let name = selected_name(placement, requested)?;
-    let enabled: Option<String> = sqlx::query_scalar("SELECT name FROM node_pools WHERE installation_id = $1 AND name = $2 AND enabled = 1 FOR SHARE")
+    choice: WorkspacePlacementChoice<'_>,
+) -> Result<(String, ResolvedPlacement), StorageError> {
+    let name = selected_name(placement, choice.node_pool)?;
+    let placement_json: String = sqlx::query_scalar("SELECT placement_json FROM node_pools WHERE installation_id = $1 AND name = $2 AND enabled = 1 FOR SHARE")
         .bind(installation_id)
         .bind(name)
         .fetch_optional(&mut *connection)
-        .await?;
-    enabled.ok_or(StorageError::NodePoolUnavailable)
+        .await?
+        .ok_or(StorageError::NodePoolUnavailable)?;
+    Ok((name.to_owned(), resolve_choice(&placement_json, choice)?))
+}
+
+fn resolve_choice(
+    placement_json: &str,
+    choice: WorkspacePlacementChoice<'_>,
+) -> Result<ResolvedPlacement, StorageError> {
+    let placement: ResolvedPlacement = serde_json::from_str(placement_json)?;
+    if let Some(node_name) = choice.node_name {
+        if choice.node_pool.is_none()
+            || !pool_hosts(&placement).is_some_and(|hosts| hosts.contains(node_name))
+        {
+            return Err(StorageError::WorkspaceNodeNotAllowed);
+        }
+    } else if !pool_is_selectable(&placement, choice.manual_only_nodes) {
+        return Err(StorageError::WorkspaceNodeSelectionRequired);
+    }
+    Ok(placement)
+}
+
+pub(super) fn pool_hosts(placement: &ResolvedPlacement) -> Option<BTreeSet<&str>> {
+    if let Some(host) = placement.selector.get("kubernetes.io/hostname") {
+        return Some(
+            (placement.required_hosts.is_empty() || placement.required_hosts.contains(host))
+                .then_some(host.as_str())
+                .into_iter()
+                .collect(),
+        );
+    }
+    (!placement.required_hosts.is_empty()).then(|| {
+        placement
+            .required_hosts
+            .iter()
+            .map(String::as_str)
+            .collect()
+    })
+}
+
+fn pool_is_selectable(placement: &ResolvedPlacement, manual_only_nodes: &[String]) -> bool {
+    pool_hosts(placement).is_none_or(|hosts| {
+        hosts
+            .into_iter()
+            .any(|host| !manual_only_nodes.iter().any(|node| node == host))
+    })
+}
+
+fn decode_available_node_pool<R: Row>(
+    row: R,
+    manual_only_nodes: &[String],
+) -> Result<AvailableNodePool, StorageError>
+where
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    String: for<'decode> sqlx::Decode<'decode, R::Database> + sqlx::Type<R::Database>,
+{
+    let placement = serde_json::from_str(&row.try_get::<String, _>("placement_json")?)?;
+    Ok(AvailableNodePool {
+        name: row.try_get("name")?,
+        display_name: row.try_get("display_name")?,
+        selectable: pool_is_selectable(&placement, manual_only_nodes),
+        nodes: pool_hosts(&placement)
+            .into_iter()
+            .flatten()
+            .map(|host| AvailableWorkspaceNode {
+                name: host.to_owned(),
+                manual_only: manual_only_nodes.iter().any(|node| node == host),
+            })
+            .collect(),
+    })
 }
 
 pub(super) async fn sync_template_placement_sqlite(

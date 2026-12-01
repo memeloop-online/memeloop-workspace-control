@@ -145,6 +145,8 @@ export interface QuotaResources {
 export interface AvailableNodePool {
   name: string;
   display_name: string;
+  selectable: boolean;
+  nodes: { name: string; manual_only: boolean }[];
 }
 
 /** Private node selection rules stored by a system-managed run location. */
@@ -173,6 +175,12 @@ export interface PutNodePoolInput {
 export interface WorkspacePlacement {
   allowed_node_pools: string[];
   default_node_pool: string;
+}
+
+/** Omit both for the template default; selecting a node includes its pool. */
+export interface WorkspaceLocationChoice {
+  node_pool?: string;
+  node_name?: string;
 }
 
 export type UsageAvailability = "available" | "unavailable" | "unknown";
@@ -294,6 +302,8 @@ export interface Workspace {
   name: string;
   template_id: string | null;
   node_pool: string;
+  /** Explicit host choice. The runtime reports the actual Pod host. */
+  node_name: string | null;
   image: string;
   access_mode: AccessMode;
   pod_requests: PodResourceRequest;
@@ -551,12 +561,11 @@ export interface WorkspaceRuntimeEntry {
   runtime: WorkspaceRuntime;
 }
 
-export interface CreateWorkspace {
+export interface CreateWorkspace extends WorkspaceLocationChoice {
   organization_id: string;
   owner_id: string;
   name: string;
   template_id: string;
-  node_pool?: string | null;
   resources: Resources | null;
   temporary_storage_gib?: number | null;
   /** Persistent Home on Longhorn with two live replicas; omitted means the local default. */

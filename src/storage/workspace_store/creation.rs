@@ -10,11 +10,11 @@ use crate::{
 };
 
 use super::CreateWorkspace;
-use crate::storage::{StorageError, WorkspaceInjectionRefs};
+use crate::storage::{StorageError, WorkspaceInjectionRefs, WorkspacePlacementChoice};
 
 pub(super) struct WorkspaceCreation<'a> {
     pub(super) command: &'a CreateWorkspace,
-    pub(super) requested_node_pool: Option<&'a str>,
+    pub(super) placement: WorkspacePlacementChoice<'a>,
     pub(super) injection_refs: &'a WorkspaceInjectionRefs,
     pub(super) inline: Option<(&'a EnvelopeCipher, &'a [InjectionItem])>,
     pub(super) admitted_template_yaml: Option<&'a str>,
@@ -39,15 +39,21 @@ pub(super) async fn create_sqlite(
     )
     .await?;
     verify_admitted_template(creation, &snapshot)?;
-    let node_pool = crate::storage::node_pool_store::select_node_pool_sqlite(
+    let (node_pool, _) = crate::storage::node_pool_store::select_node_pool_sqlite(
         connection,
         installation_id,
         &snapshot.spec.placement,
-        creation.requested_node_pool,
+        creation.placement,
     )
     .await?;
     let yaml = apply_resource_override(command, &mut snapshot, creation.cpu_overcommit_ratio)?;
-    let workspace = build_workspace(command, snapshot, node_pool, creation.now)?;
+    let workspace = build_workspace(
+        command,
+        snapshot,
+        node_pool,
+        creation.placement.node_name,
+        creation.now,
+    )?;
     crate::storage::workspace_admission::admit_sqlite(connection, installation_id, &workspace)
         .await?;
     insert_sqlite(connection, installation_id, &workspace, &yaml, creation.now).await?;
@@ -71,15 +77,21 @@ pub(super) async fn create_postgres(
     )
     .await?;
     verify_admitted_template(creation, &snapshot)?;
-    let node_pool = crate::storage::node_pool_store::select_node_pool_postgres(
+    let (node_pool, _) = crate::storage::node_pool_store::select_node_pool_postgres(
         connection,
         installation_id,
         &snapshot.spec.placement,
-        creation.requested_node_pool,
+        creation.placement,
     )
     .await?;
     let yaml = apply_resource_override(command, &mut snapshot, creation.cpu_overcommit_ratio)?;
-    let workspace = build_workspace(command, snapshot, node_pool, creation.now)?;
+    let workspace = build_workspace(
+        command,
+        snapshot,
+        node_pool,
+        creation.placement.node_name,
+        creation.now,
+    )?;
     crate::storage::workspace_admission::admit_postgres(connection, installation_id, &workspace)
         .await?;
     insert_postgres(connection, installation_id, &workspace, &yaml, creation.now).await?;
@@ -122,6 +134,7 @@ fn build_workspace(
     command: &CreateWorkspace,
     snapshot: crate::storage::template_store::ResolvedTemplateSnapshot,
     node_pool: String,
+    node_name: Option<&str>,
     now: i64,
 ) -> Result<Workspace, StorageError> {
     let id = Uuid::now_v7();
@@ -139,6 +152,7 @@ fn build_workspace(
         name: command.name.trim().to_owned(),
         template_id: Some(command.template_id),
         node_pool,
+        node_name: node_name.map(str::to_owned),
         runtime,
         home_volume_binding: None,
         scratch_volume_binding: None,
@@ -178,8 +192,8 @@ async fn insert_sqlite(
     yaml: &str,
     now: i64,
 ) -> Result<(), StorageError> {
-    sqlx::query("INSERT INTO workspaces (id, installation_id, short_id, organization_id, owner_id, name, template_id, image, access_mode, state, cpu_millis, memory_mib, gpu_count, disk_gib, temporary_storage_gib, node_pool, generation, created_at, updated_at, deleted_at, template_snapshot_yaml) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,1,?17,?17,NULL,?18)")
-        .bind(workspace.id.to_string()).bind(installation_id).bind(&workspace.short_id).bind(workspace.organization_id.to_string()).bind(workspace.owner_id.to_string()).bind(&workspace.name).bind(workspace.template_id.map(|id| id.to_string())).bind(&workspace.template.image).bind(workspace.template.access_mode.as_str()).bind(workspace.state.as_str()).bind(as_i64(workspace.template.resources.cpu_millis)?).bind(as_i64(workspace.template.resources.memory_mib)?).bind(i64::from(workspace.template.resources.gpu_count)).bind(as_i64(workspace.template.resources.disk_gib)?).bind(as_i64(workspace.template.storage_policy.temporary_storage_gib)?).bind(&workspace.node_pool).bind(now).bind(yaml).execute(&mut *connection).await?;
+    sqlx::query("INSERT INTO workspaces (id, installation_id, short_id, organization_id, owner_id, name, template_id, image, access_mode, state, cpu_millis, memory_mib, gpu_count, disk_gib, temporary_storage_gib, node_pool, node_name, generation, created_at, updated_at, deleted_at, template_snapshot_yaml) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,1,?18,?18,NULL,?19)")
+        .bind(workspace.id.to_string()).bind(installation_id).bind(&workspace.short_id).bind(workspace.organization_id.to_string()).bind(workspace.owner_id.to_string()).bind(&workspace.name).bind(workspace.template_id.map(|id| id.to_string())).bind(&workspace.template.image).bind(workspace.template.access_mode.as_str()).bind(workspace.state.as_str()).bind(as_i64(workspace.template.resources.cpu_millis)?).bind(as_i64(workspace.template.resources.memory_mib)?).bind(i64::from(workspace.template.resources.gpu_count)).bind(as_i64(workspace.template.resources.disk_gib)?).bind(as_i64(workspace.template.storage_policy.temporary_storage_gib)?).bind(&workspace.node_pool).bind(workspace.node_name.as_deref()).bind(now).bind(yaml).execute(&mut *connection).await?;
     Ok(())
 }
 
@@ -190,8 +204,8 @@ async fn insert_postgres(
     yaml: &str,
     now: i64,
 ) -> Result<(), StorageError> {
-    sqlx::query("INSERT INTO workspaces (id, installation_id, short_id, organization_id, owner_id, name, template_id, image, access_mode, state, cpu_millis, memory_mib, gpu_count, disk_gib, temporary_storage_gib, node_pool, generation, created_at, updated_at, deleted_at, template_snapshot_yaml) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,1,$17,$17,NULL,$18)")
-        .bind(workspace.id.to_string()).bind(installation_id).bind(&workspace.short_id).bind(workspace.organization_id.to_string()).bind(workspace.owner_id.to_string()).bind(&workspace.name).bind(workspace.template_id.map(|id| id.to_string())).bind(&workspace.template.image).bind(workspace.template.access_mode.as_str()).bind(workspace.state.as_str()).bind(as_i64(workspace.template.resources.cpu_millis)?).bind(as_i64(workspace.template.resources.memory_mib)?).bind(i64::from(workspace.template.resources.gpu_count)).bind(as_i64(workspace.template.resources.disk_gib)?).bind(as_i64(workspace.template.storage_policy.temporary_storage_gib)?).bind(&workspace.node_pool).bind(now).bind(yaml).execute(&mut *connection).await?;
+    sqlx::query("INSERT INTO workspaces (id, installation_id, short_id, organization_id, owner_id, name, template_id, image, access_mode, state, cpu_millis, memory_mib, gpu_count, disk_gib, temporary_storage_gib, node_pool, node_name, generation, created_at, updated_at, deleted_at, template_snapshot_yaml) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,1,$18,$18,NULL,$19)")
+        .bind(workspace.id.to_string()).bind(installation_id).bind(&workspace.short_id).bind(workspace.organization_id.to_string()).bind(workspace.owner_id.to_string()).bind(&workspace.name).bind(workspace.template_id.map(|id| id.to_string())).bind(&workspace.template.image).bind(workspace.template.access_mode.as_str()).bind(workspace.state.as_str()).bind(as_i64(workspace.template.resources.cpu_millis)?).bind(as_i64(workspace.template.resources.memory_mib)?).bind(i64::from(workspace.template.resources.gpu_count)).bind(as_i64(workspace.template.resources.disk_gib)?).bind(as_i64(workspace.template.storage_policy.temporary_storage_gib)?).bind(&workspace.node_pool).bind(workspace.node_name.as_deref()).bind(now).bind(yaml).execute(&mut *connection).await?;
     Ok(())
 }
 
@@ -264,7 +278,7 @@ async fn enqueue_and_audit_sqlite(
     creation: &WorkspaceCreation<'_>,
 ) -> Result<(), StorageError> {
     sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES (?1,?2,'reconcile_workspace',?3,?4,'pending',?5,NULL,NULL,0,?5,?5)").bind(Uuid::now_v7().to_string()).bind(installation_id).bind(workspace.id.to_string()).bind(serde_json::json!({"generation": workspace.generation}).to_string()).bind(creation.now).execute(&mut *connection).await?;
-    sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES (?1,?2,?3,?4,?5,'workspace.create',?6,?7)").bind(Uuid::now_v7().to_string()).bind(installation_id).bind(creation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string()).bind(serde_json::json!({"name": workspace.name, "image": workspace.template.image, "template_id": workspace.template_id, "node_pool": workspace.node_pool, "resources": workspace.template.resources, "temporary_storage_gib": workspace.template.storage_policy.temporary_storage_gib}).to_string()).bind(creation.now).execute(&mut *connection).await?;
+    sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES (?1,?2,?3,?4,?5,'workspace.create',?6,?7)").bind(Uuid::now_v7().to_string()).bind(installation_id).bind(creation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string()).bind(serde_json::json!({"name": workspace.name, "image": workspace.template.image, "template_id": workspace.template_id, "node_pool": workspace.node_pool, "node_name": workspace.node_name, "resources": workspace.template.resources, "temporary_storage_gib": workspace.template.storage_policy.temporary_storage_gib}).to_string()).bind(creation.now).execute(&mut *connection).await?;
     crate::storage::workspace_events::insert_sqlite(
         connection,
         installation_id,
@@ -282,7 +296,7 @@ async fn enqueue_and_audit_postgres(
     creation: &WorkspaceCreation<'_>,
 ) -> Result<(), StorageError> {
     sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'reconcile_workspace',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)").bind(Uuid::now_v7().to_string()).bind(installation_id).bind(workspace.id.to_string()).bind(serde_json::json!({"generation": workspace.generation}).to_string()).bind(creation.now).execute(&mut *connection).await?;
-    sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,'workspace.create',$6,$7)").bind(Uuid::now_v7().to_string()).bind(installation_id).bind(creation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string()).bind(serde_json::json!({"name": workspace.name, "image": workspace.template.image, "template_id": workspace.template_id, "node_pool": workspace.node_pool, "resources": workspace.template.resources, "temporary_storage_gib": workspace.template.storage_policy.temporary_storage_gib}).to_string()).bind(creation.now).execute(&mut *connection).await?;
+    sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,'workspace.create',$6,$7)").bind(Uuid::now_v7().to_string()).bind(installation_id).bind(creation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string()).bind(serde_json::json!({"name": workspace.name, "image": workspace.template.image, "template_id": workspace.template_id, "node_pool": workspace.node_pool, "node_name": workspace.node_name, "resources": workspace.template.resources, "temporary_storage_gib": workspace.template.storage_policy.temporary_storage_gib}).to_string()).bind(creation.now).execute(&mut *connection).await?;
     crate::storage::workspace_events::insert_postgres(
         connection,
         installation_id,

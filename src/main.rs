@@ -44,6 +44,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     plugins.synchronize().await?;
     plugins.spawn_catalog_refresher();
     let kubernetes_enabled = env_bool("MWC_KUBERNETES_ENABLED", false)?;
+    let manual_only_workspace_nodes = kubernetes_config::manual_only_workspace_nodes()?;
     let diagnostics_enabled = env_bool("MWC_DIAGNOSTICS_ENABLED", false)?;
     #[cfg(target_os = "linux")]
     if diagnostics_enabled {
@@ -63,6 +64,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         kubernetes_enabled,
         shutdown_tx.subscribe(),
         job_wakeup.clone(),
+        manual_only_workspace_nodes.clone(),
     )
     .await?;
     let incident_client = kubernetes_client.clone();
@@ -76,6 +78,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         plugins,
     )?;
     state.set_job_wakeup(job_wakeup.clone());
+    state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     configure_ssh_node_hosts(&mut state, observations)?;
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
@@ -195,6 +198,7 @@ async fn kubernetes_runtime(
     enabled: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
     job_wakeup: Arc<Notify>,
+    manual_only_workspace_nodes: Arc<Vec<String>>,
 ) -> Result<KubernetesRuntime, Box<dyn std::error::Error>> {
     if !enabled {
         return Ok(KubernetesRuntime::default());
@@ -208,7 +212,7 @@ async fn kubernetes_runtime(
     let kube_config = kube::Config::infer().await?;
     let client = memeloop_workspace_control::kubernetes::request_client(kube_config.clone())?;
     let stream_client = memeloop_workspace_control::kubernetes::watch_client(kube_config)?;
-    let builder = kubernetes_config::resource_builder(config)?;
+    let builder = kubernetes_config::resource_builder(config, manual_only_workspace_nodes)?;
     let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone());
     let dynamic_egress = kubernetes_config::dynamic_egress_refresh(&builder)?;
     if let Some(refresh) = &dynamic_egress {

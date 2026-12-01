@@ -2,7 +2,9 @@ use crate::{
     auth::Permission,
     kubernetes::{OWNER_INSTALLATION_LABEL, WORKSPACE_ID_LABEL},
     plugins::{WorkspaceCreateContext, WorkspaceCreatePlan},
-    storage::{AdmittedWorkspaceCreation, CreateWorkspace, WorkspaceTemplate},
+    storage::{
+        AdmittedWorkspaceCreation, CreateWorkspace, WorkspacePlacementChoice, WorkspaceTemplate,
+    },
     workspaces::Workspace,
 };
 
@@ -69,7 +71,11 @@ pub(super) async fn create_admitted_workspace(
         .database
         .create_workspace_with_admitted_template(AdmittedWorkspaceCreation {
             command: command.clone(),
-            node_pool: request.node_pool.as_deref(),
+            placement: WorkspacePlacementChoice {
+                node_pool: request.node_pool.as_deref(),
+                node_name: request.node_name.as_deref(),
+                manual_only_nodes: &state.manual_only_workspace_nodes,
+            },
             inline_injections: inline,
             admitted_template_yaml: &template.yaml,
             cpu_overcommit_ratio,
@@ -262,6 +268,76 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn creation_chooses_configured_pool_nodes_without_discovering_kubernetes_nodes() {
+        let (mut state, actor, mut request, template, organization_id) =
+            setup(NamespaceFixture::Owned).await;
+        state.set_manual_only_workspace_nodes(Arc::new(vec!["westlake".to_owned()]));
+        state
+            .database
+            .put_node_pool(
+                "default",
+                &crate::storage::PutNodePool {
+                    display_name: "Development".to_owned(),
+                    placement: crate::workspaces::ResolvedPlacement {
+                        required_hosts: vec!["westlake".to_owned(), "haixia".to_owned()],
+                        ..Default::default()
+                    },
+                    enabled: true,
+                },
+                4,
+            )
+            .await
+            .unwrap();
+        let pools = state
+            .database
+            .list_available_node_pools(&state.manual_only_workspace_nodes)
+            .await
+            .unwrap();
+        let pool = pools.iter().find(|pool| pool.name == "default").unwrap();
+        assert!(pool.selectable);
+        assert_eq!(
+            pool.nodes
+                .iter()
+                .map(|node| (node.name.as_str(), node.manual_only))
+                .collect::<Vec<_>>(),
+            [("haixia", false), ("westlake", true)]
+        );
+
+        request.node_name = Some("westlake".to_owned());
+        assert!(matches!(
+            create_admitted_workspace(&state, &actor, &request, &template, 10).await,
+            Err(ApiError::Storage(
+                crate::storage::StorageError::WorkspaceNodeNotAllowed
+            ))
+        ));
+        request.node_pool = Some("default".to_owned());
+        request.node_name = Some("unknown".to_owned());
+        assert!(matches!(
+            create_admitted_workspace(&state, &actor, &request, &template, 10).await,
+            Err(ApiError::Storage(
+                crate::storage::StorageError::WorkspaceNodeNotAllowed
+            ))
+        ));
+        assert!(
+            state
+                .database
+                .list_workspaces(organization_id)
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        request.node_name = Some("westlake".to_owned());
+        let workspace = create_admitted_workspace(&state, &actor, &request, &template, 10)
+            .await
+            .unwrap();
+        assert_eq!(workspace.node_name.as_deref(), Some("westlake"));
+        assert_eq!(
+            state.database.get_workspace(workspace.id).await.unwrap(),
+            workspace
+        );
+    }
+
     async fn setup(
         fixture: NamespaceFixture,
     ) -> (
@@ -343,6 +419,7 @@ mod tests {
                 user_injection_refs: None,
             },
             node_pool: None,
+            node_name: None,
             inline_workspace_injections: Vec::new(),
         };
         let mut state = AppState::new(

@@ -82,7 +82,7 @@ function fixture(path) {
     coverage: { total_workspaces: workspaces.length, eligible_workspaces: workspaces.length, template_label_coverage: "complete" },
   };
   if (path === "/api/v1/templates") return [{ id: "fixture-template", name: "Fixture template", enabled: true }];
-  if (path === "/api/v1/node-pools") return [{ name: "default", display_name: "Fixture pool" }];
+  if (path === "/api/v1/node-pools") return [{ name: "default", display_name: "Fixture pool", selectable: true, nodes: [] }];
   if (path === "/api/v1/me/api-keys" || path.startsWith("/api/v1/injections/") || path === "/api/v1/webhooks") return [];
   return undefined;
 }
@@ -179,18 +179,20 @@ test("workspace event log preserves native identity and distinguishes local limi
   } finally { await browser.close(); }
 });
 
-test("workspace creation always shows the run location and only submits usable locations", { timeout: 120_000 }, async () => {
+test("workspace creation offers automatic, pool and node placement without waiting for the node catalog", { timeout: 120_000 }, async () => {
   const messages = JSON.parse(await readFile(new URL("../src/locales/en.json", import.meta.url), "utf8"));
   const creationResources = { ...resources, disk_gib: 20 };
   const pools = [
-    { name: "placement-westlake", display_name: "West Lake" },
-    { name: "placement-haixia", display_name: "Strait" },
-    { name: "placement-unrelated", display_name: "Unrelated location" },
+    { name: "placement-westlake", display_name: "West Lake", selectable: true,
+      nodes: [{ name: "westlake-a", manual_only: false }, { name: "westlake-b", manual_only: true }] },
+    { name: "placement-haixia", display_name: "Strait", selectable: true, nodes: [] },
+    { name: "placement-unrelated", display_name: "Unrelated location", selectable: true,
+      nodes: [{ name: "unrelated-node", manual_only: false }] },
   ];
   const templates = [
     { id: "rust-template", name: "Rust Dev", temporaryStorage: 10, useLonghorn: true },
     { id: "other-template", name: "Other development", temporaryStorage: 4 },
-    { id: "wide-template", name: "Wide placement", temporaryStorage: 6, allowed: [pools[0].name, pools[1].name, pools[2].name] },
+    { id: "westlake-template", name: "West Lake only", temporaryStorage: 6, allowed: [pools[0].name] },
   ].map(({ id, name, temporaryStorage, allowed, useLonghorn }) => ({
     id, name, organization_id: organizationId, enabled: true, yaml: "",
     image: "example.invalid/rust-dev:1", access_mode: "internal", resources: creationResources,
@@ -272,7 +274,7 @@ test("workspace creation always shows the run location and only submits usable l
         await mkdir(screenshotDir, { recursive: true });
         await page.screenshot({ path: `${screenshotDir}/workspace-longhorn-option.png`, fullPage: true });
       }
-      assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
+      assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
       await location.click();
       assert.equal(await page.getByRole("option", { name: pools[2].display_name, exact: true }).count(), 0);
       await page.getByRole("option", { name: pools[1].display_name, exact: true }).click();
@@ -281,7 +283,7 @@ test("workspace creation always shows the run location and only submits usable l
       await chooseTemplate(templates[1].name);
       assert.equal(await temporaryStorage.inputValue(), "4");
       assert.equal(await homeStorage.inputValue(), "20");
-      assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault, "switching the template resets the location choice");
+      assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault, "switching the template resets the location choice");
       await chooseTemplate(templates[0].name);
       assert.equal(await temporaryStorage.inputValue(), "10");
       assert.equal(await homeStorage.inputValue(), "20");
@@ -291,7 +293,8 @@ test("workspace creation always shows the run location and only submits usable l
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const defaultPayload = (await firstPost).postDataJSON();
       assert.equal(defaultPayload.temporary_storage_gib, 12);
-      assert.equal(defaultPayload.node_pool, null, "the template default is sent as null, not a guessed pool");
+      assert.equal(Object.hasOwn(defaultPayload, "node_pool"), false, "Automatic lets the server resolve the template default");
+      assert.equal(Object.hasOwn(defaultPayload, "node_name"), false);
       assert.equal(defaultPayload.resources, null, "temporary capacity must not change template CPU, memory, GPU, or Home");
       assert.equal(defaultPayload.template_id, templates[0].id);
       assert.equal(defaultPayload.use_longhorn, false, "an untouched checkbox keeps the local Home default");
@@ -308,13 +311,14 @@ test("workspace creation always shows the run location and only submits usable l
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Payment development in Strait");
       await location.click();
       await page.getByRole("option", { name: pools[1].display_name, exact: true }).click();
-      assert.equal(await location.innerText(), pools[1].display_name);
+      assert.equal(await location.inputValue(), pools[1].display_name);
       await page.getByRole("spinbutton", { name: messages.cpuLimitMillis, exact: true }).fill(String(creationResources.cpu_millis + 1));
       await page.getByRole("spinbutton", { name: messages.memoryLimitMib, exact: true }).fill(String(creationResources.memory_mib + 1));
       const secondPost = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const selectedPayload = (await secondPost).postDataJSON();
       assert.equal(selectedPayload.node_pool, pools[1].name);
+      assert.equal(Object.hasOwn(selectedPayload, "node_name"), false);
       assert.deepEqual(selectedPayload.resources, { ...creationResources, cpu_millis: creationResources.cpu_millis + 1, memory_mib: creationResources.memory_mib + 1 });
       assert.equal(Object.hasOwn(selectedPayload, "temporary_storage_gib"), false, "unchanged capacity inherits the template");
       assert.equal(selectedPayload.use_longhorn, true, "the checked box reaches the create command");
@@ -328,116 +332,57 @@ test("workspace creation always shows the run location and only submits usable l
       await context.close();
     }
 
-    // One allowed location: visible fixed human name, no hidden selector, and the
-    // unrelated available pool must not turn it into a choice.
+    // A template with one pool still supports choosing that pool or pinning
+    // one of its nodes. Searching and choosing do not select unrelated hosts.
     {
-      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: [pools[0], pools[2]] });
-      await chooseTemplate(templates[0].name);
-      assert.equal(await page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true }).count(), 0);
-      const fixed = page.getByRole("textbox", { name: messages.workspaceRunLocation, exact: true });
-      await fixed.waitFor();
-      assert.equal(await fixed.inputValue(), pools[0].display_name);
-      await page.getByText(messages.workspaceRunLocationFixed, { exact: true }).waitFor();
-      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Single location workspace");
-      const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
-      await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
-      const payload = (await post).postDataJSON();
-      assert.equal(payload.node_pool, null, "the single allowed location stays the template default");
-      assert.equal(submissions.length, 1);
-      assert.deepEqual(unexpected, [], "single location: unexpected requests");
-      assert.deepEqual(errors, [], "single location: browser errors");
-      await context.close();
-    }
-
-    // Disabled template default with a single enabled alternate: the fixed
-    // location is submitted explicitly instead of pointing null at the default.
-    {
-      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: [pools[1]] });
-      await chooseTemplate(templates[0].name);
-      const fixed = page.getByRole("textbox", { name: messages.workspaceRunLocation, exact: true });
-      await fixed.waitFor();
-      assert.equal(await fixed.inputValue(), pools[1].display_name);
-      await page.getByText(messages.workspaceRunLocationFixed, { exact: true }).waitFor();
-      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Alternate location workspace");
-      const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
-      await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
-      const payload = (await post).postDataJSON();
-      assert.equal(payload.node_pool, pools[1].name, "the single remaining location is sent explicitly");
-      assert.equal(submissions.length, 1);
-      assert.deepEqual(unexpected, [], "alternate location: unexpected requests");
-      assert.deepEqual(errors, [], "alternate location: browser errors");
-      await context.close();
-    }
-
-    // Disabled template default with several alternates: the default option is
-    // never offered and an explicit choice is required before submitting.
-    {
-      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: [pools[1], pools[2]] });
+      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools });
       await chooseTemplate(templates[2].name);
       const location = page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
-      await location.waitFor();
-      assert.equal((await location.innerText()).trim(), messages.workspaceRunLocationChoose, "an unusable default leaves a choose-location placeholder");
       await location.click();
-      assert.equal(await page.getByRole("option", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).count(), 0, "an unusable default is never offered");
-      await page.getByRole("option", { name: pools[2].display_name, exact: true }).waitFor();
-      await page.keyboard.press("Escape");
-      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Needs an explicit location");
-      const submit = page.getByRole("button", { name: messages.submitCreate, exact: true });
-      assert.equal(await submit.isDisabled(), true, "creation requires an explicit location choice");
-      await page.evaluate(() => document.querySelector("form")?.requestSubmit());
-      await page.locator(".fui-ToastTitle").filter({ hasText: messages.workspaceRunLocationInvalid }).waitFor();
-      assert.equal(submissions.length, 0, "an unset choice must not reach the API");
-      await location.click();
-      await page.getByRole("option", { name: pools[1].display_name, exact: true }).click();
-      assert.equal(await submit.isDisabled(), false);
+      await page.getByRole("option", { name: messages.workspaceRunLocationAnyNode, exact: true }).waitFor();
+      if (process.env.RUNNER_TEMP) {
+        const screenshotDir = `${process.env.RUNNER_TEMP}/mwc-settings-screenshots`;
+        await mkdir(screenshotDir, { recursive: true });
+        await page.screenshot({ path: `${screenshotDir}/workspace-location-picker.png`, fullPage: true });
+      }
+      await location.fill("unrelated");
+      await page.getByRole("option", { name: messages.workspaceRunLocationNoMatch, exact: true }).waitFor();
+      await location.fill("westlake-b");
+      const manualNode = messages.workspaceRunLocationManualNode.replace("{{name}}", "westlake-b");
+      await page.getByRole("option", { name: manualNode, exact: true }).waitFor();
+      assert.equal(await page.getByRole("option", { name: "westlake-a", exact: true }).count(), 0);
+      await location.press("ArrowDown");
+      await location.press("Enter");
+      assert.equal(await location.inputValue(), "westlake-b · West Lake");
+      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Single pool with pinned node");
       const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
-      await submit.click();
+      await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const payload = (await post).postDataJSON();
-      assert.equal(payload.node_pool, pools[1].name);
+      assert.equal(payload.node_pool, pools[0].name);
+      assert.equal(payload.node_name, "westlake-b");
       assert.equal(submissions.length, 1);
-      assert.deepEqual(unexpected, [], "explicit choice: unexpected requests");
-      assert.deepEqual(errors, [], "explicit choice: browser errors");
+      assert.deepEqual(unexpected, [], "pinned node: unexpected requests");
+      assert.deepEqual(errors, [], "pinned node: browser errors");
       await context.close();
     }
 
-    // No allowed location: an explicit message and no way to submit, even when
-    // the form submit event is forced around the disabled button.
-    {
-      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: [] });
-      await chooseTemplate(templates[0].name);
-      await page.getByText(messages.workspaceRunLocationNone, { exact: true }).waitFor();
-      assert.equal(await page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true }).count(), 0);
-      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Nowhere to run");
-      const submit = page.getByRole("button", { name: messages.submitCreate, exact: true });
-      assert.equal(await submit.isDisabled(), true);
-      await page.evaluate(() => document.querySelector("form")?.requestSubmit());
-      await page.waitForTimeout(300);
-      assert.equal(submissions.length, 0, "a template without an available location must not be creatable");
-      assert.deepEqual(unexpected, [], "no location: unexpected requests");
-      assert.deepEqual(errors, [], "no location: browser errors");
-      await context.close();
-    }
-
-    // Failed public list: explicit error with a retry that recovers the selector.
+    // A failed catalog still allows creation with the template's default;
+    // the API, not the browser or its cached list, validates that default.
     {
       const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools, nodePoolFailures: 1 });
       await chooseTemplate(templates[0].name);
-      await page.getByText(messages.runLocationsLoadFailed, { exact: true }).waitFor();
-      const submit = page.getByRole("button", { name: messages.submitCreate, exact: true });
-      assert.equal(await submit.isDisabled(), true, "creation stays blocked while locations failed to load");
-      await page.getByRole("button", { name: messages.retry, exact: true }).click();
+      await page.getByText(messages.workspaceRunLocationCatalogFailed, { exact: true }).waitFor();
       const location = page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
-      await location.waitFor();
-      assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
-      assert.equal(await submit.isDisabled(), false);
-      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Recovered location load");
+      assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
+      await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Automatic without node catalog");
       const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
-      await submit.click();
+      await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const payload = (await post).postDataJSON();
-      assert.equal(payload.node_pool, null);
+      assert.equal(Object.hasOwn(payload, "node_pool"), false);
+      assert.equal(Object.hasOwn(payload, "node_name"), false);
       assert.equal(submissions.length, 1);
-      assert.deepEqual(unexpected, [], "retry: unexpected requests");
-      assert.deepEqual(errors, [], "retry: browser errors");
+      assert.deepEqual(unexpected, [], "unavailable catalog: unexpected requests");
+      assert.deepEqual(errors, [], "unavailable catalog: browser errors");
       await context.close();
     }
   } finally { await browser.close(); }
