@@ -84,7 +84,14 @@ test("single sign-on links with a separate proof, uses a cookie, and keeps API k
     assert.deepEqual(events, [], "merely visiting the page does not start a provider flow");
     await button("ssoSignIn").click();
     await page.getByText(messages.ssoAccountNotLinked).waitFor();
+    await button("ssoBind").waitFor();
+    assert.equal(await button("ssoBind").count(), 1);
+    assert.equal(await button("ssoSignIn").count(), 0);
+    assert.equal(await button("ssoSignInWithKey").isVisible(), true);
+    assert.deepEqual(events.filter(({ type }) => type === "start").map(({ action }) => action), ["login"]);
     await button("ssoBind").click();
+    await proofInput.waitFor();
+    assert.deepEqual(events.filter(({ type }) => type === "start").map(({ action }) => action), ["login", "bind"]);
     await proofInput.fill("fixture-restricted-api-key-0123456789");
     await button("ssoConfirm").click();
     await page.getByText(messages.ssoProofRejected).waitFor();
@@ -104,6 +111,8 @@ test("single sign-on links with a separate proof, uses a cookie, and keeps API k
     await button("ssoSignIn").waitFor();
     assert.deepEqual(events.filter(({ type }) => type === "logout"), [{ type: "logout", auth: undefined }]);
 
+    await page.goto(new URL("/?oidc=unbound", baseUrl).href);
+    await button("ssoBind").waitFor();
     await page.getByLabel(messages.token, { exact: true }).fill(bearerKey);
     await button("ssoSignInWithKey").click();
     await userMenu.waitFor();

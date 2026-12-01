@@ -256,6 +256,7 @@ interface LoginScreenProps {
   sso?: {
     busy: boolean;
     proofAction: "bind" | "unbind" | null;
+    unbound: boolean;
     onStart: (action: OidcAction) => void;
     onCancel: () => void;
   };
@@ -266,7 +267,9 @@ export function LoginScreen(props: LoginScreenProps) {
   const classes = useStyles();
   const { sso, t } = props;
   const proofAction = sso?.proofAction;
+  const needsLink = sso?.unbound && !proofAction;
   const credentialLabel = t(proofAction ? "ssoAccountKey" : "token");
+  const feedback = (props.fatal || props.success) && <MessageBar className={classes.loginError} intent={props.fatal ? "error" : "success"} role={props.fatal ? "alert" : "status"}><MessageBarBody>{props.fatal || props.success}</MessageBarBody></MessageBar>;
   return (
     <main className={classes.loginPage}>
       <Card className={classes.loginCard} size="large">
@@ -279,19 +282,20 @@ export function LoginScreen(props: LoginScreenProps) {
           }
           action={<div className={classes.loginControls}><LanguagePicker locale={props.locale} setLocale={props.setLocale} t={props.t} compact /><ThemeToggle themeMode={props.themeMode} onToggleTheme={props.onToggleTheme} t={props.t} /></div>}
         />
-        {sso && !proofAction && <Button type="button" appearance="primary" size="large" disabled={sso.busy || props.loading} onClick={() => sso.onStart("login")}>{t("ssoSignIn")}</Button>}
+        {needsLink && feedback}
+        {sso && !proofAction && <Button type="button" appearance="primary" size="large" disabled={sso.busy || props.loading} onClick={() => sso.onStart(needsLink ? "bind" : "login")}>{t(needsLink ? "ssoBind" : "ssoSignIn")}</Button>}
         <form className={classes.loginForm} onSubmit={props.onSubmit}>
           <Field label={credentialLabel} required hint={t(proofAction ? "ssoProofHint" : "tokenPlaceholder")}>
             <Input aria-label={credentialLabel} autoFocus={Boolean(proofAction) || !sso} type="password" autoComplete={proofAction ? "off" : "current-password"} minLength={32} required disabled={sso?.busy} value={props.tokenDraft} onChange={(_, data) => props.setTokenDraft(data.value)} />
           </Field>
           <Button type="submit" appearance={sso && !proofAction ? "secondary" : "primary"} size="large" disabled={props.loading || sso?.busy}>{t(proofAction ? (props.loading ? "ssoConfirming" : "ssoConfirm") : props.loading ? "signingIn" : sso ? "ssoSignInWithKey" : "signIn")}</Button>
         </form>
-        {sso && <div className={classes.loginFooter}>
+        {sso && !needsLink && <div className={classes.loginFooter}>
           {proofAction
             ? <Button type="button" appearance="subtle" disabled={sso.busy} onClick={sso.onCancel}>{t("cancel")}</Button>
             : <Button type="button" appearance="subtle" disabled={sso.busy || props.loading} onClick={() => sso.onStart("bind")}>{t("ssoBind")}</Button>}
         </div>}
-        {(props.fatal || props.success) && <CardFooter><MessageBar className={classes.loginError} intent={props.fatal ? "error" : "success"} role={props.fatal ? "alert" : "status"}><MessageBarBody>{props.fatal || props.success}</MessageBarBody></MessageBar></CardFooter>}
+        {!needsLink && feedback && <CardFooter>{feedback}</CardFooter>}
       </Card>
     </main>
   );
