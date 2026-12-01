@@ -181,6 +181,7 @@ test("workspace event log preserves native identity and distinguishes local limi
 
 test("workspace creation offers automatic, pool and node placement without waiting for the node catalog", { timeout: 120_000 }, async () => {
   const messages = JSON.parse(await readFile(new URL("../src/locales/en.json", import.meta.url), "utf8"));
+  const locationTrigger = (page) => page.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
   const creationResources = { ...resources, disk_gib: 20 };
   const pools = [
     { name: "placement-westlake", display_name: "West Lake", selectable: true,
@@ -267,23 +268,24 @@ test("workspace creation offers automatic, pool and node placement without waiti
       assert.equal(await page.getByRole("spinbutton", { name: messages.memoryLimitMib, exact: true }).inputValue(), String(creationResources.memory_mib));
       assert.equal(await page.getByRole("spinbutton", { name: messages.gpuCount, exact: true }).inputValue(), "0");
       await page.getByText(messages.workspaceTemporaryStorageHelp, { exact: true }).waitFor();
-      const location = page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
+      const location = locationTrigger(page);
       await location.waitFor();
       if (process.env.RUNNER_TEMP) {
         const screenshotDir = `${process.env.RUNNER_TEMP}/mwc-settings-screenshots`;
         await mkdir(screenshotDir, { recursive: true });
         await page.screenshot({ path: `${screenshotDir}/workspace-longhorn-option.png`, fullPage: true });
       }
-      assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
+      assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
       await location.click();
-      assert.equal(await page.getByRole("option", { name: pools[2].display_name, exact: true }).count(), 0);
-      await page.getByRole("option", { name: pools[1].display_name, exact: true }).click();
+      assert.equal(await page.getByRole("treeitem", { name: pools[2].display_name, exact: true }).count(), 0);
+      await page.getByRole("treeitem", { name: pools[0].display_name, exact: true }).getByText(pools[0].display_name, { exact: true }).click();
+      assert.equal(await location.innerText(), pools[0].display_name, "a branch can be selected as an entire pool");
       await temporaryStorage.fill("12");
       await homeStorage.fill("27");
       await chooseTemplate(templates[1].name);
       assert.equal(await temporaryStorage.inputValue(), "4");
       assert.equal(await homeStorage.inputValue(), "20");
-      assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault, "switching the template resets the location choice");
+      assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault, "switching the template resets the location choice");
       await chooseTemplate(templates[0].name);
       assert.equal(await temporaryStorage.inputValue(), "10");
       assert.equal(await homeStorage.inputValue(), "20");
@@ -310,8 +312,8 @@ test("workspace creation offers automatic, pool and node placement without waiti
       assert.equal(await longhorn.isChecked(), true);
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Payment development in Strait");
       await location.click();
-      await page.getByRole("option", { name: pools[1].display_name, exact: true }).click();
-      assert.equal(await location.inputValue(), pools[1].display_name);
+      await page.getByRole("treeitem", { name: pools[1].display_name, exact: true }).getByText(pools[1].display_name, { exact: true }).click();
+      assert.equal(await location.innerText(), pools[1].display_name);
       await page.getByRole("spinbutton", { name: messages.cpuLimitMillis, exact: true }).fill(String(creationResources.cpu_millis + 1));
       await page.getByRole("spinbutton", { name: messages.memoryLimitMib, exact: true }).fill(String(creationResources.memory_mib + 1));
       const secondPost = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
@@ -337,23 +339,39 @@ test("workspace creation offers automatic, pool and node placement without waiti
     {
       const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools });
       await chooseTemplate(templates[2].name);
-      const location = page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
+      const location = locationTrigger(page);
       await location.click();
-      await page.getByRole("option", { name: messages.workspaceRunLocationAnyNode, exact: true }).waitFor();
+      const search = page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch });
+      const pool = page.getByRole("treeitem", { name: pools[0].display_name, exact: true });
+      const firstNode = page.getByRole("treeitem", { name: "westlake-a", exact: true });
+      assert.equal(await pool.getAttribute("aria-expanded"), "false");
+      await firstNode.waitFor({ state: "hidden" });
+      await pool.locator(".fui-TreeItemLayout__expandIcon").click();
+      await firstNode.waitFor();
+      await pool.locator(".fui-TreeItemLayout__expandIcon").click();
+      await firstNode.waitFor({ state: "hidden" });
+      await search.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      assert.equal(await pool.evaluate((element) => element === document.activeElement), true);
+      await pool.press("ArrowRight");
+      await firstNode.waitFor();
+      await pool.press("ArrowLeft");
+      await firstNode.waitFor({ state: "hidden" });
       if (process.env.RUNNER_TEMP) {
         const screenshotDir = `${process.env.RUNNER_TEMP}/mwc-settings-screenshots`;
         await mkdir(screenshotDir, { recursive: true });
         await page.screenshot({ path: `${screenshotDir}/workspace-location-picker.png`, fullPage: true });
       }
-      await location.fill("unrelated");
-      await page.getByRole("option", { name: messages.workspaceRunLocationNoMatch, exact: true }).waitFor();
-      await location.fill("westlake-b");
+      await search.fill("unrelated");
+      await page.getByText(messages.workspaceRunLocationNoMatch, { exact: true }).waitFor();
+      await search.fill("westlake-b");
       const manualNode = messages.workspaceRunLocationManualNode.replace("{{name}}", "westlake-b");
-      await page.getByRole("option", { name: manualNode, exact: true }).waitFor();
-      assert.equal(await page.getByRole("option", { name: "westlake-a", exact: true }).count(), 0);
-      await location.press("ArrowDown");
-      await location.press("Enter");
-      assert.equal(await location.inputValue(), "westlake-b · West Lake");
+      await pool.getByRole("treeitem", { name: manualNode, exact: true }).waitFor();
+      assert.equal(await firstNode.count(), 0);
+      await search.press("ArrowDown");
+      await page.keyboard.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      assert.equal(await location.innerText(), "westlake-b · West Lake");
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Single pool with pinned node");
       const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
@@ -372,8 +390,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
       const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools, nodePoolFailures: 1 });
       await chooseTemplate(templates[0].name);
       await page.getByText(messages.workspaceRunLocationCatalogFailed, { exact: true }).waitFor();
-      const location = page.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
-      assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
+      assert.equal(await locationTrigger(page).innerText(), messages.workspaceRunLocationTemplateDefault);
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Automatic without node catalog");
       const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();

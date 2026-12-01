@@ -211,32 +211,34 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     const stoppedCard = page.getByRole("group", { name: "stopped-workspace", exact: true });
+    const placementDialog = page.getByRole("dialog", { name: messages.changeLocationTitle, exact: true });
     const openPlacement = async () => {
       await stoppedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
       await dialog.getByRole("button", { name: messages.changeLocation, exact: true }).click();
-      await dialog.getByRole("heading", { name: messages.changeLocationTitle, exact: true }).waitFor();
+      await placementDialog.waitFor();
     };
     await openPlacement();
-    const location = dialog.getByRole("combobox", { name: messages.workspaceRunLocation, exact: true });
-    const saveLocation = dialog.getByRole("button", { name: messages.saveLocation, exact: true });
-    assert.equal(await location.inputValue(), "Default", "the current location stays visible even after the template changes");
+    const location = placementDialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
+    const saveLocation = placementDialog.getByRole("button", { name: messages.saveLocation, exact: true });
+    assert.equal(await location.innerText(), "Default", "the current location stays visible even after the template changes");
     await location.click();
-    await page.getByRole("option", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
+    await page.getByRole("treeitem", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
     assert.equal(await saveLocation.isEnabled(), true, "Automatic now resolves to a different pool");
     await saveLocation.click();
-    await dialog.waitFor({ state: "hidden" });
+    await placementDialog.waitFor({ state: "hidden" });
     assert.equal(stopped.node_pool, "replacement");
     await openPlacement();
-    await location.fill("test-worker");
-    await page.getByRole("option", { name: "test-worker", exact: true }).click();
-    await saveLocation.click();
-    await dialog.waitFor({ state: "hidden" });
-    await openPlacement();
-    assert.equal(await location.inputValue(), "test-worker · Replacement", "a saved pin is selected when editing again");
     await location.click();
-    await page.getByRole("option", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
+    await page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch }).fill("test-worker");
+    await page.getByRole("treeitem", { name: "test-worker", exact: true }).click();
     await saveLocation.click();
-    await dialog.waitFor({ state: "hidden" });
+    await placementDialog.waitFor({ state: "hidden" });
+    await openPlacement();
+    assert.equal(await location.innerText(), "test-worker · Replacement", "a saved pin is selected when editing again");
+    await location.click();
+    await page.getByRole("treeitem", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
+    await saveLocation.click();
+    await placementDialog.waitFor({ state: "hidden" });
     assert.deepEqual(writes.filter(({ path }) => path.endsWith("/placement")).map(({ input }) => input), [
       { expected_generation: 4 },
       { node_pool: "replacement", node_name: "test-worker", expected_generation: 5 },
@@ -244,7 +246,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     ]);
     assert.equal(stopped.node_name, null);
     await openPlacement();
-    assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
+    assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     await stoppedCard.getByRole("button", { name: messages.portMappings, exact: true }).click();
