@@ -493,12 +493,9 @@ impl KubernetesCoordinator {
                 if !destination && !include_sources {
                     continue;
                 }
-                let Some(binding) = binding else {
+                let (Some(binding), None) = (binding, identity.as_ref()) else {
                     continue;
                 };
-                if identity.is_some() {
-                    continue;
-                }
                 let Some(claim) = claims
                     .get_opt(&binding.claim_name)
                     .await
