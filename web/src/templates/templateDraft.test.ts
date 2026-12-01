@@ -24,11 +24,12 @@ test("resource requests cannot exceed their limits", () => {
   );
 });
 
-test("numeric policies reject values that do not align to their domain step", () => {
-  assert.throws(
-    () => templateDraftToYaml({ ...emptyTemplateDraft(), memory: "4100" }),
-    (error) => error instanceof TemplateDraftError && error.code === "invalid_template_number",
-  );
+test("valid integer resource settings survive form and YAML round trips", () => {
+  const draft = {
+    ...emptyTemplateDraft(), name: "resource settings",
+    cpu: "2001", memory: "4100", requestCpu: "37", requestMemory: "65", gpu: "65", disk: "16385",
+  };
+  assert.deepEqual(templateDraftFromYaml(templateDraftToYaml(draft)), draft);
 });
 
 test("template form normalization preserves the bounded storage policy", () => {

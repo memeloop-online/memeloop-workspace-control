@@ -44,7 +44,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
   const [mode, setMode] = useState<"form" | "yaml">("form");
   const [draft, setDraft] = useState<TemplateDraft>(emptyTemplateDraft);
   const [yamlText, setYamlText] = useState(() => templateDraftToYaml(emptyTemplateDraft()));
-  const [baselineYaml, setBaselineYaml] = useState(() => templateDraftToYaml(emptyTemplateDraft()));
+  const [baseline, setBaseline] = useState(() => ({ draft, yaml: yamlText }));
   const [saving, setSaving] = useState(false);
   const [managingInjections, setManagingInjections] = useState(false);
   const [pendingSave, setPendingSave] = useState<{ candidate: TemplateDraft; yaml: string } | null>(null);
@@ -53,8 +53,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
   const [nodePools, setNodePools] = useState<AvailableNodePool[]>([]);
   const [nodePoolsError, setNodePoolsError] = useState(false);
   const selected = useMemo(() => templates.find((item) => item.id === selectedId) ?? null, [templates, selectedId]);
-  const currentYaml = mode === "yaml" ? yamlText : templateDraftToYaml(draft);
-  const dirty = currentYaml !== baselineYaml;
+  const dirty = mode === "yaml" ? yamlText !== baseline.yaml : JSON.stringify(draft) !== JSON.stringify(baseline.draft);
 
   useEffect(() => {
     let active = true;
@@ -71,7 +70,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
     setDraft(next);
     const yaml = templateDraftToYaml(next);
     setYamlText(yaml);
-    setBaselineYaml(yaml);
+    setBaseline({ draft: next, yaml });
     setMode("form");
     setManagingInjections(false);
   }
@@ -83,7 +82,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
       setDraft(next);
       const yaml = templateDraftToYaml(next);
       setYamlText(yaml);
-      setBaselineYaml(yaml);
+      setBaseline({ draft: next, yaml });
       setMode("form");
       setManagingInjections(false);
     } catch (error) {
@@ -143,7 +142,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
       setDraft(savedDraft);
       const savedYaml = templateDraftToYaml(savedDraft);
       setYamlText(savedYaml);
-      setBaselineYaml(savedYaml);
+      setBaseline({ draft: savedDraft, yaml: savedYaml });
       setPendingSave(null);
       await onRefresh();
     } catch (error) {
