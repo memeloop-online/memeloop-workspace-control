@@ -56,6 +56,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
   };
   const running = workspace.state === "ready";
   const stopped = workspace.state === "stopped";
+  const actualNode = stopped ? null : runtime?.node_name;
   const transition = busyAction ? { action: busyAction, label: actionProgressLabel(busyAction) } : workspaceTransition(workspace.state);
   const stateLabels = {
     provisioning: t("stateProvisioning"),
@@ -75,16 +76,34 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     shortId={workspace.short_id}
     state={workspace.state}
     stateLabels={stateLabels}
-    metadata={[
-      workspace.workspace_user,
-      workspace.access_mode === "public" ? t("public") : t("internal"),
-      ...(templateName ? [`${t("template")}: ${templateName}`] : []),
-      <Tooltip key="image" content={workspace.image} relationship="description"><Text tabIndex={0} className={styles.metadataCode}>{t("image")}: {shortImage(workspace.image)}</Text></Tooltip>,
-      <Tooltip key="node-pool" content={running ? t("locationChangeAfterStop") : t("changeLocation")} relationship="description"><Text tabIndex={0}>{t("nodePool")}: {nodePoolDisplayName(nodePools, workspace.node_pool)}</Text></Tooltip>,
-      ...(runtime?.node_name ? [<Tooltip key="node-name" content={runtime.node_name} relationship="description"><Text tabIndex={0} className={styles.metadataCode}>{t("nodeName")}: {runtime.node_name}</Text></Tooltip>] : []),
-      ...(workspace.resources.gpu_count > 0 ? [`${workspace.resources.gpu_count} GPU`] : []),
-    ]}
-    meters={[]}
+    metadata={<div className={styles.workspaceMetadata}>
+      <div className={styles.workspaceContext}>
+        {templateName && <dl className={styles.workspaceFacts}>
+          <div className={styles.workspaceFact}>
+            <dt>{t("template")}</dt>
+            <dd className={styles.workspaceTemplate}>{templateName}</dd>
+          </div>
+        </dl>}
+        <Badge appearance="tint">{workspace.access_mode === "public" ? t("public") : t("internal")}</Badge>
+      </div>
+      <dl className={styles.workspaceFacts}>
+        <div className={styles.workspaceFact}>
+          <dt>{t("workspaceRunLocation")}</dt>
+          <dd>{nodePoolDisplayName(nodePools, workspace.node_pool)}</dd>
+        </div>
+        {actualNode && <div className={styles.workspaceFact}>
+          <dt>{t("workspaceActualNode")}</dt>
+          <dd>{actualNode}</dd>
+        </div>}
+      </dl>
+      <details className={styles.workspaceEnvironmentDetails}>
+        <summary>{t("workspaceEnvironmentDetails")}</summary>
+        <dl className={styles.workspaceFacts}>
+          <div className={styles.workspaceFact}><dt>{t("workspaceUser")}</dt><dd><code>{workspace.workspace_user}</code></dd></div>
+          <div className={styles.workspaceFact}><dt>{t("image")}</dt><dd><code>{workspace.image}</code></dd></div>
+        </dl>
+      </details>
+    </div>}
     resources={<ResourceOverview item={item} runtime={runtime} locale={locale} />}
   >
     <div className={styles.toolbar} role="group" aria-labelledby={titleId} aria-busy={transition ? "true" : "false"}>
@@ -133,13 +152,13 @@ function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; 
   const resources = item.workspace.resources;
   const persistent = isStopped ? undefined : runtime?.persistent_storage;
   const temporary = isStopped ? undefined : runtime?.temporary_storage;
-  return <div className={styles.resourceGrid}>
+  return <>
     <ResourceMeter label="CPU" actual={formatCpuMillis(usage.cpuMillis)} requested={`${resources.cpu_millis}m`} percent={usagePercent(usage.cpuMillis, resources.cpu_millis)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
     <ResourceMeter label={t("memory")} actual={formatMemoryMiB(usage.memoryMiB)} requested={`${formatMemoryMiB(resources.memory_mib)}`} percent={usagePercent(usage.memoryMiB, resources.memory_mib)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
     <StorageMeter label={t("persistentDisk")} telemetry={persistent} configuredGiB={resources.disk_gib} locale={locale} />
     <StorageMeter label={t("temporaryStorage")} telemetry={temporary} configuredGiB={item.workspace.storage_policy.temporary_storage_gib} locale={locale} statusOverride={isStopped ? t("temporaryStorageReleased") : undefined} />
     {resources.gpu_count > 0 && <div className={styles.meter}><div className={styles.meterHeader}><Text>GPU</Text><Text className={styles.meterValue}>{resources.gpu_count} GPU</Text></div><Caption1 className={styles.meterHint}>{t("configuredAllocation")} · {t("gpuTelemetryUnavailable")}</Caption1></div>}
-  </div>;
+  </>;
 }
 
 function RuntimeStatus({ id, runtime }: { id: string; runtime: WorkspaceRuntime }) {
@@ -259,8 +278,3 @@ function actionProgressLabel(action: WorkspaceAction): MessageKey {
 }
 
 function formatTimestamp(value: string | null, locale: Locale): string { if (!value) return "—"; const parsed = new Date(value); return Number.isNaN(parsed.valueOf()) ? value : parsed.toLocaleString(locale); }
-function shortImage(value: string): string {
-  const withoutDigest = value.split("@", 1)[0] ?? value;
-  const segments = withoutDigest.split("/");
-  return segments.at(-1) || value;
-}

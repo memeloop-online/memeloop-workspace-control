@@ -16,4 +16,4 @@ CI runs separate system-administrator-to-target-user and organization-administra
 
 The same helper also runs `production-scaling-concurrency.test.mjs`, which edits the system Scaling job worker concurrency through the real UI, verifies the API read-back and persistence across reload, and restores the original value in cleanup. It exercises only the ephemeral CI backend.
 
-Set `E2E_NODE_WORKSPACE_ID` to a running workspace in the selected organization to compare its runtime node with the workspace-list label. The injection editor test changes only an unsaved browser draft; it does not write an injection.
+Set `E2E_NODE_WORKSPACE_ID` to a running workspace in the selected organization to compare its runtime node with the workspace card and check that the full image is accessible through Environment details. The injection editor test changes only an unsaved browser draft; it does not write an injection.

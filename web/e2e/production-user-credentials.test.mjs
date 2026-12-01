@@ -173,11 +173,12 @@ test("production injection editor enables save only for changed fields", { timeo
   }
 });
 
-test("production workspace list shows the runtime Kubernetes node", { skip: !nodeWorkspaceId, timeout: 90_000 }, async () => {
+test("production workspace card shows the actual node and discloses the full image", { skip: !nodeWorkspaceId, timeout: 90_000 }, async () => {
   assert.ok(baseUrl?.startsWith("https://") && adminToken && organizationId, "Set the production E2E URL, token and organization");
   const runtimes = await api(`/api/v1/workspace-runtimes?organization_id=${organizationId}&workspace_ids=${nodeWorkspaceId}`);
   const runtime = runtimes.find((entry) => entry.workspace_id === nodeWorkspaceId)?.runtime;
   assert.ok(runtime?.node_name, "selected workspace must be scheduled on a node");
+  const { workspace } = await api(`/api/v1/workspaces/${nodeWorkspaceId}`);
   const { chromium } = await import(playwrightModule);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
@@ -190,7 +191,16 @@ test("production workspace list shows the runtime Kubernetes node", { skip: !nod
     }, { token: adminToken, organization: organizationId });
     const page = await context.newPage();
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-    await page.getByText(`Kubernetes node: ${runtime.node_name}`, { exact: true }).first().waitFor();
+    await page.getByRole("searchbox", { name: "Search workspaces", exact: true }).fill(workspace.short_id);
+    const card = page.getByRole("article", { name: workspace.name, exact: true })
+      .filter({ has: page.getByText(workspace.short_id, { exact: true }) });
+    const actualNode = card.locator("dl > div").filter({ has: page.getByText("Actual node", { exact: true }) });
+    await actualNode.getByText(runtime.node_name, { exact: true }).waitFor();
+    const environment = card.locator("details").filter({ hasText: "Environment details" });
+    const image = environment.getByText(workspace.image, { exact: true });
+    await image.waitFor({ state: "hidden" });
+    await environment.locator("summary").press("Enter");
+    await image.waitFor({ state: "visible" });
     await context.close();
   } finally {
     await browser.close();

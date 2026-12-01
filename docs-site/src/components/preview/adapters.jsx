@@ -88,8 +88,8 @@ export function WorkspacePreview() {
           shortId={selected.id}
           state={selected.status}
           stateLabels={PREVIEW_LABELS.state}
-          metadata={[formatWorkspaceMeta(selected)]}
-          meters={renderMeters(selected)}
+          metadata={<Text>{formatWorkspaceMeta(selected)}</Text>}
+          resources={renderMeters(selected)}
         />
       </Card>
     </ProductTheme>
