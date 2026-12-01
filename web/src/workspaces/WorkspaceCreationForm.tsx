@@ -14,7 +14,7 @@ interface Props {
   nodePools: AvailableNodePool[];
   nodePoolsStatus: "loading" | "ready" | "failed";
   nodePool: string;
-  resourceDraft: Resources | null;
+  resourceDraft: Record<keyof Resources, string> | null;
   temporaryStorageGiB: string;
   useLonghorn: boolean;
   explicitInjectionRefs: boolean;
@@ -88,7 +88,7 @@ export function WorkspaceCreationForm(props: Props) {
     </div>
     {selectedTemplate && props.resourceDraft && <ResourceEditor template={selectedTemplate} resources={props.resourceDraft} onChange={props.onResourceChange} />}
     {selectedTemplate && <Field label={t("workspaceTemporaryStorageGiB")} hint={t("workspaceTemporaryStorageHelp")}>
-      <Input type="number" min={1} max={2048} step={1} required value={props.temporaryStorageGiB} onChange={(_, data) => props.onTemporaryStorageChange(data.value)} />
+      <Input type="number" required value={props.temporaryStorageGiB} onChange={(_, data) => props.onTemporaryStorageChange(data.value)} />
     </Field>}
     <Field className={styles.formWide} label={<InfoLabel info={t("workspaceUseLonghornHelp")}>{t("workspaceUseLonghorn")}</InfoLabel>}>
       <Checkbox aria-label={t("workspaceUseLonghorn")} checked={props.useLonghorn} onChange={(_, data) => props.onUseLonghornChange(data.checked === true)} />
@@ -116,13 +116,25 @@ function TemplateSummary({ template }: { template: WorkspaceTemplate }) {
   </dl>;
 }
 
-function ResourceEditor({ template, resources, onChange }: { template: WorkspaceTemplate; resources: Resources; onChange: (key: keyof Resources, value: string) => void }) {
+function ResourceEditor({ template, resources, onChange }: { template: WorkspaceTemplate; resources: Record<keyof Resources, string>; onChange: (key: keyof Resources, value: string) => void }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
+  function field(key: keyof Resources, label: string, minimum: number, shortcut?: { amount: number; unit: string }) {
+    const draft = resources[key];
+    const value = Number(draft);
+    const invalid = draft !== "" && (!Number.isSafeInteger(value) || value < minimum);
+    return <Field label={label} validationState={invalid ? "error" : undefined} validationMessage={invalid ? t("workspaceResourcesInvalid") : undefined}>
+      <Input type="number" required value={draft} onChange={(_, data) => onChange(key, data.value)}
+        contentAfter={shortcut && <Button type="button" size="small" appearance="subtle"
+          onClick={() => onChange(key, String((draft !== "" && Number.isSafeInteger(value) ? value : minimum) + shortcut.amount))}>
+          +{shortcut.amount} {shortcut.unit}
+        </Button>} />
+    </Field>;
+  }
   return <div className={styles.formWide}><Field label={<InfoLabel info={t("workspaceResourcesHelp")}>{t("workspaceResources")}</InfoLabel>}><div className={styles.formGrid}>
-    <Field label={t("cpuLimitMillis")} validationState={resources.cpu_millis < template.pod_requests.cpu_millis ? "error" : undefined} validationMessage={resources.cpu_millis < template.pod_requests.cpu_millis ? t("workspaceResourcesInvalid") : undefined}><Input type="number" min={template.pod_requests.cpu_millis} step={100} required value={String(resources.cpu_millis)} onChange={(event) => onChange("cpu_millis", event.currentTarget.value)} /></Field>
-    <Field label={t("memoryLimitMib")} validationState={resources.memory_mib < template.pod_requests.memory_mib ? "error" : undefined} validationMessage={resources.memory_mib < template.pod_requests.memory_mib ? t("workspaceResourcesInvalid") : undefined}><Input type="number" min={template.pod_requests.memory_mib} step={256} required value={String(resources.memory_mib)} onChange={(event) => onChange("memory_mib", event.currentTarget.value)} /></Field>
-    <Field label={t("diskSizeGib")} validationState={resources.disk_gib < 1 ? "error" : undefined} validationMessage={resources.disk_gib < 1 ? t("workspaceResourcesInvalid") : undefined}><Input type="number" min={1} step={1} required value={String(resources.disk_gib)} onChange={(event) => onChange("disk_gib", event.currentTarget.value)} /></Field>
-    <Field label={t("gpuCount")} validationState={resources.gpu_count < 0 ? "error" : undefined} validationMessage={resources.gpu_count < 0 ? t("workspaceResourcesInvalid") : undefined}><Input type="number" min={0} step={1} required value={String(resources.gpu_count)} onChange={(event) => onChange("gpu_count", event.currentTarget.value)} /></Field>
+    {field("cpu_millis", t("cpuLimitMillis"), template.pod_requests.cpu_millis, { amount: 100, unit: "mCPU" })}
+    {field("memory_mib", t("memoryLimitMib"), template.pod_requests.memory_mib, { amount: 256, unit: "MiB" })}
+    {field("disk_gib", t("diskSizeGib"), 1)}
+    {field("gpu_count", t("gpuCount"), 0)}
   </div></Field></div>;
 }

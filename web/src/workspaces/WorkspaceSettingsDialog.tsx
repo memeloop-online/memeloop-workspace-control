@@ -130,14 +130,14 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
   const currentMemory = memoryObservation?.id === workspaceId && memoryObservation.generation === settingsGeneration ? memoryObservation : null;
   const appliedMemory = currentMemory?.applied ?? null;
   const resizeFailure = currentMemory?.failed ?? false;
-  const cpuValid = Number.isInteger(cpu) && cpu >= workspace.pod_requests.cpu_millis;
-  const memoryValid = Number.isInteger(memory) && memory >= workspace.pod_requests.memory_mib
+  const cpuValid = draft.cpu.trim() !== "" && Number.isSafeInteger(cpu) && cpu >= workspace.pod_requests.cpu_millis;
+  const memoryValid = draft.memory.trim() !== "" && Number.isSafeInteger(memory) && memory >= workspace.pod_requests.memory_mib
     && (!liveResizeEligible || memory >= requestedMemory);
-  const memoryIncreaseInvalid = liveResizeEligible && !stopped && Number.isInteger(memory) && memory < requestedMemory;
-  const gpuValid = Number.isInteger(gpu) && gpu >= 0;
+  const memoryIncreaseInvalid = liveResizeEligible && !memoryValid;
+  const gpuValid = draft.gpu.trim() !== "" && Number.isSafeInteger(gpu) && gpu >= 0;
   const settingsChanged = draft.name.trim() !== workspace.name
     || (stopped && (cpu !== workspace.resources.cpu_millis || memory !== requestedMemory || gpu !== workspace.resources.gpu_count))
-    || (liveResizeEligible && !stopped && Number.isInteger(memory) && memory !== requestedMemory);
+    || (liveResizeEligible && !stopped && memoryValid && memory !== requestedMemory);
   const settingsValid = (stopped || workspace.state === "ready") && !nameInvalid
     && (stopped ? cpuValid && memoryValid && gpuValid : !liveResizeEligible || memoryValid);
   const currentTemporary = workspace.storage_policy.temporary_storage_gib;
@@ -224,13 +224,13 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
               {liveResizeEligible && <Caption1 className={styles.summaryLabel}>{t("workspaceSettingsMemoryLiveResizeHint")}</Caption1>}
               <div className={styles.formGrid}>
                 <Field label={t("workspaceCpuMillis")} validationState={stopped && !cpuValid ? "error" : undefined} validationMessage={stopped && !cpuValid ? t("workspaceSettingsCpuMin", { value: workspace.pod_requests.cpu_millis }) : undefined}>
-                  <Input type="number" min={workspace.pod_requests.cpu_millis} step={1} value={draft.cpu} disabled={!stopped || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, cpu: data.value }))} contentAfter="m" />
+                  <Input type="number" value={draft.cpu} disabled={!stopped || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, cpu: data.value }))} contentAfter="m" />
                 </Field>
                 <Field label={t("workspaceMemoryMiB")} validationState={(stopped && !memoryValid) || memoryIncreaseInvalid ? "error" : undefined} validationMessage={stopped && !memoryValid ? t("workspaceSettingsMemoryMin", { value: workspace.pod_requests.memory_mib }) : memoryIncreaseInvalid ? t("workspaceSettingsMemoryIncreaseMin", { value: requestedMemory }) : undefined}>
-                  <Input type="number" min={stopped ? workspace.pod_requests.memory_mib : liveResizeEligible ? requestedMemory : workspace.pod_requests.memory_mib} step={1} value={draft.memory} disabled={(!stopped && !liveResizeEligible) || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, memory: data.value }))} contentAfter="MiB" />
+                  <Input type="number" value={draft.memory} disabled={(!stopped && !liveResizeEligible) || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, memory: data.value }))} contentAfter="MiB" />
                 </Field>
                 <Field label={t("workspaceGpuCount")} validationState={stopped && !gpuValid ? "error" : undefined} validationMessage={stopped && !gpuValid ? t("workspaceSettingsGpuInvalid") : undefined}>
-                  <Input type="number" min={0} step={1} value={draft.gpu} disabled={!stopped || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, gpu: data.value }))} />
+                  <Input type="number" value={draft.gpu} disabled={!stopped || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, gpu: data.value }))} />
                 </Field>
               </div>
               {liveResizeEligible && canChangeState && <Caption1 className={styles.summaryLabel} aria-live="polite">
@@ -258,7 +258,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
               </dl>
               {workspace.state === "ready" && canManageTemporaryStorage ? <StorageGrowthControl key={workspace.id} api={api} item={item} disabled={busy} onUpdated={onUpdated} /> : temporaryEditable ? <div className={styles.formGrid}>
                 <Field label={t("workspaceTemporaryStorageGiB")} validationState={!temporaryValid ? "error" : undefined} validationMessage={!temporaryValid ? t("workspaceSettingsTemporaryStorageInvalid") : undefined}>
-                  <Input type="number" min={1} max={2048} step={1} value={draft.temporaryStorage} disabled={busy} onChange={(_, data) => setDraft((current) => ({ ...current, temporaryStorage: data.value }))} />
+                  <Input type="number" value={draft.temporaryStorage} disabled={busy} onChange={(_, data) => setDraft((current) => ({ ...current, temporaryStorage: data.value }))} />
                 </Field>
                 <div className={`${styles.formActions} ${styles.formWide}`}>
                   <Button appearance="secondary" icon={<SaveRegular />} disabled={!temporaryValid || !temporaryChanged || busy || stale} onClick={() => void saveTemporaryStorage()}>{savingStorage ? t("saving") : t("saveTemporaryStorage")}</Button>

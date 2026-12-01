@@ -309,11 +309,13 @@ test("workspace creation always shows the run location and only submits usable l
       await location.click();
       await page.getByRole("option", { name: pools[1].display_name, exact: true }).click();
       assert.equal(await location.innerText(), pools[1].display_name);
+      await page.getByRole("spinbutton", { name: messages.cpuLimitMillis, exact: true }).fill(String(creationResources.cpu_millis + 1));
+      await page.getByRole("spinbutton", { name: messages.memoryLimitMib, exact: true }).fill(String(creationResources.memory_mib + 1));
       const secondPost = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const selectedPayload = (await secondPost).postDataJSON();
       assert.equal(selectedPayload.node_pool, pools[1].name);
-      assert.equal(selectedPayload.resources, null);
+      assert.deepEqual(selectedPayload.resources, { ...creationResources, cpu_millis: creationResources.cpu_millis + 1, memory_mib: creationResources.memory_mib + 1 });
       assert.equal(Object.hasOwn(selectedPayload, "temporary_storage_gib"), false, "unchanged capacity inherits the template");
       assert.equal(selectedPayload.use_longhorn, true, "the checked box reaches the create command");
       await temporaryStorage.waitFor({ state: "hidden" });
