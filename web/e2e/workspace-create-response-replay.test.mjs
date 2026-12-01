@@ -55,10 +55,15 @@ test("retry after a lost create response shows the one workspace already saved",
       holdListing = true;
       try {
         const real = await route.fetch({ maxRetries: 0, timeout: 15_000 });
-        const body = await real.json();
-        accepted = { status: real.status(), id: body.workspace?.id };
+        const body = await real.json().catch(() => null);
+        const code = body?.error?.code;
+        accepted = {
+          status: real.status(),
+          id: body?.workspace?.id,
+          detail: typeof code === "string" && /^[a-z0-9_]+$/.test(code) ? code : "no API error code",
+        };
       } catch {
-        accepted = null;
+        accepted = { detail: "backend request failed" };
       } finally {
         await route.abort("failed");
       }
@@ -77,8 +82,8 @@ test("retry after a lost create response shows the one workspace already saved",
     await submit.click();
     await failed;
 
-    assert.ok(accepted?.id, "the backend returned a saved workspace before the response was lost");
-    assert.equal(accepted.status, 201);
+    assert.equal(accepted?.status, 201, accepted?.detail);
+    assert.ok(accepted.id, "the backend returned a saved workspace before the response was lost");
     await page.locator(".fui-ToastTitle").waitFor({ state: "visible" });
     assert.equal(await nameInput.inputValue(), name, "the failed response preserves the form");
     assert.deepEqual(await actualIds(), [accepted.id]);

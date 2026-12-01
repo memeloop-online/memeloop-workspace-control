@@ -121,6 +121,13 @@ target_user_id=$(jq --exit-status --raw-output '.id' <<<"$target_json")
     node --test e2e/production-scaling-concurrency.test.mjs
 ) 2>&1 | tee "$log_dir/scaling-concurrency-e2e.log"
 
+curl --fail --silent --show-error --output /dev/null --request PUT \
+  --header "Authorization: Bearer $admin_token" \
+  --header "Content-Type: application/json" \
+  --header "Idempotency-Key: ci-workspace-create-replay-image" \
+  --data '{"image":"example.invalid/ci-replay:unused","enabled":true}' \
+  http://127.0.0.1:18080/api/v1/admin/images
+
 replay_template=$(cat <<'YAML'
 apiVersion: workspace.memeloop.dev/v1
 kind: WorkspaceTemplate
