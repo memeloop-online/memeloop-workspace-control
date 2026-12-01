@@ -196,6 +196,7 @@ fn payload(workspace: &Workspace, action: Option<&str>) -> serde_json::Value {
         "state": workspace.state.as_str(),
         "generation": workspace.generation,
         "node_pool": workspace.node_pool,
+        "node_name": workspace.node_name,
     });
     if let Some(action) = action {
         payload["action"] = action.into();
@@ -213,6 +214,7 @@ fn image_updated_payload(workspace: &Workspace) -> serde_json::Value {
 fn placement_updated_payload(workspace: &Workspace) -> serde_json::Value {
     serde_json::json!({
         "node_pool": workspace.node_pool,
+        "node_name": workspace.node_name,
         "generation": workspace.generation,
     })
 }

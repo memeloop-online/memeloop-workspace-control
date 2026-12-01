@@ -92,11 +92,22 @@ the node itself, such as a full image filesystem.
 
 ## Placement and node pools
 
-Administrators define node pools (`PUT /api/v1/admin/node-pools/{name}`) that
-map to Kubernetes node selectors. A template restricts scheduling through
-`placement.allowed_node_pools`; users can pick an allowed pool at creation or
-later through `PUT /api/v1/workspaces/{workspace_id}/placement`.
-`GET /api/v1/node-pools` lists the pools available to the caller.
+A node pool is a group of locations for running a workspace. A template can
+limit which pools are available. Leave placement automatic to use the template's
+default pool, select a pool to let Kubernetes choose a node in it, or select a
+specific node if the pool lists its members. Manual-only nodes are excluded
+from automatic and pool-wide placement.
+
+`GET /api/v1/node-pools` lists enabled pools, whether each pool can be selected as
+a group, and the individually selectable nodes. On create, omit `node_pool`
+for the template default; for a specific node, send both `node_pool` and
+`node_name`. The workspace's `node_name` is the requested hostname; the runtime
+endpoint reports the node where the Pod is running.
+
+Administrators can change placement on a stopped workspace via
+`PUT /api/v1/workspaces/{workspace_id}/placement`. If its persistent Home or
+retained temporary volume is tied to a node, the new placement must include
+that node. Changing placement does not move storage.
 
 ## Updating the image
 

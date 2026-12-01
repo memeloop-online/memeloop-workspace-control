@@ -86,6 +86,11 @@ Home and scratch must use filesystem CSI volumes; live scratch is retained befor
 Pod scale-down. Read [the product guide](../../../docs/storage-shrink.md) for
 one-click `reclaim_source`, retained-backup confirmation and xattr limitations.
 
+Set `workspace.manualOnlyNodes` to the `kubernetes.io/hostname` labels that
+users must explicitly select. Automatic and pool placement exclude these nodes.
+Move existing auto-placed workspaces and their local volumes off those nodes
+before changing this setting.
+
 ## Access
 
 Access features appear in the console when their values and template settings

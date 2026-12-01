@@ -35,7 +35,11 @@ fn version_31_statements() -> Vec<String> {
             !statement.starts_with("CREATE UNIQUE INDEX workspace_port_mappings_subdomain_idx")
                 && !statement.starts_with("CREATE TABLE workspace_port_subdomain_claims")
         })
-        .map(|statement| statement.replace(", subdomain TEXT NOT NULL", ""))
+        .map(|statement| {
+            statement
+                .replace(", subdomain TEXT NOT NULL", "")
+                .replace(", node_name TEXT", "")
+        })
         .collect()
 }
 

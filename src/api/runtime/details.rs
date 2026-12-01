@@ -193,6 +193,7 @@ mod tests {
             name: "runtime concurrency".into(),
             template_id: None,
             node_pool: "default".into(),
+            node_name: None,
             runtime: crate::workspace_runtime::WorkspaceRuntimeIdentity,
             home_volume_binding: Some(crate::workspaces::WorkspaceHomeVolumeBinding {
                 namespace: "workspaces".into(),

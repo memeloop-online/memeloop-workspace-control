@@ -238,5 +238,6 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        manual_only_workspace_nodes: Default::default(),
     }
 }

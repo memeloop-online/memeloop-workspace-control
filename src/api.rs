@@ -70,6 +70,7 @@ pub struct AppState {
     diagnostics_enabled: bool,
     workspace_live_memory_resize: bool,
     kubernetes_client: Option<kube::Client>,
+    manual_only_workspace_nodes: Arc<Vec<String>>,
     ssh_node_hosts: Option<Arc<SshNodeHosts>>,
     jump_host_public_key: Option<crate::storage::WorkspaceSshPublicIdentity>,
     pub(super) plugins: PluginRuntime,
@@ -96,6 +97,7 @@ impl AppState {
             diagnostics_enabled: false,
             workspace_live_memory_resize: false,
             kubernetes_client: None,
+            manual_only_workspace_nodes: Arc::default(),
             ssh_node_hosts: None,
             jump_host_public_key: None,
             plugins,
@@ -121,6 +123,7 @@ impl AppState {
             diagnostics_enabled: false,
             workspace_live_memory_resize: false,
             kubernetes_client: None,
+            manual_only_workspace_nodes: Arc::default(),
             ssh_node_hosts: None,
             jump_host_public_key: None,
             plugins,
@@ -156,6 +159,10 @@ impl AppState {
 
     pub fn set_kubernetes_client(&mut self, client: kube::Client) {
         self.kubernetes_client = Some(client);
+    }
+
+    pub fn set_manual_only_workspace_nodes(&mut self, nodes: Arc<Vec<String>>) {
+        self.manual_only_workspace_nodes = nodes;
     }
 
     pub fn set_job_wakeup(&mut self, wakeup: Arc<Notify>) {

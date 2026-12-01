@@ -287,7 +287,7 @@ async fn admitted_template_must_match_the_transactional_workspace_snapshot() {
                 organization_injection_refs: None,
                 user_injection_refs: None,
             },
-            node_pool: None,
+            placement: Default::default(),
             inline_injections: None,
             admitted_template_yaml: &admitted_yaml,
             cpu_overcommit_ratio: 10,
@@ -363,7 +363,7 @@ async fn workspace_runtime_identity_uses_the_product_namespace() {
                 organization_injection_refs: None,
                 user_injection_refs: None,
             },
-            node_pool: None,
+            placement: Default::default(),
             inline_injections: None,
             admitted_template_yaml: &admitted_yaml,
             cpu_overcommit_ratio: 10,
@@ -1415,7 +1415,7 @@ async fn cpu_overcommit_is_frozen_for_all_creation_paths_and_existing_snapshots_
     let admitted = database
         .create_workspace_with_admitted_template(AdmittedWorkspaceCreation {
             command: command("admitted-before-settings-change", None),
-            node_pool: None,
+            placement: Default::default(),
             inline_injections: None,
             admitted_template_yaml: &template.yaml,
             cpu_overcommit_ratio: 10,

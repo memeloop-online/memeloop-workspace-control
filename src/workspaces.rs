@@ -59,6 +59,8 @@ pub struct Workspace {
     pub name: String,
     pub template_id: Option<Uuid>,
     pub node_pool: String,
+    /// Desired Kubernetes hostname when a node is explicitly selected.
+    pub node_name: Option<String>,
     pub runtime: WorkspaceRuntimeIdentity,
     #[serde(default)]
     pub home_volume_binding: Option<WorkspaceHomeVolumeBinding>,

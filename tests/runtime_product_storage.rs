@@ -41,6 +41,7 @@ fn export_actual_rust_storage_cases() {
         higress_gateway_name: "higress-gateway".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        manual_only_workspace_nodes: Default::default(),
     };
     for (index, runtime) in ["mwc-native", "mwc-runsc"].into_iter().enumerate() {
         for buildkit in [false, true] {
@@ -73,6 +74,7 @@ fn export_actual_rust_storage_cases() {
                 name: format!("Rust product storage CI {runtime} BuildKit {buildkit}"),
                 template_id: None,
                 node_pool: "default".into(),
+                node_name: None,
                 runtime: WorkspaceRuntimeIdentity::new(id, &short_id).unwrap(),
                 home_volume_binding: None,
                 scratch_volume_binding: None,

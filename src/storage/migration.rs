@@ -1,5 +1,5 @@
 use crate::config::InstallationId;
-use sqlx::{PgPool, SqlitePool};
+use sqlx::{PgConnection, PgPool, SqlitePool};
 
 use super::{Database, StorageError, schema};
 
@@ -30,7 +30,7 @@ async fn migrate_sqlite(pool: &SqlitePool, applied_at: i64) -> Result<(), Storag
         .fetch_one(&mut *transaction)
         .await?;
     match version {
-        Some(schema::SCHEMA_VERSION) | Some(32) => {}
+        Some(schema::SCHEMA_VERSION) | Some(32 | 33) => {}
         Some(31) => {
             sqlx::query(
                 "ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT NOT NULL DEFAULT ''",
@@ -54,10 +54,17 @@ async fn migrate_sqlite(pool: &SqlitePool, applied_at: i64) -> Result<(), Storag
         }
         _ => return Err(StorageError::UnsupportedDatabaseVersion),
     }
-    if version != Some(schema::SCHEMA_VERSION) {
+    if matches!(version, None | Some(31 | 32)) {
         for statement in schema::OIDC_SCHEMA {
             sqlx::query(statement).execute(&mut *transaction).await?;
         }
+    }
+    if matches!(version, Some(31..=33)) {
+        sqlx::query("ALTER TABLE workspaces ADD COLUMN node_name TEXT")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if version != Some(schema::SCHEMA_VERSION) {
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)")
             .bind(schema::SCHEMA_VERSION)
             .bind(applied_at)
@@ -94,36 +101,18 @@ async fn migrate_postgres(
     let version: Option<i64> = sqlx::query_scalar("SELECT MAX(version) FROM schema_migrations")
         .fetch_one(&mut *transaction)
         .await?;
-    match version {
-        Some(schema::SCHEMA_VERSION) | Some(32) => {}
-        Some(31) => {
-            sqlx::query("ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT")
-                .execute(&mut *transaction)
-                .await?;
-            sqlx::query("UPDATE workspace_port_mappings SET subdomain = replace(id, '-', '')")
-                .execute(&mut *transaction)
-                .await?;
-            sqlx::query("ALTER TABLE workspace_port_mappings ALTER COLUMN subdomain SET NOT NULL")
-                .execute(&mut *transaction)
-                .await?;
-            sqlx::query("CREATE UNIQUE INDEX workspace_port_mappings_subdomain_idx ON workspace_port_mappings (subdomain)")
-                .execute(&mut *transaction).await?;
-            sqlx::query("CREATE TABLE workspace_port_subdomain_claims (subdomain TEXT PRIMARY KEY, installation_id TEXT NOT NULL, workspace_id TEXT NOT NULL)")
-                .execute(&mut *transaction).await?;
-            sqlx::query("INSERT INTO workspace_port_subdomain_claims (subdomain, installation_id, workspace_id) SELECT subdomain, installation_id, workspace_id FROM workspace_port_mappings")
-                .execute(&mut *transaction).await?;
-        }
-        None if has_application_tables == 0 => {
-            for statement in schema::BASELINE {
-                sqlx::query(statement).execute(&mut *transaction).await?;
-            }
-        }
-        _ => return Err(StorageError::UnsupportedDatabaseVersion),
-    }
-    if version != Some(schema::SCHEMA_VERSION) {
+    prepare_postgres_schema(&mut transaction, version, has_application_tables).await?;
+    if matches!(version, None | Some(31 | 32)) {
         for statement in schema::OIDC_SCHEMA {
             sqlx::query(statement).execute(&mut *transaction).await?;
         }
+    }
+    if matches!(version, Some(31..=33)) {
+        sqlx::query("ALTER TABLE workspaces ADD COLUMN node_name TEXT")
+            .execute(&mut *transaction)
+            .await?;
+    }
+    if version != Some(schema::SCHEMA_VERSION) {
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
             .bind(schema::SCHEMA_VERSION)
             .bind(applied_at)
@@ -134,6 +123,40 @@ async fn migrate_postgres(
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;
+    Ok(())
+}
+
+async fn prepare_postgres_schema(
+    connection: &mut PgConnection,
+    version: Option<i64>,
+    has_application_tables: i64,
+) -> Result<(), StorageError> {
+    match version {
+        Some(schema::SCHEMA_VERSION) | Some(32 | 33) => {}
+        Some(31) => {
+            sqlx::query("ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT")
+                .execute(&mut *connection)
+                .await?;
+            sqlx::query("UPDATE workspace_port_mappings SET subdomain = replace(id, '-', '')")
+                .execute(&mut *connection)
+                .await?;
+            sqlx::query("ALTER TABLE workspace_port_mappings ALTER COLUMN subdomain SET NOT NULL")
+                .execute(&mut *connection)
+                .await?;
+            sqlx::query("CREATE UNIQUE INDEX workspace_port_mappings_subdomain_idx ON workspace_port_mappings (subdomain)")
+                .execute(&mut *connection).await?;
+            sqlx::query("CREATE TABLE workspace_port_subdomain_claims (subdomain TEXT PRIMARY KEY, installation_id TEXT NOT NULL, workspace_id TEXT NOT NULL)")
+                .execute(&mut *connection).await?;
+            sqlx::query("INSERT INTO workspace_port_subdomain_claims (subdomain, installation_id, workspace_id) SELECT subdomain, installation_id, workspace_id FROM workspace_port_mappings")
+                .execute(&mut *connection).await?;
+        }
+        None if has_application_tables == 0 => {
+            for statement in schema::BASELINE {
+                sqlx::query(statement).execute(&mut *connection).await?;
+            }
+        }
+        _ => return Err(StorageError::UnsupportedDatabaseVersion),
+    }
     Ok(())
 }
 

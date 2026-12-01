@@ -19,5 +19,10 @@ pub(super) async fn list_available(
     headers: HeaderMap,
 ) -> Result<Json<Vec<AvailableNodePool>>, ApiError> {
     principal(&state, &headers).await?;
-    Ok(Json(state.database.list_available_node_pools().await?))
+    Ok(Json(
+        state
+            .database
+            .list_available_node_pools(&state.manual_only_workspace_nodes)
+            .await?,
+    ))
 }

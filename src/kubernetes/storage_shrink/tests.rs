@@ -24,6 +24,7 @@ fn workspace() -> Workspace {
         name: "shrink-test".to_owned(),
         template_id: None,
         node_pool: "default".to_owned(),
+        node_name: None,
         runtime: WorkspaceRuntimeIdentity,
         home_volume_binding: None,
         scratch_volume_binding: None,

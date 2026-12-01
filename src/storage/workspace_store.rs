@@ -11,7 +11,7 @@ use crate::{
     crypto::EnvelopeCipher, injections::InjectionItem, quota::Resources, workspaces::Workspace,
 };
 
-use super::{Database, StorageError, WorkspaceInjectionRefs};
+use super::{Database, StorageError, WorkspaceInjectionRefs, WorkspacePlacementChoice};
 
 mod creation;
 mod pagination;
@@ -57,7 +57,7 @@ pub struct CreateWorkspace {
 /// must use the template and runtime settings the admission step approved.
 pub struct AdmittedWorkspaceCreation<'a> {
     pub command: CreateWorkspace,
-    pub node_pool: Option<&'a str>,
+    pub placement: WorkspacePlacementChoice<'a>,
     pub inline_injections: Option<(&'a EnvelopeCipher, &'a [InjectionItem])>,
     pub admitted_template_yaml: &'a str,
     /// Final ratio approved before plugin admission; storage must not re-read global settings.
@@ -68,7 +68,7 @@ pub struct AdmittedWorkspaceCreation<'a> {
 }
 
 struct WorkspaceCreationOptions<'a> {
-    node_pool: Option<&'a str>,
+    placement: WorkspacePlacementChoice<'a>,
     inline: Option<(&'a EnvelopeCipher, &'a [InjectionItem])>,
     admitted_template_yaml: Option<&'a str>,
     cpu_overcommit_ratio: Option<u16>,
@@ -190,7 +190,7 @@ impl Database {
         self.create_workspace_inner(
             command,
             WorkspaceCreationOptions {
-                node_pool: None,
+                placement: WorkspacePlacementChoice::default(),
                 inline: None,
                 admitted_template_yaml: None,
                 cpu_overcommit_ratio: None,
@@ -214,7 +214,7 @@ impl Database {
         self.create_workspace_inner(
             command,
             WorkspaceCreationOptions {
-                node_pool: None,
+                placement: WorkspacePlacementChoice::default(),
                 inline: Some((cipher, inline)),
                 admitted_template_yaml: None,
                 cpu_overcommit_ratio: None,
@@ -232,7 +232,7 @@ impl Database {
     ) -> Result<Workspace, StorageError> {
         let AdmittedWorkspaceCreation {
             command,
-            node_pool,
+            placement,
             inline_injections,
             admitted_template_yaml,
             cpu_overcommit_ratio,
@@ -243,7 +243,7 @@ impl Database {
         self.create_workspace_inner(
             command,
             WorkspaceCreationOptions {
-                node_pool,
+                placement,
                 inline: inline_injections,
                 admitted_template_yaml: Some(admitted_template_yaml),
                 cpu_overcommit_ratio: Some(cpu_overcommit_ratio),
@@ -277,7 +277,7 @@ impl Database {
         }
         let creation = creation::WorkspaceCreation {
             command: &command,
-            requested_node_pool: options.node_pool,
+            placement: options.placement,
             injection_refs: &injection_refs,
             inline: options.inline,
             admitted_template_yaml: options.admitted_template_yaml,

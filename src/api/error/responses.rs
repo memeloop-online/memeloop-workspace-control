@@ -373,6 +373,21 @@ fn node_pool_storage_response(error: &StorageError) -> Option<ErrorResponse> {
             "node_pool_not_allowed",
             "node pool is not allowed by the workspace template",
         ),
+        StorageError::WorkspaceNodeNotAllowed => response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "workspace_node_not_allowed",
+            "choose a node from the selected node pool",
+        ),
+        StorageError::WorkspaceNodeSelectionRequired => response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "workspace_node_selection_required",
+            "this pool requires choosing a specific node",
+        ),
+        StorageError::WorkspaceStoragePlacementConflict => response(
+            StatusCode::CONFLICT,
+            "workspace_storage_placement_conflict",
+            "workspace storage is tied to a different node; choose its current node or migrate the storage first",
+        ),
         StorageError::NodePoolInUse => response(
             StatusCode::CONFLICT,
             "node_pool_in_use",

@@ -13,6 +13,23 @@ const OLD_IMAGE: &str = "registry.example/workspace@sha256:aaaaaaaaaaaaaaaaaaaaa
 const NEW_IMAGE: &str = "registry.example/workspace@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NEW_POOL: &str = "haixia";
 
+fn update(
+    expected_generation: u64,
+    actor_user_id: Uuid,
+    now: i64,
+) -> WorkspacePlacementUpdate<'static> {
+    WorkspacePlacementUpdate {
+        choice: WorkspacePlacementChoice {
+            node_pool: Some(NEW_POOL),
+            ..Default::default()
+        },
+        expected_generation,
+        actor_user_id,
+        now,
+        storage_affinities: &[],
+    }
+}
+
 async fn stopped_workspace() -> (Database, Workspace, Uuid) {
     let database = Database::connect("sqlite::memory:", "placement-update".parse().unwrap())
         .await
@@ -166,7 +183,7 @@ async fn newly_allowed_pool_updates_snapshot_policy_only_and_records_side_effect
     assert_eq!(original.spec.placement.allowed_node_pools, vec!["default"]);
     allow_new_pool(&database, &stopped).await;
     let updated = database
-        .update_stopped_workspace_placement(stopped.id, NEW_POOL, stopped.generation, admin, 8)
+        .update_stopped_workspace_placement(stopped.id, update(stopped.generation, admin, 8))
         .await
         .unwrap();
     assert_eq!(updated.node_pool, NEW_POOL);
@@ -244,7 +261,7 @@ async fn rejects_not_allowed_disabled_and_stale_without_snapshot_change() {
     let (database, stopped, admin) = stopped_workspace().await;
     assert!(matches!(
         database
-            .update_stopped_workspace_placement(stopped.id, NEW_POOL, stopped.generation, admin, 8)
+            .update_stopped_workspace_placement(stopped.id, update(stopped.generation, admin, 8))
             .await,
         Err(StorageError::NodePoolNotAllowed)
     ));
@@ -256,7 +273,7 @@ async fn rejects_not_allowed_disabled_and_stale_without_snapshot_change() {
         .unwrap();
     assert!(matches!(
         database
-            .update_stopped_workspace_placement(stopped.id, NEW_POOL, stopped.generation, admin, 9)
+            .update_stopped_workspace_placement(stopped.id, update(stopped.generation, admin, 9))
             .await,
         Err(StorageError::TemplateNotFound)
     ));
@@ -268,10 +285,7 @@ async fn rejects_not_allowed_disabled_and_stale_without_snapshot_change() {
         database
             .update_stopped_workspace_placement(
                 stopped.id,
-                NEW_POOL,
-                stopped.generation + 1,
-                admin,
-                11
+                update(stopped.generation + 1, admin, 11),
             )
             .await,
         Err(StorageError::WorkspacePlacementUpdateConflict)
@@ -317,7 +331,7 @@ async fn rejects_template_from_another_organization() {
         .unwrap();
     assert!(matches!(
         database
-            .update_stopped_workspace_placement(stopped.id, NEW_POOL, stopped.generation, admin, 9)
+            .update_stopped_workspace_placement(stopped.id, update(stopped.generation, admin, 9))
             .await,
         Err(StorageError::TemplateNotFound)
     ));
@@ -342,7 +356,7 @@ async fn rejects_missing_template_reference_and_disabled_target_pool() {
         .unwrap();
     assert!(matches!(
         database
-            .update_stopped_workspace_placement(stopped.id, NEW_POOL, stopped.generation, admin, 9)
+            .update_stopped_workspace_placement(stopped.id, update(stopped.generation, admin, 9))
             .await,
         Err(StorageError::NodePoolUnavailable)
     ));
@@ -361,7 +375,7 @@ async fn rejects_missing_template_reference_and_disabled_target_pool() {
         .unwrap();
     assert!(matches!(
         database
-            .update_stopped_workspace_placement(stopped.id, NEW_POOL, stopped.generation, admin, 10)
+            .update_stopped_workspace_placement(stopped.id, update(stopped.generation, admin, 10))
             .await,
         Err(StorageError::TemplateNotFound)
     ));
@@ -373,4 +387,170 @@ async fn rejects_missing_template_reference_and_disabled_target_pool() {
             .allowed_node_pools,
         vec!["default"]
     );
+}
+
+#[tokio::test]
+async fn bound_storage_requires_a_compatible_pool_or_explicit_node() {
+    let (database, stopped, admin) = stopped_workspace().await;
+    allow_new_pool(&database, &stopped).await;
+    let manual_nodes = vec!["haixia".to_owned()];
+    let affinities = [serde_json::from_value(serde_json::json!({
+        "nodeSelectorTerms": [{"matchExpressions": [
+            {"key": "topology.topolvm.io/node", "operator": "In", "values": ["haixia"]}
+        ]}]
+    }))
+    .unwrap()];
+    let mut edit = update(stopped.generation, admin, 8);
+    edit.choice.manual_only_nodes = &manual_nodes;
+    edit.storage_affinities = &affinities;
+    assert!(matches!(
+        database
+            .update_stopped_workspace_placement(stopped.id, edit)
+            .await,
+        Err(StorageError::WorkspaceNodeSelectionRequired)
+    ));
+    edit.choice.node_name = Some("haixia");
+    let updated = database
+        .update_stopped_workspace_placement(stopped.id, edit)
+        .await
+        .unwrap();
+    assert_eq!(updated.node_name.as_deref(), Some("haixia"));
+    assert_eq!(database.get_workspace(stopped.id).await.unwrap(), updated);
+
+    let mut automatic = update(updated.generation, admin, 9);
+    automatic.choice.node_pool = None;
+    automatic.choice.manual_only_nodes = &manual_nodes;
+    automatic.storage_affinities = &affinities;
+    assert!(matches!(
+        database
+            .update_stopped_workspace_placement(stopped.id, automatic)
+            .await,
+        Err(StorageError::WorkspaceStoragePlacementConflict)
+    ));
+    assert_eq!(database.get_workspace(stopped.id).await.unwrap(), updated);
+}
+
+#[tokio::test]
+async fn placement_must_match_a_bound_volume_topology_term() {
+    let (database, stopped, admin) = stopped_workspace().await;
+    allow_new_pool(&database, &stopped).await;
+    database
+        .put_node_pool(
+            NEW_POOL,
+            &PutNodePool {
+                display_name: "Haixia".to_owned(),
+                placement: ResolvedPlacement {
+                    selector: BTreeMap::from([(
+                        "topology.kubernetes.io/zone".to_owned(),
+                        "west".to_owned(),
+                    )]),
+                    required_hosts: vec!["haixia".to_owned()],
+                    ..Default::default()
+                },
+                enabled: true,
+            },
+            8,
+        )
+        .await
+        .unwrap();
+    let mut affinities = [serde_json::from_value::<NodeSelector>(serde_json::json!({
+        "nodeSelectorTerms": [{"matchExpressions": [
+            {"key": "topology.kubernetes.io/zone", "operator": "In", "values": ["east"]}
+        ]}]
+    }))
+    .unwrap()];
+    let mut rejected = update(stopped.generation, admin, 9);
+    rejected.storage_affinities = &affinities;
+    assert!(matches!(
+        database
+            .update_stopped_workspace_placement(stopped.id, rejected)
+            .await,
+        Err(StorageError::WorkspaceStoragePlacementConflict)
+    ));
+    assert_eq!(database.get_workspace(stopped.id).await.unwrap(), stopped);
+
+    // A different OR term without a conflicting exact label remains possible.
+    affinities[0].node_selector_terms.push(
+        serde_json::from_value(serde_json::json!({
+            "matchExpressions": [
+                {"key": "topology.topolvm.io/node", "operator": "In", "values": ["haixia"]},
+                {"key": "storage.example/disk", "operator": "In", "values": ["fast"]}
+            ]
+        }))
+        .unwrap(),
+    );
+    let mut accepted = update(stopped.generation, admin, 10);
+    accepted.storage_affinities = &affinities;
+    assert_eq!(
+        database
+            .update_stopped_workspace_placement(stopped.id, accepted)
+            .await
+            .unwrap()
+            .node_pool,
+        NEW_POOL
+    );
+}
+
+#[test]
+fn bound_storage_exclusion_respects_an_explicit_hostname() {
+    let placement = ResolvedPlacement {
+        required_hosts: vec!["haixia".to_owned(), "chenhouse".to_owned()],
+        ..Default::default()
+    };
+    let affinities = [serde_json::from_value(serde_json::json!({
+        "nodeSelectorTerms": [
+            {"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": ["haixia"]}
+            ]},
+            {"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "In", "values": ["chenhouse"]}
+            ]}
+        ]
+    }))
+    .unwrap()];
+    let mut edit = update(1, Uuid::nil(), 8);
+    edit.storage_affinities = &affinities;
+    edit.choice.node_name = Some("haixia");
+    assert!(matches!(
+        ensure_storage_can_follow(&placement, &edit),
+        Err(StorageError::WorkspaceStoragePlacementConflict)
+    ));
+    for node in [Some("chenhouse"), None] {
+        edit.choice.node_name = node;
+        assert!(ensure_storage_can_follow(&placement, &edit).is_ok());
+    }
+}
+
+#[test]
+fn automatic_node_must_be_compatible_with_all_bound_volumes() {
+    let placement = ResolvedPlacement {
+        required_hosts: vec!["haixia".to_owned(), "chenhouse".to_owned()],
+        ..Default::default()
+    };
+    let excludes = |host: &str| {
+        serde_json::from_value(serde_json::json!({
+            "nodeSelectorTerms": [{"matchExpressions": [
+                {"key": "kubernetes.io/hostname", "operator": "NotIn", "values": [host]}
+            ]}]
+        }))
+        .unwrap()
+    };
+    let volumes = [excludes("haixia"), excludes("chenhouse")];
+    let manual = ["chenhouse".to_owned()];
+    let mut edit = update(1, Uuid::nil(), 8);
+    edit.storage_affinities = &volumes[..1];
+    edit.choice.manual_only_nodes = &manual;
+    assert!(matches!(
+        ensure_storage_can_follow(&placement, &edit),
+        Err(StorageError::WorkspaceStoragePlacementConflict)
+    ));
+    edit.choice.manual_only_nodes = &[];
+    assert!(ensure_storage_can_follow(&placement, &edit).is_ok());
+
+    edit.storage_affinities = &volumes;
+    assert!(matches!(
+        ensure_storage_can_follow(&placement, &edit),
+        Err(StorageError::WorkspaceStoragePlacementConflict)
+    ));
+    assert!(ensure_storage_can_follow(&ResolvedPlacement::default(), &edit).is_ok());
 }

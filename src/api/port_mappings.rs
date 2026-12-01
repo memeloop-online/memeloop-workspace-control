@@ -557,6 +557,7 @@ mod tests {
             name: "desktop".to_owned(),
             template_id: None,
             node_pool: "default".to_owned(),
+            node_name: None,
             runtime: crate::workspace_runtime::WorkspaceRuntimeIdentity,
             home_volume_binding: None,
             scratch_volume_binding: None,

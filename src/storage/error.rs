@@ -136,6 +136,12 @@ pub enum StorageError {
     NodePoolUnavailable,
     #[error("node pool is not allowed by the workspace template")]
     NodePoolNotAllowed,
+    #[error("choose a node from the selected node pool")]
+    WorkspaceNodeNotAllowed,
+    #[error("this pool requires manually choosing a node")]
+    WorkspaceNodeSelectionRequired,
+    #[error("workspace storage is tied to a different node")]
+    WorkspaceStoragePlacementConflict,
     #[error("node pool is enabled or still referenced")]
     NodePoolInUse,
     #[error("workspace placement can only be changed while stopped and at the expected generation")]
