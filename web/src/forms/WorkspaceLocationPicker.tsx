@@ -1,12 +1,16 @@
-import { useState } from "react";
-import { Button, Combobox, Field, InfoLabel, Option, OptionGroup, makeStyles, tokens } from "@fluentui/react-components";
+import { useRef, useState } from "react";
+import { Button, Field, InfoLabel, Input, Popover, PopoverSurface, PopoverTrigger, Tree, TreeItem, TreeItemLayout, makeStyles, tokens, type TreeItemValue } from "@fluentui/react-components";
+import { CheckmarkRegular, ChevronDownRegular, SearchRegular } from "@fluentui/react-icons";
 import { useI18n } from "../i18n";
 import type { AvailableNodePool, WorkspaceLocationChoice, WorkspacePlacement } from "../types";
 import { nodePoolDisplayName } from "./NodePoolPicker";
 
 const useStyles = makeStyles({
-  combobox: { minWidth: 0, width: "100%" },
-  node: { paddingInlineStart: tokens.spacingHorizontalL },
+  trigger: { minWidth: 0, width: "100%", justifyContent: "space-between" },
+  surface: { padding: tokens.spacingHorizontalS },
+  search: { width: "100%", marginBottom: tokens.spacingVerticalXS },
+  tree: { maxHeight: "min(20rem, 45vh)", overflowY: "auto" },
+  empty: { padding: tokens.spacingHorizontalS, color: tokens.colorNeutralForeground2 },
   status: { display: "flex", alignItems: "center", flexWrap: "wrap", columnGap: tokens.spacingHorizontalS, color: tokens.colorNeutralForeground2, fontSize: tokens.fontSizeBase200 },
 });
 
@@ -26,8 +30,12 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
   const { t } = useI18n();
   const styles = useStyles();
   const [open, setOpen] = useState(false);
-  const [query, setQuery] = useState<string | null>(null);
-  const needle = query?.trim().toLowerCase() ?? "";
+  const [query, setQuery] = useState("");
+  const [expanded, setExpanded] = useState<Iterable<TreeItemValue>>(() => value.node_name && value.node_pool ? [value.node_pool] : []);
+  const [searchExpanded, setSearchExpanded] = useState<Iterable<TreeItemValue>>();
+  const trigger = useRef<HTMLButtonElement>(null);
+  const tree = useRef<HTMLDivElement>(null);
+  const needle = query.trim().toLowerCase();
   const matches = (name: string) => name.toLowerCase().includes(needle);
   const allowed = placement.allowed_node_pools;
   const locations = allowed.flatMap((name) => {
@@ -36,57 +44,87 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
     return status === "ready" ? [] : [{ name, display_name: name, selectable: true, nodes: [] }];
   });
   const defaultPool = locations.find((pool) => pool.name === placement.default_node_pool);
+  const label = t("workspaceRunLocation");
   const auto = t("workspaceRunLocationTemplateDefault");
   const poolLabel = value.node_pool ? nodePoolDisplayName(pools, value.node_pool) : auto;
   const selectedLabel = value.node_name ? `${value.node_name} · ${poolLabel}` : poolLabel;
-  const selectedKey = value.node_pool ? value.node_name ? `node:${value.node_pool}:${value.node_name}` : `pool:${value.node_pool}` : "auto";
-  const options = new Map<string, WorkspaceLocationChoice>([["auto", {}]]);
   const visible = locations.flatMap((pool) => {
-    const showPool = matches(pool.display_name) || matches(pool.name);
-    const nodes = showPool ? pool.nodes : pool.nodes.filter((node) => matches(node.name));
-    if (!(pool.selectable && showPool) && nodes.length === 0) return [];
-    const poolKey = `pool:${pool.name}`;
-    if (pool.selectable && showPool) options.set(poolKey, { node_pool: pool.name });
-    for (const node of nodes) options.set(`node:${pool.name}:${node.name}`, { node_pool: pool.name, node_name: node.name });
-    return [{ pool, poolKey, showPool, nodes }];
+    const poolMatches = matches(pool.display_name) || matches(pool.name);
+    const nodes = poolMatches ? pool.nodes : pool.nodes.filter((node) => matches(node.name));
+    return (pool.selectable && poolMatches) || nodes.length ? [{ pool, nodes }] : [];
   });
   const showAuto = !needle || matches(auto) || (defaultPool && (matches(defaultPool.name) || matches(defaultPool.display_name)));
   const statusText = status === "loading" ? t("loading") : status === "failed" ? t("workspaceRunLocationCatalogFailed")
     : !value.node_pool && !defaultPool?.selectable ? t("workspaceRunLocationDefaultUnavailable") : undefined;
 
-  return <Field label={<InfoLabel info={t("workspaceRunLocationHelp")}>{t("workspaceRunLocation")}</InfoLabel>} hint={t("workspaceRunLocationSearch")}>
-    <Combobox
-      aria-label={t("workspaceRunLocation")}
-      className={styles.combobox}
-      disabled={disabled}
-      inlinePopup
+  function choose(choice: WorkspaceLocationChoice) {
+    onChange(choice);
+    const pool = choice.node_pool;
+    if (pool && choice.node_name) setExpanded((current) => new Set([...current, pool]));
+    setOpen(false);
+    setQuery("");
+    trigger.current?.focus();
+  }
+
+  return <Field label={<InfoLabel info={t("workspaceRunLocationHelp")}>{label}</InfoLabel>}>
+    <Popover
+      inline
       open={open}
-      value={query ?? selectedLabel}
-      placeholder={selectedLabel}
-      selectedOptions={[selectedKey]}
-      onChange={(event) => { setQuery(event.currentTarget.value); setOpen(true); }}
+      positioning={{ position: "below", align: "start", matchTargetSize: "width", strategy: "fixed" }}
       onOpenChange={(_, data) => {
         setOpen(data.open);
-        setQuery((current) => data.open ? current ?? "" : null);
-      }}
-      onOptionSelect={(_, { optionValue }) => {
-        if (optionValue === undefined) return;
-        const choice = options.get(optionValue);
-        if (choice) onChange(choice);
-        setQuery(null);
+        if (!data.open) setQuery("");
       }}
     >
-      {showAuto && <Option value="auto">{auto}</Option>}
-      {visible.map(({ pool, poolKey, showPool, nodes }) => pool.nodes.length ? (
-        <OptionGroup key={pool.name} label={pool.display_name}>
-          {pool.selectable && showPool && <Option value={poolKey}>{t("workspaceRunLocationAnyNode")}</Option>}
-          {nodes.map((node) => <Option key={node.name} className={styles.node} value={`node:${pool.name}:${node.name}`}>
-            {node.manual_only ? t("workspaceRunLocationManualNode", { name: node.name }) : node.name}
-          </Option>)}
-        </OptionGroup>
-      ) : <Option key={pool.name} value={poolKey}>{pool.display_name}</Option>)}
-      {!showAuto && visible.length === 0 && <Option disabled value="no-match">{t("workspaceRunLocationNoMatch")}</Option>}
-    </Combobox>
+      <PopoverTrigger disableButtonEnhancement>
+        <Button ref={trigger} type="button" className={styles.trigger} disabled={disabled}
+          aria-label={`${label}: ${selectedLabel}`} aria-haspopup="dialog" iconPosition="after" icon={<ChevronDownRegular />}>
+          {selectedLabel}
+        </Button>
+      </PopoverTrigger>
+      <PopoverSurface className={styles.surface} role="dialog" aria-label={label} onKeyDown={(event) => {
+        if (event.key === "Escape") {
+          event.stopPropagation();
+          trigger.current?.focus();
+        }
+      }}>
+        <Input type="search" className={styles.search} value={query} aria-label={t("workspaceRunLocationSearch")}
+          placeholder={t("workspaceRunLocationSearch")} contentBefore={<SearchRegular aria-hidden="true" />}
+          onChange={(_, data) => { setQuery(data.value); setSearchExpanded(undefined); }}
+          onKeyDown={(event) => {
+            if (event.key === "Enter") event.preventDefault();
+            if (event.key === "ArrowDown") {
+              event.preventDefault();
+              tree.current?.querySelector<HTMLElement>('[role="treeitem"]')?.focus();
+            }
+          }} />
+        {!showAuto && visible.length === 0 ? <div className={styles.empty} role="status">{t("workspaceRunLocationNoMatch")}</div> : (
+          <Tree ref={tree} className={styles.tree} aria-label={label}
+            openItems={needle ? searchExpanded ?? visible.map(({ pool }) => pool.name) : expanded}
+            onOpenChange={(_, data) => (needle ? setSearchExpanded : setExpanded)(data.openItems)}>
+            {showAuto && <TreeItem itemType="leaf" aria-selected={!value.node_pool} onClick={() => choose({})}>
+              <TreeItemLayout iconAfter={!value.node_pool ? <CheckmarkRegular aria-hidden="true" /> : undefined}>{auto}</TreeItemLayout>
+            </TreeItem>}
+            {visible.map(({ pool, nodes }) => {
+              const selected = value.node_pool === pool.name && !value.node_name;
+              return <TreeItem key={pool.name} value={pool.name} itemType={nodes.length ? "branch" : "leaf"} aria-label={pool.display_name}
+                aria-selected={pool.selectable ? selected : undefined}
+                onClick={pool.selectable ? (event) => { event.preventDefault(); choose({ node_pool: pool.name }); } : undefined}>
+                <TreeItemLayout iconAfter={selected ? <CheckmarkRegular aria-hidden="true" /> : undefined}>{pool.display_name}</TreeItemLayout>
+                {nodes.length > 0 && <Tree>{nodes.map((node) => {
+                  const pinned = value.node_pool === pool.name && value.node_name === node.name;
+                  return <TreeItem key={node.name} itemType="leaf" aria-selected={pinned} onClick={() => choose({ node_pool: pool.name, node_name: node.name })}>
+                    <TreeItemLayout iconAfter={pinned ? <CheckmarkRegular aria-hidden="true" /> : undefined}>
+                      {node.manual_only ? t("workspaceRunLocationManualNode", { name: node.name }) : node.name}
+                    </TreeItemLayout>
+                  </TreeItem>;
+                })}</Tree>}
+              </TreeItem>;
+            })}
+          </Tree>
+        )}
+      </PopoverSurface>
+    </Popover>
     {statusText && <div className={styles.status} role="status">
       <span>{statusText}</span>
       {status === "failed" && <Button type="button" size="small" appearance="subtle" disabled={disabled} onClick={onRetry}>{t("retry")}</Button>}
