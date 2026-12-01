@@ -314,7 +314,7 @@ export default function App() {
           tokenDraft={proofAction ? proofKey : tokenDraft} setTokenDraft={proofAction ? setProofKey : setTokenDraft}
           onSubmit={proofAction ? submitProof : login} loading={proofAction ? oidcBusy : loading}
           fatal={errorKey ? t(errorKey) : fatal} success={oidcFeedback && !oidcFeedback.error ? t(oidcFeedback.key) : undefined}
-          sso={oidc?.enabled ? { busy: oidcBusy, proofAction, onStart: chooseOidc, onCancel: dismissProof } : undefined} t={t}
+          sso={oidc?.enabled ? { busy: oidcBusy, proofAction, unbound: callback === "unbound", onStart: chooseOidc, onCancel: dismissProof } : undefined} t={t}
         />
       </FluentProvider>
     );
