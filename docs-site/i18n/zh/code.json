@@ -80,7 +80,7 @@
   "preview.status.deleting": { "message": "删除中", "description": "Workspace status" },
   "preview.status.deleted": { "message": "已删除", "description": "Workspace status" },
   "preview.status.failed": { "message": "失败", "description": "Workspace status" },
-  "preview.status.meta": { "message": "短 ID {id} · 模板 {template}", "description": "Workspace metadata line" },
+  "preview.status.meta": { "message": "模板：{template}", "description": "Workspace template" },
   "preview.meters.cpu": { "message": "CPU", "description": "Meter label" },
   "preview.meters.memory": { "message": "内存", "description": "Meter label" },
   "preview.meters.disk": { "message": "持久盘", "description": "Meter label" },

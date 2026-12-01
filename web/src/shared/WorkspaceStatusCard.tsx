@@ -1,4 +1,4 @@
-import { Caption1, Card, Text, Title3 } from "@fluentui/react-components";
+import { Caption1, Card, Title3 } from "@fluentui/react-components";
 import type { ReactNode } from "react";
 
 import type { WorkspaceState } from "../types";
@@ -11,10 +11,7 @@ export interface WorkspaceStatusCardProps {
   state: WorkspaceState;
   /** Visible label per state; falls back to the raw state string when missing. */
   stateLabels: Partial<Record<WorkspaceState, string>>;
-  /** Pre-formatted metadata strings, for example user, access mode, or image. */
-  metadata: readonly ReactNode[];
-  /** Meter nodes (ResourceMeter, StorageMeter, …) rendered in the resource grid. */
-  meters: readonly ReactNode[];
+  metadata?: ReactNode;
   /** Product controls and expandable details rendered after the summary. */
   children?: ReactNode;
   titleId?: string;
@@ -22,10 +19,10 @@ export interface WorkspaceStatusCardProps {
 }
 
 /** Read-only workspace summary card: identity, state, metadata, and usage meters. */
-export function WorkspaceStatusCard({ title, shortId, state, stateLabels, metadata, meters, children, titleId, resources }: WorkspaceStatusCardProps) {
+export function WorkspaceStatusCard({ title, shortId, state, stateLabels, metadata, children, titleId, resources }: WorkspaceStatusCardProps) {
   const styles = useSharedStyles();
   return (
-    <Card className={styles.card} appearance="filled-alternative">
+    <Card className={styles.card} appearance="filled-alternative" role="article" aria-labelledby={titleId}>
       <div className={styles.cardHeader}>
         <div className={styles.cardTitle}>
           <Title3 as="h2" id={titleId} className={styles.titleText}>{title}</Title3>
@@ -33,17 +30,8 @@ export function WorkspaceStatusCard({ title, shortId, state, stateLabels, metada
         </div>
         <WorkspaceStateBadge state={state} labels={stateLabels} />
       </div>
-      {metadata.length > 0 && (
-        <div className={styles.metadata}>
-          {metadata.map((entry, index) => typeof entry === "string" ? <Text key={index}>{entry}</Text> : <span key={index} style={{ display: "contents" }}>{entry}</span>)}
-        </div>
-      )}
-      {meters.length > 0 && (
-        <div className={styles.resourceGrid}>
-          {meters.map((meter, index) => <span key={index} style={{ display: "contents" }}>{meter}</span>)}
-        </div>
-      )}
-      {resources}
+      {metadata}
+      {resources && <div className={styles.resourceGrid}>{resources}</div>}
       {children}
     </Card>
   );

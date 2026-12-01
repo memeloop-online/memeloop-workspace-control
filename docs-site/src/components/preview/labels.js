@@ -57,9 +57,9 @@ export function formatWorkspaceMeta(workspace) {
   return translate(
     {
       id: 'preview.status.meta',
-      message: 'Short ID {id} · Template {template}',
+      message: 'Template: {template}',
     },
-    { id: workspace.id, template: workspace.template },
+    { template: workspace.template },
   );
 }
 
