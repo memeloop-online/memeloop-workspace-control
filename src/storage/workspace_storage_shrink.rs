@@ -540,66 +540,77 @@ impl Database {
         actor_user_id: Uuid,
         now: i64,
     ) -> Result<StorageShrinkOperation, StorageError> {
-        let placeholder = StorageShrinkOperation::new(workspace_id, request, actor_user_id, now);
         macro_rules! enqueue {
-            ($pool:expr, $installation:expr, $decode:ident, $suffix:expr, $growth_guard:ident, $current_placement:ident, $select_pool:ident) => {{
-                let (mut transaction, workspace, _) = storage_backend!($pool, $installation, $decode, $suffix, placeholder);
-                super::workspace_storage_growth::$growth_guard(&mut transaction, $installation.as_str(), workspace_id).await?;
-                let active: Option<String> = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 AND active = 1")
-                    .bind($installation.as_str()).bind(workspace_id.to_string()).fetch_optional(&mut *transaction).await?;
-                if let Some(active) = active {
-                    return replay_active_shrink(&active, &placeholder);
+            ($name:ident, $backend:ty, $decode:ident, $suffix:expr, $growth_guard:ident, $current_placement:ident, $select_pool:ident) => {
+                async fn $name(
+                    pool: &sqlx::Pool<$backend>,
+                    installation: &crate::config::InstallationId,
+                    placeholder: StorageShrinkOperation,
+                ) -> Result<StorageShrinkOperation, StorageError> {
+                    let workspace_id = placeholder.workspace_id;
+                    let actor_user_id = placeholder.actor_user_id;
+                    let now = placeholder.created_at;
+                    let (mut transaction, workspace, _) = storage_backend!(pool, installation, $decode, $suffix, placeholder);
+                    super::workspace_storage_growth::$growth_guard(&mut transaction, installation.as_str(), workspace_id).await?;
+                    let active: Option<String> = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 AND active = 1")
+                        .bind(installation.as_str()).bind(workspace_id.to_string()).fetch_optional(&mut *transaction).await?;
+                    if let Some(active) = active {
+                        return replay_active_shrink(&active, &placeholder);
+                    }
+                    let previous: Option<String> = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
+                        .bind(installation.as_str()).bind(workspace_id.to_string()).fetch_optional(&mut *transaction).await?;
+                    ensure_shrink_sources_confirmed(previous.as_deref())?;
+                    placeholder.request.validate(&workspace)?;
+                    let mut operation = placeholder;
+                    if let Some(target) = operation.request.move_to.as_ref() {
+                        let placement = $current_placement(&mut transaction, installation.as_str(), &workspace).await?;
+                        let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
+                        operation.move_placement = Some(placement);
+                        operation.move_node_selector = selected.selector;
+                    }
+                    let organization_id = workspace.organization_id;
+                    operation.record_source_workspace(workspace);
+                    sqlx::query("INSERT INTO workspace_storage_shrinks (id, installation_id, workspace_id, operation_json, active, created_at, updated_at) VALUES ($1,$2,$3,$4,1,$5,$5)")
+                        .bind(operation.id.to_string()).bind(installation.as_str()).bind(workspace_id.to_string()).bind(serde_json::to_string(&operation)?).bind(now).execute(&mut *transaction).await?;
+                    sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'workspace_storage_shrink',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
+                        .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(workspace_id.to_string()).bind(serde_json::json!({"operation_id": operation.id}).to_string()).bind(now).execute(&mut *transaction).await?;
+                    sqlx::query("UPDATE workspaces SET generation = generation + 1, updated_at = $1 WHERE installation_id = $2 AND id = $3")
+                        .bind(now).bind(installation.as_str()).bind(workspace_id.to_string()).execute(&mut *transaction).await?;
+                    sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,'workspace.storage_shrink_requested',$6,$7)")
+                        .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(actor_user_id.to_string()).bind(organization_id.to_string()).bind(workspace_id.to_string()).bind(serde_json::to_string(&operation.request)?).bind(now).execute(&mut *transaction).await?;
+                    transaction.commit().await?;
+                    Ok(operation)
                 }
-                let previous: Option<String> = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
-                    .bind($installation.as_str()).bind(workspace_id.to_string()).fetch_optional(&mut *transaction).await?;
-                ensure_shrink_sources_confirmed(previous.as_deref())?;
-                placeholder.request.validate(&workspace)?;
-                let mut operation = placeholder;
-                if let Some(target) = operation.request.move_to.as_ref() {
-                    let placement = $current_placement(&mut transaction, $installation.as_str(), &workspace).await?;
-                    let (_, selected) = $select_pool(&mut transaction, $installation.as_str(), &placement, target.choice()).await?;
-                    operation.move_placement = Some(placement);
-                    operation.move_node_selector = selected.selector;
-                }
-                let organization_id = workspace.organization_id;
-                operation.record_source_workspace(workspace);
-                sqlx::query("INSERT INTO workspace_storage_shrinks (id, installation_id, workspace_id, operation_json, active, created_at, updated_at) VALUES ($1,$2,$3,$4,1,$5,$5)")
-                    .bind(operation.id.to_string()).bind($installation.as_str()).bind(workspace_id.to_string()).bind(serde_json::to_string(&operation)?).bind(now).execute(&mut *transaction).await?;
-                sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'workspace_storage_shrink',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
-                    .bind(Uuid::now_v7().to_string()).bind($installation.as_str()).bind(workspace_id.to_string()).bind(serde_json::json!({"operation_id": operation.id}).to_string()).bind(now).execute(&mut *transaction).await?;
-                sqlx::query("UPDATE workspaces SET generation = generation + 1, updated_at = $1 WHERE installation_id = $2 AND id = $3")
-                    .bind(now).bind($installation.as_str()).bind(workspace_id.to_string()).execute(&mut *transaction).await?;
-                sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,'workspace.storage_shrink_requested',$6,$7)")
-                    .bind(Uuid::now_v7().to_string()).bind($installation.as_str()).bind(actor_user_id.to_string()).bind(organization_id.to_string()).bind(workspace_id.to_string()).bind(serde_json::to_string(&operation.request)?).bind(now).execute(&mut *transaction).await?;
-                transaction.commit().await?;
-                Ok(operation)
-            }};
+            };
         }
+        enqueue!(
+            enqueue_sqlite,
+            sqlx::Sqlite,
+            decode_sqlite,
+            "",
+            guard_sqlite,
+            current_placement_sqlite,
+            select_node_pool_sqlite
+        );
+        enqueue!(
+            enqueue_postgres,
+            sqlx::Postgres,
+            decode_postgres,
+            " FOR UPDATE",
+            guard_postgres,
+            current_placement_postgres,
+            select_node_pool_postgres
+        );
+        let placeholder = StorageShrinkOperation::new(workspace_id, request, actor_user_id, now);
         match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => enqueue!(
-                pool,
-                installation_id,
-                decode_sqlite,
-                "",
-                guard_sqlite,
-                current_placement_sqlite,
-                select_node_pool_sqlite
-            ),
+            } => enqueue_sqlite(pool, installation_id, placeholder).await,
             Self::Postgres {
                 pool,
                 installation_id,
-            } => enqueue!(
-                pool,
-                installation_id,
-                decode_postgres,
-                " FOR UPDATE",
-                guard_postgres,
-                current_placement_postgres,
-                select_node_pool_postgres
-            ),
+            } => enqueue_postgres(pool, installation_id, placeholder).await,
         }
     }
 
@@ -609,63 +620,72 @@ impl Database {
         update: ShrinkWorkspaceUpdate,
     ) -> Result<(), StorageError> {
         macro_rules! save {
-            ($pool:expr, $installation:expr, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident) => {{
-                let (mut transaction, mut workspace, yaml) = storage_backend!($pool, $installation, $decode, $suffix, operation);
-                let previous: String = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND id = $2 AND workspace_id = $3 AND active = 1")
-                    .bind($installation.as_str()).bind(operation.id.to_string()).bind(workspace.id.to_string()).fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
-                let target = operation.move_cutover_target(update);
-                let mut recorded = operation.prepare_save(&workspace, &previous, update)?;
-                if let Some(target) = target {
-                    let placement = $current_placement(&mut transaction, $installation.as_str(), &workspace).await?;
-                    let (_, selected) = $select_pool(&mut transaction, $installation.as_str(), &placement, target.choice()).await?;
-                    recorded.record_move_placement(&mut workspace, target, placement, selected.selector)?;
+            ($name:ident, $backend:ty, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident) => {
+                async fn $name(
+                    pool: &sqlx::Pool<$backend>,
+                    installation: &crate::config::InstallationId,
+                    operation: &StorageShrinkOperation,
+                    update: ShrinkWorkspaceUpdate,
+                ) -> Result<(), StorageError> {
+                    let (mut transaction, mut workspace, yaml) = storage_backend!(pool, installation, $decode, $suffix, operation);
+                    let previous: String = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND id = $2 AND workspace_id = $3 AND active = 1")
+                        .bind(installation.as_str()).bind(operation.id.to_string()).bind(workspace.id.to_string()).fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
+                    let target = operation.move_cutover_target(update);
+                    let mut recorded = operation.prepare_save(&workspace, &previous, update)?;
+                    if let Some(target) = target {
+                        let placement = $current_placement(&mut transaction, installation.as_str(), &workspace).await?;
+                        let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
+                        recorded.record_move_placement(&mut workspace, target, placement, selected.selector)?;
+                    }
+                    if !matches!(update, ShrinkWorkspaceUpdate::None) {
+                        let document = recorded.apply_workspace_update(&mut workspace, &yaml, update)?;
+                        let home = workspace.home_volume_binding.as_ref();
+                        let affected = sqlx::query("UPDATE workspaces SET state = $1, home_pvc_namespace = $2, home_pvc_name = $3, home_pvc_uid = $4, home_pvc_capacity_gib = $5, scratch_volume_binding_json = $6, disk_gib = $7, temporary_storage_gib = $8, template_snapshot_yaml = $9, generation = generation + 1, updated_at = $10, node_pool = $11, node_name = $12 WHERE installation_id = $13 AND id = $14 AND generation = $15")
+                            .bind(workspace.state.as_str()).bind(home.map(|binding| binding.namespace.as_str())).bind(home.map(|binding| binding.claim_name.as_str())).bind(home.map(|binding| binding.claim_uid.as_str())).bind(home.map(|binding| binding.capacity_gib as i64))
+                            .bind(workspace.scratch_volume_binding.as_ref().map(serde_json::to_string).transpose()?).bind(document.spec.resources.disk_gib as i64).bind(document.spec.storage_policy.temporary_storage_gib as i64)
+                            .bind(serde_yaml_ng::to_string(&document).map_err(|_| StorageError::InvalidWorkspace)?).bind(operation.updated_at).bind(&workspace.node_pool).bind(workspace.node_name.as_deref())
+                            .bind(installation.as_str()).bind(workspace.id.to_string()).bind(workspace.generation as i64)
+                            .execute(&mut *transaction).await?.rows_affected();
+                        if affected != 1 { return Err(StorageError::WorkspaceStorageShrinkConflict); }
+                    }
+                    let json = serde_json::to_string(&recorded)?;
+                    sqlx::query("UPDATE workspace_storage_shrinks SET operation_json = $1, active = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5")
+                        .bind(&json).bind(i64::from(operation.phase.active())).bind(operation.updated_at).bind(installation.as_str()).bind(operation.id.to_string()).execute(&mut *transaction).await?;
+                    if target.is_some() || !operation.phase.active() {
+                        sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+                            .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
+                            .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
+                    }
+                    transaction.commit().await?;
+                    Ok(())
                 }
-                if !matches!(update, ShrinkWorkspaceUpdate::None) {
-                    let document = recorded.apply_workspace_update(&mut workspace, &yaml, update)?;
-                    let home = workspace.home_volume_binding.as_ref();
-                    let affected = sqlx::query("UPDATE workspaces SET state = $1, home_pvc_namespace = $2, home_pvc_name = $3, home_pvc_uid = $4, home_pvc_capacity_gib = $5, scratch_volume_binding_json = $6, disk_gib = $7, temporary_storage_gib = $8, template_snapshot_yaml = $9, generation = generation + 1, updated_at = $10, node_pool = $11, node_name = $12 WHERE installation_id = $13 AND id = $14 AND generation = $15")
-                        .bind(workspace.state.as_str()).bind(home.map(|binding| binding.namespace.as_str())).bind(home.map(|binding| binding.claim_name.as_str())).bind(home.map(|binding| binding.claim_uid.as_str())).bind(home.map(|binding| binding.capacity_gib as i64))
-                        .bind(workspace.scratch_volume_binding.as_ref().map(serde_json::to_string).transpose()?).bind(document.spec.resources.disk_gib as i64).bind(document.spec.storage_policy.temporary_storage_gib as i64)
-                        .bind(serde_yaml_ng::to_string(&document).map_err(|_| StorageError::InvalidWorkspace)?).bind(operation.updated_at).bind(&workspace.node_pool).bind(workspace.node_name.as_deref())
-                        .bind($installation.as_str()).bind(workspace.id.to_string()).bind(workspace.generation as i64)
-                        .execute(&mut *transaction).await?.rows_affected();
-                    if affected != 1 { return Err(StorageError::WorkspaceStorageShrinkConflict); }
-                }
-                let json = serde_json::to_string(&recorded)?;
-                sqlx::query("UPDATE workspace_storage_shrinks SET operation_json = $1, active = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5")
-                    .bind(&json).bind(i64::from(operation.phase.active())).bind(operation.updated_at).bind($installation.as_str()).bind(operation.id.to_string()).execute(&mut *transaction).await?;
-                if target.is_some() || !operation.phase.active() {
-                    sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                        .bind(Uuid::now_v7().to_string()).bind($installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
-                        .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
-                }
-                transaction.commit().await?;
-                Ok(())
-            }};
+            };
         }
+        save!(
+            save_sqlite,
+            sqlx::Sqlite,
+            decode_sqlite,
+            "",
+            current_placement_sqlite,
+            select_node_pool_sqlite
+        );
+        save!(
+            save_postgres,
+            sqlx::Postgres,
+            decode_postgres,
+            " FOR UPDATE",
+            current_placement_postgres,
+            select_node_pool_postgres
+        );
         match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => save!(
-                pool,
-                installation_id,
-                decode_sqlite,
-                "",
-                current_placement_sqlite,
-                select_node_pool_sqlite
-            ),
+            } => save_sqlite(pool, installation_id, operation, update).await,
             Self::Postgres {
                 pool,
                 installation_id,
-            } => save!(
-                pool,
-                installation_id,
-                decode_postgres,
-                " FOR UPDATE",
-                current_placement_postgres,
-                select_node_pool_postgres
-            ),
+            } => save_postgres(pool, installation_id, operation, update).await,
         }
     }
 }
