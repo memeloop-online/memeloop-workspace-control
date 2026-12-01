@@ -246,7 +246,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     ]);
     assert.equal(stopped.node_name, null);
     await openPlacement();
-    assert.equal(await location.inputValue(), messages.workspaceRunLocationTemplateDefault);
+    assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     await stoppedCard.getByRole("button", { name: messages.portMappings, exact: true }).click();
