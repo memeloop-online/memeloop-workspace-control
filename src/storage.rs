@@ -105,7 +105,8 @@ pub use workspace_storage_shrink::{
     StorageShrinkVolume,
 };
 pub use workspace_store::{
-    AdmittedWorkspaceCreation, CreateWorkspace, WorkspacePage, WorkspaceSort, WorkspaceUsageSummary,
+    AdmittedWorkspaceCreation, CreateWorkspace, WorkspacePage, WorkspaceSearch, WorkspaceSort,
+    WorkspaceUsageSummary,
 };
 
 #[derive(Debug, Clone)]

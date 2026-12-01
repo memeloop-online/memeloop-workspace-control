@@ -13,12 +13,13 @@ import { WorkspaceSettingsDialog } from "./workspaces/WorkspaceSettingsDialog";
 import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { aggregateRuntimeUsage } from "./workspaceMetrics";
+import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 import { WorkspaceCreationForm } from "./workspaces/WorkspaceCreationForm";
 import type { NodePoolCatalogStatus } from "./forms/WorkspaceLocationPicker";
 import { WorkspaceStats } from "./workspaces/WorkspaceStats";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { Page } from "./design-system/Page";
-import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntime, WorkspaceSort, WorkspaceSummary, WorkspaceTemplate } from "./types";
+import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntime, WorkspaceSort, WorkspaceState, WorkspaceSummary, WorkspaceTemplate } from "./types";
 
 const PAGE_SIZE = 50;
 const EMPTY_WORKSPACES: WorkspaceResponse[] = [];
@@ -94,7 +95,11 @@ export function WorkspacePanel(props: Props) {
   const usageRequestActive = useRef(false);
   const actionBusyRef = useRef(false);
   const createIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
-  const scope = `${props.organizationId}\u0000${debouncedSearch.trim()}\u0000${sort}`;
+  const searchTerm = debouncedSearch.trim();
+  const normalizedSearch = searchTerm.toLowerCase();
+  const searchState = normalizedSearch ? (Object.keys(workspaceStateLabelKeys) as WorkspaceState[]).find((state) =>
+    state !== normalizedSearch && t(workspaceStateLabelKeys[state]).toLowerCase() === normalizedSearch) : undefined;
+  const scope = `${props.organizationId}\u0000${searchTerm}\u0000${searchState ?? ""}\u0000${sort}`;
   const scopeRef = useRef(scope);
   scopeRef.current = scope;
   const organizationRef = useRef(props.organizationId);
@@ -125,7 +130,7 @@ export function WorkspacePanel(props: Props) {
     cursorRef.current = null; nextCursorRef.current = null;
     setLoading(true); setItems([]); setSummary(null); setRuntime({}); setNextCursor(null); setHistory([null]); setPage(1); setLoadedScope(null); setRuntimeError(null);
     void fetchPage(null, scope, nextGeneration).finally(() => finishRequest(nextGeneration, scope));
-  }, [props.api, props.organizationId, debouncedSearch, sort]);
+  }, [props.api, props.organizationId, searchTerm, searchState, sort]);
 
   useEffect(() => {
     let active = true;
@@ -219,7 +224,7 @@ export function WorkspacePanel(props: Props) {
 
   async function fetchPage(cursor: string | null, requestScope: string, requestGeneration: number) {
     try {
-      const result = await props.api.workspacesPage(props.organizationId, { limit: PAGE_SIZE, cursor: cursor ?? undefined, search: debouncedSearch.trim() || undefined, sort }) as WorkspacePageResult;
+      const result = await props.api.workspacesPage(props.organizationId, { limit: PAGE_SIZE, cursor: cursor ?? undefined, search: searchTerm || undefined, search_state: searchState, sort }) as WorkspacePageResult;
       if (generation.current !== requestGeneration || scopeRef.current !== requestScope) return false;
       cursorRef.current = cursor; nextCursorRef.current = result.next_cursor;
       setItems(result.items); setSummary(result.summary ?? null); setNextCursor(result.next_cursor); setLoadedScope(requestScope);

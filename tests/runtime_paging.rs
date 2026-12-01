@@ -18,7 +18,8 @@ use memeloop_workspace_control::{
     crypto::EnvelopeCipher,
     quota::{QuotaResources, Resources},
     storage::{
-        CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, WorkspaceSort,
+        CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, WorkspaceSearch,
+        WorkspaceSort,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::{AccessMode, WorkspaceAction, WorkspaceObservation},
@@ -692,7 +693,7 @@ async fn workspace_sort_keeps_equal_creation_times_stable_across_pages() {
             organization_id,
             Some(1),
             None,
-            None,
+            WorkspaceSearch::default(),
             WorkspaceSort::Newest,
             None,
         )
@@ -848,6 +849,59 @@ async fn workspace_page_summary_covers_every_matching_workspace_not_only_the_cur
     );
     assert_eq!(empty["summary"]["temporary_requested_gib"], 0);
     assert_eq!(empty["summary"]["state_counts"], json!({}));
+}
+
+#[tokio::test]
+async fn workspace_search_combines_a_state_alias_with_the_original_text_before_paging() {
+    let (app, database, admin_id) = test_app().await;
+    let (organization_id, template_id) =
+        seeded_organization(&database, admin_id, "Localized state search", 10).await;
+    for (name, now) in [("active", 10), ("就绪", 20), ("unrelated", 30)] {
+        let id =
+            seeded_workspace(&database, organization_id, admin_id, template_id, name, now).await;
+        if name == "active" {
+            database
+                .record_workspace_observation(id, 1, WorkspaceObservation::Ready, admin_id, now + 1)
+                .await
+                .unwrap()
+                .unwrap();
+        }
+    }
+
+    let query = format!("/api/v1/workspaces?organization_id={organization_id}&limit=1");
+    let page = |suffix: &str| {
+        app.clone().oneshot(request(
+            Method::GET,
+            &format!("{query}{suffix}"),
+            Some(ADMIN_TOKEN),
+            None,
+            None,
+        ))
+    };
+    let search = "&search=%E5%B0%B1%E7%BB%AA&search_state=ready";
+    let (status, response) = body(page(search).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let first: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(first["items"][0]["workspace"]["name"], "就绪");
+    assert_eq!(first["summary"]["total_count"], 2);
+    assert_eq!(
+        first["summary"]["state_counts"],
+        json!({"provisioning": 1, "ready": 1})
+    );
+
+    let next = first["next_cursor"].as_str().unwrap();
+    let (status, response) = body(page(&format!("{search}&cursor={next}")).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let second: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(second["items"][0]["workspace"]["name"], "active");
+    assert_eq!(second["summary"], first["summary"]);
+    assert!(second["next_cursor"].is_null());
+
+    let (status, response) = body(page("&search=ready").await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let english: Value = serde_json::from_slice(&response).unwrap();
+    assert_eq!(english["summary"]["total_count"], 1);
+    assert_eq!(english["items"][0]["workspace"]["name"], "active");
 }
 
 #[tokio::test]
@@ -1452,7 +1506,10 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
             organization_id,
             Some(1),
             None,
-            Some("alpha"),
+            WorkspaceSearch {
+                text: Some("alpha"),
+                state: None,
+            },
             WorkspaceSort::Newest,
             Some(&[template_id]),
         )
@@ -1478,7 +1535,10 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
             organization_id,
             Some(1),
             None,
-            Some("alpha"),
+            WorkspaceSearch {
+                text: Some("alpha"),
+                state: None,
+            },
             WorkspaceSort::Oldest,
             Some(&[template_id]),
         )
@@ -1490,7 +1550,10 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
             organization_id,
             Some(1),
             oldest.next_cursor.as_deref(),
-            Some("alpha"),
+            WorkspaceSearch {
+                text: Some("alpha"),
+                state: None,
+            },
             WorkspaceSort::Oldest,
             Some(&[template_id]),
         )
@@ -1504,7 +1567,7 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
             organization_id,
             Some(1),
             None,
-            None,
+            WorkspaceSearch::default(),
             WorkspaceSort::Newest,
             Some(&[]),
         )

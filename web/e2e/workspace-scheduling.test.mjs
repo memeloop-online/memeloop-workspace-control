@@ -431,6 +431,7 @@ test("workspace sorting defaults to newest, resets paging on change, and ignores
       const unexpected = [];
       const errors = [];
       const listRequests = [];
+      const searchRequests = [];
       let oldestRequested;
       const oldestRequestSeen = new Promise((resolve) => { oldestRequested = resolve; });
       let releaseOldest;
@@ -450,6 +451,11 @@ test("workspace sorting defaults to newest, resets paging on change, and ignores
         if (request.method() === "GET" && url.pathname === "/api/v1/workspaces") {
           const sort = url.searchParams.get("sort");
           const cursor = url.searchParams.get("cursor");
+          const search = url.searchParams.get("search");
+          if (search !== null) {
+            searchRequests.push({ search, state: url.searchParams.get("search_state"), cursor });
+            return route.fulfill({ json: { items: [alpha], next_cursor: null, summary: sortSummary } });
+          }
           listRequests.push({ sort, cursor });
           if (sort === "oldest") {
             // Hold the old-sort response until the newest scope has settled, so a
@@ -483,6 +489,19 @@ test("workspace sorting defaults to newest, resets paging on change, and ignores
       assert.deepEqual(listRequests[0], { sort: "newest", cursor: null }, `${locale}: the default listing requests newest first without a cursor`);
       assert.deepEqual(unexpected, [], `${locale}: unexpected requests`);
       assert.deepEqual(errors, [], `${locale}: browser errors`);
+      if (locale === "zh-CN") {
+        const searchInput = page.getByRole("searchbox", { name: messages.searchWorkspaces });
+        for (const [search, state] of [[messages.stateStopped, "stopped"], [messages.stateReady, "ready"], ["ready", null], ["已停止的项目", null]]) {
+          const searched = page.waitForResponse((response) => {
+            const url = new URL(response.url());
+            return url.pathname === "/api/v1/workspaces" && url.searchParams.get("search") === search;
+          });
+          await searchInput.fill(search);
+          await searched;
+          await page.getByRole("group", { name: sortableNames[0], exact: true }).waitFor();
+          assert.deepEqual(searchRequests.at(-1), { search, state, cursor: null });
+        }
+      }
       if (locale !== "en") { await context.close(); continue; }
       const headings = () => page.getByRole("heading", { level: 2 }).allInnerTexts();
       assert.deepEqual((await headings()).map((text) => text.trim()), [sortableNames[2], sortableNames[1]], "newest first: Gamma before Beta");

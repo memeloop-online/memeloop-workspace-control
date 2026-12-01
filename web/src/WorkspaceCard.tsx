@@ -16,6 +16,7 @@ import { StorageMeter } from "./workspaces/StorageMeter";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { containerNameLabelKey, containerStateLabelKey, formatDurationSeconds, startupStageLabelKey } from "./workspaceStartup";
 import { eventPresentationKeys, eventSchedulingPresentationKeys } from "./workspaceEvents";
+import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 
 type WorkspaceAction = "start" | "stop" | "restart" | "delete";
 type DetailView = "status" | "events";
@@ -58,24 +59,13 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
   const stopped = workspace.state === "stopped";
   const actualNode = stopped ? null : runtime?.node_name;
   const transition = busyAction ? { action: busyAction, label: actionProgressLabel(busyAction) } : workspaceTransition(workspace.state);
-  const stateLabels = {
-    provisioning: t("stateProvisioning"),
-    ready: t("stateReady"),
-    stopping: t("stateStopping"),
-    stopped: t("stateStopped"),
-    starting: t("stateStarting"),
-    restarting: t("stateRestarting"),
-    deleting: t("stateDeleting"),
-    deleted: t("stateDeleted"),
-    failed: t("stateFailed"),
-  };
 
   return <WorkspaceStatusCard
     title={workspace.name}
     titleId={titleId}
     shortId={workspace.short_id}
     state={workspace.state}
-    stateLabels={stateLabels}
+    stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
     metadata={<div className={styles.workspaceMetadata}>
       <div className={styles.workspaceContext}>
         {templateName && <dl className={styles.workspaceFacts}>

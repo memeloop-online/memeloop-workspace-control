@@ -17,8 +17,8 @@ use crate::{
     auth::Permission,
     injections::{InjectionItem, ResolvedInjectionSummary},
     quota::QuotaResources,
-    storage::{CreateWorkspace, IdempotencyDecision, WorkspaceSort},
-    workspaces::{Workspace, WorkspaceAction},
+    storage::{CreateWorkspace, IdempotencyDecision, WorkspaceSearch, WorkspaceSort},
+    workspaces::{Workspace, WorkspaceAction, WorkspaceState},
 };
 
 mod creation;
@@ -120,6 +120,8 @@ pub(super) struct WorkspaceListQuery {
     pub limit: Option<u32>,
     pub cursor: Option<String>,
     pub search: Option<String>,
+    /// Also match this state when the search term is a localized state label.
+    pub search_state: Option<WorkspaceState>,
     /// Creation time order; defaults to newest first.
     pub sort: Option<WorkspaceSort>,
 }
@@ -250,7 +252,10 @@ pub(super) async fn list(
             query.organization_id,
             query.limit,
             query.cursor.as_deref(),
-            query.search.as_deref(),
+            WorkspaceSearch {
+                text: query.search.as_deref(),
+                state: query.search_state,
+            },
             query.sort.unwrap_or_default(),
             actor.allowed_template_ids.as_deref(),
         )

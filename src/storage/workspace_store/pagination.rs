@@ -5,6 +5,7 @@ use uuid::Uuid;
 use super::summary::{workspace_filter_sql, workspace_page_summary};
 use super::{WorkspacePage, decode_postgres, decode_sqlite, row, template_filter_sql};
 use crate::storage::{Database, StorageError};
+use crate::workspaces::WorkspaceState;
 
 #[derive(Debug, Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq, utoipa::ToSchema)]
 #[serde(rename_all = "snake_case")]
@@ -12,6 +13,12 @@ pub enum WorkspaceSort {
     #[default]
     Newest,
     Oldest,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct WorkspaceSearch<'a> {
+    pub text: Option<&'a str>,
+    pub state: Option<WorkspaceState>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -23,8 +30,8 @@ struct WorkspaceCursor {
 
 struct PageQuery<'a> {
     organization_id: Uuid,
-    search: &'a str,
-    pattern: &'a str,
+    pattern: Option<&'a str>,
+    search_state: Option<&'static str>,
     cursor: Option<&'a WorkspaceCursor>,
     sort: WorkspaceSort,
     limit: i64,
@@ -59,7 +66,7 @@ impl Database {
         organization_id: Uuid,
         limit: Option<u32>,
         cursor: Option<&str>,
-        search: Option<&str>,
+        search: WorkspaceSearch<'_>,
         sort: WorkspaceSort,
         allowed_template_ids: Option<&[Uuid]>,
     ) -> Result<WorkspacePage, StorageError> {
@@ -79,21 +86,25 @@ impl Database {
         // Search the immutable workspace columns and the serialized template snapshot. The
         // latter is where `workspace_user` lives, so historical workspaces use the same source of
         // truth as reconciliation. Escape LIKE metacharacters so user input remains literal.
-        let search = search.unwrap_or("").trim().to_lowercase();
-        let pattern = format!("%{}%", escape_like_pattern(&search));
+        let search_state = search.state.map(WorkspaceState::as_str);
+        let pattern = search
+            .text
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(|text| format!("%{}%", escape_like_pattern(&text.to_lowercase())));
         let summary = workspace_page_summary(
             self,
             organization_id,
-            &search,
-            &pattern,
+            pattern.as_deref(),
+            search_state,
             allowed_template_ids,
         )
         .await?;
         let mut items = self
             .read_workspace_page(PageQuery {
                 organization_id,
-                search: &search,
-                pattern: &pattern,
+                pattern: pattern.as_deref(),
+                search_state,
                 cursor: cursor.as_ref(),
                 sort,
                 limit: limit + 1,
@@ -133,8 +144,8 @@ impl Database {
                 let mut query = sqlx::query(&sql)
                     .bind(installation_id.as_str())
                     .bind(page.organization_id.to_string())
-                    .bind(page.search)
                     .bind(page.pattern)
+                    .bind(page.search_state)
                     .bind(page.cursor.map(|c| c.created_at))
                     .bind(page.cursor.map(|c| c.id.to_string()))
                     .bind(page.limit);
@@ -156,8 +167,8 @@ impl Database {
                 let mut query = sqlx::query(&sql)
                     .bind(installation_id.as_str())
                     .bind(page.organization_id.to_string())
-                    .bind(page.search)
                     .bind(page.pattern)
+                    .bind(page.search_state)
                     .bind(page.cursor.map(|c| c.created_at))
                     .bind(page.cursor.map(|c| c.id.to_string()))
                     .bind(page.limit);
