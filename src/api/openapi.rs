@@ -104,6 +104,7 @@ use super::{
         InstallationId,
         DatabaseMode,
         crate::storage::Principal,
+        crate::storage::StorageMoveRequest,
         crate::storage::StorageShrinkRequest,
         crate::storage::StorageShrinkOperation,
         crate::storage::StorageShrinkPhase,

@@ -7,4 +7,6 @@ RUN apt-get update \
        bash coreutils python3 tar \
     && rm -rf /var/lib/apt/lists/*
 
+COPY storage_move.py /usr/local/lib/mwc/storage_move.py
+
 ENTRYPOINT ["/bin/bash"]

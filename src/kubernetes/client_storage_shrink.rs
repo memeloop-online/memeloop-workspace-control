@@ -27,6 +27,12 @@ use crate::{
 const OPERATION_LABEL: &str = "workspace.memeloop.dev/storage-shrink";
 const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 
+#[path = "storage_shrink/move_controller.rs"]
+mod move_controller;
+#[path = "storage_shrink/move_manifests.rs"]
+mod move_manifests;
+#[path = "storage_shrink/move_tls.rs"]
+mod move_tls;
 #[path = "storage_shrink/workload_apply.rs"]
 mod workload_apply;
 
@@ -414,6 +420,25 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<(), String> {
+        self.capture_cleanup_identities(workspace, operation, true)
+            .await
+    }
+
+    pub(crate) async fn capture_move_cleanup_identities(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<(), String> {
+        self.capture_cleanup_identities(workspace, operation, false)
+            .await
+    }
+
+    async fn capture_cleanup_identities(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        include_sources: bool,
+    ) -> Result<(), String> {
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
             workspace.runtime.namespace(),
@@ -465,12 +490,12 @@ impl KubernetesCoordinator {
                     true,
                 ),
             ] {
-                let Some(binding) = binding else {
-                    continue;
-                };
-                if identity.is_some() {
+                if !destination && !include_sources {
                     continue;
                 }
+                let (Some(binding), None) = (binding, identity.as_ref()) else {
+                    continue;
+                };
                 let Some(claim) = claims
                     .get_opt(&binding.claim_name)
                     .await
@@ -478,6 +503,10 @@ impl KubernetesCoordinator {
                 else {
                     continue;
                 };
+                if !include_sources && claim.metadata.deletion_timestamp.is_some() {
+                    // An unbound, UID-safely deleted replacement may still be terminating.
+                    continue;
+                }
                 self.shrink_owned(&claim.metadata, workspace)?;
                 if claim.metadata.uid.as_ref() != Some(&binding.claim_uid)
                     || destination
@@ -495,6 +524,12 @@ impl KubernetesCoordinator {
                     .as_ref()
                     .and_then(|spec| spec.volume_name.as_ref())
                     .is_some()
+                    && (include_sources
+                        || claim
+                            .status
+                            .as_ref()
+                            .and_then(|status| status.phase.as_deref())
+                            == Some("Bound"))
                 {
                     *identity = Some(self.shrink_volume_identity(workspace, binding).await?);
                 }
@@ -705,7 +740,10 @@ impl KubernetesCoordinator {
             operation.home.source_volume =
                 Some(self.shrink_volume_identity(workspace, home).await?);
         }
-        if operation
+        let moving = operation.request.move_to.is_some();
+        if moving {
+            operation.home.target_gib = Some(home.capacity_gib);
+        } else if operation
             .home
             .target_gib
             .is_some_and(|target| target >= home.capacity_gib)
@@ -722,7 +760,9 @@ impl KubernetesCoordinator {
                 operation.temporary.source_volume =
                     Some(self.shrink_volume_identity(workspace, scratch).await?);
             }
-            if operation
+            if moving {
+                operation.temporary.target_gib = Some(scratch.capacity_gib);
+            } else if operation
                 .temporary
                 .target_gib
                 .is_some_and(|target| target >= scratch.capacity_gib)
@@ -754,6 +794,11 @@ impl KubernetesCoordinator {
             .as_ref()
             .map_or_else(|| names.scratch_pvc(), |binding| binding.claim_name.clone());
         let Some(claim) = claims.get_opt(&claim_name).await.map_err(safe_error)? else {
+            if operation.request.move_to.is_some()
+                && workspace.state != crate::workspaces::WorkspaceState::Stopped
+            {
+                return Err("running workspace has no bound temporary volume to move".to_owned());
+            }
             if operation.temporary.target_gib.is_some() {
                 return Err(
                     "workspace has no scratch claim; start it before requesting a scratch shrink"
@@ -1272,6 +1317,9 @@ impl KubernetesCoordinator {
                 .map_err(safe_error)?;
             return Ok(false);
         }
+        if operation.request.move_to.is_some() {
+            return self.remove_move_support(workspace, operation).await;
+        }
         Ok(true)
     }
 }
@@ -1395,6 +1443,7 @@ fn validate_helper_spec(actual: &Pod, desired: &Pod) -> Result<(), String> {
         || actual_spec.host_network.unwrap_or(false)
         || actual_spec.host_pid.unwrap_or(false)
         || actual_spec.host_ipc.unwrap_or(false)
+        || actual_spec.node_selector != desired_spec.node_selector
         || actual
             .metadata
             .owner_references
@@ -1413,6 +1462,7 @@ fn validate_helper_spec(actual: &Pod, desired: &Pod) -> Result<(), String> {
         || actual_container.env_from.is_some()
         || actual_container.volume_mounts != desired_container.volume_mounts
         || actual_container.security_context != desired_container.security_context
+        || actual_container.readiness_probe != desired_container.readiness_probe
     {
         return Err("helper Pod command, image, credentials or mounts changed".to_owned());
     }

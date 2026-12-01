@@ -62,6 +62,7 @@ fn operation(workspace: &Workspace) -> StorageShrinkOperation {
             temporary_storage_gib: None,
             expected_generation: 1,
             reclaim_source: false,
+            move_to: None,
         },
         workspace.owner_id,
         1,

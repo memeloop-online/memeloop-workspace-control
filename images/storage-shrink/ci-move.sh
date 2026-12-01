@@ -1,0 +1,113 @@
+#!/bin/bash
+set -euo pipefail
+
+image=${1:?provide the built helper image}
+fixture="$(cd "$(dirname "$0")" && pwd)/ci-move.py"
+temp="$(mktemp -d)"
+run="mwc-storage-move-$$"
+operation=10000000-0000-7000-8000-000000000010
+source_home=10000000-0000-7000-8000-000000000011
+source_tmp=10000000-0000-7000-8000-000000000012
+target_home=10000000-0000-7000-8000-000000000013
+target_tmp=10000000-0000-7000-8000-000000000014
+caps=(--cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID)
+helper=/usr/local/lib/mwc/storage_move.py
+cleanup() {
+  docker rm -f "$run-import" "$run-export" >/dev/null 2>&1 || true
+  docker network rm "$run" >/dev/null 2>&1 || true
+  sudo rm -rf -- "$temp"
+}
+trap cleanup EXIT
+
+umask 077
+openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=mwc-ci-move-ca \
+  -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign' \
+  -out "$temp/ca.crt" -keyout "$temp/ca.key" 2>/dev/null
+for role in import export wrong-role; do
+  mkdir "$temp/$role"
+  cp "$temp/ca.crt" "$temp/$role/ca.crt"
+  usage=clientAuth
+  if [[ $role == import ]]; then usage=serverAuth; fi
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj "/CN=mwc-storage-move-$role" \
+    -out "$temp/$role.csr" -keyout "$temp/$role/tls.key" 2>/dev/null
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=DNS:mwc-storage-move-%s\n' \
+    "$usage" "$role" > "$temp/$role.extensions"
+  openssl x509 -req -in "$temp/$role.csr" -CA "$temp/ca.crt" -CAkey "$temp/ca.key" \
+    -CAcreateserial -days 1 -extfile "$temp/$role.extensions" -out "$temp/$role/tls.crt" 2>/dev/null
+done
+mkdir "$temp"/{source,target}-{home,tmp}
+touch "$temp"/{import,export}.json
+docker network create --internal "$run" >/dev/null
+docker run --rm --network none "${caps[@]}" --entrypoint python3 \
+  -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
+  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed
+# A new ext4 target may already contain this filesystem-created empty directory.
+mkdir "$temp/target-home/lost+found"
+
+start_import() {
+  docker run -d --name "$run-import" --network "$run" --read-only "${caps[@]}" \
+    --tmpfs /tmp:rw,noexec,nosuid,mode=1777 \
+    -v "$temp/import:/tls:ro" -v "$temp/import.json:/dev/termination-log" \
+    -v "$temp/target-home:/home-volume" -v "$temp/target-tmp:/temporary-volume" \
+    --entrypoint python3 "$image" -I "$helper" import "$operation" "$target_home" "$target_tmp" >/dev/null
+  for attempt in {1..100}; do
+    if docker exec "$run-import" /usr/bin/test -f /tmp/mwc-move-ready; then
+      docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-import"
+      return
+    fi
+    sleep 0.1
+  done
+  echo 'import helper did not become ready' >&2
+  return 1
+}
+
+start_export() {
+  local role=$1
+  local importer_ip=$2
+  docker run -d --name "$run-export" --network "$run" --read-only "${caps[@]}" \
+    -v "$temp/$role:/tls:ro" -v "$temp/export.json:/dev/termination-log" \
+    -v "$temp/source-home:/home-volume:ro" -v "$temp/source-tmp:/temporary-volume:ro" \
+    --entrypoint python3 "$image" -I "$helper" export "$operation" "$importer_ip" "$source_home" "$source_tmp" >/dev/null
+}
+
+wait_role() {
+  local role=$1
+  local expected=$2
+  local exit_code
+  exit_code="$(timeout 90 docker wait "$run-$role")"
+  if [[ "$exit_code" != "$expected" ]]; then
+    cat "$temp/$role.json" >&2
+    docker logs "$run-$role" >&2
+    return 1
+  fi
+}
+
+ip="$(start_import)"
+start_export wrong-role "$ip"
+wait_role import 1
+wait_role export 1
+python3 - "$temp/import.json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1]) as evidence:
+    result = json.load(evidence)
+assert result["stage"] == "tls" and result["error"] == "ValueError", result
+assert "volumes" not in result
+PY
+test -z "$(ls -A "$temp/target-tmp")"
+test "$(ls -A "$temp/target-home")" = lost+found
+docker rm "$run-import" "$run-export" >/dev/null
+: > "$temp/import.json"
+: > "$temp/export.json"
+
+ip="$(start_import)"
+start_export export "$ip"
+wait_role export 0
+wait_role import 0
+
+docker run --rm --network none "${caps[@]}" --entrypoint python3 \
+  -v "$temp/target-home:/home-volume" -v "$temp/target-tmp:/temporary-volume" \
+  -v "$temp/import.json:/proof/import:ro" -v "$temp/export.json:/proof/export:ro" \
+  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py verify \
+    "$operation" "$source_home" "$source_tmp" "$target_home" "$target_tmp"

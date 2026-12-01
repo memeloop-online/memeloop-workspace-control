@@ -85,6 +85,12 @@ pub enum StorageError {
     )]
     InvalidWorkspaceStorageShrink,
     #[error(
+        "a node move keeps the current disk sizes and requires verified replacements for existing local data"
+    )]
+    InvalidWorkspaceStorageMove,
+    #[error("the caller cannot manage this workspace storage operation")]
+    WorkspaceStorageMaintenanceForbidden,
+    #[error(
         "storage shrink requires an administrator-approved digest-pinned helper image and explicit POSIX/user xattr policy"
     )]
     WorkspaceStorageShrinkUnavailable,

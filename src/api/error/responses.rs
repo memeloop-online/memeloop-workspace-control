@@ -316,6 +316,16 @@ fn storage_shrink_response(error: &StorageError) -> Option<ErrorResponse> {
             "workspace_storage_shrink_unavailable",
             "an administrator must configure MWC_STORAGE_SHRINK_IMAGE with a reviewed sha256 digest and MWC_STORAGE_SHRINK_XATTR_POLICY=posix-user",
         ),
+        StorageError::InvalidWorkspaceStorageMove => response(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "invalid_workspace_storage_move",
+            "choose a node in an allowed pool; a move keeps both current disk sizes and retains the original volumes",
+        ),
+        StorageError::WorkspaceStorageMaintenanceForbidden => response(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "the authenticated user is not allowed to manage this storage operation",
+        ),
         StorageError::InvalidWorkspaceStorageShrink => response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_workspace_storage_shrink",

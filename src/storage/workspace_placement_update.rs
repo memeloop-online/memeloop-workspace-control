@@ -172,7 +172,7 @@ async fn update_postgres(
     .await
 }
 
-async fn current_placement_sqlite(
+pub(super) async fn current_placement_sqlite(
     connection: &mut SqliteConnection,
     installation_id: &str,
     workspace: &Workspace,
@@ -192,7 +192,7 @@ async fn current_placement_sqlite(
     .placement)
 }
 
-async fn current_placement_postgres(
+pub(super) async fn current_placement_postgres(
     connection: &mut PgConnection,
     installation_id: &str,
     workspace: &Workspace,

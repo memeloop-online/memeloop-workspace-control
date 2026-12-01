@@ -1,0 +1,763 @@
+use std::net::IpAddr;
+
+use k8s_openapi::api::core::v1::Secret;
+use kube::ResourceExt;
+
+use super::{
+    move_manifests::{
+        MOVE_ROLE_LABEL, MovePod, Side, move_pod, move_policy, selected_volumes, side_binding,
+        validate_move_policy,
+    },
+    move_tls::issue_move_certs,
+    *,
+};
+
+impl KubernetesCoordinator {
+    pub(crate) async fn storage_move_source_node(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<String, String> {
+        let mut source_node = None;
+        for (_, volume) in selected_volumes(operation) {
+            let binding = side_binding(Side::Export, volume)?;
+            let identity = volume
+                .source_volume
+                .as_ref()
+                .ok_or("source PV identity is missing")?;
+            let node = self.move_volume_node(workspace, binding, identity).await?;
+            if source_node
+                .as_ref()
+                .is_some_and(|existing| existing != &node)
+            {
+                return Err(
+                    "workspace Home and temporary volumes are on different source nodes".to_owned(),
+                );
+            }
+            source_node = Some(node);
+        }
+        let source_node = source_node.ok_or("source Home volume is missing")?;
+        if source_node == move_target_node(operation)? {
+            return Err("source and destination nodes must differ for a storage move".to_owned());
+        }
+        Ok(source_node)
+    }
+
+    async fn move_volume_node(
+        &self,
+        workspace: &Workspace,
+        binding: &WorkspaceHomeVolumeBinding,
+        identity: &StorageVolumeIdentity,
+    ) -> Result<String, String> {
+        if identity.csi_driver != "topolvm.io" {
+            return Err("cross-node move supports TopoLVM local volumes".to_owned());
+        }
+        let claim = self.shrink_claim(workspace, binding, true).await?;
+        if claim.spec.and_then(|spec| spec.volume_name).as_ref() != Some(&identity.pv_name) {
+            return Err("claim no longer references the recorded PV".to_owned());
+        }
+        let pv = Api::<PersistentVolume>::all(self.client.clone())
+            .get(&identity.pv_name)
+            .await
+            .map_err(safe_error)?;
+        validate_pv_identity(&pv, binding, identity)?;
+        topolvm_node(&pv).ok_or_else(|| "TopoLVM PV is not pinned to exactly one node".to_owned())
+    }
+
+    pub(crate) async fn prepare_move_importer(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        if operation.helper_pod_uids.is_empty() {
+            self.ensure_move_credentials(workspace, operation).await?;
+        }
+        let image = storage_shrink_image().map_err(safe_error)?;
+        let node = move_target_node(operation)?.to_owned();
+        let importer = self
+            .ensure_move_pod(
+                workspace,
+                operation,
+                &MovePod {
+                    side: Side::Import,
+                    node: &node,
+                    peer_ip: None,
+                    image: &image,
+                },
+                None,
+            )
+            .await?;
+        if move_pod_failed(&importer)? {
+            return Err(move_helper_failure(Side::Import, &importer));
+        }
+        if importer
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            == Some("Succeeded")
+        {
+            return Err(
+                "destination importer ended before the source workspace stopped".to_owned(),
+            );
+        }
+        if !importer.status.as_ref().is_some_and(|status| {
+            status
+                .conditions
+                .iter()
+                .flatten()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+        }) {
+            return Ok(false);
+        }
+        for selected in [&mut operation.home, &mut operation.temporary]
+            .into_iter()
+            .filter(|selected| selected.source.is_some())
+        {
+            let binding = side_binding(Side::Import, selected)?;
+            let identity = self.shrink_volume_identity(workspace, binding).await?;
+            if self.move_volume_node(workspace, binding, &identity).await? != node
+                || selected
+                    .source_volume
+                    .as_ref()
+                    .is_none_or(|source| source.storage_class_name != identity.storage_class_name)
+            {
+                return Err("replacement volume did not bind on the selected node in the original storage class".to_owned());
+            }
+            selected.destination_volume = Some(identity);
+        }
+        Ok(true)
+    }
+
+    pub(crate) async fn copy_storage_move(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        let target = move_target_node(operation)?.to_owned();
+        let image = storage_shrink_image().map_err(safe_error)?;
+        let importer = self
+            .ensure_move_pod(
+                workspace,
+                operation,
+                &MovePod {
+                    side: Side::Import,
+                    node: &target,
+                    peer_ip: None,
+                    image: &image,
+                },
+                None,
+            )
+            .await?;
+        let import_proof = move_pod_evidence(Side::Import, &importer)?;
+        let (peer_ip, existing_exporter) = self
+            .move_export_peer(workspace, operation, &importer)
+            .await?;
+        let source = self.storage_move_source_node(workspace, operation).await?;
+        let exporter = self
+            .ensure_move_pod(
+                workspace,
+                operation,
+                &MovePod {
+                    side: Side::Export,
+                    node: &source,
+                    peer_ip: Some(peer_ip),
+                    image: &image,
+                },
+                existing_exporter,
+            )
+            .await?;
+        let export_proof = move_pod_evidence(Side::Export, &exporter)?;
+        let (Some(import_proof), Some(export_proof)) = (import_proof, export_proof) else {
+            return Ok(false);
+        };
+        record_move_evidence(operation, &import_proof, &export_proof)?;
+        Ok(true)
+    }
+
+    async fn move_export_peer(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        importer: &Pod,
+    ) -> Result<(IpAddr, Option<Pod>), String> {
+        let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let exporter_name = Side::Export.resource_name(operation);
+        if let Some(exporter) = pods.get_opt(&exporter_name).await.map_err(safe_error)? {
+            self.validate_move_metadata(workspace, operation, Side::Export, &exporter.metadata)?;
+            if operation
+                .helper_pod_uids
+                .get(&exporter_name)
+                .is_some_and(|uid| exporter.metadata.uid.as_ref() != Some(uid))
+            {
+                return Err("storage move exporter Pod UID changed".to_owned());
+            }
+            return Ok((select_move_peer(importer, Some(&exporter))?, Some(exporter)));
+        }
+        if operation.helper_pod_uids.contains_key(&exporter_name) {
+            return Err(
+                "storage move exporter Pod disappeared; refusing a new copy attempt".to_owned(),
+            );
+        }
+        Ok((select_move_peer(importer, None)?, None))
+    }
+
+    async fn ensure_move_pod(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        plan: &MovePod<'_>,
+        existing: Option<Pod>,
+    ) -> Result<Pod, String> {
+        let name = plan.side.resource_name(operation);
+        let metadata = self.move_metadata(workspace, operation, plan.side);
+        self.ensure_move_policy(workspace, operation, plan.side, metadata.clone())
+            .await?;
+        let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let desired = move_pod(operation, metadata, plan)?;
+        let existing = if plan.side == Side::Import {
+            pods.get_opt(&name).await.map_err(safe_error)?
+        } else {
+            existing
+        };
+        let pod = match existing {
+            Some(pod) => pod,
+            None if operation.helper_pod_uids.contains_key(&name) => {
+                return Err(format!(
+                    "storage move {} Pod disappeared; refusing a new copy attempt",
+                    plan.side.name()
+                ));
+            }
+            None => pods
+                .create(&PostParams::default(), &desired)
+                .await
+                .map_err(safe_error)?,
+        };
+        self.validate_move_metadata(workspace, operation, plan.side, &pod.metadata)?;
+        validate_helper_spec(&pod, &desired)?;
+        let uid = pod.uid().ok_or("storage move Pod UID is missing")?;
+        let expected_uid = operation
+            .helper_pod_uids
+            .entry(name)
+            .or_insert_with(|| uid.clone());
+        if *expected_uid != uid {
+            return Err("storage move helper Pod UID changed".to_owned());
+        }
+        // The scheduler sets nodeName; Scheduled Pod observations must still agree
+        // with the required hostname and the replacement PV topology.
+        if pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.as_deref())
+            .is_some_and(|node| node != plan.node)
+        {
+            return Err("storage move helper was scheduled on an unexpected node".to_owned());
+        }
+        Ok(pod)
+    }
+
+    pub(crate) async fn verify_move_destination_bindings(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<(), String> {
+        for (_, volume) in selected_volumes(operation) {
+            let destination = side_binding(Side::Import, volume)?;
+            let identity = volume
+                .destination_volume
+                .as_ref()
+                .ok_or("replacement PV identity is missing")?;
+            self.verify_move_claim(workspace, operation, destination)
+                .await?;
+            if self
+                .move_volume_node(workspace, destination, identity)
+                .await?
+                != move_target_node(operation)?
+            {
+                return Err("replacement volume no longer belongs to the selected node".to_owned());
+            }
+        }
+        Ok(())
+    }
+
+    async fn verify_move_claim(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        binding: &WorkspaceHomeVolumeBinding,
+    ) -> Result<PersistentVolumeClaim, String> {
+        let claim = self.shrink_claim(workspace, binding, false).await?;
+        if claim
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(OPERATION_LABEL))
+            != Some(&operation.id.to_string())
+        {
+            return Err("replacement claim belongs to another operation".to_owned());
+        }
+        Ok(claim)
+    }
+
+    pub(crate) async fn clean_failed_move_destinations(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        let claims = Api::<PersistentVolumeClaim>::namespaced(
+            self.client.clone(),
+            workspace.runtime.namespace(),
+        );
+        let mut complete = true;
+        for volume in [&operation.home, &operation.temporary] {
+            let Some(binding) = volume.destination.as_ref() else {
+                continue;
+            };
+            if [
+                &workspace.home_volume_binding,
+                &workspace.scratch_volume_binding,
+            ]
+            .into_iter()
+            .any(|current| {
+                current
+                    .as_ref()
+                    .is_some_and(|current| current.claim_name == binding.claim_name)
+            }) {
+                return Err(
+                    "workspace references the replacement claim; refusing removal".to_owned(),
+                );
+            }
+            if let Some(identity) = volume.destination_volume.as_ref() {
+                complete &= self
+                    .delete_shrink_claim(workspace, binding, identity)
+                    .await?;
+            } else if let Some(claim) = claims
+                .get_opt(&binding.claim_name)
+                .await
+                .map_err(safe_error)?
+            {
+                complete = false;
+                if claim.metadata.deletion_timestamp.is_none() {
+                    self.delete_pending_move_claim(workspace, operation, binding, claim, &claims)
+                        .await?;
+                }
+            }
+        }
+        Ok(complete)
+    }
+
+    async fn delete_pending_move_claim(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        binding: &WorkspaceHomeVolumeBinding,
+        claim: PersistentVolumeClaim,
+        claims: &Api<PersistentVolumeClaim>,
+    ) -> Result<(), String> {
+        self.shrink_owned(&claim.metadata, workspace)?;
+        if claim.metadata.uid.as_ref() != Some(&binding.claim_uid)
+            || claim
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(OPERATION_LABEL))
+                != Some(&operation.id.to_string())
+        {
+            return Err("replacement claim ownership changed during cleanup".to_owned());
+        }
+        // A first consumer can be deleted concurrently with PVC binding.
+        // Capture a bound PV identity durably on the next reconciliation.
+        if claim
+            .spec
+            .as_ref()
+            .is_some_and(|spec| spec.volume_name.is_some())
+        {
+            return Ok(());
+        }
+        self.ensure_claim_unmounted(workspace, binding).await?;
+        claims
+            .delete(&binding.claim_name, &move_delete_params(claim.metadata))
+            .await
+            .map_err(safe_error)?;
+        Ok(())
+    }
+
+    fn move_metadata(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        side: Side,
+    ) -> ObjectMeta {
+        let mut labels = self.builder.labels(workspace.id);
+        labels.insert(OPERATION_LABEL.to_owned(), operation.id.to_string());
+        labels.insert(MOVE_ROLE_LABEL.to_owned(), side.name().to_owned());
+        labels.insert(COMPONENT_LABEL.to_owned(), "storage-move".to_owned());
+        ObjectMeta {
+            name: Some(side.resource_name(operation)),
+            namespace: Some(workspace.runtime.namespace().to_owned()),
+            labels: Some(labels),
+            ..Default::default()
+        }
+    }
+
+    fn validate_move_metadata(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        side: Side,
+        metadata: &ObjectMeta,
+    ) -> Result<(), String> {
+        self.shrink_owned(metadata, workspace)?;
+        if metadata.name.as_deref() != Some(side.resource_name(operation).as_str())
+            || !metadata.labels.as_ref().is_some_and(|labels| {
+                labels.get(OPERATION_LABEL) == Some(&operation.id.to_string())
+                    && labels.get(MOVE_ROLE_LABEL).map(String::as_str) == Some(side.name())
+            })
+        {
+            return Err("storage move resource operation/role does not match".to_owned());
+        }
+        Ok(())
+    }
+
+    async fn ensure_move_policy(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        side: Side,
+        metadata: ObjectMeta,
+    ) -> Result<(), String> {
+        let policies =
+            Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let desired = move_policy(operation, side, metadata)?;
+        let policy = match policies
+            .get_opt(&side.resource_name(operation))
+            .await
+            .map_err(safe_error)?
+        {
+            Some(policy) => policy,
+            None if !operation
+                .helper_pod_uids
+                .contains_key(&side.resource_name(operation)) =>
+            {
+                policies
+                    .create(&PostParams::default(), &desired)
+                    .await
+                    .map_err(safe_error)?
+            }
+            None => return Err("storage move helper lost its transport NetworkPolicy".to_owned()),
+        };
+        self.validate_move_metadata(workspace, operation, side, &policy.metadata)?;
+        validate_move_policy(&policy, &desired)
+    }
+
+    async fn ensure_move_credentials(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<(), String> {
+        // Kubernetes errors on Secret objects may contain request/serialized data.
+        // Report only the operation and the failing step, never the API body.
+        let secrets = Api::<Secret>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let importer = Side::Import.resource_name(operation);
+        let exporter = Side::Export.resource_name(operation);
+        let (import, export) =
+            tokio::try_join!(secrets.get_opt(&importer), secrets.get_opt(&exporter))
+                .map_err(|_| "could not read storage move credentials")?;
+        match (import, export) {
+            (Some(import), Some(export)) => {
+                self.validate_move_metadata(workspace, operation, Side::Import, &import.metadata)?;
+                self.validate_move_metadata(workspace, operation, Side::Export, &export.metadata)?;
+                validate_move_secret_pair(&import, &export)
+            }
+            (None, None) if operation.helper_pod_uids.is_empty() => {
+                let credentials = issue_move_certs().await?;
+                for (side, data) in Side::ALL.into_iter().zip(credentials) {
+                    let secret = Secret {
+                        metadata: self.move_metadata(workspace, operation, side),
+                        immutable: Some(true),
+                        data: Some(data),
+                        type_: Some("Opaque".to_owned()),
+                        ..Secret::default()
+                    };
+                    secrets
+                        .create(&PostParams::default(), &secret)
+                        .await
+                        .map_err(|_| "could not create storage move credentials")?;
+                }
+                Ok(())
+            }
+            _ => Err(
+                "storage move certificate pair is incomplete; restart the move after cleanup"
+                    .to_owned(),
+            ),
+        }
+    }
+
+    pub(super) async fn remove_move_support(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        let policies =
+            Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let secrets = Api::<Secret>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let mut gone = true;
+        for side in Side::ALL {
+            let name = side.resource_name(operation);
+            if let Some(policy) = policies.get_opt(&name).await.map_err(safe_error)? {
+                gone = false;
+                if policy.metadata.deletion_timestamp.is_none() {
+                    self.validate_move_metadata(workspace, operation, side, &policy.metadata)?;
+                    policies
+                        .delete(&name, &move_delete_params(policy.metadata))
+                        .await
+                        .map_err(safe_error)?;
+                }
+            }
+            if let Some(secret) = secrets
+                .get_opt(&name)
+                .await
+                .map_err(|_| "could not locate storage move credentials for cleanup")?
+            {
+                gone = false;
+                if secret.metadata.deletion_timestamp.is_none() {
+                    self.validate_move_metadata(workspace, operation, side, &secret.metadata)?;
+                    secrets
+                        .delete(&name, &move_delete_params(secret.metadata))
+                        .await
+                        .map_err(|_| "could not remove storage move credentials")?;
+                }
+            }
+        }
+        Ok(gone)
+    }
+}
+
+fn move_target_node(operation: &StorageShrinkOperation) -> Result<&str, String> {
+    operation
+        .request
+        .move_to
+        .as_ref()
+        .map(|target| target.node_name.as_str())
+        .ok_or_else(|| "move destination is missing".to_owned())
+}
+
+fn select_move_peer(importer: &Pod, existing_exporter: Option<&Pod>) -> Result<IpAddr, String> {
+    if let Some(exporter) = existing_exporter {
+        // The socket address is immutable after creation. Terminal importer
+        // Pods may no longer report their IP when we read successful proofs.
+        return exporter
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.containers.first())
+            .and_then(|container| container.args.as_ref())
+            .and_then(|args| args.get(2))
+            .and_then(|value| value.parse().ok())
+            .ok_or_else(|| "storage move exporter has no valid peer address".to_owned());
+    }
+    importer
+        .status
+        .as_ref()
+        .filter(|status| status.phase.as_deref() == Some("Running"))
+        .and_then(|status| status.pod_ip.as_deref())
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "active destination importer has no Pod IP".to_owned())
+}
+
+fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
+    let terms = &pv
+        .spec
+        .as_ref()?
+        .node_affinity
+        .as_ref()?
+        .required
+        .as_ref()?
+        .node_selector_terms;
+    let mut node = None;
+    for term in terms {
+        let topology = term
+            .match_expressions
+            .iter()
+            .flatten()
+            .find(|item| item.key == "topology.topolvm.io/node" && item.operator == "In")?;
+        let [selected] = topology.values.as_deref()? else {
+            return None;
+        };
+        if node.as_ref().is_some_and(|existing| existing != selected) {
+            return None;
+        }
+        node = Some(selected.clone());
+    }
+    node
+}
+
+fn move_delete_params(metadata: ObjectMeta) -> DeleteParams {
+    DeleteParams {
+        preconditions: Some(Preconditions {
+            uid: metadata.uid,
+            resource_version: metadata.resource_version,
+        }),
+        ..DeleteParams::default()
+    }
+}
+
+fn validate_move_secret_pair(import: &Secret, export: &Secret) -> Result<(), String> {
+    let valid = |secret: &Secret| {
+        secret.immutable == Some(true)
+            && secret.data.as_ref().is_some_and(|data| {
+                data.len() == 3
+                    && ["ca.crt", "tls.crt", "tls.key"]
+                        .into_iter()
+                        .all(|name| data.get(name).is_some_and(|value| !value.0.is_empty()))
+            })
+    };
+    if !valid(import)
+        || !valid(export)
+        || import.data.as_ref().and_then(|data| data.get("ca.crt"))
+            != export.data.as_ref().and_then(|data| data.get("ca.crt"))
+    {
+        return Err(
+            "storage move credentials do not match the expected certificate pair".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct MoveEvidence {
+    operation_id: uuid::Uuid,
+    role: String,
+    volumes: BTreeMap<String, VolumeEvidence>,
+}
+
+#[derive(Deserialize)]
+struct VolumeEvidence {
+    claim_uid: String,
+    sha256: String,
+    entries: u64,
+}
+
+fn move_pod_failed(pod: &Pod) -> Result<bool, String> {
+    if pod.metadata.deletion_timestamp.is_some() {
+        return Err("storage move helper was deleted".to_owned());
+    }
+    Ok(pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Failed"))
+}
+
+fn move_pod_evidence(side: Side, pod: &Pod) -> Result<Option<MoveEvidence>, String> {
+    if move_pod_failed(pod)? {
+        return Err(move_helper_failure(side, pod));
+    }
+    let Some(status) = pod
+        .status
+        .as_ref()
+        .filter(|status| status.phase.as_deref() == Some("Succeeded"))
+    else {
+        return Ok(None);
+    };
+    let termination = status
+        .container_statuses
+        .iter()
+        .flatten()
+        .find(|container| container.name == "migrate")
+        .and_then(|container| container.state.as_ref())
+        .and_then(|state| state.terminated.as_ref())
+        .filter(|terminated| terminated.exit_code == 0)
+        .ok_or("successful storage move helper has no successful container termination")?;
+    let evidence: MoveEvidence =
+        serde_json::from_str(termination.message.as_deref().unwrap_or_default())
+            .map_err(|_| "storage move helper did not return valid proof")?;
+    Ok(Some(evidence))
+}
+
+fn move_helper_failure(side: Side, pod: &Pod) -> String {
+    let stage = pod.status.as_ref().and_then(|status| {
+        let container = status
+            .container_statuses
+            .iter()
+            .flatten()
+            .find(|container| container.name == "migrate")?;
+        let termination = container.state.as_ref()?.terminated.as_ref()?;
+        let data: serde_json::Value = serde_json::from_str(termination.message.as_deref()?).ok()?;
+        match data.get("stage")?.as_str()? {
+            "configuration" => Some("configuring the helper"),
+            "tls" | "protocol" => Some("establishing the authenticated connection"),
+            "home-archive" | "home-sockets" => Some("copying Home"),
+            "temporary-archive" | "temporary-sockets" => Some("copying temporary storage"),
+            "home-verify" => Some("verifying Home"),
+            "temporary-verify" => Some("verifying temporary storage"),
+            "close" => Some("closing the authenticated connection"),
+            _ => None,
+        }
+    });
+    let action = stage.map_or_else(String::new, |stage| format!(" while {stage}"));
+    format!("storage move {} helper failed{action}", side.name())
+}
+
+fn validate_move_evidence(
+    operation: &StorageShrinkOperation,
+    side: Side,
+    evidence: &MoveEvidence,
+) -> Result<(), String> {
+    if evidence.operation_id != operation.id
+        || evidence.role != side.name()
+        || evidence.volumes.len() != selected_volumes(operation).count()
+    {
+        return Err(
+            "storage move proof does not match the operation, helper, or volume set".to_owned(),
+        );
+    }
+    for (role, selected) in selected_volumes(operation) {
+        let binding = side_binding(side, selected)?;
+        let proof = evidence
+            .volumes
+            .get(role)
+            .ok_or("storage move proof is missing a selected volume")?;
+        if proof.claim_uid != binding.claim_uid
+            || proof.sha256.len() != 64
+            || !proof
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        {
+            return Err(format!(
+                "{role} storage move evidence does not match its claim or SHA-256 format"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn record_move_evidence(
+    operation: &mut StorageShrinkOperation,
+    import: &MoveEvidence,
+    export: &MoveEvidence,
+) -> Result<(), String> {
+    validate_move_evidence(operation, Side::Import, import)?;
+    validate_move_evidence(operation, Side::Export, export)?;
+    for (role, received) in &import.volumes {
+        let origin = &export.volumes[role];
+        if origin.sha256 != received.sha256 || origin.entries != received.entries {
+            return Err(format!(
+                "{role} storage move source and replacement proofs differ"
+            ));
+        }
+    }
+    for (role, proof) in &import.volumes {
+        let volume = if role == "home" {
+            &mut operation.home
+        } else {
+            &mut operation.temporary
+        };
+        volume.digest = Some(proof.sha256.clone());
+        volume.verified = true;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[path = "move_tests.rs"]
+mod tests;

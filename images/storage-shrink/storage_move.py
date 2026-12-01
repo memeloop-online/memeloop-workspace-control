@@ -1,0 +1,349 @@
+"""Offline transfer between two private, operation-owned helper Pods."""
+import hashlib
+import ipaddress
+import json
+import os
+from pathlib import Path
+import socket
+import ssl
+import stat
+import struct
+import subprocess
+import sys
+import uuid
+
+PORT = 7443
+BLOCK = 1024 * 1024
+MAGIC = b"MWCMOVE\x01"
+READY = Path("/tmp/mwc-move-ready")
+TERMINATION = Path("/dev/termination-log")
+ROOTS = {"home": "/home-volume", "temporary": "/temporary-volume"}
+TAR_METADATA = ("--sparse", "--xattrs", "--xattrs-include=*", "--acls", "--numeric-owner")
+ACL_ATTRIBUTES = {"system.posix_acl_access", "system.posix_acl_default"}
+
+
+def role_name(role):
+    return f"mwc-storage-move-{role}"
+
+
+def tls_context(role):
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER if role == "import" else ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_3
+    context.verify_mode = ssl.CERT_REQUIRED
+    context.load_verify_locations("/tls/ca.crt")
+    context.load_cert_chain("/tls/tls.crt", "/tls/tls.key")
+    return context
+
+
+def authenticate(stream, peer):
+    if stream.getpeercert().get("subjectAltName") != (("DNS", role_name(peer)),):
+        raise ValueError("unexpected TLS peer role")
+
+
+def receive(stream, size):
+    result = bytearray(size)
+    remaining = memoryview(result)
+    while remaining:
+        count = stream.recv_into(remaining)
+        if count == 0:
+            raise EOFError("incomplete transfer")
+        remaining = remaining[count:]
+    return result
+
+
+def send_frame(stream, payload):
+    stream.sendall(struct.pack("!I", len(payload)))
+    if payload:
+        stream.sendall(payload)
+
+
+def frames(stream):
+    while True:
+        size, = struct.unpack("!I", receive(stream, 4))
+        if size > BLOCK:
+            raise ValueError("invalid frame length")
+        if not size:
+            return
+        yield receive(stream, size)
+
+
+def encoded(value):
+    return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+
+
+def entries(root):
+    device = os.lstat(root).st_dev
+    pending = [("", root)]
+    while pending:
+        relative, path = pending.pop()
+        metadata = os.lstat(path)
+        if metadata.st_dev != device:
+            raise ValueError("nested filesystem")
+        yield relative, path, metadata
+        if stat.S_ISDIR(metadata.st_mode):
+            pending.extend(
+                (os.path.join(relative, name), os.path.join(path, name))
+                for name in sorted(os.listdir(path), reverse=True)
+            )
+
+
+def attributes(path):
+    result = {}
+    for name in sorted(os.listxattr(path, follow_symlinks=False)):
+        if not (name.startswith("user.") or name in ACL_ATTRIBUTES):
+            raise ValueError("unsupported visible xattr namespace")
+        result[name] = os.getxattr(path, name, follow_symlinks=False).hex()
+    return result
+
+
+def file_digest(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as data:
+        for block in iter(lambda: data.read(BLOCK), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def canonical_proof(root, claim_uid):
+    digest = hashlib.sha256()
+    links = {}
+    count = 0
+    for relative, path, meta in entries(root):
+        mode = meta.st_mode
+        row = [relative, mode, meta.st_uid, meta.st_gid, meta.st_mtime_ns, attributes(path)]
+        first_link = relative
+        if not stat.S_ISDIR(mode):
+            row.append(meta.st_nlink)
+            if meta.st_nlink > 1:
+                first_link = links.setdefault((meta.st_dev, meta.st_ino), relative)
+                row.append(first_link)
+        if stat.S_ISREG(mode) and first_link == relative:
+            row.extend((meta.st_size, file_digest(path)))
+        elif stat.S_ISLNK(mode):
+            row.append(os.readlink(path))
+        elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
+            row.append(meta.st_rdev)
+        digest.update(encoded(row) + b"\n")
+        count += 1
+    return {"claim_uid": claim_uid, "sha256": digest.hexdigest(), "entries": count}
+
+
+def tar_process(arguments, **streams):
+    return subprocess.Popen(["tar", *arguments], stderr=subprocess.DEVNULL, **streams)
+
+
+def send_archive(stream, root):
+    with tar_process(
+        ["--create", "--file=-", "--format=pax", f"--directory={root}",
+         "--one-file-system", *TAR_METADATA, "."], stdout=subprocess.PIPE,
+    ) as archiver:
+        try:
+            for block in iter(lambda: archiver.stdout.read(BLOCK), b""):
+                send_frame(stream, block)
+            if archiver.wait() != 0:
+                raise ValueError("archive creation failed")
+        finally:
+            if archiver.poll() is None:
+                archiver.kill()
+    send_frame(stream, b"")
+
+
+def receive_archive(stream, root):
+    # A fresh ext4 volume can have an empty lost+found directory before the copy.
+    try:
+        os.rmdir(os.path.join(root, "lost+found"))
+    except FileNotFoundError:
+        pass
+    with tar_process(
+        ["--extract", "--file=-", f"--directory={root}", *TAR_METADATA, "--same-owner",
+         "--same-permissions", "--delay-directory-restore"], stdin=subprocess.PIPE,
+    ) as archiver:
+        try:
+            for block in frames(stream):
+                # GNU tar may exit at the zero end-of-archive records before the
+                # sender emits the rest of the padding in its last frame.
+                try:
+                    archiver.stdin.write(block)
+                except BrokenPipeError:
+                    continue
+            try:
+                archiver.stdin.close()
+            except BrokenPipeError:
+                pass
+            if archiver.wait() != 0:
+                raise ValueError("archive extraction failed")
+        finally:
+            if archiver.poll() is None:
+                archiver.kill()
+
+
+def send_sockets(stream, root):
+    # GNU tar omits socket inodes; transmit only their metadata and link groups.
+    links = {}
+    for relative, path, meta in entries(root):
+        if stat.S_ISSOCK(meta.st_mode):
+            first = links.setdefault((meta.st_dev, meta.st_ino), relative)
+            send_frame(stream, encoded([
+                relative, first, stat.S_IMODE(meta.st_mode), meta.st_uid, meta.st_gid,
+                meta.st_atime_ns, meta.st_mtime_ns, attributes(path),
+            ]))
+    send_frame(stream, b"")
+
+
+def open_parent(root, relative):
+    parts = relative.split("/")
+    if any(name in ("", ".", "..") for name in parts):
+        raise ValueError("invalid socket path")
+    directory = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in parts[:-1]:
+            child = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory)
+            os.close(directory)
+            directory = child
+        return directory, parts[-1]
+    except BaseException:
+        os.close(directory)
+        raise
+
+
+def create_socket(directory, name):
+    # Use a short path, including when the final name exceeds the AF_UNIX limit.
+    temporary = ".mwc-move-" + uuid.uuid4().hex
+    original = os.open(".", os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fchdir(directory)
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as offline:
+            offline.bind(temporary)
+        try:
+            os.link(temporary, name, dst_dir_fd=directory, follow_symlinks=False)
+        finally:
+            os.unlink(temporary, dir_fd=directory)
+    finally:
+        os.fchdir(original)
+        os.close(original)
+
+
+def receive_sockets(stream, root):
+    for frame in frames(stream):
+        relative, representative, mode, uid, gid, atime, mtime, expected = json.loads(frame)
+        directory, name = open_parent(root, relative)
+        try:
+            parent = os.fstat(directory)
+            if representative == relative:
+                create_socket(directory, name)
+                target = os.path.join(root, relative)
+                os.chown(name, uid, gid, dir_fd=directory, follow_symlinks=False)
+                os.chmod(name, mode, dir_fd=directory)
+                for attribute in attributes(target).keys() - expected.keys():
+                    os.removexattr(target, attribute, follow_symlinks=False)
+                for attribute, value in expected.items():
+                    if attribute not in ACL_ATTRIBUTES and not attribute.startswith("user."):
+                        raise ValueError("unsupported visible xattr namespace")
+                    os.setxattr(target, attribute, bytes.fromhex(value), follow_symlinks=False)
+                os.utime(name, ns=(atime, mtime), dir_fd=directory, follow_symlinks=False)
+            else:
+                source_dir, source_name = open_parent(root, representative)
+                try:
+                    source = os.stat(source_name, dir_fd=source_dir, follow_symlinks=False)
+                    if not stat.S_ISSOCK(source.st_mode):
+                        raise ValueError("invalid socket representative")
+                    os.link(source_name, name, src_dir_fd=source_dir,
+                            dst_dir_fd=directory, follow_symlinks=False)
+                finally:
+                    os.close(source_dir)
+            os.utime(directory, ns=(parent.st_atime_ns, parent.st_mtime_ns))
+        finally:
+            os.close(directory)
+
+
+class Move:
+    def __init__(self, role, operation, claims):
+        self.role = role
+        self.operation = operation
+        self.claims = dict(zip(ROOTS, claims))
+        self.handshake = MAGIC + uuid.UUID(operation).bytes + bytes([len(claims)])
+        self.stage = "tls"
+
+    def exchange(self, stream):
+        self.stage = "protocol"
+        if self.role == "export":
+            stream.sendall(self.handshake)
+        elif receive(stream, len(self.handshake)) != self.handshake:
+            raise ValueError("unexpected operation or storage roles")
+        for volume in self.claims:
+            root = ROOTS[volume]
+            self.stage = volume + "-archive"
+            if self.role == "export":
+                send_archive(stream, root)
+                self.stage = volume + "-sockets"
+                send_sockets(stream, root)
+                if receive(stream, 1) != b"\x01":
+                    raise ValueError("unexpected volume receipt")
+            else:
+                receive_archive(stream, root)
+                self.stage = volume + "-sockets"
+                receive_sockets(stream, root)
+                stream.sendall(b"\x01")
+            print(f"mwc-storage-move {volume} complete", file=sys.stderr, flush=True)
+        self.stage = "close"
+        stream.unwrap().close()
+
+    def transfer(self, peer_ip=None):
+        context = tls_context(self.role)
+        if self.role == "export":
+            address = str(ipaddress.ip_address(peer_ip))
+            with socket.create_connection((address, PORT), timeout=30) as connection:
+                with context.wrap_socket(connection, server_hostname=role_name("import")) as stream:
+                    authenticate(stream, "import")
+                    stream.settimeout(None)
+                    self.exchange(stream)
+        else:
+            address = ipaddress.ip_address(os.environ.get("POD_IP", "0.0.0.0"))
+            family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+            with socket.create_server((str(address), PORT), family=family) as listener:
+                READY.touch()
+                connection, _ = listener.accept()
+                with connection:
+                    connection.settimeout(30)
+                    with context.wrap_socket(connection, server_side=True) as stream:
+                        authenticate(stream, "export")
+                        stream.settimeout(None)
+                        self.exchange(stream)
+
+    def proof(self):
+        result = {}
+        for volume, claim_uid in self.claims.items():
+            self.stage = volume + "-verify"
+            root = ROOTS[volume]
+            if self.role == "import":
+                subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
+            result[volume] = canonical_proof(root, claim_uid)
+        return {"operation_id": self.operation, "role": self.role, "volumes": result}
+
+
+def main():
+    move = None
+    role = None
+    try:
+        role, operation, *arguments = sys.argv[1:]
+        take_peer = role == "export"
+        if role not in ("import", "export") or len(arguments) not in (1 + take_peer, 2 + take_peer):
+            raise ValueError("invalid helper arguments")
+        peer_ip = arguments.pop(0) if take_peer else None
+        move = Move(role, str(uuid.UUID(operation)), arguments)
+        move.transfer(peer_ip)
+        TERMINATION.write_bytes(encoded(move.proof()))
+    except Exception as error:
+        # Diagnostics may identify the phase, never a file path or payload.
+        TERMINATION.write_bytes(encoded({
+            "role": role if role in ("import", "export") else "unknown",
+            "stage": move.stage if move else "configuration",
+            "error": type(error).__name__,
+            "errno": getattr(error, "errno", None),
+        }))
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
