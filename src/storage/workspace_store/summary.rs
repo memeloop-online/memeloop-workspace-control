@@ -166,8 +166,8 @@ fn usage_state_has_live_runtime(state: &str) -> bool {
 pub(super) async fn workspace_page_summary(
     database: &Database,
     organization_id: Uuid,
-    search: &str,
-    pattern: &str,
+    pattern: Option<&str>,
+    search_state: Option<&str>,
     allowed_template_ids: Option<&[Uuid]>,
 ) -> Result<WorkspaceUsageSummary, StorageError> {
     let sqlite_filter = workspace_filter_sql("?1", "?2", "?3", "?4")
@@ -183,8 +183,8 @@ pub(super) async fn workspace_page_summary(
             let mut query = sqlx::query(&sql)
                 .bind(installation_id.as_str())
                 .bind(organization_id.to_string())
-                .bind(search)
-                .bind(pattern);
+                .bind(pattern)
+                .bind(search_state);
             for id in allowed_template_ids.unwrap_or_default() {
                 query = query.bind(id.to_string());
             }
@@ -198,8 +198,8 @@ pub(super) async fn workspace_page_summary(
             let mut query = sqlx::query(&sql)
                 .bind(installation_id.as_str())
                 .bind(organization_id.to_string())
-                .bind(search)
-                .bind(pattern);
+                .bind(pattern)
+                .bind(search_state);
             for id in allowed_template_ids.unwrap_or_default() {
                 query = query.bind(id.to_string());
             }
@@ -211,15 +211,16 @@ pub(super) async fn workspace_page_summary(
 pub(super) fn workspace_filter_sql(
     installation: &str,
     organization: &str,
-    search: &str,
     pattern: &str,
+    search_state: &str,
 ) -> String {
     format!(
         "installation_id = {installation} AND organization_id = {organization} AND state <> 'deleted' \
-         AND ({search} = '' OR LOWER(name) LIKE {pattern} ESCAPE '\\' \
+         AND (state = {search_state} OR LOWER(name) LIKE {pattern} ESCAPE '\\' \
             OR LOWER(short_id) LIKE {pattern} ESCAPE '\\' \
             OR LOWER(state) LIKE {pattern} ESCAPE '\\' \
             OR LOWER(image) LIKE {pattern} ESCAPE '\\' \
-            OR LOWER(template_snapshot_yaml) LIKE {pattern} ESCAPE '\\')"
+            OR LOWER(template_snapshot_yaml) LIKE {pattern} ESCAPE '\\' \
+            OR ({pattern} IS NULL AND {search_state} IS NULL))"
     )
 }

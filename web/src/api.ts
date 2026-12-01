@@ -40,6 +40,7 @@ import type {
   WorkspaceRuntime,
   WorkspaceRuntimeEntry,
   WorkspaceSort,
+  WorkspaceState,
   WorkspaceTemplate,
 } from "./types";
 import i18next from "i18next";
@@ -63,6 +64,7 @@ export interface AdminApiKeyPageOptions extends PageOptions {
 /** Workspace listing adds creation-time sorting on top of keyset paging. */
 export interface WorkspacesPageOptions extends PageOptions {
   sort?: WorkspaceSort;
+  search_state?: WorkspaceState;
 }
 
 function queryString(values: object): string {
