@@ -50,6 +50,15 @@ UNIT
 [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.ci-native]
   runtime_type = 'io.containerd.runc.v2'
 TOML
+  # K3s waits for a fresh Ready heartbeat before notifying systemd. Its
+  # five-minute report interval for an unchanged Node exceeds our CI wait.
+  local kubelet_config=/var/lib/rancher/k3s/agent/etc/kubelet.conf.d
+  install -d -m 0700 "$kubelet_config"
+  cat > "$kubelet_config/90-ci-node-status.conf" <<'YAML'
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+nodeStatusReportFrequency: 5s
+YAML
 }
 
 case $1 in
@@ -57,6 +66,7 @@ case $1 in
     systemctl show "$service" -p ActiveState -p SubState -p Result -p ExecMainStatus
     journalctl -b -u "$service" -u mwc-ci-control-plane.service -u mwc-scratch-mounts.service -n 180 --no-pager
     timeout 8s k3s kubectl get nodes,pods -A -o wide >&2 || true
+    timeout 8s k3s kubectl get node "$agent_node" -o jsonpath='{.status.conditions[?(@.type=="Ready")]}{"\n"}' >&2 || true
     exit
     ;;
   install)
