@@ -124,7 +124,7 @@ impl Database {
         now: i64,
     ) -> Result<WorkspaceTemplate, StorageError> {
         let yaml = normalize_yaml(&command.yaml)?;
-        let document = parse_document(&yaml)?;
+        let document = parse_catalog_document(&yaml)?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
         let template = WorkspaceTemplate {
@@ -187,7 +187,7 @@ impl Database {
         now: i64,
     ) -> Result<WorkspaceTemplate, StorageError> {
         let yaml = normalize_yaml(yaml)?;
-        let document = parse_document(&yaml)?;
+        let document = parse_catalog_document(&yaml)?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
         let row = match self {
@@ -402,6 +402,10 @@ async fn update_template_postgres(
 ) -> Result<Option<PgRow>, StorageError> {
     Ok(sqlx::query(&format!("UPDATE workspace_templates SET name=$1,image=$2,access_mode=$3,cpu_millis=$4,memory_mib=$5,gpu_count=$6,disk_gib=$7,temporary_storage_gib=$8,template_yaml=$9,updated_at=$10 WHERE installation_id=$11 AND id=$12 RETURNING {TEMPLATE_COLUMNS}"))
         .bind(document.metadata.name.trim()).bind(document.spec.image.trim()).bind(document.spec.access_mode.as_str()).bind(as_i64(document.spec.resources.cpu_millis)?).bind(as_i64(document.spec.resources.memory_mib)?).bind(i64::from(document.spec.resources.gpu_count)).bind(as_i64(document.spec.resources.disk_gib)?).bind(as_i64(document.spec.storage_policy.temporary_storage_gib)?).bind(yaml).bind(now).bind(installation_id).bind(id.to_string()).fetch_optional(&mut *connection).await?)
+}
+
+fn parse_catalog_document(yaml: &str) -> Result<WorkspaceTemplateDocument, StorageError> {
+    WorkspaceTemplateDocument::parse_catalog(yaml).map_err(|_| StorageError::InvalidTemplate)
 }
 
 fn parse_document(yaml: &str) -> Result<WorkspaceTemplateDocument, StorageError> {

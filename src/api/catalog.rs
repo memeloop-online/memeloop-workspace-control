@@ -366,6 +366,6 @@ fn enabled_by_default() -> bool {
 }
 
 fn parse_template_yaml(yaml: &str) -> Result<WorkspaceTemplateDocument, ApiError> {
-    WorkspaceTemplateDocument::parse(yaml)
+    WorkspaceTemplateDocument::parse_catalog(yaml)
         .map_err(|_| crate::storage::StorageError::InvalidTemplate.into())
 }

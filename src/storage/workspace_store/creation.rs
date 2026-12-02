@@ -46,7 +46,7 @@ pub(super) async fn create_sqlite(
         creation.placement,
     )
     .await?;
-    let yaml = apply_resource_override(command, &mut snapshot, creation.cpu_overcommit_ratio)?;
+    let yaml = apply_creation_overrides(creation, &mut snapshot)?;
     let workspace = build_workspace(
         command,
         snapshot,
@@ -84,7 +84,7 @@ pub(super) async fn create_postgres(
         creation.placement,
     )
     .await?;
-    let yaml = apply_resource_override(command, &mut snapshot, creation.cpu_overcommit_ratio)?;
+    let yaml = apply_creation_overrides(creation, &mut snapshot)?;
     let workspace = build_workspace(
         command,
         snapshot,
@@ -100,11 +100,11 @@ pub(super) async fn create_postgres(
     Ok(workspace)
 }
 
-fn apply_resource_override(
-    command: &CreateWorkspace,
+fn apply_creation_overrides(
+    creation: &WorkspaceCreation<'_>,
     snapshot: &mut crate::storage::template_store::ResolvedTemplateSnapshot,
-    cpu_overcommit_ratio: u16,
 ) -> Result<String, StorageError> {
+    let command = creation.command;
     if let Some(resources) = command.resources {
         snapshot.spec.resources = resources;
     }
@@ -112,11 +112,12 @@ fn apply_resource_override(
         snapshot.spec.storage_policy.temporary_storage_gib = temporary_storage_gib;
     }
     snapshot.spec.storage_policy.use_longhorn = command.use_longhorn;
+    snapshot.spec.automatic_excluded_hosts = creation.placement.manual_only_nodes.to_vec();
     snapshot.spec.cpu_overcommit_ratio = Some(
         snapshot
             .spec
             .cpu_overcommit_ratio
-            .unwrap_or(cpu_overcommit_ratio),
+            .unwrap_or(creation.cpu_overcommit_ratio),
     );
     snapshot
         .spec

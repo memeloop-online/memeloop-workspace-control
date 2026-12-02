@@ -185,7 +185,8 @@ async fn validate_imported_templates(
             .await?;
     for row in rows {
         let yaml: String = row.try_get("template_yaml")?;
-        WorkspaceTemplateDocument::parse(&yaml).map_err(|_| StorageError::InvalidTemplate)?;
+        WorkspaceTemplateDocument::parse_catalog(&yaml)
+            .map_err(|_| StorageError::InvalidTemplate)?;
     }
     Ok(())
 }

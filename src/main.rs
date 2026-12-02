@@ -64,7 +64,6 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         kubernetes_enabled,
         shutdown_tx.subscribe(),
         job_wakeup.clone(),
-        manual_only_workspace_nodes.clone(),
     )
     .await?;
     let incident_client = kubernetes_client.clone();
@@ -198,7 +197,6 @@ async fn kubernetes_runtime(
     enabled: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
     job_wakeup: Arc<Notify>,
-    manual_only_workspace_nodes: Arc<Vec<String>>,
 ) -> Result<KubernetesRuntime, Box<dyn std::error::Error>> {
     if !enabled {
         return Ok(KubernetesRuntime::default());
@@ -212,7 +210,7 @@ async fn kubernetes_runtime(
     let kube_config = kube::Config::infer().await?;
     let client = memeloop_workspace_control::kubernetes::request_client(kube_config.clone())?;
     let stream_client = memeloop_workspace_control::kubernetes::watch_client(kube_config)?;
-    let builder = kubernetes_config::resource_builder(config, manual_only_workspace_nodes)?;
+    let builder = kubernetes_config::resource_builder(config)?;
     let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone())
         .with_storage_move_source_node_snat(env_bool("MWC_STORAGE_MOVE_SOURCE_NODE_SNAT", false)?);
     let dynamic_egress = kubernetes_config::dynamic_egress_refresh(&builder)?;

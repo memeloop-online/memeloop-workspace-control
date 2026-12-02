@@ -14,10 +14,7 @@ pub fn manual_only_workspace_nodes() -> Result<Arc<Vec<String>>, io::Error> {
     ))
 }
 
-pub fn resource_builder(
-    config: &AppConfig,
-    manual_only_workspace_nodes: Arc<Vec<String>>,
-) -> Result<ResourceBuilder, io::Error> {
+pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error> {
     let ttyd_image = std::env::var("MWC_TTYD_IMAGE").map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -113,7 +110,6 @@ pub fn resource_builder(
         higress_https_section_name: std::env::var("MWC_HIGRESS_HTTPS_SECTION_NAME")
             .unwrap_or_else(|_| "https".to_owned()),
         internal_ssh_node_port_enabled: config.internal_ssh_host.is_some(),
-        manual_only_workspace_nodes,
     })
 }
 

@@ -19,10 +19,8 @@ fn update(
     now: i64,
 ) -> WorkspacePlacementUpdate<'static> {
     WorkspacePlacementUpdate {
-        choice: WorkspacePlacementChoice {
-            node_pool: Some(NEW_POOL),
-            ..Default::default()
-        },
+        node_pool: Some(NEW_POOL),
+        node_name: None,
         expected_generation,
         actor_user_id,
         now,
@@ -31,6 +29,12 @@ fn update(
 }
 
 async fn stopped_workspace() -> (Database, Workspace, Uuid) {
+    stopped_workspace_with_manual_nodes(&[]).await
+}
+
+async fn stopped_workspace_with_manual_nodes(
+    manual_nodes: &[String],
+) -> (Database, Workspace, Uuid) {
     let database = Database::connect("sqlite::memory:", "placement-update".parse().unwrap())
         .await
         .unwrap();
@@ -102,8 +106,8 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
         .await
         .unwrap();
     let workspace = database
-        .create_workspace(
-            CreateWorkspace {
+        .create_workspace_with_admitted_template(crate::storage::AdmittedWorkspaceCreation {
+            command: CreateWorkspace {
                 organization_id: organization.id,
                 owner_id: admin.user_id,
                 name: "Stopped placement update".to_owned(),
@@ -114,10 +118,17 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
                 organization_injection_refs: None,
                 user_injection_refs: None,
             },
-            true,
-            admin.user_id,
-            4,
-        )
+            placement: WorkspacePlacementChoice {
+                manual_only_nodes: manual_nodes,
+                ..Default::default()
+            },
+            inline_injections: None,
+            admitted_template_yaml: &template.yaml,
+            cpu_overcommit_ratio: 10,
+            allow_cluster_access: true,
+            actor_user_id: admin.user_id,
+            now: 4,
+        })
         .await
         .unwrap();
     let stopping = database
@@ -391,9 +402,9 @@ async fn rejects_missing_template_reference_and_disabled_target_pool() {
 
 #[tokio::test]
 async fn bound_storage_requires_a_compatible_pool_or_explicit_node() {
-    let (database, stopped, admin) = stopped_workspace().await;
+    let manual_nodes = ["haixia".to_owned()];
+    let (database, stopped, admin) = stopped_workspace_with_manual_nodes(&manual_nodes).await;
     allow_new_pool(&database, &stopped).await;
-    let manual_nodes = vec!["haixia".to_owned()];
     let affinities = [serde_json::from_value(serde_json::json!({
         "nodeSelectorTerms": [{"matchExpressions": [
             {"key": "topology.topolvm.io/node", "operator": "In", "values": ["haixia"]}
@@ -401,7 +412,6 @@ async fn bound_storage_requires_a_compatible_pool_or_explicit_node() {
     }))
     .unwrap()];
     let mut edit = update(stopped.generation, admin, 8);
-    edit.choice.manual_only_nodes = &manual_nodes;
     edit.storage_affinities = &affinities;
     assert!(matches!(
         database
@@ -409,17 +419,17 @@ async fn bound_storage_requires_a_compatible_pool_or_explicit_node() {
             .await,
         Err(StorageError::WorkspaceNodeSelectionRequired)
     ));
-    edit.choice.node_name = Some("haixia");
+    edit.node_name = Some("haixia");
     let updated = database
         .update_stopped_workspace_placement(stopped.id, edit)
         .await
         .unwrap();
     assert_eq!(updated.node_name.as_deref(), Some("haixia"));
+    assert_eq!(updated.template.automatic_excluded_hosts, manual_nodes);
     assert_eq!(database.get_workspace(stopped.id).await.unwrap(), updated);
 
     let mut automatic = update(updated.generation, admin, 9);
-    automatic.choice.node_pool = None;
-    automatic.choice.manual_only_nodes = &manual_nodes;
+    automatic.node_pool = None;
     automatic.storage_affinities = &affinities;
     assert!(matches!(
         database
@@ -508,16 +518,17 @@ fn bound_storage_exclusion_respects_an_explicit_hostname() {
         ]
     }))
     .unwrap()];
-    let mut edit = update(1, Uuid::nil(), 8);
-    edit.storage_affinities = &affinities;
-    edit.choice.node_name = Some("haixia");
+    let mut choice = WorkspacePlacementChoice {
+        node_name: Some("haixia"),
+        ..Default::default()
+    };
     assert!(matches!(
-        ensure_storage_can_follow(&placement, &edit),
+        ensure_storage_can_follow(&placement, choice, &affinities),
         Err(StorageError::WorkspaceStoragePlacementConflict)
     ));
     for node in [Some("chenhouse"), None] {
-        edit.choice.node_name = node;
-        assert!(ensure_storage_can_follow(&placement, &edit).is_ok());
+        choice.node_name = node;
+        assert!(ensure_storage_can_follow(&placement, choice, &affinities).is_ok());
     }
 }
 
@@ -537,20 +548,20 @@ fn automatic_node_must_be_compatible_with_all_bound_volumes() {
     };
     let volumes = [excludes("haixia"), excludes("chenhouse")];
     let manual = ["chenhouse".to_owned()];
-    let mut edit = update(1, Uuid::nil(), 8);
-    edit.storage_affinities = &volumes[..1];
-    edit.choice.manual_only_nodes = &manual;
+    let mut choice = WorkspacePlacementChoice {
+        manual_only_nodes: &manual,
+        ..Default::default()
+    };
     assert!(matches!(
-        ensure_storage_can_follow(&placement, &edit),
+        ensure_storage_can_follow(&placement, choice, &volumes[..1]),
         Err(StorageError::WorkspaceStoragePlacementConflict)
     ));
-    edit.choice.manual_only_nodes = &[];
-    assert!(ensure_storage_can_follow(&placement, &edit).is_ok());
+    choice.manual_only_nodes = &[];
+    assert!(ensure_storage_can_follow(&placement, choice, &volumes[..1]).is_ok());
 
-    edit.storage_affinities = &volumes;
     assert!(matches!(
-        ensure_storage_can_follow(&placement, &edit),
+        ensure_storage_can_follow(&placement, choice, &volumes),
         Err(StorageError::WorkspaceStoragePlacementConflict)
     ));
-    assert!(ensure_storage_can_follow(&ResolvedPlacement::default(), &edit).is_ok());
+    assert!(ensure_storage_can_follow(&ResolvedPlacement::default(), choice, &volumes).is_ok());
 }

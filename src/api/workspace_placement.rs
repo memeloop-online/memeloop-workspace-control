@@ -13,9 +13,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    storage::{
-        IdempotencyDecision, StorageError, WorkspacePlacementChoice, WorkspacePlacementUpdate,
-    },
+    storage::{IdempotencyDecision, StorageError, WorkspacePlacementUpdate},
     workspace_runtime::WorkspaceRuntimeNames,
     workspaces::{Workspace, WorkspaceHomeVolumeBinding, WorkspaceState},
 };
@@ -104,11 +102,8 @@ pub(super) async fn update(
             .update_stopped_workspace_placement(
                 workspace_id,
                 WorkspacePlacementUpdate {
-                    choice: WorkspacePlacementChoice {
-                        node_pool: request.node_pool.as_deref(),
-                        node_name: request.node_name.as_deref(),
-                        manual_only_nodes: &state.manual_only_workspace_nodes,
-                    },
+                    node_pool: request.node_pool.as_deref(),
+                    node_name: request.node_name.as_deref(),
                     expected_generation: request.expected_generation,
                     actor_user_id: actor.user_id,
                     now,

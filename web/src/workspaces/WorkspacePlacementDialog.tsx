@@ -36,6 +36,11 @@ export function WorkspacePlacementDialog({ item, templatePlacement, nodePools, n
   const [draft, setDraft] = useState<WorkspaceLocationChoice>();
   if (!workspace) return null;
   const placement = templatePlacement ?? workspace.placement;
+  const automaticExcludedHosts = new Set(workspace.automatic_excluded_hosts);
+  const workspacePools = nodePools.map((pool) => {
+    const nodes = pool.nodes.map((node) => ({ ...node, manual_only: automaticExcludedHosts.has(node.name) }));
+    return { ...pool, nodes, selectable: nodes.length ? nodes.some((node) => !node.manual_only) : pool.selectable };
+  });
   const currentNodeName = workspace.node_name ?? undefined;
   const selected = draft ?? (workspace.node_pool === placement.default_node_pool && !currentNodeName
     ? {}
@@ -64,7 +69,7 @@ export function WorkspacePlacementDialog({ item, templatePlacement, nodePools, n
                 <Text>{currentLocation}</Text>
               </div>
             </dl>
-            <WorkspaceLocationPicker pools={nodePools} status={nodePoolsStatus} placement={placement}
+            <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus} placement={placement}
               value={selected} disabled={busy} onChange={setDraft} onRetry={onNodePoolsRetry} />
           </DialogContent>
           <DialogActions className={styles.dialogActions}>
