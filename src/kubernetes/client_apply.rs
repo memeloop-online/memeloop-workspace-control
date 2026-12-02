@@ -458,13 +458,88 @@ impl KubernetesCoordinator {
                 &desired.ssh_identity,
                 workspace_id,
             ),
-            self.apply_owned(
+            self.apply_workspace_config(
                 &config_maps,
                 &names.workspace_config,
                 &desired.workspace_config,
                 workspace_id,
             ),
         )?;
+        Ok(())
+    }
+
+    async fn apply_workspace_config(
+        &self,
+        maps: &Api<ConfigMap>,
+        name: &str,
+        desired: &ConfigMap,
+        workspace_id: Uuid,
+    ) -> Result<(), ReconcileError> {
+        match self.apply_owned(maps, name, desired, workspace_id).await {
+            Ok(_) => Ok(()),
+            Err(error) if is_bootstrap_conflict(&error) => {
+                // Keep the rare recovery future off the joined startup stack.
+                Box::pin(self.recover_bootstrap_field(maps, name, desired, workspace_id)).await
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn recover_bootstrap_field(
+        &self,
+        maps: &Api<ConfigMap>,
+        name: &str,
+        desired: &ConfigMap,
+        workspace_id: Uuid,
+    ) -> Result<(), ReconcileError> {
+        let Some(existing) = observe_request(
+            workspace_id,
+            "ConfigMap",
+            name,
+            "get_metadata",
+            maps.get_metadata_opt(name),
+        )
+        .await?
+        else {
+            return Err(ReconcileError::RuntimeIdentityMismatch);
+        };
+        self.builder
+            .verify_delete_ownership(&existing.metadata, workspace_id)?;
+        let (Some(uid), Some(version)) =
+            (existing.metadata.uid, existing.metadata.resource_version)
+        else {
+            return Err(ReconcileError::RuntimeIdentityMismatch);
+        };
+
+        // Verify the conflict on the exact revision we would force. A concurrent
+        // modification invalidates the resourceVersion before ownership changes.
+        let mut desired = desired.clone();
+        desired.metadata.uid = Some(uid);
+        desired.metadata.resource_version = Some(version);
+        let apply = PatchParams::apply(FIELD_MANAGER);
+        let patch = Patch::Apply(&desired);
+        let checked = observe_request(
+            workspace_id,
+            "ConfigMap",
+            name,
+            "apply",
+            maps.patch_metadata(name, &apply, &patch),
+        )
+        .await
+        .map_err(ReconcileError::from);
+        match checked {
+            Ok(_) => return Ok(()),
+            Err(error) if is_bootstrap_conflict(&error) => {}
+            Err(error) => return Err(error),
+        }
+        observe_request(
+            workspace_id,
+            "ConfigMap",
+            name,
+            "recover_bootstrap_field",
+            maps.patch_metadata(name, &apply.force(), &patch),
+        )
+        .await?;
         Ok(())
     }
 
@@ -861,6 +936,20 @@ impl KubernetesCoordinator {
         .await?;
         Ok(applied.metadata.resource_version)
     }
+}
+
+fn is_bootstrap_conflict(error: &ReconcileError) -> bool {
+    let ReconcileError::Kubernetes(kube::Error::Api(status)) = error else {
+        return false;
+    };
+    status.code == 409
+        && status.details.as_ref().is_some_and(|details| {
+            !details.causes.is_empty()
+                && details.causes.iter().all(|cause| {
+                    cause.reason == "FieldManagerConflict"
+                        && cause.field == ".data.mwc-workspace-bootstrap"
+                })
+        })
 }
 
 fn claim_labels_need_update(
