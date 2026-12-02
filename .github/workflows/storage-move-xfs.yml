@@ -1,0 +1,40 @@
+name: Storage move on XFS
+
+on:
+  push:
+    branches:
+      - 'test/storage-move-xfs-tmp-*'
+      - main
+    paths:
+      - '.github/workflows/storage-move-xfs.yml'
+      - 'images/storage-shrink/**'
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/storage-move-xfs.yml'
+      - 'images/storage-shrink/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  paired-move:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install XFS formatting tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends xfsprogs
+      - name: Build the checked out storage helper
+        run: |
+          git rev-parse HEAD
+          docker build --tag mwc-storage-move-xfs-ci images/storage-shrink
+      - name: Verify the ordinary filesystem control
+        run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci
+      - name: Verify with separate XFS source and replacement TMP
+        run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs-tmp

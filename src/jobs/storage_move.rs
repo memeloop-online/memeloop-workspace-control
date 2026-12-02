@@ -53,8 +53,14 @@ impl WorkspaceReconcileHandler {
                 .discover_shrink_sources(workspace, operation)
                 .await
                 .map_err(job_error)?;
-            self.coordinator
+            let source_node = self
+                .coordinator
                 .storage_move_source_node(workspace, operation)
+                .await
+                .map_err(job_error)?;
+            operation.move_source_node_ip = self
+                .coordinator
+                .storage_move_source_node_ip(&source_node)
                 .await
                 .map_err(job_error)?;
             for role in ["home", "temporary"] {

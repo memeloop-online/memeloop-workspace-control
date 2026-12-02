@@ -82,6 +82,11 @@ PV `get/patch/delete`, StorageClass `get`, and Longhorn Volume `get` to the cont
 plane. The helper receives none of these permissions or a service-account token.
 
 `workspace.storageShrink.longhornNamespace` defaults to `longhorn-system`.
+Leave `workspace.storageShrink.sourceNodeSnat` off unless the cluster network
+rewrites cross-node copy traffic to the source Node's primary InternalIP.
+Enabling it allows that single address to reach only the migration's receiving
+Pod on TCP 7443. The copy still requires the operation's mutual TLS credentials.
+
 Home and scratch must use filesystem CSI volumes; live scratch is retained before
 Pod scale-down. Read [the product guide](../../../docs/storage-shrink.md) for
 one-click `reclaim_source`, retained-backup confirmation and xattr limitations.

@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
 use sqlx::Row;
@@ -171,6 +171,9 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub move_node_selector: BTreeMap<String, String>,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) move_source_node_ip: Option<IpAddr>,
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     move_generation: Option<u64>,
@@ -791,6 +794,7 @@ impl StorageShrinkOperation {
     pub(crate) fn public_status(mut self) -> Self {
         self.move_placement = None;
         self.move_node_selector.clear();
+        self.move_source_node_ip = None;
         self.move_generation = None;
         self
     }
@@ -832,6 +836,7 @@ impl StorageShrinkOperation {
             helper_pod_uids: Default::default(),
             move_placement: None,
             move_node_selector: Default::default(),
+            move_source_node_ip: None,
             move_generation: None,
         }
     }

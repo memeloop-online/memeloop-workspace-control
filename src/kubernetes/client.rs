@@ -42,11 +42,21 @@ pub(crate) use storage_shrink::{ShrinkPodStage, ShrinkUsage};
 pub struct KubernetesCoordinator {
     pub(super) client: Client,
     pub(super) builder: ResourceBuilder,
+    storage_move_source_node_snat: bool,
 }
 
 impl KubernetesCoordinator {
     pub fn new(client: Client, builder: ResourceBuilder) -> Self {
-        Self { client, builder }
+        Self {
+            client,
+            builder,
+            storage_move_source_node_snat: false,
+        }
+    }
+
+    pub fn with_storage_move_source_node_snat(mut self, enabled: bool) -> Self {
+        self.storage_move_source_node_snat = enabled;
+        self
     }
 
     pub async fn reconcile(&self, workspace: &Workspace) -> Result<(), ReconcileError> {
