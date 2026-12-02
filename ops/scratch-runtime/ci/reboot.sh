@@ -20,7 +20,7 @@ fetch k3s 'https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s' \
   65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de
 disk_args=()
 case "$mode" in
-  ordinary) disk_size=16G; cpus=2; memory=4096 ;;
+  ordinary|agent) disk_size=16G; cpus=2; memory=4096 ;;
   workspace)
     disk_size=24G; cpus=3; memory=5120
     truncate -s 14G "$dir/home.raw"
@@ -65,9 +65,15 @@ qemu-system-x86_64 "${acceleration[@]}" -display none -smp "$cpus" -m "$memory" 
 vm_pid=$!
 cleanup() {
   local status=$?
-  if [[ $status != 0 && $mode == workspace ]]; then
-    timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
-      sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
+  if [[ $status != 0 ]]; then
+    if [[ $mode == workspace ]]; then
+      timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
+        sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
+    elif [[ $mode == agent ]]; then
+      timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
+        sudo env MWC_BOOT_MODE=agent bash /home/ubuntu/mwc-ci/guest.sh diagnostics \
+        > "$dir/agent-diagnostics.log" 2>&1 || true
+    fi
   fi
   kill "$vm_pid" 2>/dev/null || true
   wait "$vm_pid" 2>/dev/null || true
@@ -90,7 +96,7 @@ boot_id() {
   done
   return 1
 }
-step() { guest sudo bash /home/ubuntu/mwc-ci/guest.sh "$@"; }
+step() { guest sudo env "MWC_BOOT_MODE=$mode" bash /home/ubuntu/mwc-ci/guest.sh "$@"; }
 workspace_step() { guest sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" "$@"; }
 reboot_guest() {
   guest sudo systemd-run --quiet --on-active=2s /usr/bin/systemctl reboot --no-wall
@@ -147,9 +153,13 @@ if [[ $mode == workspace ]]; then
   grep -Eq '^RuntimeVersion:[[:space:]]+v?2\.3\.2-k3s2$' "$dir/containerd-after-rollback.txt"
   guest sudo k3s crictl info | jq -e '.config.containerd.runtimes | has("runc") and (has("mwc-native") or has("mwc-runsc") | not)'
 fi
-jq -es --arg first "$first" --arg second "$second" --arg third "$third" '
+jq -es --arg first "$first" --arg second "$second" --arg third "$third" --arg mode "$mode" '
   length == 3 and map(.boot_id) == [$first,$second,$third] and
   (map(.boot_id) | unique | length) == 3 and map(.mount_state) == ["mounted","mounted","unmounted"] and
   .[0].pod_uid == .[1].pod_uid and .[0].container_id != .[1].container_id and .[1].pod_uid != .[2].pod_uid and
-  all(.[]; .ordinary_log_and_exec and .original_log_inode_retained)
+  all(.[]; .ordinary_log_and_exec and .original_log_inode_retained) and
+  (if $mode == "agent" then
+    all(.[]; .service == "k3s-agent.service" and .node_name == "mwc-ci-worker" and (.node_uid | length) > 0) and
+    (map(.node_uid) | unique | length) == 1 and map(.agent_config_present) == [true,true,false]
+  else true end)
 ' "$dir/boot-evidence.jsonl"
