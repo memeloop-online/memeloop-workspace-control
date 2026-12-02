@@ -2,16 +2,68 @@
 set -euo pipefail
 bundle=/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io
 logs=/var/log/pods
+service=k3s.service
+if [[ ${MWC_BOOT_MODE:-ordinary} == agent ]]; then
+  service=k3s-agent.service
+  export KUBECONFIG=/var/lib/mwc-ci-server/k3s.yaml
+fi
+drop_in=/etc/systemd/system/$service.d/30-mwc-scratch-mounts.conf
+template=/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl
+agent_node=mwc-ci-worker
+
+install_agent_units() {
+  install -d -m 0700 /var/lib/mwc-ci-server
+  install -m 0600 /dev/null /var/lib/mwc-ci-server/join-token
+  head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /var/lib/mwc-ci-server/join-token
+  cat > /etc/systemd/system/mwc-ci-control-plane.service <<'UNIT'
+[Unit]
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=notify
+KillMode=process
+Delegate=yes
+ExecStart=/usr/local/bin/k3s server --disable-agent --data-dir=/var/lib/mwc-ci-server --write-kubeconfig=/var/lib/mwc-ci-server/k3s.yaml --token-file=/var/lib/mwc-ci-server/join-token --egress-selector-mode=cluster --disable=traefik,servicelb,metrics-server,local-storage,coredns
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  cat > /etc/systemd/system/k3s-agent.service <<'UNIT'
+[Unit]
+Requires=mwc-ci-control-plane.service
+After=mwc-ci-control-plane.service
+
+[Service]
+Type=notify
+KillMode=process
+Delegate=yes
+ExecStart=/usr/local/bin/k3s agent --server=https://127.0.0.1:6443 --lb-server-port=16444 --token-file=/var/lib/mwc-ci-server/join-token --prefer-bundled-bin --node-name=mwc-ci-worker
+
+[Install]
+WantedBy=multi-user.target
+UNIT
+  install -d -m 0700 "$(dirname "$template")"
+  cat > "$template" <<'TOML'
+{{ template "base" . }}
+[plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.ci-native]
+  runtime_type = 'io.containerd.runc.v2'
+TOML
+}
+
 case $1 in
   install)
     src=/home/ubuntu/mwc-ci
     install -m 0755 "$src/k3s" /usr/local/bin/k3s
     install -Dm 0755 "$src/mwc-scratch-mounts.sh" /usr/local/libexec/mwc-scratch-mounts.sh
     install -Dm 0644 "$src/mwc-scratch-mounts.service" /etc/systemd/system/mwc-scratch-mounts.service
-    install -Dm 0644 "$src/30-mwc-scratch-mounts.conf" /etc/systemd/system/k3s.service.d/30-mwc-scratch-mounts.conf
+    install -Dm 0644 "$src/30-mwc-scratch-mounts.conf" "$drop_in"
     install -d -m 0750 "$logs"
     stat -c '%d:%i' "$logs" > /var/lib/mwc-ci-original-log-inode
-    cat > /etc/systemd/system/k3s.service <<'UNIT'
+    if [[ $service == k3s-agent.service ]]; then
+      install_agent_units
+    else
+      cat > /etc/systemd/system/k3s.service <<'UNIT'
 [Unit]
 Wants=network-online.target
 After=network-online.target
@@ -25,13 +77,17 @@ ExecStart=/usr/local/bin/k3s server --prefer-bundled-bin --disable=traefik,servi
 [Install]
 WantedBy=multi-user.target
 UNIT
+    fi
     systemctl daemon-reload
-    systemctl enable --now k3s.service
+    systemctl enable --now "$service"
     exit
     ;;
   rollback)
     k3s kubectl delete pod ordinary-before-reboot --ignore-not-found --timeout=60s
-    rm -f /etc/systemd/system/k3s.service.d/30-mwc-scratch-mounts.conf
+    rm -f "$drop_in"
+    if [[ $service == k3s-agent.service ]]; then
+      rm -f "$template"
+    fi
     exit
     ;;
   mounted|unmounted) ;;
@@ -51,7 +107,7 @@ if [[ $1 == mounted ]]; then
   test "$(findmnt -n -M "$bundle" -o PROPAGATION)" = private
   test "$(findmnt -n -M "$logs" -o TARGET)" = "$logs"
   active=$(systemctl show -p ActiveEnterTimestampMonotonic --value mwc-scratch-mounts.service)
-  started=$(systemctl show -p ExecMainStartTimestampMonotonic --value k3s.service)
+  started=$(systemctl show -p ExecMainStartTimestampMonotonic --value "$service")
   ((active > 0 && active < started))
 else
   if mountpoint -q "$bundle" || mountpoint -q "$logs" || systemctl is-active --quiet mwc-scratch-mounts.service; then
@@ -86,12 +142,29 @@ done
 if [[ $candidate_ready != true ]]; then
   k get pod "$pod" -o wide >&2 || true
   k logs "$pod" >&2 || true
-  journalctl -u k3s.service -n 25 --no-pager >&2 || true
+  journalctl -u "$service" -n 25 --no-pager >&2 || true
   exit 1
 fi
-python3 - "$1" "$pod" "$(k get pod "$pod" -o jsonpath='{.metadata.uid}')" "$container" <<'PY'
+node_uid=
+node_name=
+agent_config_present=false
+if [[ $service == k3s-agent.service ]]; then
+  test "$(k get node -o name)" = "node/$agent_node"
+  node_name=$(k get pod "$pod" -o jsonpath='{.spec.nodeName}')
+  test "$node_name" = "$agent_node"
+  node_uid=$(k get node "$agent_node" -o jsonpath='{.metadata.uid}')
+  runtime_names=$(k3s crictl info | jq -ce '.config.containerd.runtimes | keys')
+  if jq -e 'index("ci-native") != null' <<< "$runtime_names" >/dev/null; then
+    agent_config_present=true
+  fi
+  if [[ $1 == mounted ]]; then test "$agent_config_present" = true; else test "$agent_config_present" = false; fi
+fi
+python3 - "$1" "$pod" "$(k get pod "$pod" -o jsonpath='{.metadata.uid}')" "$container" \
+    "$service" "$node_name" "$node_uid" "$agent_config_present" <<'PY'
 import json, pathlib, sys
 print(json.dumps({'boot_id':pathlib.Path('/proc/sys/kernel/random/boot_id').read_text().strip(),
                   'mount_state':sys.argv[1],'pod':sys.argv[2],'pod_uid':sys.argv[3],'container_id':sys.argv[4],
-                  'original_log_inode_retained':True,'ordinary_log_and_exec':True}))
+                  'original_log_inode_retained':True,'ordinary_log_and_exec':True,
+                  'service':sys.argv[5],'node_name':sys.argv[6],'node_uid':sys.argv[7],
+                  'agent_config_present':sys.argv[8]=='true'}))
 PY
