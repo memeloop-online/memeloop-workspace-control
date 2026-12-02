@@ -38,6 +38,7 @@ After=mwc-ci-control-plane.service
 Type=notify
 KillMode=process
 Delegate=yes
+TimeoutStartSec=0
 ExecStart=/usr/local/bin/k3s agent --server=https://127.0.0.1:6443 --lb-server-port=16444 --token-file=/var/lib/mwc-ci-server/join-token --prefer-bundled-bin --node-name=mwc-ci-worker
 
 [Install]
@@ -52,6 +53,12 @@ TOML
 }
 
 case $1 in
+  diagnostics)
+    systemctl show "$service" -p ActiveState -p SubState -p Result -p ExecMainStatus
+    journalctl -b -u "$service" -u mwc-ci-control-plane.service -u mwc-scratch-mounts.service -n 180 --no-pager
+    timeout 8s k3s kubectl get nodes,pods -A -o wide >&2 || true
+    exit
+    ;;
   install)
     src=/home/ubuntu/mwc-ci
     install -m 0755 "$src/k3s" /usr/local/bin/k3s
@@ -79,7 +86,11 @@ WantedBy=multi-user.target
 UNIT
     fi
     systemctl daemon-reload
-    systemctl enable --now "$service"
+    if [[ $service == k3s-agent.service ]]; then
+      systemctl enable --now --no-block "$service"
+    else
+      systemctl enable --now "$service"
+    fi
     exit
     ;;
   rollback)
@@ -99,7 +110,12 @@ for _ in {1..75}; do
   if k get node --request-timeout=2s >/dev/null 2>&1; then break; fi
   sleep 1
 done
-k wait --for=condition=Ready nodes --all --timeout=90s >&2
+if [[ $service == k3s-agent.service ]]; then
+  k wait --for=create "node/$agent_node" --timeout=90s >&2
+  k wait --for=condition=Ready "node/$agent_node" --timeout=90s >&2
+else
+  k wait --for=condition=Ready nodes --all --timeout=90s >&2
+fi
 # Kubelet owns the directory contents and may collect loose entries at boot.
 # Preserve the real directory inode and prove an ordinary Pod can log to it.
 test "$(stat -c '%d:%i' "$logs")" = "$(cat /var/lib/mwc-ci-original-log-inode)"
@@ -149,6 +165,7 @@ node_uid=
 node_name=
 agent_config_present=false
 if [[ $service == k3s-agent.service ]]; then
+  test "$(systemctl show -p ActiveState --value "$service")" = active
   test "$(k get node -o name)" = "node/$agent_node"
   node_name=$(k get pod "$pod" -o jsonpath='{.spec.nodeName}')
   test "$node_name" = "$agent_node"

@@ -34,4 +34,5 @@ jobs:
           path: |
             ${{ runner.temp }}/scratch-runtime-boot/boot-evidence.jsonl
             ${{ runner.temp }}/scratch-runtime-boot/k3s-guest.log
+            ${{ runner.temp }}/scratch-runtime-boot/agent-diagnostics.log
           if-no-files-found: ignore

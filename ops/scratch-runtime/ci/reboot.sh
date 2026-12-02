@@ -65,9 +65,15 @@ qemu-system-x86_64 "${acceleration[@]}" -display none -smp "$cpus" -m "$memory" 
 vm_pid=$!
 cleanup() {
   local status=$?
-  if [[ $status != 0 && $mode == workspace ]]; then
-    timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
-      sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
+  if [[ $status != 0 ]]; then
+    if [[ $mode == workspace ]]; then
+      timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
+        sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
+    elif [[ $mode == agent ]]; then
+      timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
+        sudo env MWC_BOOT_MODE=agent bash /home/ubuntu/mwc-ci/guest.sh diagnostics \
+        > "$dir/agent-diagnostics.log" 2>&1 || true
+    fi
   fi
   kill "$vm_pid" 2>/dev/null || true
   wait "$vm_pid" 2>/dev/null || true
