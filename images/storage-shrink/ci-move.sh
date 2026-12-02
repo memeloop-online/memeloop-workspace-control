@@ -2,6 +2,14 @@
 set -euo pipefail
 
 image=${1:?provide the built helper image}
+mode=${2:-}
+case $mode in
+  "") ;;
+  --xfs-tmp)
+    test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+    ;;
+  *) echo 'usage: ci-move.sh IMAGE [--xfs-tmp]' >&2; exit 2 ;;
+esac
 fixture="$(cd "$(dirname "$0")" && pwd)/ci-move.py"
 temp="$(mktemp -d)"
 run="mwc-storage-move-$$"
@@ -13,9 +21,34 @@ target_tmp=10000000-0000-7000-8000-000000000014
 caps=(--cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID)
 helper=/usr/local/lib/mwc/storage_move.py
 cleanup() {
+  local status=$? mountpoint probe live released=true
   docker rm -f "$run-import" "$run-export" >/dev/null 2>&1 || true
   docker network rm "$run" >/dev/null 2>&1 || true
-  sudo rm -rf -- "$temp"
+  if [[ $mode == --xfs-tmp ]]; then
+    if live="$(docker container ls -aq --filter "name=^/?${run}-(import|export)$")" && [[ -z $live ]]; then
+      for mountpoint in "$temp"/{source,target}-tmp; do
+        if [[ ! -d $mountpoint ]]; then
+          continue
+        fi
+        if mountpoint -q -- "$mountpoint"; then
+          sudo umount -- "$mountpoint" || released=false
+        else
+          probe=$?
+          # 32 means the directory exists and is not a mountpoint.
+          [[ $probe == 32 ]] || released=false
+        fi
+      done
+    else
+      released=false
+    fi
+  fi
+  if [[ $released == true ]]; then
+    sudo rm -rf --one-file-system -- "$temp" || status=1
+  else
+    echo 'Could not release the fixture mounts; preserving their isolated directory.' >&2
+    status=1
+  fi
+  exit "$status"
 }
 trap cleanup EXIT
 
@@ -36,6 +69,18 @@ for role in import export wrong-role; do
     -CAcreateserial -days 1 -extfile "$temp/$role.extensions" -out "$temp/$role/tls.crt" 2>/dev/null
 done
 mkdir "$temp"/{source,target}-{home,tmp}
+if [[ $mode == --xfs-tmp ]]; then
+  for side in source target; do
+    disk="$temp/$side.xfs"
+    mountpoint="$temp/$side-tmp"
+    truncate -s 512M "$disk"
+    mkfs.xfs -q "$disk"
+    sudo mount -t xfs -o loop -- "$disk" "$mountpoint"
+    test "$(findmnt -nro FSTYPE --mountpoint "$mountpoint")" = xfs
+  done
+  test "$(stat -c %d "$temp/source-tmp")" != "$(stat -c %d "$temp/target-tmp")"
+  echo 'Source and replacement TMP are mounted on two distinct XFS devices.'
+fi
 touch "$temp"/{import,export}.json
 docker network create --internal "$run" >/dev/null
 docker run --rm --network none "${caps[@]}" --entrypoint python3 \
