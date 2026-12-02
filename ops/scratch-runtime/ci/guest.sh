@@ -112,6 +112,8 @@ for _ in {1..75}; do
 done
 if [[ $service == k3s-agent.service ]]; then
   k wait --for=create "node/$agent_node" --timeout=90s >&2
+  # The API retains the worker's prior Ready condition across cold reboot.
+  timeout 90s bash -c 'until systemctl is-active --quiet "$1"; do sleep 1; done' _ "$service"
   k wait --for=condition=Ready "node/$agent_node" --timeout=90s >&2
 else
   k wait --for=condition=Ready nodes --all --timeout=90s >&2
@@ -165,7 +167,6 @@ node_uid=
 node_name=
 agent_config_present=false
 if [[ $service == k3s-agent.service ]]; then
-  test "$(systemctl show -p ActiveState --value "$service")" = active
   test "$(k get node -o name)" = "node/$agent_node"
   node_name=$(k get pod "$pod" -o jsonpath='{.spec.nodeName}')
   test "$node_name" = "$agent_node"
