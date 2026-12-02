@@ -154,6 +154,7 @@ struct Runtime {
     fail: AtomicBool,
     storage: BTreeMap<String, Value>,
     deletes: Mutex<Vec<Value>>,
+    created_scratch: Mutex<Option<Value>>,
 }
 
 impl Runtime {
@@ -179,6 +180,7 @@ impl Runtime {
             fail: AtomicBool::new(false),
             storage: BTreeMap::new(),
             deletes: Mutex::new(Vec::new()),
+            created_scratch: Mutex::new(None),
         }
     }
 
@@ -188,6 +190,33 @@ impl Runtime {
             service_fn(move |request: Request<kube::client::Body>| {
                 let runtime = runtime.clone();
                 async move {
+                    if request.method() == Method::POST {
+                        assert_eq!(
+                            request.uri().path(),
+                            format!(
+                                "/api/v1/namespaces/{WORKSPACE_NAMESPACE}/persistentvolumeclaims"
+                            )
+                        );
+                        let claim: Value = serde_json::from_slice(
+                            &request.into_body().collect().await.unwrap().to_bytes(),
+                        )
+                        .unwrap();
+                        assert!(
+                            runtime
+                                .created_scratch
+                                .lock()
+                                .unwrap()
+                                .replace(claim.clone())
+                                .is_none()
+                        );
+                        return Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::CREATED)
+                                .header("content-type", "application/json")
+                                .body(Body::from(claim.to_string()))
+                                .unwrap(),
+                        );
+                    }
                     if request.method() == Method::DELETE {
                         assert!(
                             !runtime.storage.is_empty(),
@@ -222,7 +251,7 @@ impl Runtime {
                     assert_eq!(
                         request.method(),
                         Method::GET,
-                        "runtime observation must never apply/delete resources"
+                        "runtime observation must never reapply workspace resources"
                     );
                     let (status, body) = if runtime.fail.load(Ordering::SeqCst) {
                         (
@@ -233,6 +262,11 @@ impl Runtime {
                         (StatusCode::OK, runtime.set.clone())
                     } else if let Some(object) = runtime.storage.get(request.uri().path()) {
                         (StatusCode::OK, object.clone())
+                    } else if request.uri().path().contains("/persistentvolumeclaims/") {
+                        (
+                            StatusCode::NOT_FOUND,
+                            json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"NotFound","message":"missing","code":404}),
+                        )
                     } else {
                         assert!(request.uri().path().contains("/pods/"));
                         runtime.pod.lock().unwrap().clone().map(|pod| (StatusCode::OK, pod)).unwrap_or_else(||
@@ -371,6 +405,61 @@ async fn ready_workspace_automatically_replaces_inactive_scratch_consumer_and_re
         )]["metadata"]["uid"],
         json!("original-home")
     );
+}
+
+#[tokio::test]
+async fn ready_workspace_restores_a_missing_canonical_scratch_for_its_pending_pod() {
+    let database = Database::connect("sqlite::memory:", INSTALLATION.parse().unwrap())
+        .await
+        .unwrap();
+    let workspace = seed(&database, false).await;
+    let builder = builder();
+    let runtime = Arc::new(Runtime::new(&workspace, &builder));
+    let mut pending = runtime.pod.lock().unwrap().clone().unwrap();
+    pending["spec"] = runtime.set["spec"]["template"]["spec"].clone();
+    *runtime.pod.lock().unwrap() = Some(pending.clone());
+    let observer = WorkspaceObservations::new(database.clone(), INSTALLATION.parse().unwrap());
+    let mut rv = None;
+    observer
+        .apply_event(
+            WatchEvent::Modified(
+                serde_json::from_value::<StatefulSet>(runtime.set.clone()).unwrap(),
+            ),
+            &mut rv,
+        )
+        .await;
+    observer
+        .apply_event(
+            WatchEvent::Modified(serde_json::from_value::<Pod>(pending.clone()).unwrap()),
+            &mut rv,
+        )
+        .await;
+    let worker = worker(&database, &observer, &runtime);
+    assert!(worker.run_once(unix_now()).await.unwrap());
+    let recovering = database.get_workspace(workspace.id).await.unwrap();
+    assert_eq!(recovering.state, WorkspaceState::Starting);
+    assert_eq!(recovering.generation, workspace.generation);
+    let desired = builder.build(&workspace).unwrap().scratch_claim.unwrap();
+    assert_eq!(
+        runtime.created_scratch.lock().unwrap().as_ref(),
+        Some(&serde_json::to_value(desired).unwrap())
+    );
+    let mut ready = pending;
+    ready["spec"]["nodeName"] = json!("worker-1");
+    ready["status"] = json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}]});
+    *runtime.pod.lock().unwrap() = Some(ready.clone());
+    observer
+        .apply_event(
+            WatchEvent::Modified(serde_json::from_value::<Pod>(ready).unwrap()),
+            &mut rv,
+        )
+        .await;
+    assert!(worker.run_once(unix_now()).await.unwrap());
+    let recovered = database.get_workspace(workspace.id).await.unwrap();
+    assert_eq!(recovered.state, WorkspaceState::Ready);
+    assert_eq!(recovered.generation, workspace.generation);
+    assert_eq!(database.job_counts().await.unwrap().pending, 0);
+    assert!(runtime.deletes.lock().unwrap().is_empty());
 }
 
 async fn exercise(database: Database) {

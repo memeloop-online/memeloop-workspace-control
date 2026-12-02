@@ -12,16 +12,18 @@ use super::{
     KubernetesCoordinator, ReconcileError, current_workspace_pod, observed_workspace_generation,
 };
 use crate::{
-    workspace_runtime::WorkspaceResourceNames,
+    workspace_runtime::{WorkspaceResourceNames, WorkspaceRuntimeNames},
     workspaces::{Workspace, WorkspaceState},
 };
 
 impl KubernetesCoordinator {
-    /// A recreated WFFC claim cannot schedule its already assigned consumer.
-    /// Replace only an inactive Pod; preserve Home and all claims and volumes.
+    /// Restore an absent managed scratch claim during runtime recovery. A recreated
+    /// WFFC claim may also need its assigned, inactive Pod to re-enter scheduling.
+    // Ordinary lifecycle jobs already apply the claim and reapply after their checkpoint.
     pub(crate) async fn recover_scratch_scheduling(
         &self,
         workspace: &Workspace,
+        restore_missing_claim: bool,
     ) -> Result<(), ReconcileError> {
         if !matches!(
             workspace.state,
@@ -33,7 +35,8 @@ impl KubernetesCoordinator {
         {
             return Ok(());
         }
-        let names = self.builder.runtime_names(workspace)?.resources;
+        let runtime = self.builder.runtime_names(workspace)?;
+        let names = &runtime.resources;
         let namespace = workspace.runtime.namespace();
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
         let Some(pod) = pods.get_opt(&names.pod_ordinal_zero()).await? else {
@@ -41,15 +44,24 @@ impl KubernetesCoordinator {
         };
         self.builder
             .verify_delete_ownership(&pod.metadata, workspace.id)?;
-        if !inactive_scheduled_pod(&pod) {
-            return Ok(());
-        }
-        let (Some(pod_uid), Some(pod_version)) = (
-            pod.metadata.uid.as_ref(),
-            pod.metadata.resource_version.as_ref(),
-        ) else {
+        let Some((scratch_name, ephemeral)) = scratch_claim_name(&pod, names) else {
             return Ok(());
         };
+        let restore_missing_claim = restore_missing_claim && !ephemeral;
+        let inactive = inactive_scheduled_pod(&pod);
+        let unscheduled = restore_missing_claim
+            && pod
+                .spec
+                .as_ref()
+                .is_some_and(|spec| spec.node_name.is_none())
+            && pod
+                .status
+                .as_ref()
+                .and_then(|status| status.phase.as_deref())
+                == Some("Pending");
+        if !inactive && !unscheduled {
+            return Ok(());
+        }
         let Some(set) = Api::<StatefulSet>::namespaced(self.client.clone(), namespace)
             .get_opt(&names.stateful_set)
             .await?
@@ -63,18 +75,24 @@ impl KubernetesCoordinator {
         {
             return Ok(());
         }
-        let Some((scratch_name, ephemeral)) = scratch_claim_name(&pod, &names) else {
-            return Ok(());
-        };
         let claims = Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace);
         let Some(claim) = claims.get_opt(&scratch_name).await? else {
+            if restore_missing_claim {
+                return Box::pin(self.restore_missing_scratch_claim(workspace, &runtime)).await;
+            }
             return Ok(());
         };
         self.builder
             .verify_delete_ownership(&claim.metadata, workspace.id)?;
-        if !empty_recreated_scratch(&claim, &pod, ephemeral) {
+        if !inactive || !empty_recreated_scratch(&claim, &pod, ephemeral) {
             return Ok(());
         }
+        let (Some(pod_uid), Some(pod_version)) = (
+            pod.metadata.uid.as_ref(),
+            pod.metadata.resource_version.as_ref(),
+        ) else {
+            return Ok(());
+        };
         let Some(class_name) = claim
             .spec
             .as_ref()
@@ -90,7 +108,7 @@ impl KubernetesCoordinator {
         };
         if class.volume_binding_mode.as_deref() != Some("WaitForFirstConsumer")
             || !self
-                .recovery_home_is_retained(workspace, &pod, &set, &names)
+                .recovery_home_is_retained(workspace, &pod, &set, names)
                 .await?
         {
             return Ok(());
@@ -115,6 +133,21 @@ impl KubernetesCoordinator {
             Err(kube::Error::Api(error)) if matches!(error.code, 404 | 409) => Ok(()),
             Err(error) => Err(error.into()),
         }
+    }
+
+    async fn restore_missing_scratch_claim(
+        &self,
+        workspace: &Workspace,
+        names: &WorkspaceRuntimeNames,
+    ) -> Result<(), ReconcileError> {
+        let desired = super::super::workload::scratch_claim(
+            &self.builder,
+            names,
+            &self.builder.labels(workspace.id),
+            workspace,
+        );
+        self.apply_scratch_claim(workspace, Some(&desired), true)
+            .await
     }
 
     async fn recovery_home_is_retained(

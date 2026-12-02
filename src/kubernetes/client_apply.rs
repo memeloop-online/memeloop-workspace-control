@@ -256,7 +256,7 @@ impl KubernetesCoordinator {
         Ok(())
     }
 
-    async fn apply_scratch_claim(
+    pub(super) async fn apply_scratch_claim(
         &self,
         workspace: &Workspace,
         desired: Option<&PersistentVolumeClaim>,

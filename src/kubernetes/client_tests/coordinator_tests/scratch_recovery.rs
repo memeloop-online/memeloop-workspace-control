@@ -129,7 +129,7 @@ async fn recreated_pending_scratch_replaces_only_inactive_scheduled_pod_and_pres
                     .unwrap()
             );
             coordinator
-                .recover_scratch_scheduling(&workspace)
+                .recover_scratch_scheduling(&workspace, false)
                 .await
                 .unwrap();
             assert_eq!(mock.deletes(), std::slice::from_ref(&pod));
@@ -226,7 +226,9 @@ async fn scratch_recovery_refuses_active_or_unproven_volume_state() {
             }
         }
         let before = mock.objects.lock().unwrap().clone();
-        let _ = coordinator.recover_scratch_scheduling(&workspace).await;
+        let _ = coordinator
+            .recover_scratch_scheduling(&workspace, true)
+            .await;
         assert!(mock.deletes().is_empty(), "{scenario}");
         assert_eq!(*mock.objects.lock().unwrap(), before, "{scenario}");
     }
@@ -242,7 +244,7 @@ async fn pod_replacement_or_status_change_rejects_scratch_recovery_delete() {
             *mock.update_before_delete.lock().unwrap() = Some(pod.clone());
         }
         coordinator
-            .recover_scratch_scheduling(&workspace)
+            .recover_scratch_scheduling(&workspace, true)
             .await
             .unwrap();
         assert!(mock.exists(&pod));
@@ -260,6 +262,31 @@ async fn pod_replacement_or_status_change_rejects_scratch_recovery_delete() {
             } else {
                 "new-version"
             })
+        );
+    }
+}
+
+#[tokio::test]
+async fn missing_scratch_recovery_leaves_live_and_legacy_pods_alone() {
+    for (ephemeral, active) in [(true, false), (false, true)] {
+        let (workspace, mock, coordinator, pod, scratch, _) = stalled_scratch(ephemeral, true);
+        mock.remove(&scratch);
+        if active {
+            mock.objects.lock().unwrap().get_mut(&pod).unwrap()["status"]["containerStatuses"][0]
+                ["state"] = json!({"running":{}});
+        }
+        coordinator
+            .recover_scratch_scheduling(&workspace, true)
+            .await
+            .unwrap();
+        assert!(mock.exists(&pod));
+        assert!(!mock.exists(&scratch));
+        assert!(
+            mock.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _, _)| method == Method::GET)
         );
     }
 }
