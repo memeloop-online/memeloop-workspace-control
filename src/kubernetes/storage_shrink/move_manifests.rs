@@ -65,7 +65,14 @@ pub(super) fn move_policy(
     let peer = json!({"podSelector": side.peer().selector(operation)});
     let ports = json!([{"port": DATA_PORT, "protocol": "TCP"}]);
     let (ingress, egress) = match side {
-        Side::Import => (json!([{"ports": ports, "from": [peer]}]), json!([])),
+        Side::Import => {
+            let mut from = vec![peer];
+            if let Some(ip) = operation.move_source_node_ip {
+                let prefix = if ip.is_ipv4() { 32 } else { 128 };
+                from.push(json!({"ipBlock": {"cidr": format!("{ip}/{prefix}")}}));
+            }
+            (json!([{"ports": ports, "from": from}]), json!([]))
+        }
         Side::Export => (json!([]), json!([{"ports": ports, "to": [peer]}])),
     };
     serde_json::from_value(json!({

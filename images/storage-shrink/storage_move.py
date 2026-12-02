@@ -1,4 +1,5 @@
 """Offline transfer between two private, operation-owned helper Pods."""
+import errno
 import hashlib
 import ipaddress
 import json
@@ -11,6 +12,7 @@ import struct
 import subprocess
 import sys
 import uuid
+from contextlib import ExitStack
 
 PORT = 7443
 BLOCK = 1024 * 1024
@@ -262,7 +264,7 @@ class Move:
         self.operation = operation
         self.claims = dict(zip(ROOTS, claims))
         self.handshake = MAGIC + uuid.UUID(operation).bytes + bytes([len(claims)])
-        self.stage = "tls"
+        self.stage = "tls-setup"
 
     def exchange(self, stream):
         self.stage = "protocol"
@@ -292,7 +294,9 @@ class Move:
         context = tls_context(self.role)
         if self.role == "export":
             address = str(ipaddress.ip_address(peer_ip))
+            self.stage = "tcp-connect"
             with socket.create_connection((address, PORT), timeout=30) as connection:
+                self.stage = "tls-handshake"
                 with context.wrap_socket(connection, server_hostname=role_name("import")) as stream:
                     authenticate(stream, "import")
                     stream.settimeout(None)
@@ -300,15 +304,30 @@ class Move:
         else:
             address = ipaddress.ip_address(os.environ.get("POD_IP", "0.0.0.0"))
             family = socket.AF_INET6 if address.version == 6 else socket.AF_INET
+            self.stage = "tcp-listen"
             with socket.create_server((str(address), PORT), family=family) as listener:
                 READY.touch()
-                connection, _ = listener.accept()
-                with connection:
-                    connection.settimeout(30)
-                    with context.wrap_socket(connection, server_side=True) as stream:
-                        authenticate(stream, "export")
+                while True:
+                    self.stage = "tcp-listen"
+                    connection, _ = listener.accept()
+                    with connection, ExitStack() as session:
+                        connection.settimeout(30)
+                        self.stage = "tls-handshake"
+                        try:
+                            stream = session.enter_context(
+                                context.wrap_socket(connection, server_side=True),
+                            )
+                            authenticate(stream, "export")
+                        except (ssl.SSLError, TimeoutError, ConnectionError, ValueError):
+                            # A connection without the exporter identity must not end the move.
+                            continue
+                        except OSError as error:
+                            if error.errno != errno.ENOTCONN:
+                                raise
+                            continue
                         stream.settimeout(None)
                         self.exchange(stream)
+                        break
 
     def proof(self):
         result = {}
@@ -319,6 +338,23 @@ class Move:
                 subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
             result[volume] = canonical_proof(root, claim_uid)
         return {"operation_id": self.operation, "role": self.role, "volumes": result}
+
+
+def failure_reason(error):
+    if isinstance(error, ssl.SSLCertVerificationError):
+        return "certificate-rejected"
+    if isinstance(error, ssl.SSLError):
+        return "tls-error"
+    if isinstance(error, TimeoutError):
+        return "timeout"
+    if isinstance(error, OSError) and error.errno in {
+        errno.EADDRINUSE, errno.EADDRNOTAVAIL, errno.ECONNREFUSED, errno.ECONNRESET,
+        errno.EHOSTUNREACH, errno.ENETUNREACH,
+    }:
+        return errno.errorcode[error.errno]
+    if isinstance(error, ValueError):
+        return "invalid-value"
+    return None
 
 
 def main():
@@ -335,12 +371,13 @@ def main():
         TERMINATION.write_bytes(encoded(move.proof()))
     except Exception as error:
         # Diagnostics may identify the phase, never a file path or payload.
-        TERMINATION.write_bytes(encoded({
+        evidence = encoded({
             "role": role if role in ("import", "export") else "unknown",
             "stage": move.stage if move else "configuration",
-            "error": type(error).__name__,
-            "errno": getattr(error, "errno", None),
-        }))
+            "reason": failure_reason(error),
+        })
+        TERMINATION.write_bytes(evidence)
+        print(evidence.decode("ascii"), file=sys.stderr, flush=True)
         return 1
     return 0
 

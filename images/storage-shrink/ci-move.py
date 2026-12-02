@@ -33,9 +33,25 @@ def seed():
         sparse.seek(16 * 1024 * 1024)
         sparse.write(b"last")
     os.mkfifo(HOME / "fifo")
-    (TEMPORARY / "data").write_bytes(b"temporary-data")
-    # GNU tar skips this inode: exercise the supplemental transfer and link group.
-    directory = TEMPORARY / ("long-name-" * 14)
+    # The Rust workspace mounts these as separate subpaths of the same TMP volume.
+    workspace_tmp = TEMPORARY / "workspace-cache" / "tmp" / ".mwc-move-canary"
+    workspace_tmp.mkdir(parents=True)
+    marker = workspace_tmp / "marker"
+    marker.write_bytes(b"temporary-data")
+    os.chown(marker, 1000, 1000)
+    marker.chmod(0o640)
+    (workspace_tmp / "symlink").symlink_to("marker")
+
+    buildkit = TEMPORARY / "build-cache"
+    (buildkit / "state").mkdir(parents=True)
+    (buildkit / "runtime").mkdir(mode=0o700)
+    (TEMPORARY / "codex-session-scratch").mkdir(mode=0o700)
+    database = buildkit / "state" / "metadata_v2.db"
+    database.write_bytes(b"synthetic rootless build cache")
+    os.chown(database, 100000, 100000)
+    # GNU tar skips this inode: exercise the supplemental transfer and link group
+    # inside the same nested TMP volume that holds the workspace marker.
+    directory = buildkit / "runtime" / ("long-name-" * 14)
     directory.mkdir()
     os.chdir(directory)
     with socket.socket(socket.AF_UNIX) as server:
@@ -74,7 +90,17 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp):
     socket_link = (TEMPORARY / "socket-link").stat()
     assert stat.S_ISSOCK(socket_link.st_mode) and socket_link.st_nlink == 2
 
-    copied = TEMPORARY / "data"
+    workspace_tmp = TEMPORARY / "workspace-cache" / "tmp" / ".mwc-move-canary"
+    copied = workspace_tmp / "marker"
+    tmp_stat = copied.stat()
+    assert (tmp_stat.st_uid, tmp_stat.st_gid, tmp_stat.st_mtime_ns, stat.S_IMODE(tmp_stat.st_mode)) == (
+        1000, 1000, TIMESTAMP, 0o640
+    )
+    assert os.readlink(workspace_tmp / "symlink") == "marker"
+    assert (workspace_tmp / "symlink").lstat().st_mtime_ns == TIMESTAMP
+    cache = (TEMPORARY / "build-cache" / "state" / "metadata_v2.db").stat()
+    assert (cache.st_uid, cache.st_gid) == (100000, 100000)
+
     copied.write_bytes(b"Temporary-data")
     os.utime(copied, ns=(TIMESTAMP, TIMESTAMP))
     spec = importlib.util.spec_from_file_location("move", "/usr/local/lib/mwc/storage_move.py")

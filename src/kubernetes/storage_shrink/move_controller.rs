@@ -1,6 +1,6 @@
 use std::net::IpAddr;
 
-use k8s_openapi::api::core::v1::Secret;
+use k8s_openapi::api::core::v1::{Node, Secret};
 use kube::ResourceExt;
 
 use super::{
@@ -41,6 +41,35 @@ impl KubernetesCoordinator {
             return Err("source and destination nodes must differ for a storage move".to_owned());
         }
         Ok(source_node)
+    }
+
+    pub(crate) async fn storage_move_source_node_ip(
+        &self,
+        source: &str,
+    ) -> Result<Option<IpAddr>, String> {
+        if !self.storage_move_source_node_snat {
+            return Ok(None);
+        }
+        let node = Api::<Node>::all(self.client.clone())
+            .get(source)
+            .await
+            .map_err(|error| {
+                format!(
+                    "could not read source Node {source} for storage move: {}",
+                    safe_error(error)
+                )
+            })?;
+        let address = node
+            .status
+            .and_then(|status| status.addresses)
+            .into_iter()
+            .flatten()
+            .find(|address| address.type_ == "InternalIP")
+            .and_then(|address| address.address.parse().ok())
+            .ok_or_else(|| {
+                format!("source Node {source} has no valid InternalIP for storage move")
+            })?;
+        Ok(Some(address))
     }
 
     async fn move_volume_node(
@@ -674,7 +703,7 @@ fn move_pod_evidence(side: Side, pod: &Pod) -> Result<Option<MoveEvidence>, Stri
 }
 
 fn move_helper_failure(side: Side, pod: &Pod) -> String {
-    let stage = pod.status.as_ref().and_then(|status| {
+    let failure = pod.status.as_ref().and_then(|status| {
         let container = status
             .container_statuses
             .iter()
@@ -682,18 +711,36 @@ fn move_helper_failure(side: Side, pod: &Pod) -> String {
             .find(|container| container.name == "migrate")?;
         let termination = container.state.as_ref()?.terminated.as_ref()?;
         let data: serde_json::Value = serde_json::from_str(termination.message.as_deref()?).ok()?;
-        match data.get("stage")?.as_str()? {
-            "configuration" => Some("configuring the helper"),
-            "tls" | "protocol" => Some("establishing the authenticated connection"),
-            "home-archive" | "home-sockets" => Some("copying Home"),
-            "temporary-archive" | "temporary-sockets" => Some("copying temporary storage"),
-            "home-verify" => Some("verifying Home"),
-            "temporary-verify" => Some("verifying temporary storage"),
-            "close" => Some("closing the authenticated connection"),
-            _ => None,
-        }
+        let stage = match data.get("stage")?.as_str()? {
+            "configuration" => "configuring the helper",
+            "tls" => "establishing the authenticated connection",
+            "tls-setup" => "loading TLS credentials",
+            "tcp-connect" => "opening the TCP connection to the destination",
+            "tcp-listen" => "listening for the source TCP connection",
+            "tls-handshake" => "authenticating the TLS peer",
+            "protocol" => "checking the storage move protocol",
+            "home-archive" | "home-sockets" => "copying Home",
+            "temporary-archive" | "temporary-sockets" => "copying temporary storage",
+            "home-verify" => "verifying Home",
+            "temporary-verify" => "verifying temporary storage",
+            "close" => "closing the authenticated connection",
+            _ => return None,
+        };
+        let reason = match data.get("reason").and_then(serde_json::Value::as_str) {
+            Some("certificate-rejected") => "peer certificate rejected",
+            Some("tls-error") => "TLS error",
+            Some("timeout") => "timed out",
+            Some("EADDRINUSE") => "address already in use",
+            Some("EADDRNOTAVAIL") => "address unavailable",
+            Some("ECONNREFUSED") => "connection refused (ECONNREFUSED)",
+            Some("ECONNRESET") => "connection reset (ECONNRESET)",
+            Some("EHOSTUNREACH") => "destination host unreachable",
+            Some("ENETUNREACH") => "destination network unreachable",
+            _ => return Some(format!(" while {stage}")),
+        };
+        Some(format!(" while {stage}: {reason}"))
     });
-    let action = stage.map_or_else(String::new, |stage| format!(" while {stage}"));
+    let action = failure.unwrap_or_default();
     format!("storage move {} helper failed{action}", side.name())
 }
 
@@ -740,9 +787,15 @@ fn record_move_evidence(
     validate_move_evidence(operation, Side::Export, export)?;
     for (role, received) in &import.volumes {
         let origin = &export.volumes[role];
-        if origin.sha256 != received.sha256 || origin.entries != received.entries {
+        if origin.entries != received.entries {
             return Err(format!(
-                "{role} storage move source and replacement proofs differ"
+                "{role} storage move entry counts differ (source {}, replacement {})",
+                origin.entries, received.entries
+            ));
+        }
+        if origin.sha256 != received.sha256 {
+            return Err(format!(
+                "{role} storage move metadata or content checksums differ with matching entry counts"
             ));
         }
     }

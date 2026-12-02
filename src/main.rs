@@ -213,7 +213,8 @@ async fn kubernetes_runtime(
     let client = memeloop_workspace_control::kubernetes::request_client(kube_config.clone())?;
     let stream_client = memeloop_workspace_control::kubernetes::watch_client(kube_config)?;
     let builder = kubernetes_config::resource_builder(config, manual_only_workspace_nodes)?;
-    let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone());
+    let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone())
+        .with_storage_move_source_node_snat(env_bool("MWC_STORAGE_MOVE_SOURCE_NODE_SNAT", false)?);
     let dynamic_egress = kubernetes_config::dynamic_egress_refresh(&builder)?;
     if let Some(refresh) = &dynamic_egress {
         let result = refresh.refresh_addresses().await?;

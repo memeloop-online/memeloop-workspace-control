@@ -82,26 +82,38 @@ wait_role() {
   fi
 }
 
-ip="$(start_import)"
-start_export wrong-role "$ip"
-wait_role import 1
+docker run -d --name "$run-import" --network "$run" --read-only --cap-drop ALL \
+  --entrypoint /usr/bin/sleep "$image" 90 >/dev/null
+ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-import")"
+start_export export "$ip"
 wait_role export 1
-python3 - "$temp/import.json" <<'PY'
+python3 - "$temp/export.json" <<'PY'
 import json
 import sys
 
 with open(sys.argv[1]) as evidence:
     result = json.load(evidence)
-assert result["stage"] == "tls" and result["error"] == "ValueError", result
-assert "volumes" not in result
+assert result == {"role": "export", "stage": "tcp-connect", "reason": "ECONNREFUSED"}, result
 PY
-test -z "$(ls -A "$temp/target-tmp")"
-test "$(ls -A "$temp/target-home")" = lost+found
-docker rm "$run-import" "$run-export" >/dev/null
-: > "$temp/import.json"
+docker rm -f "$run-import" "$run-export" >/dev/null
 : > "$temp/export.json"
 
 ip="$(start_import)"
+docker run --rm --network "$run" --read-only --cap-drop ALL --entrypoint python3 "$image" -c '
+import socket
+import sys
+
+with socket.create_connection((sys.argv[1], 7443), timeout=5) as connection:
+    connection.sendall(b"not a TLS handshake")
+' "$ip"
+start_export wrong-role "$ip"
+wait_role export 1
+test ! -s "$temp/import.json"
+test -z "$(ls -A "$temp/target-tmp")"
+test "$(ls -A "$temp/target-home")" = lost+found
+docker rm "$run-export" >/dev/null
+: > "$temp/export.json"
+
 start_export export "$ip"
 wait_role export 0
 wait_role import 0

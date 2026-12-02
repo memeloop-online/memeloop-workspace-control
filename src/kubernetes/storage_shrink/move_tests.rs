@@ -118,13 +118,65 @@ fn evidence(operation: &StorageShrinkOperation, side: Side, scratch_hash: &str) 
 }
 
 #[test]
+fn source_node_compatibility_adds_only_a_single_import_peer() {
+    let mut operation = operation(true);
+    let baseline_import = move_policy(&operation, Side::Import, ObjectMeta::default()).unwrap();
+    let baseline_export = move_policy(&operation, Side::Export, ObjectMeta::default()).unwrap();
+
+    for (address, cidr) in [
+        ("192.0.2.25", "192.0.2.25/32"),
+        ("2001:db8::25", "2001:db8::25/128"),
+    ] {
+        operation.move_source_node_ip = Some(address.parse().unwrap());
+        let mut compatible_import =
+            move_policy(&operation, Side::Import, ObjectMeta::default()).unwrap();
+        let additional_peer = compatible_import
+            .spec
+            .as_mut()
+            .unwrap()
+            .ingress
+            .as_mut()
+            .unwrap()[0]
+            .from
+            .as_mut()
+            .unwrap()
+            .pop()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(additional_peer).unwrap(),
+            json!({"ipBlock": {"cidr": cidr}}),
+        );
+        assert_eq!(compatible_import, baseline_import);
+        let export = move_policy(&operation, Side::Export, ObjectMeta::default()).unwrap();
+        assert_eq!(export, baseline_export);
+    }
+    let recorded: StorageShrinkOperation =
+        serde_json::from_value(serde_json::to_value(&operation).unwrap()).unwrap();
+    assert_eq!(recorded.move_source_node_ip, operation.move_source_node_ip);
+    assert!(recorded.public_status().move_source_node_ip.is_none());
+}
+
+#[test]
 fn mismatched_tmp_proof_does_not_mark_either_volume_verified() {
     let mut operation = operation(true);
     let import = evidence(&operation, Side::Import, &"b".repeat(64));
     let export = evidence(&operation, Side::Export, &"c".repeat(64));
-    assert!(record_move_evidence(&mut operation, &import, &export).is_err());
+    assert_eq!(
+        record_move_evidence(&mut operation, &import, &export).unwrap_err(),
+        "temporary storage move metadata or content checksums differ with matching entry counts"
+    );
     assert!(!operation.home.verified && !operation.temporary.verified);
-    let export = evidence(&operation, Side::Export, &"b".repeat(64));
+
+    let mut export = evidence(&operation, Side::Export, &"b".repeat(64));
+    export.volumes.get_mut("temporary").unwrap().entries = 2;
+    assert_eq!(
+        record_move_evidence(&mut operation, &import, &export).unwrap_err(),
+        "temporary storage move entry counts differ (source 2, replacement 1)"
+    );
+    assert!(!operation.home.verified && !operation.temporary.verified);
+    assert!(operation.home.digest.is_none() && operation.temporary.digest.is_none());
+
+    export.volumes.get_mut("temporary").unwrap().entries = 1;
     record_move_evidence(&mut operation, &import, &export).unwrap();
     assert!(operation.home.verified && operation.temporary.verified);
 }

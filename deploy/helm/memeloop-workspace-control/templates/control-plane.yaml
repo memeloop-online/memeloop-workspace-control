@@ -177,6 +177,10 @@ spec:
               value: {{ .Values.workspace.storageShrink.xattrPolicy | quote }}
             - name: MWC_LONGHORN_NAMESPACE
               value: {{ .Values.workspace.storageShrink.longhornNamespace | quote }}
+            {{- if .Values.workspace.storageShrink.sourceNodeSnat }}
+            - name: MWC_STORAGE_MOVE_SOURCE_NODE_SNAT
+              value: "true"
+            {{- end }}
             {{- end }}
             - name: MWC_ENCRYPTION_KEY
               valueFrom:
