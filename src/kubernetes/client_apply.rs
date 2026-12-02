@@ -476,10 +476,22 @@ impl KubernetesCoordinator {
         workspace_id: Uuid,
     ) -> Result<(), ReconcileError> {
         match self.apply_owned(maps, name, desired, workspace_id).await {
-            Ok(_) => return Ok(()),
-            Err(error) if is_bootstrap_conflict(&error) => {}
-            Err(error) => return Err(error),
+            Ok(_) => Ok(()),
+            Err(error) if is_bootstrap_conflict(&error) => {
+                // Keep the rare recovery future off the joined startup stack.
+                Box::pin(self.recover_bootstrap_field(maps, name, desired, workspace_id)).await
+            }
+            Err(error) => Err(error),
         }
+    }
+
+    async fn recover_bootstrap_field(
+        &self,
+        maps: &Api<ConfigMap>,
+        name: &str,
+        desired: &ConfigMap,
+        workspace_id: Uuid,
+    ) -> Result<(), ReconcileError> {
         let Some(existing) = observe_request(
             workspace_id,
             "ConfigMap",
