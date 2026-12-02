@@ -267,7 +267,7 @@ async fn pod_replacement_or_status_change_rejects_scratch_recovery_delete() {
 }
 
 #[tokio::test]
-async fn missing_scratch_recovery_leaves_live_and_legacy_pods_alone() {
+async fn missing_scratch_recovery_leaves_active_and_ephemeral_consumers_alone() {
     for (ephemeral, active) in [(true, false), (false, true)] {
         let (workspace, mock, coordinator, pod, scratch, _) = stalled_scratch(ephemeral, true);
         mock.remove(&scratch);

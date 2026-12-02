@@ -19,7 +19,8 @@ use crate::{
 impl KubernetesCoordinator {
     /// Restore an absent managed scratch claim during runtime recovery. A recreated
     /// WFFC claim may also need its assigned, inactive Pod to re-enter scheduling.
-    // Ordinary lifecycle jobs already apply the claim and reapply after their checkpoint.
+    ///
+    /// Ordinary lifecycle jobs already apply the claim and reapply after their checkpoint.
     pub(crate) async fn recover_scratch_scheduling(
         &self,
         workspace: &Workspace,
@@ -38,8 +39,9 @@ impl KubernetesCoordinator {
         let runtime = self.builder.runtime_names(workspace)?;
         let names = &runtime.resources;
         let namespace = workspace.runtime.namespace();
+        let pod_name = names.pod_ordinal_zero();
         let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-        let Some(pod) = pods.get_opt(&names.pod_ordinal_zero()).await? else {
+        let Some(pod) = pods.get_opt(&pod_name).await? else {
             return Ok(());
         };
         self.builder
@@ -87,12 +89,6 @@ impl KubernetesCoordinator {
         if !inactive || !empty_recreated_scratch(&claim, &pod, ephemeral) {
             return Ok(());
         }
-        let (Some(pod_uid), Some(pod_version)) = (
-            pod.metadata.uid.as_ref(),
-            pod.metadata.resource_version.as_ref(),
-        ) else {
-            return Ok(());
-        };
         let Some(class_name) = claim
             .spec
             .as_ref()
@@ -113,9 +109,27 @@ impl KubernetesCoordinator {
         {
             return Ok(());
         }
+        self.replace_inactive_scratch_consumer(workspace, &pods, &pod_name, &pod, &scratch_name)
+            .await
+    }
+
+    async fn replace_inactive_scratch_consumer(
+        &self,
+        workspace: &Workspace,
+        pods: &Api<Pod>,
+        pod_name: &str,
+        pod: &Pod,
+        scratch_name: &str,
+    ) -> Result<(), ReconcileError> {
+        let (Some(pod_uid), Some(pod_version)) = (
+            pod.metadata.uid.as_ref(),
+            pod.metadata.resource_version.as_ref(),
+        ) else {
+            return Ok(());
+        };
         match pods
             .delete(
-                &names.pod_ordinal_zero(),
+                pod_name,
                 &DeleteParams::default().preconditions(Preconditions {
                     uid: Some(pod_uid.clone()),
                     resource_version: Some(pod_version.clone()),
