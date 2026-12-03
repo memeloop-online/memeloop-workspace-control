@@ -7,7 +7,7 @@ Memeloop Workspace Control（MWC）是一个开源的 Kubernetes 工作区控制
 工作区，在启动时注入加密的凭据与文件，并通过 SSH、网页终端和带鉴权的
 端口映射提供访问。
 
-![工作区资源总览，使用合成示例数据](docs-site/static/img/screenshots/workspaces-desktop.png)
+![工作区资源总览](docs-site/static/img/screenshots/workspaces-desktop.png)
 
 ## 功能
 
@@ -26,7 +26,7 @@ Memeloop Workspace Control（MWC）是一个开源的 Kubernetes 工作区控制
 - **WebAssembly 插件** —— 创建策略、API 中间件、自定义路由和控制台
   界面，基于版本化 WIT 接口。
 
-![统一设置，使用合成示例数据](docs-site/static/img/screenshots/settings-desktop.png)
+![设置总览](docs-site/static/img/screenshots/settings-desktop.png)
 
 ## 架构
 

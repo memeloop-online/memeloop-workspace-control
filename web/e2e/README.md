@@ -31,6 +31,5 @@ SCREENSHOT_DIR=/tmp/mwc-docs-screenshots \
 node e2e/capture-settings-docs.mjs
 ```
 
-The browser uses a fresh context, loads the console's static files, and
-intercepts the API with synthetic fixtures. It does not need a real session
-or API key. Review the images before publishing them.
+The browser loads the deployed interface and fills it with demo data from
+the capture script. Review the images before publishing them.

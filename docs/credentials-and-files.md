@@ -12,7 +12,7 @@ These are separate from the personal API keys used to authenticate to MWC.
 Items are defined once and resolved into every matching workspace at start
 time, so rotating a secret does not require recreating workspaces.
 
-![Environment variables and files editor with synthetic demo data](/img/screenshots/credentials-desktop.png)
+![Environment variables and files editor](/img/screenshots/credentials-desktop.png)
 
 ## Scopes and cascade
 

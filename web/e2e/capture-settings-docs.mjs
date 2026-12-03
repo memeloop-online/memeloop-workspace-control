@@ -113,7 +113,7 @@ async function labelDemo(page) {
     .evaluate((img) => img.decode());
   await page.evaluate(() => {
     const badge = document.createElement("div");
-    badge.textContent = "MWC DEMO · SYNTHETIC DATA";
+    badge.textContent = "MWC DEMO";
     Object.assign(badge.style, {
       position: "fixed", right: "16px", bottom: "16px", zIndex: "2147483647",
       padding: "8px 12px", borderRadius: "6px", background: "#16324f",
@@ -134,7 +134,7 @@ try {
   async function prepareContext(context, { signedIn = true } = {}) {
     await context.routeWebSocket("**/*", (socket) => socket.close());
     await context.addInitScript((signedIn) => {
-      if (signedIn) sessionStorage.setItem("mwc.api-token", "synthetic-demo-auth-placeholder");
+      if (signedIn) sessionStorage.setItem("mwc.api-token", "mwc-demo-browser-session-placeholder");
       localStorage.setItem("mwc.locale", "en");
       localStorage.setItem("mwc.organization-id", "demo-organization");
       localStorage.setItem("mwc.view", "workspaces");

@@ -11,11 +11,11 @@ A workspace is an isolated, per-user Kubernetes workload created from a
 reviewed template. The control plane owns its full lifecycle: provisioning,
 credential injection, state transitions, reconciliation, and teardown.
 
-![Workspace list with synthetic resource usage](/img/screenshots/workspaces-desktop.png)
+![Workspace list with resource usage and status](/img/screenshots/workspaces-desktop.png)
 
 The same resource summary and lifecycle actions adapt to narrow screens:
 
-![Mobile navigation with synthetic demo data](/img/screenshots/workspaces-mobile.png)
+![Workspace navigation on mobile](/img/screenshots/workspaces-mobile.png)
 
 ## Lifecycle
 

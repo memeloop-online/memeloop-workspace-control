@@ -8,7 +8,7 @@ reviewed templates and an image allowlist, injects encrypted credentials and
 files at startup, and provides access over SSH, a browser terminal, and
 authenticated port mappings.
 
-![Workspace resource overview with synthetic demo data](docs-site/static/img/screenshots/workspaces-desktop.png)
+![Workspace resource overview](docs-site/static/img/screenshots/workspaces-desktop.png)
 
 ## Capabilities
 
@@ -29,7 +29,7 @@ authenticated port mappings.
 - **WebAssembly plugins** — creation policies, API middleware, custom routes,
   and console surfaces through a versioned WIT interface.
 
-![Unified Settings with synthetic demo data](docs-site/static/img/screenshots/settings-desktop.png)
+![Settings overview](docs-site/static/img/screenshots/settings-desktop.png)
 
 ## Architecture
 

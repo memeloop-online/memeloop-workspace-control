@@ -64,8 +64,8 @@ The web console is served from the same listener.
 On deployments with OpenID Connect enabled, choose **Sign in with single sign-on**.
 The first time you connect an identity, choose **Link single sign-on** and
 confirm with a current API key that has your MWC account's full permissions.
-A restricted key cannot link an account. **Sign in with API key** remains
-available, and the REST API accepts scoped API keys.
+You can also choose **Sign in with API key**. The REST API accepts scoped
+API keys.
 
 ![Console sign-in options](/img/screenshots/sign-in.png)
 

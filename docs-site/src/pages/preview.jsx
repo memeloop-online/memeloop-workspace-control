@@ -11,7 +11,7 @@ export default function Preview() {
       title={translate({ id: 'preview.title', message: 'Product preview' })}
       description={translate({
         id: 'preview.description',
-        message: 'A read-only tour of the Memeloop Workspace Control console with local sample data',
+        message: 'A tour of the Memeloop Workspace Control console with demo data',
       })}>
       <header className={styles.hero}>
         <h1 className={styles.heroTitle}>
@@ -25,7 +25,7 @@ export default function Preview() {
         </p>
         <p className={styles.heroNote}>
           <Translate id="preview.note">
-            This preview uses local sample data and is read-only.
+            Try the workspace and credential views with demo data.
           </Translate>
         </p>
       </header>
@@ -60,8 +60,7 @@ export default function Preview() {
           </h2>
           <p className={styles.sectionCaption}>
             <Translate id="preview.next.caption">
-              Ready for the real thing? The quick start walks through deploying the control plane
-              and launching your first workspace.
+              Follow the quick start to deploy the control plane and launch your first workspace.
             </Translate>
           </p>
           <p>
