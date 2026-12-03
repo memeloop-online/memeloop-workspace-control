@@ -6,6 +6,11 @@ on:
   pull_request:
     paths: ['ops/scratch-runtime/**', 'tests/runtime_product_storage*', 'tests/runtime-product-vm/**', 'src/kubernetes/workspace_pod*', 'src/kubernetes/workspace_pod/**', '.github/workflows/runtime-product-storage.yml']
   workflow_dispatch:
+    inputs:
+      online_bundle_proof:
+        description: Run the experimental per-task isolation proof without publishing
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -33,6 +38,7 @@ jobs:
           bash -n tests/runtime-product-vm/prepare-public-inputs.sh
           bash -n tests/runtime-product-vm/workspace-reboot-guest.sh
           bash -n ops/scratch-runtime/stage-release.sh
+          bash -n ops/scratch-runtime/ci/online-bundle-proof.sh
           python3 -m py_compile tests/runtime_product_storage_bdi.py tests/runtime-product-vm/*.py
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
@@ -95,6 +101,17 @@ jobs:
           install -m 0755 bin/containerd "$RUNNER_TEMP/product-storage-bin/containerd-shim-cleanup"
           mkdir -p "$RUNNER_TEMP/containerd-licenses"
           cp LICENSE NOTICE "$RUNNER_TEMP/containerd-licenses/"
+      - name: Build the isolated experimental daemon (CI only)
+        if: inputs.online_bundle_proof
+        working-directory: ci-containerd-source
+        env:
+          CGO_ENABLED: '1'
+        run: |
+          candidate="$GITHUB_WORKSPACE/ops/scratch-runtime/ci/containerd-private-bundle.patch"
+          git apply --check "$candidate"
+          git apply "$candidate"
+          make VERSION=v2.3.2-k3s2-private-bundle-proof REVISION="$CONTAINERD_BASE_SHA+$CONTAINERD_CLEANUP_SHA" bin/containerd
+          install -m 0755 bin/containerd "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof"
       - name: Build exact renderer fixtures and probe (CI only)
         run: |
           mkdir -p artifacts "$RUNNER_TEMP/product-storage-fixtures" "$RUNNER_TEMP/product-storage-bin"
@@ -166,6 +183,7 @@ jobs:
           bash tests/runtime-product-vm/prepare-public-inputs.sh "$RUNNER_TEMP/product-storage-inputs"
           echo "MWC_PRODUCT_STORAGE_INPUTS=$RUNNER_TEMP/product-storage-inputs" >> "$GITHUB_ENV"
       - name: Verify native and gVisor workspace storage across cold boot
+        if: ${{ !inputs.online_bundle_proof }}
         run: |
           status=0
           for runtime in mwc-native mwc-runsc; do
@@ -180,16 +198,20 @@ jobs:
           done
           exit "$status"
       - name: Actual Rust product and TopoLVM lifecycle
+        env:
+          MWC_ONLINE_BUNDLE_PROOF: ${{ inputs.online_bundle_proof }}
         run: |
           status=0
-          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_WORKSPACE,RUNNER_TEMP,PRODUCT_RENDERER_SHA,WRAPPER_SHA,MWC_PRODUCT_STORAGE_INPUTS \
+          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_WORKSPACE,RUNNER_ENVIRONMENT,RUNNER_TEMP,PRODUCT_RENDERER_SHA,WRAPPER_SHA,MWC_PRODUCT_STORAGE_INPUTS,MWC_ONLINE_BUNDLE_PROOF \
             unshare --mount --propagation private bash tests/runtime_product_storage.sh || status=$?
           sudo chown -R "$(id -u):$(id -g)" artifacts
           exit "$status"
       - name: Package the runtime files from this passing CSI run
+        if: ${{ !inputs.online_bundle_proof }}
         run: |
           bash ops/scratch-runtime/stage-release.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ !inputs.online_bundle_proof }}
         with:
           name: scratch-runtime-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/scratch-runtime-oci/

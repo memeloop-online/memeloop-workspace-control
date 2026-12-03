@@ -1,0 +1,145 @@
+diff --git a/core/runtime/v2/task_manager.go b/core/runtime/v2/task_manager.go
+--- a/core/runtime/v2/task_manager.go
++++ b/core/runtime/v2/task_manager.go
+@@ -57,6 +57,7 @@
+ type TaskConfig struct {
+ 	// Supported platforms
+ 	Platforms []string `toml:"platforms"`
++	PrivateBundleRuntimePaths []string `toml:"private_bundle_runtime_paths"`
+ }
+ 
+ func init() {
+@@ -120,7 +121,8 @@
+ 				root:    root,
+ 				state:   state,
+ 				manager: shimManager,
+-				mounts:  mounts,
++				mounts: mounts,
++				privateBundleRuntimePaths: config.PrivateBundleRuntimePaths,
+ 			}, nil
+ 		},
+ 	})
+@@ -132,6 +134,7 @@
+ 	state   string
+ 	manager *ShimManager
+ 	mounts  mount.Manager
++	privateBundleRuntimePaths []string
+ }
+ 
+ // NewTaskManager creates a new task manager instance.
+@@ -166,6 +169,11 @@
+ 			bundle.Delete()
+ 		}
+ 	}()
++	if bundle.Namespace == "k8s.io" && slices.Contains(m.privateBundleRuntimePaths, opts.Runtime) {
++		if err := bundle.makePrivate(); err != nil {
++			return nil, fmt.Errorf("prepare private task bundle: %w", err)
++		}
++	}
+ 
+ 	log.G(ctx).WithFields(log.Fields{
+ 		"id":      taskID,
+diff --git a/core/runtime/v2/bundle.go b/core/runtime/v2/bundle.go
+--- a/core/runtime/v2/bundle.go
++++ b/core/runtime/v2/bundle.go
+@@ -138,6 +138,9 @@
+ 	if err := os.Remove(rootfs); err != nil && !os.IsNotExist(err) {
+ 		return fmt.Errorf("failed to remove bundle rootfs: %w", err)
+ 	}
++	if err := b.removePrivateMount(); err != nil {
++		return fmt.Errorf("remove private task bundle: %w", err)
++	}
+ 	err := atomicDelete(b.Path)
+ 	if err == nil {
+ 		if werr == nil {
+diff --git a/core/runtime/v2/bundle_private_linux.go b/core/runtime/v2/bundle_private_linux.go
+new file mode 100644
+--- /dev/null
++++ b/core/runtime/v2/bundle_private_linux.go
+@@ -0,0 +1,70 @@
++package v2
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strconv"
++
++	"github.com/moby/sys/mountinfo"
++	"golang.org/x/sys/unix"
++)
++
++// Only TaskManager's explicitly configured runtime paths get this mount.
++// The shim mounts the task overlay under this private parent.
++const privateMountMarker = ".mwc-private-mount-id"
++
++func (b *Bundle) makePrivate() (retErr error) {
++	if err := unix.Mount(b.Path, b.Path, "", unix.MS_BIND, ""); err != nil {
++		return err
++	}
++	defer func() {
++		if retErr != nil {
++			retErr = errors.Join(retErr, unix.Unmount(b.Path, 0))
++		}
++	}()
++	if err := unix.Mount("", b.Path, "", unix.MS_PRIVATE, ""); err != nil {
++		return err
++	}
++	m, err := b.exactBundleMount()
++	if err != nil {
++		return err
++	}
++	return os.WriteFile(filepath.Join(b.Path, privateMountMarker), []byte(strconv.Itoa(m.ID)), 0600)
++}
++
++func (b *Bundle) removePrivateMount() error {
++	marker := filepath.Join(b.Path, privateMountMarker)
++	id, err := os.ReadFile(marker)
++	if errors.Is(err, os.ErrNotExist) {
++		return nil // ordinary bundle
++	}
++	if err != nil {
++		return err
++	}
++	m, err := b.exactBundleMount()
++	if err != nil {
++		return err
++	}
++	if strconv.Itoa(m.ID) != string(id) {
++		return fmt.Errorf("task bundle mount identity changed")
++	}
++	if err := unix.Unmount(b.Path, 0); err != nil {
++		return err
++	}
++	return os.Remove(marker)
++}
++
++func (b *Bundle) exactBundleMount() (*mountinfo.Info, error) {
++	mounts, err := mountinfo.GetMounts(func(m *mountinfo.Info) (bool, bool) {
++		return m.Mountpoint != b.Path, false
++	})
++	if err != nil {
++		return nil, err
++	}
++	if len(mounts) != 1 || mounts[0].Optional != "" {
++		return nil, fmt.Errorf("expected exactly one private task bundle mount")
++	}
++	return mounts[0], nil
++}
+diff --git a/core/runtime/v2/bundle_private_other.go b/core/runtime/v2/bundle_private_other.go
+new file mode 100644
+--- /dev/null
++++ b/core/runtime/v2/bundle_private_other.go
+@@ -0,0 +1,11 @@
++//go:build !linux
++
++package v2
++
++import "errors"
++
++func (*Bundle) makePrivate() error {
++	return errors.New("private task bundles are supported only on Linux")
++}
++
++func (*Bundle) removePrivateMount() error { return nil }
