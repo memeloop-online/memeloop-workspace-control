@@ -59,7 +59,15 @@ MWC 有三种角色：
 - 组织：`GET`/`PUT /api/v1/organizations/{organization_id}/quota`。
 - 用户：`GET`/`PUT /api/v1/admin/users/{user_id}/quota`。
 
-## 节点池与扩缩容
+## 运行位置与扩缩容
+
+在 **设置 → 系统 → 运行位置** 管理模板和工作区使用的节点池。位置 ID 创建后不可修改。
+必选主机名限制可调度的节点；首选主机名会影响调度，但节点需要有空余资源。这些设置
+都不会预留容量。停用一个位置后，已有工作区保留其分配，新建工作区时无法再选它。
+
+![系统设置中的运行位置](/img/screenshots/run-locations-desktop.png)
+
+![位置编辑器中的必选和首选主机名](/img/screenshots/run-location-editor.png)
 
 - `GET`/`PUT`/`DELETE /api/v1/admin/node-pools[/{name}]` —— 管理模板与调度
   约束引用的节点池。

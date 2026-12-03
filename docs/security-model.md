@@ -35,11 +35,10 @@ the responsibilities that remain with deployers.
 - **RBAC** — system administrator, organization administrator, and member
   roles with distinct permissions.
 - **Scoped API keys** — keys carry fine-grained scopes, mandatory expiry
-  (≤ 365 days), and optional template restrictions. Plaintext values are
-  available for repeated copying by their owner or an authorized administrator
-  when plaintext was retained. Ordinary self-service lists expose summaries;
-  the token is retrieved only for an explicit Copy action. Historical hash-only
-  keys cannot be reconstructed and are not automatically rotated.
+  (≤ 365 days), and optional template restrictions. Personal key lists return
+  metadata. The owner or an authorized administrator can retrieve a retained
+  key value with **Copy**. See [Settings](./settings.md) to replace an older key
+  stored only as a hash.
 - **Short-lived tickets** — web terminal and port-mapping sessions are
   established through single-use tickets, then held in `HttpOnly`, `Secure`,
   `SameSite=Lax` session cookies.

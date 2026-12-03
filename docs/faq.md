@@ -29,14 +29,13 @@ Only if the item is not locked. Locked organization items are always injected;
 unlocked items can be deselected with `organization_injection_refs` at
 creation time.
 
-## Is the API key retrievable later?
+## How do I copy or replace an API key?
 
-Yes, if its plaintext was retained. The owner can use **Settings → Personal →
-API keys → Copy**, including after a page refresh; the list itself exposes only
-summaries. An authorized administrator can copy another user's retained key via
-**Settings → Organization → Users and roles → Credential configuration**. Historical
-hash-only keys cannot be reconstructed. Create a replacement deliberately;
-MWC does not rotate them automatically.
+To copy a retained key, open **Settings → Personal → API keys** and choose
+**Copy**. Administrators with key management permissions can copy a user's
+retained key from **Settings → Organization → Users and roles → Credential
+configuration**. For a key stored only as a hash, create a replacement, update
+the clients that use it, then revoke the old key.
 
 ## Does the port mapping expose my app publicly?
 

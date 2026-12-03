@@ -10,18 +10,13 @@ sidebar_position: 6
 The console has one **Settings** navigation entry for personal preferences and
 administrative controls. Older `#administration` links continue to open it.
 
-![Unified Settings in the CI browser with sanitized MWC Demo data](/img/screenshots/settings-desktop.png)
-
-All screenshots on this page are CI browser captures of sanitized demo data,
-not production accounts or secrets.
+![Settings overview](/img/screenshots/settings-desktop.png)
 
 ## Find a setting
 
-Choose **Personal**, **Organization**, or **System**, then search for a section
-by its title, description, or related term. Search filters individual sections,
-not just the whole category. Only sections you are authorized to use appear in
-the category list or search results; a missing section may require a different
-role or API-key scope. Empty results mean no accessible section matches.
+Search by title, description, or related term. Choose **Personal**,
+**Organization**, or **System** to narrow the results. Results reflect your
+role and API-key scopes.
 
 ![Search narrowed to the appearance and language section](/img/screenshots/settings-search.png)
 
@@ -33,19 +28,15 @@ management capabilities and their REST endpoints.
 
 ## Copy an API key again
 
-In **Personal → API keys**, choose **Copy** on your own key, even if no
-organization is selected. You can repeat this after refreshing the page when
-the key's plaintext was retained. The list
-contains metadata only; the token is fetched on the explicit Copy action and
-should be stored in a password manager. Authorized administrators can copy a
-different user's retained key in **Organization → Users and roles → Credential
-configuration**. Access is governed by the same permissions as key management.
+Open **Personal → API keys** and choose **Copy** next to your key. If MWC retained the key value, you can copy it again after
+refreshing the page. Save the value in a password manager. Administrators
+with key management permissions can copy a user's retained key from
+**Organization → Users and roles → Credential configuration**.
 
-![Personal API-key summary in the sanitized demo; no token value is shown](/img/screenshots/user-api-keys.png)
+![Personal API key list](/img/screenshots/user-api-keys.png)
 
-Older hash-only keys have no recoverable plaintext. Copy cannot reconstruct
-them. Create a replacement key intentionally and revoke the old one after
-updating its consumers; the system does not rotate keys automatically.
+For an older key stored only as a hash, create a replacement, update the clients
+that use it, then revoke the old key.
 
 ## Injection settings
 

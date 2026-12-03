@@ -57,7 +57,26 @@ export API_KEY='<saved MWC_ADMIN_TOKEN value>'
 curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 ```
 
-The web console is served from the same listener. Health endpoints:
+The web console is served from the same listener.
+
+## Sign in to the console
+
+On deployments with OpenID Connect enabled, choose **Sign in with single sign-on**.
+The first time you connect an identity, choose **Link single sign-on** and
+confirm with a current API key that has your MWC account's full permissions.
+You can also choose **Sign in with API key**. The REST API accepts scoped
+API keys.
+
+![Console sign-in options](/img/screenshots/sign-in.png)
+
+To enable single sign-on, set the chart's `oidc.origin`, `oidc.issuer`,
+`oidc.clientId`, and `oidc.clientSecretName`. The Secret key defaults to
+`client-secret`; change it with `oidc.clientSecretKey` if needed. Register
+`<origin>/api/v1/auth/oidc/callback` on the identity provider's confidential client.
+
+## Health checks and Kubernetes access
+
+Health endpoints:
 
 - `GET /livez` — process liveness.
 - `GET /readyz` — database connectivity check.

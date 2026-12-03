@@ -4,7 +4,8 @@ import { chromium } from "playwright-core";
 
 const baseUrl = process.env.E2E_BASE_URL ?? process.env.baseURL ?? process.env.BASE_URL ?? "http://127.0.0.1:4173";
 const screenshotDir = resolve(process.env.SCREENSHOT_DIR ?? "./settings-screenshots");
-const origin = new URL(baseUrl).origin;
+const consoleUrl = new URL(baseUrl);
+const origin = consoleUrl.origin;
 const organizationId = "demo-organization";
 const demoKey = {
   id: "demo-key", name: "Demo automation key", prefix: "demo…",
@@ -52,7 +53,9 @@ const demoRuntimes = demoWorkspaces.map(({ workspace }) => ({
     persistent_storage: storage(workspace.resources.disk_gib, workspace.id === "demo-web" ? 3 : 2, "persistent_volume"),
     temporary_storage: storage(8, workspace.id === "demo-web" ? 1 : 0, "ephemeral_volume"),
     metrics_available: workspace.state === "ready", node_name: workspace.state === "ready" ? "demo-node" : null,
-    pods: [], metrics: [], events: [],
+    pods: [], metrics: workspace.state === "ready"
+      ? [{ pod: "demo-web-0", container: "workspace", cpu: "320m", memory: "768Mi" }]
+      : [], events: [],
   },
 }));
 
@@ -60,7 +63,7 @@ function fixture(path) {
   if (path === "/api/v1/me") return {
     user_id: "demo-admin", display_name: "Alex Demo", system_admin: true,
     memberships: [{ organization_id: organizationId, role: "organization_admin" }],
-    api_key_scopes: ["manage_system", "manage_organization", "manage_members", "manage_api_keys", "read_workspace"],
+    api_key_scopes: ["manage_system", "manage_organization", "manage_members", "manage_api_keys", "read_workspace", "create_workspace", "change_workspace_state"],
     api_key_expires_at: 2_100_000_000, allowed_template_ids: null,
   };
   if (path === "/api/v1/me/profile") return { display_name: "Alex Demo", avatar_url: null };
@@ -106,9 +109,11 @@ function fixture(path) {
 }
 
 async function labelDemo(page) {
+  await page.locator('img[src="/memeloop-workspace-control-icon.png"]').first()
+    .evaluate((img) => img.decode());
   await page.evaluate(() => {
     const badge = document.createElement("div");
-    badge.textContent = "MWC DEMO · SANITIZED DATA · CI BROWSER CAPTURE";
+    badge.textContent = "MWC DEMO";
     Object.assign(badge.style, {
       position: "fixed", right: "16px", bottom: "16px", zIndex: "2147483647",
       padding: "8px 12px", borderRadius: "6px", background: "#16324f",
@@ -126,13 +131,14 @@ const browser = await chromium.launch({
 });
 
 try {
-  async function prepareContext(context) {
-    await context.addInitScript(() => {
-      sessionStorage.setItem("mwc.api-token", "sanitized-demo-auth-placeholder");
+  async function prepareContext(context, { signedIn = true } = {}) {
+    await context.routeWebSocket("**/*", (socket) => socket.close());
+    await context.addInitScript((signedIn) => {
+      if (signedIn) sessionStorage.setItem("mwc.api-token", "mwc-demo-browser-session-placeholder");
       localStorage.setItem("mwc.locale", "en");
       localStorage.setItem("mwc.organization-id", "demo-organization");
       localStorage.setItem("mwc.view", "workspaces");
-    });
+    }, signedIn);
     await context.route("**/*", async (route) => {
       const request = route.request();
       const url = new URL(request.url());
@@ -140,8 +146,16 @@ try {
         unexpected.push(`external request: ${url.origin}`);
         return route.abort();
       }
-      if (!url.pathname.startsWith("/api/")) return route.continue();
-      if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: false, signed_in: false } });
+      if (request.method() === "GET" && (
+        url.pathname === consoleUrl.pathname ||
+        url.pathname.startsWith("/assets/") ||
+        url.pathname === "/memeloop-workspace-control-icon.png"
+      )) return route.continue();
+      if (!url.pathname.startsWith("/api/")) {
+        unexpected.push(`unexpected resource: ${request.method()} ${url.pathname}`);
+        return route.abort();
+      }
+      if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: !signedIn, signed_in: false } });
       const response = request.method() === "GET" ? fixture(url.pathname) : undefined;
       if (request.method() !== "GET" || (response === undefined && url.pathname !== `/api/v1/organizations/${organizationId}/quota`)) {
         unexpected.push(`${request.method()} ${url.pathname}`);
@@ -151,44 +165,49 @@ try {
     });
   }
 
-  const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1 });
+  const context = await browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1, serviceWorkers: "block" });
   await prepareContext(context);
   const page = await context.newPage();
   await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
   await page.getByText("Demo Web Workspace", { exact: true }).waitFor();
   await labelDemo(page);
-  await page.screenshot({ path: join(screenshotDir, "workspaces-desktop.png"), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: join(screenshotDir, "workspaces-desktop.png"), animations: "disabled" });
 
   await page.getByRole("button", { name: "Environment Variables & Files", exact: true }).click();
   await page.getByText("demo-editor-mode", { exact: true }).waitFor();
-  await page.screenshot({ path: join(screenshotDir, "credentials-desktop.png"), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: join(screenshotDir, "credentials-desktop.png"), animations: "disabled" });
 
   await page.getByRole("button", { name: "Settings", exact: true }).click();
   await page.getByTestId("settings-section-profile").waitFor();
-  await page.screenshot({ path: join(screenshotDir, "settings-desktop.png"), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: join(screenshotDir, "settings-desktop.png"), animations: "disabled" });
 
   await page.getByTestId("settings-search").fill("Run locations");
   const locations = page.getByTestId("settings-section-run-locations");
   await locations.getByText("Demo pool", { exact: true }).waitFor();
-  await page.screenshot({ path: join(screenshotDir, "run-locations-desktop.png"), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: join(screenshotDir, "run-locations-desktop.png"), animations: "disabled" });
   await locations.getByRole("button", { name: "Create location", exact: true }).click();
-  await page.getByRole("dialog").waitFor();
-  await page.screenshot({ path: join(screenshotDir, "run-location-editor.png"), fullPage: true, animations: "disabled" });
+  const locationEditor = page.getByRole("dialog");
+  await locationEditor.getByRole("heading", { name: "Create location" }).waitFor();
+  await locationEditor.getByLabel("Location ID").fill("demo-build");
+  await locationEditor.getByLabel("Display name").fill("Demo build pool");
+  await locationEditor.getByLabel("Required hostnames").fill("demo-node-01\ndemo-node-02");
+  await locationEditor.getByLabel("Preferred hostnames").fill("demo-node-01");
+  await page.screenshot({ path: join(screenshotDir, "run-location-editor.png"), animations: "disabled" });
   await page.getByRole("dialog").getByRole("button", { name: "Cancel", exact: true }).click();
 
   await page.getByTestId("settings-search").fill("appearance");
   await page.getByTestId("settings-section-appearance").waitFor();
-  await page.screenshot({ path: join(screenshotDir, "settings-search.png"), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: join(screenshotDir, "settings-search.png"), animations: "disabled" });
 
   await page.getByTestId("settings-search").fill("");
   await page.getByRole("button", { name: "Personal", exact: true }).click();
   await page.getByTestId("settings-section-api-keys").waitFor();
   await page.getByText("Demo automation key", { exact: true }).waitFor();
-  await page.screenshot({ path: join(screenshotDir, "user-api-keys.png"), fullPage: true, animations: "disabled" });
+  await page.screenshot({ path: join(screenshotDir, "user-api-keys.png"), animations: "disabled" });
 
   await context.close();
 
-  const mobileContext = await browser.newContext({ viewport: { width: 390, height: 1154 }, deviceScaleFactor: 1, isMobile: true, hasTouch: true });
+  const mobileContext = await browser.newContext({ viewport: { width: 390, height: 1154 }, deviceScaleFactor: 1, serviceWorkers: "block", isMobile: true, hasTouch: true });
   await prepareContext(mobileContext);
   const mobilePage = await mobileContext.newPage();
   await mobilePage.goto(baseUrl, { waitUntil: "domcontentloaded" });
@@ -199,7 +218,19 @@ try {
   await mobilePage.screenshot({ path: join(screenshotDir, "workspaces-mobile.png"), animations: "disabled" });
   await mobileContext.close();
 
+  const signInContext = await browser.newContext({ viewport: { width: 1440, height: 960 }, deviceScaleFactor: 1, serviceWorkers: "block" });
+  await prepareContext(signInContext, { signedIn: false });
+  const signInPage = await signInContext.newPage();
+  await signInPage.goto(baseUrl, { waitUntil: "domcontentloaded" });
+  await signInPage.getByRole("button", { name: "Sign in with single sign-on", exact: true }).waitFor();
+  await labelDemo(signInPage);
+  await signInPage.screenshot({ path: join(screenshotDir, "sign-in.png"), animations: "disabled" });
+  await signInContext.close();
+
   if (unexpected.length) throw new Error(`Unexpected demo requests: ${unexpected.join(", ")}`);
+} catch (error) {
+  if (unexpected.length) console.error(`Unexpected demo requests: ${unexpected.join(", ")}`);
+  throw error;
 } finally {
   await browser.close();
 }

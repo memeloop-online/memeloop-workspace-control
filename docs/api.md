@@ -28,23 +28,21 @@ roles → Credential configuration**. Users manage their own keys from
 - Every key carries at least one fine-grained scope.
 - Expiry is a Unix timestamp at most 365 days in the future.
 - Authorized system administrators with both `manage_system` and
-  `manage_api_keys` can copy a user's retained plaintext key from its editor;
-  self-service list responses remain summary-only.
+  `manage_api_keys` can copy a user's retained key from the editor. Personal
+  key list responses contain metadata.
 - Keys can optionally be restricted to specific template IDs: `null` means no
   additional restriction, `[]` means the key cannot create workspaces from any
   template.
 
 `GET /api/v1/me/api-keys/{key_id}/token` explicitly retrieves only the
 authenticated user's own active, unexpired key. The authenticating key must
-have `manage_api_keys`; this permission applies to retrieval, not to normal use
-of a `read_workspace`-only key. A successful response is `{"token":"..."}` with
-`Cache-Control: no-store`; clients should not persist the token in browser
-storage. Missing, other-user, other-installation, revoked, and expired keys
-return `404`. A historical hash-only key whose original token was not retained
-returns `409 api_key_token_unavailable`: the plaintext cannot be reconstructed,
-and retrieval does not rotate or replace the key. Failed authentication returns
-`401`; insufficient scope returns `403`. Retrieval audit metadata contains the
-key ID, never its token.
+have `manage_api_keys`. Use `read_workspace` for workspace reads. A successful
+response is `{"token":"..."}` with `Cache-Control: no-store`. Store tokens in a
+credential manager. Missing, other-user, other-installation, revoked, and
+expired keys return `404`. A key stored only as a hash returns
+`409 api_key_token_unavailable`; create a replacement and update its clients
+before revoking the old key. Failed authentication returns `401`; insufficient
+scope returns `403`. The operation record identifies the key by ID.
 
 Available scopes: `create_workspace`, `read_workspace`, `connect_workspace`,
 `change_workspace_state`, `delete_workspace`, `manage_organization`,

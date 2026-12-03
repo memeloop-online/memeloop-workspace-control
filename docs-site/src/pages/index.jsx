@@ -76,10 +76,10 @@ const STORIES = [
     image: 'img/screenshots/workspaces-desktop.png',
     alt: translate({
       id: 'home.story.workspaces.alt',
-      message: 'Workspace list with resource meters and status badges, captured in CI with sanitized demo data',
+      message: 'Workspace list with resource usage and status badges',
     }),
     width: 1440,
-    height: 1000,
+    height: 960,
   },
   {
     eyebrow: translate({ id: 'home.story.credentials.eyebrow', message: 'Environment variables and files' }),
@@ -106,10 +106,10 @@ const STORIES = [
     image: 'img/screenshots/credentials-desktop.png',
     alt: translate({
       id: 'home.story.credentials.alt',
-      message: 'Environment variables and files editor with sanitized demo data',
+      message: 'Environment variables and files editor',
     }),
     width: 1440,
-    height: 1000,
+    height: 960,
     reversed: true,
   },
   {
@@ -133,7 +133,7 @@ const STORIES = [
     image: 'img/screenshots/workspaces-mobile.png',
     alt: translate({
       id: 'home.story.mobile.alt',
-      message: 'Workspace console with mobile navigation open, captured in CI with sanitized demo data',
+      message: 'Workspace navigation on mobile',
     }),
     width: 390,
     height: 1154,
@@ -236,7 +236,7 @@ export default function Home() {
           <p className={styles.ctaBody}>
             <Translate id="home.cta.body">
               Deploy the control plane, connect a cluster, and launch the first workspace in
-              minutes — or explore the read-only preview first.
+              minutes — or explore the console preview first.
             </Translate>
           </p>
           <div className={styles.heroButtons}>

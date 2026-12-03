@@ -9,11 +9,11 @@ sidebar_position: 3
 
 工作区页面汇总实时资源用量、生命周期操作和访问入口。
 
-![CI 浏览器截取的工作区列表与脱敏演示资源用量](/img/screenshots/workspaces-desktop.png)
+![工作区列表、运行状态与资源用量](/img/screenshots/workspaces-desktop.png)
 
 窄屏布局保留相同的资源信息和操作能力：
 
-![CI 浏览器截取的移动端工作区导航，使用脱敏演示数据](/img/screenshots/workspaces-mobile.png)
+![移动端工作区导航](/img/screenshots/workspaces-mobile.png)
 
 工作区是从经过评审的模板创建的、隔离的按用户分配的 Kubernetes 工作负载。
 控制面拥有其完整生命周期：供给、凭据注入、状态转换、协调与拆除。
@@ -64,11 +64,19 @@ MWC 将持久用户数据与可再生数据分离：
 
 ## 调度与节点池
 
-管理员定义节点池（`PUT /api/v1/admin/node-pools/{name}`），映射到
-Kubernetes 节点选择器。模板通过 `placement.allowed_node_pools` 限制调度；
-用户可在创建时选择允许的节点池，也可事后通过
-`PUT /api/v1/workspaces/{workspace_id}/placement` 调整。
-`GET /api/v1/node-pools` 列出调用方可见的节点池。
+模板决定哪些节点池可用。在 **新建工作区 → 运行位置** 中，保留 **自动（模板默认）**
+即可使用模板的默认节点池。可以按池名或节点名搜索，展开节点池查看成员。选择整个池
+时由 Kubernetes 调度节点，也可以选择一台具体节点。创建工作区时，标记为
+**仅手动选择** 的节点必须直接选中。
+
+`GET /api/v1/node-pools` 列出已启用的节点池、能否按整个池选择，以及可单独选择的
+节点。调用创建 API 时，省略 `node_pool` 即使用模板默认值；指定具体节点时，同时
+发送 `node_pool` 和 `node_name`。工作区记录中的 `node_name` 是请求的主机名，
+实际运行节点以运行时接口为准。
+
+管理员可以在已停止的工作区中选择 **更改工作区位置**，或调用
+`PUT /api/v1/workspaces/{workspace_id}/placement`。如果 Home 或保留的临时卷绑定到
+某个节点，新位置必须包含该节点。更改运行位置不会移动存储。
 
 ## 更新镜像
 
