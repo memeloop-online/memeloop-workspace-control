@@ -32,8 +32,12 @@ PYTHON
 )
 failure_step=capacity
 test "$TARGET_BYTES" -gt "$used_bytes"
+destination=/destination
+if [ "${MWC_STORAGE_DESTINATION_LAYOUT:-}" = scratch-data ]; then
+    destination=/destination/data
+fi
 failure_step=verification
-python3 -I - <<'PYTHON' >/tmp/verification-result 2>/tmp/verification-errors
+python3 -I - "$destination" <<'PYTHON' >/tmp/verification-result 2>/tmp/verification-errors
 import hashlib
 import json
 import os
@@ -105,6 +109,6 @@ def verify(source, destination):
         step = "special-file"
         assert source_stat.st_rdev == destination_stat.st_rdev, "special file mismatch"
 
-verify("/source", "/destination")
+verify("/source", sys.argv[1])
 PYTHON
 printf '{"used_bytes":%s,"used_inodes":%s}' "$used_bytes" "$used_inodes" > /dev/termination-log

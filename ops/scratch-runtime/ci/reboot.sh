@@ -119,6 +119,7 @@ if [[ $mode == workspace ]]; then
     extra=("$RUNNER_TEMP/product-storage-bin/mwc-runsc-wrapper" "$dir/gvisor.tar.gz")
   fi
   scp -q "${options[@]}" -P 22345 "$vm_tests/"{workspace-reboot-guest.sh,topolvm-values.yaml} "$fixture" \
+    "$GITHUB_WORKSPACE/src/kubernetes/storage_shrink/"{copy.sh,verify.sh} \
     "$RUNNER_TEMP/product-storage-bin/"{mwc-runtime-wrapper,containerd-shim-cleanup,mwc-budget-probe} \
     "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
     "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "${extra[@]}" ubuntu@127.0.0.1:mwc-ci/
@@ -139,7 +140,8 @@ if [[ $mode == workspace ]]; then
   jq -es --arg first "$first" --arg second "$second" --arg runtime "$runtime" '
     length == 2 and map(.boot_id) == [$first,$second] and .[0].pod_uid == .[1].pod_uid and
     .[0].container_id != .[1].container_id and .[0].volumes == .[1].volumes and
-    all(.[]; .strict_ssh and .buildkit and .runtime==$runtime and (.volumes|length)==2 and
+    all(.[]; .strict_ssh and .converted_scratch_marker_over_ssh and .buildkit and
+      .runtime==$runtime and (.volumes|length)==2 and
       (.cri_version | test("^v?2[.]3[.]2-k3s2-shim-cleanup$")))
   ' "$dir/workspace-before.json" "$dir/workspace-after.json"
   workspace_step reclaim > "$dir/workspace-reclaimed.json"

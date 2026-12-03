@@ -136,6 +136,7 @@ fn request(workspace: &Workspace) -> StorageShrinkRequest {
         expected_generation: workspace.generation,
         reclaim_source: false,
         move_to: None,
+        upgrade_scratch_runtime: false,
     }
 }
 
@@ -398,6 +399,7 @@ async fn assert_atomic_node_move(database: Database) -> Database {
                 expected_generation: stopped.generation,
                 reclaim_source: false,
                 move_to: Some(target.clone()),
+                upgrade_scratch_runtime: false,
             },
             actor,
             8,
@@ -632,6 +634,260 @@ async fn postgres_moves_both_verified_volumes_and_placement_atomically_when_conf
         .execute(&admin)
         .await
         .unwrap();
+}
+
+fn scratch_upgrade_request(workspace: &Workspace) -> StorageShrinkRequest {
+    StorageShrinkRequest {
+        home_gib: None,
+        temporary_storage_gib: None,
+        expected_generation: workspace.generation,
+        reclaim_source: false,
+        move_to: None,
+        upgrade_scratch_runtime: true,
+    }
+}
+
+#[tokio::test]
+async fn scratch_runtime_upgrade_requires_a_stopped_supported_workspace_and_an_unmixed_request() {
+    let (_, mut stopped, _) = stopped_workspace().await;
+    let upgrade = scratch_upgrade_request(&stopped);
+    assert!(upgrade.validate(&stopped).is_ok());
+    let old_request = r#"{"home_gib":20,"temporary_storage_gib":8,"expected_generation":1,"reclaim_source":false}"#;
+    let old: StorageShrinkRequest = serde_json::from_str(old_request).unwrap();
+    assert!(!old.upgrade_scratch_runtime);
+    assert_eq!(serde_json::to_string(&old).unwrap(), old_request);
+    for invalid in [
+        StorageShrinkRequest {
+            home_gib: Some(20),
+            ..upgrade.clone()
+        },
+        StorageShrinkRequest {
+            temporary_storage_gib: Some(5),
+            ..upgrade.clone()
+        },
+        StorageShrinkRequest {
+            reclaim_source: true,
+            ..upgrade.clone()
+        },
+        StorageShrinkRequest {
+            move_to: Some(StorageMoveRequest {
+                node_pool: "east".to_owned(),
+                node_name: "east".to_owned(),
+            }),
+            ..upgrade.clone()
+        },
+    ] {
+        assert!(matches!(
+            invalid.validate(&stopped),
+            Err(StorageError::InvalidWorkspaceScratchRuntimeUpgrade)
+        ));
+    }
+    stopped.state = WorkspaceState::Ready;
+    assert!(matches!(
+        upgrade.validate(&stopped),
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    stopped.state = WorkspaceState::Stopped;
+    stopped.template.runtime_class_name = Some("custom-sandbox".to_owned());
+    assert!(matches!(
+        upgrade.validate(&stopped),
+        Err(StorageError::InvalidWorkspaceScratchRuntimeUpgrade)
+    ));
+}
+
+#[tokio::test]
+async fn scratch_runtime_cutover_updates_only_runtime_and_verified_scratch_while_stopped() {
+    for (runtime, destination_runtime) in [(None, "mwc-native"), (Some("gvisor"), "mwc-runsc")] {
+        let (database, stopped, actor) = stopped_workspace().await;
+        let scratch = runtime.map(|_| binding("retained-scratch", 10));
+        let home = runtime.map(|_| binding("retained-home", 60));
+        let mut template = stopped.template.clone();
+        template.runtime_class_name = runtime.map(str::to_owned);
+        let yaml = WorkspaceTemplateDocument::new("Storage shrink", template)
+            .to_yaml()
+            .unwrap();
+        let Database::Sqlite { pool, .. } = &database else {
+            unreachable!()
+        };
+        sqlx::query("UPDATE workspaces SET node_name = 'original-node', home_pvc_namespace = $1, home_pvc_name = $2, home_pvc_uid = $3, home_pvc_capacity_gib = $4, scratch_volume_binding_json = $5, template_snapshot_yaml = $6 WHERE id = $7")
+            .bind(home.as_ref().map(|v| v.namespace.as_str()))
+            .bind(home.as_ref().map(|v| v.claim_name.as_str()))
+            .bind(home.as_ref().map(|v| v.claim_uid.as_str()))
+            .bind(home.as_ref().map(|v| v.capacity_gib as i64))
+            .bind(scratch.as_ref().map(|v| serde_json::to_string(v).unwrap()))
+            .bind(yaml).bind(stopped.id.to_string()).execute(pool).await.unwrap();
+        let stopped = database.get_workspace(stopped.id).await.unwrap();
+        let request = scratch_upgrade_request(&stopped);
+        let mut operation = database
+            .enqueue_storage_shrink(stopped.id, request, actor, 7)
+            .await
+            .unwrap();
+        assert!(!SHRINK_ACCESS.allows(&operation));
+        assert_eq!(operation.home.source, home);
+        assert_eq!(operation.temporary.source, scratch);
+        let before = database.get_workspace(stopped.id).await.unwrap();
+
+        if let Some(scratch) = scratch.as_ref() {
+            let mut lost_source = operation.clone();
+            lost_source.temporary = StorageShrinkVolume::new(None);
+            lost_source.phase = StorageShrinkPhase::Switching;
+            assert!(matches!(
+                database
+                    .save_storage_shrink(&lost_source, ShrinkWorkspaceUpdate::None)
+                    .await,
+                Err(StorageError::WorkspaceStorageShrinkConflict)
+            ));
+            let temporary = &mut operation.temporary;
+            let destination = format!("shrink-{}-temporary", operation.id.simple());
+            temporary.destination = Some(binding(&destination, scratch.capacity_gib));
+            let local_scratch_identity = |name, class: &str| StorageVolumeIdentity {
+                csi_driver: "topolvm.io".to_owned(),
+                storage_class_name: class.to_owned(),
+                longhorn_namespace: None,
+                longhorn_volume_uid: None,
+                ..identity(name)
+            };
+            temporary.source_volume =
+                Some(local_scratch_identity(&scratch.claim_name, "old-scratch"));
+            temporary.destination_volume =
+                Some(local_scratch_identity(&destination, "managed-scratch"));
+            temporary.used_bytes = Some(2 << 30);
+            temporary.used_inodes = Some(500);
+            // A matching, persisted journal with no verified copy still cannot be switched.
+            operation.phase = StorageShrinkPhase::Switching;
+            database
+                .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .unwrap();
+            let mut cutover = operation.clone();
+            cutover.phase = StorageShrinkPhase::Completed;
+            cutover.switched = true;
+            assert!(matches!(
+                database
+                    .save_storage_shrink(&cutover, ShrinkWorkspaceUpdate::Switch)
+                    .await,
+                Err(StorageError::InvalidWorkspaceScratchRuntimeUpgrade)
+            ));
+            operation.temporary.verified = true;
+        }
+        operation.phase = StorageShrinkPhase::Switching;
+        database
+            .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+            .await
+            .unwrap();
+        let mut cutover = operation.clone();
+        cutover.phase = StorageShrinkPhase::Completed;
+        cutover.switched = true;
+        let mut different = cutover.clone();
+        different.temporary.used_inodes = Some(999);
+        assert!(matches!(
+            database
+                .save_storage_shrink(&different, ShrinkWorkspaceUpdate::Switch)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+        set_move_test_generation(&database, stopped.id, before.generation + 1).await;
+        assert!(matches!(
+            database
+                .save_storage_shrink(&cutover, ShrinkWorkspaceUpdate::Switch)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+        set_move_test_generation(&database, stopped.id, before.generation).await;
+        let unchanged = database.get_workspace(stopped.id).await.unwrap();
+        assert_eq!(
+            unchanged.scratch_volume_binding,
+            before.scratch_volume_binding
+        );
+        assert_eq!(
+            unchanged.template.runtime_class_name,
+            before.template.runtime_class_name
+        );
+        assert_eq!(unchanged.generation, before.generation);
+        assert!(database.storage_shrink_active(stopped.id).await.unwrap());
+
+        cutover.updated_at = 9;
+        database
+            .save_storage_shrink(&cutover, ShrinkWorkspaceUpdate::Switch)
+            .await
+            .unwrap();
+        let upgraded = database.get_workspace(stopped.id).await.unwrap();
+        let mut expected_template = before.template;
+        expected_template.runtime_class_name = Some(destination_runtime.to_owned());
+        assert_eq!(upgraded.template, expected_template);
+        assert_eq!(upgraded.home_volume_binding, home);
+        assert_eq!(
+            upgraded.scratch_volume_binding,
+            operation.temporary.destination
+        );
+        assert_eq!(
+            (upgraded.node_pool, upgraded.node_name),
+            (before.node_pool, before.node_name)
+        );
+        assert_eq!(upgraded.state, WorkspaceState::Stopped);
+        assert_eq!(upgraded.generation, before.generation + 1);
+        assert_eq!(upgraded.updated_at, 9);
+        let journal = database
+            .latest_storage_shrink(stopped.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(journal.phase, StorageShrinkPhase::Completed);
+        assert!(
+            journal.switched && journal.sources_retained && !journal.reclaimable && !journal.resume
+        );
+        assert_eq!(journal.temporary.source, scratch);
+        assert!(!database.storage_shrink_active(stopped.id).await.unwrap());
+        assert!(
+            database
+                .list_audit(stopped.organization_id, 30)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry.action == "workspace.scratch_runtime_upgrade_completed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn scratch_runtime_upgrade_failure_leaves_implicit_scratch_unbound() {
+    let (database, stopped, actor) = stopped_workspace().await;
+    let mut operation = database
+        .enqueue_storage_shrink(stopped.id, scratch_upgrade_request(&stopped), actor, 7)
+        .await
+        .unwrap();
+    let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", stopped.short_id));
+    operation.temporary.source = Some(binding(&names.scratch_pvc(), 10));
+    operation.temporary.target_gib = Some(10);
+    operation.phase = StorageShrinkPhase::RollingBack;
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    operation.phase = StorageShrinkPhase::Failed;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Rollback)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let unchanged = database.get_workspace(stopped.id).await.unwrap();
+    assert_eq!(unchanged.state, WorkspaceState::Stopped);
+    assert_eq!(unchanged.generation, stopped.generation + 1);
+    assert_eq!(unchanged.template, stopped.template);
+    assert_eq!(unchanged.home_volume_binding, stopped.home_volume_binding);
+    assert!(unchanged.scratch_volume_binding.is_none());
+    let journal = database
+        .latest_storage_shrink(stopped.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!journal.switched && journal.sources_retained && !journal.reclaimable);
+    assert_eq!(journal.temporary.source, operation.temporary.source);
 }
 
 #[tokio::test]
@@ -1002,6 +1258,7 @@ async fn retained_backup_must_be_reclaimed_before_another_shrink() {
         expected_generation: current.generation,
         reclaim_source: true,
         move_to: None,
+        upgrade_scratch_runtime: false,
     };
     assert!(matches!(
         database
@@ -1424,6 +1681,7 @@ async fn retry_rejects_not_ready_and_latest_or_active_competition() {
                     expected_generation: ready.generation,
                     reclaim_source: false,
                     move_to: None,
+                    upgrade_scratch_runtime: false,
                 },
                 actor,
                 created_at,

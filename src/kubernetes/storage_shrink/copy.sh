@@ -36,9 +36,15 @@ available_bytes=$(df -B1 --output=avail /destination | tail -1 | tr -d '[:space:
 available_inodes=$(df --output=iavail /destination | tail -1 | tr -d '[:space:]')
 test "$available_bytes" -gt "$copy_bytes"
 test "$available_inodes" -gt "$used_inodes"
+destination=/destination
+if [ "${MWC_STORAGE_DESTINATION_LAYOUT:-}" = scratch-data ]; then
+    failure_step=destination-layout
+    destination=/destination/data
+    mkdir -- "$destination"
+fi
 failure_step=archive
 if tar --create --file=- --format=pax --directory=/source --one-file-system --sparse --xattrs --xattrs-include='*' --acls --numeric-owner . 2>/tmp/copy-source-errors \
-    | tar --extract --file=- --directory=/destination --sparse --xattrs --xattrs-include='*' --acls --numeric-owner --same-owner --same-permissions --delay-directory-restore 2>/tmp/copy-destination-errors; then
+    | tar --extract --file=- --directory="$destination" --sparse --xattrs --xattrs-include='*' --acls --numeric-owner --same-owner --same-permissions --delay-directory-restore 2>/tmp/copy-destination-errors; then
     :
 else
     archive_status=("${PIPESTATUS[@]}")
@@ -46,7 +52,7 @@ else
     exit 1
 fi
 failure_step=restore-metadata
-python3 -I - <<'PYTHON' 2>/tmp/copy-metadata-errors
+python3 -I - "$destination" <<'PYTHON' 2>/tmp/copy-metadata-errors
 import json
 import os
 import socket
@@ -122,7 +128,7 @@ def restore(source, destination):
     step = "nanosecond-times"
     os.utime(destination, ns=(metadata.st_atime_ns, metadata.st_mtime_ns), follow_symlinks=False)
 
-restore("/source", "/destination")
+restore("/source", sys.argv[1])
 PYTHON
 failure_step=sync
 sync

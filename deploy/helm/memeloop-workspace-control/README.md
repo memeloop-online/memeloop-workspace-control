@@ -91,6 +91,13 @@ Home and scratch must use filesystem CSI volumes; live scratch is retained befor
 Pod scale-down. Read [the product guide](../../../docs/storage-shrink.md) for
 one-click `reclaim_source`, retained-backup confirmation and xattr limitations.
 
+After installing the managed runtime on eligible workers, a system administrator
+can upgrade one stopped workspace by posting `upgrade_scratch_runtime: true`
+and its `expected_generation` to `POST /api/v1/workspaces/{id}/storage-shrink`.
+The upgrade preserves gVisor when already in use, keeps Home and placement,
+copies any existing temporary volume into the configured scratch class, and
+keeps the source for recovery. Start the workspace separately after it completes.
+
 Set `workspace.manualOnlyNodes` to the `kubernetes.io/hostname` labels that
 users must explicitly select when creating a workspace. New workspaces keep this
 rule for automatic and pool placement; existing workspace placement does not change.

@@ -120,12 +120,42 @@ fi
 
 pod=$(jq -er .names.pod "$fixture")
 home=$(jq -er .names.home "$fixture")
-scratch=$(jq -er .names.scratch "$fixture")
+source_scratch=$(jq -er .names.scratch "$fixture")
+scratch=shrink-ci-temporary
+scratch_bytes=$(jq -er '.scope.scratch_gib * 1073741824' "$fixture")
 pod_json() { w get pod "$pod" -o json --request-timeout=5s; }
 workspace_ssh() {
   timeout "${SSH_TIMEOUT:-20}" ssh -F /dev/null -p 2222 -o BatchMode=yes -o StrictHostKeyChecking=yes -o HostKeyAlias=mwc-ci-workspace \
     -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$state/known-hosts" \
     -o IdentitiesOnly=yes -o ConnectTimeout=4 -i "$state/client" "user@$1" "${@:2}"
+}
+
+scratch_helper() {
+  local helper="mwc-ci-scratch-$1" script=$2 source_ro=$3 target_ro=${4:-null}
+  jq -n --arg name "$helper" --arg source "$source_scratch" --arg target "$scratch" \
+    --arg script "$script" --arg bytes "$scratch_bytes" --arg image "$(jq -er .workspace_image "$src/public-input-identity.json")" \
+    --argjson source_ro "$source_ro" --argjson target_ro "$target_ro" '
+    ([{name:"source",claim:$source,ro:$source_ro}] +
+      (if $target_ro == null then [] else [{name:"destination",claim:$target,ro:$target_ro}] end)) as $disks |
+    {apiVersion:"v1",kind:"Pod",metadata:{name:$name},spec:{
+      restartPolicy:"Never",automountServiceAccountToken:false,enableServiceLinks:false,
+      securityContext:{runAsUser:0,runAsGroup:0,seccompProfile:{type:"RuntimeDefault"}},
+      volumes:([$disks[] | {name,persistentVolumeClaim:{claimName:.claim,readOnly:.ro}}] +
+        [{name:"tmp",emptyDir:{medium:"Memory",sizeLimit:"128Mi"}}]),
+      containers:[{name:"migrate",image:$image,imagePullPolicy:"Never",
+        command:["/bin/bash","-c"],args:[$script],
+        env:[{name:"TARGET_BYTES",value:$bytes},{name:"MWC_STORAGE_DESTINATION_LAYOUT",value:"scratch-data"}],
+        securityContext:{allowPrivilegeEscalation:false,privileged:false,readOnlyRootFilesystem:true,
+          capabilities:{drop:["ALL"],add:["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},
+        volumeMounts:([$disks[] | {name,mountPath:("/"+.name),readOnly:.ro}] + [{name:"tmp",mountPath:"/tmp"}])
+      }]
+    }}
+  ' | w create -f - >&2
+  if ! w wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$helper" --timeout=180s >&2; then
+    w get "pod/$helper" -o jsonpath='{.status.containerStatuses[0].state}' >&2
+    return 1
+  fi
+  w delete pod "$helper" --timeout=120s >&2
 }
 
 case $1 in
@@ -151,24 +181,35 @@ case $1 in
     ssh-keygen -q -t ed25519 -N '' -f "$state/host"
     printf 'mwc-ci-workspace %s\n' "$(cat "$state/host.pub")" > "$state/known-hosts"
     # Inject one stable public key. The ttyd client key lives only as long as its Pod sandbox.
-    jq --rawfile key "$state/client.pub" '
+    jq --rawfile key "$state/client.pub" --arg scratch "$scratch" '
       (.injections[]|select(.data["workspace-files.json"] != null).data) |=
       (.["ci-client-key"]=$key | .["workspace-files.json"] |= (fromjson |
         .files+= [{key:"ci-client-key",kind:"ssh_public_key",target:"/home/user/.ssh/authorized_keys",
         source:"workspace",object:"config_map",data_key:"ci-client-key"}] | tojson)) |
-      {apiVersion:"v1",kind:"List",items:([.namespace,.scratch,.service,.config]+.injections)}
+      {apiVersion:"v1",kind:"List",items:([.namespace,.scratch,(.scratch | .metadata.name=$scratch),.service,.config]+.injections)}
     ' "$fixture" | k apply -f - >&2
+    # Seed the old flat TMP, then run the production offline copy and verification on real PVCs.
+    scratch_helper seed 'set -e
+      umask 022
+      mkdir /source/workspace-cache
+      printf scratch-before-reboot > /source/workspace-cache/ci-scratch-reboot
+      sync -f /source' false
+    w get pvc "$source_scratch" -o jsonpath='{.metadata.uid}' > "$state/source-scratch-uid"
+    scratch_helper copy "$(<"$src/copy.sh")" true false
+    scratch_helper verify "$(<"$src/verify.sh")" true true
     w create secret generic "$(jq -er .identity.metadata.name "$fixture")" \
       --from-file="ssh_host_ed25519_key=$state/host" --from-file="ssh_host_ed25519_key.pub=$state/host.pub" >&2
-    jq '.statefulset' "$fixture" | w apply -f - >&2
+    jq --arg scratch "$scratch" '
+      .statefulset |
+      (.spec.template.spec.volumes[] | select(.name=="workspace-scratch").persistentVolumeClaim.claimName) = $scratch
+    ' "$fixture" | w apply -f - >&2
     w wait --for=create "pod/$pod" --timeout=120s >&2
     w wait --for=condition=Ready "pod/$pod" --timeout=420s >&2
     address=$(pod_json | jq -er .status.podIP)
     workspace_ssh "$address" 'set -eu
       printf home-before-reboot > /home/user/ci-home-reboot
-      printf scratch-before-reboot > /var/lib/mwc/build-scratch/ci-scratch-reboot
-      sync -f /home/user/ci-home-reboot
-      sync -f /var/lib/mwc/build-scratch/ci-scratch-reboot' >&2
+      test "$(cat /var/lib/mwc/build-scratch/ci-scratch-reboot)" = scratch-before-reboot
+      sync -f /home/user/ci-home-reboot' >&2
     ;;
   observe)
     previous=${2:-}
@@ -225,7 +266,8 @@ case $1 in
     volumes=$(printf '%s\n' "${volume_rows[@]}" | jq -s .)
     jq -n --arg boot "$(cat /proc/sys/kernel/random/boot_id)" --arg cid "$id" --arg pod "$uid" --arg runtime "$variant" \
       --arg version "$cri_version" --argjson volumes "$volumes" \
-      '{boot_id:$boot,container_id:$cid,pod_uid:$pod,runtime:$runtime,volumes:$volumes,cri_version:$version,strict_ssh:true,buildkit:true}'
+      '{boot_id:$boot,container_id:$cid,pod_uid:$pod,runtime:$runtime,volumes:$volumes,cri_version:$version,
+        strict_ssh:true,converted_scratch_marker_over_ssh:true,buildkit:true}'
     ;;
   expand)
     pod_identity() {
@@ -310,15 +352,17 @@ case $1 in
     ;;
   reclaim)
     uid=$(pod_json | jq -er .metadata.uid)
+    test "$(w get pvc "$source_scratch" -o jsonpath='{.metadata.uid}')" = "$(<"$state/source-scratch-uid")"
+    scratch_helper retained 'test "$(cat /source/workspace-cache/ci-scratch-reboot)" = scratch-before-reboot' true
     pvs=(); handles=()
-    for claim in "$home" "$scratch"; do
+    for claim in "$home" "$scratch" "$source_scratch"; do
       pv=$(w get "pvc/$claim" -o jsonpath='{.spec.volumeName}')
       pvs+=("pv/$pv")
       handles+=("$(k get "pv/$pv" -o jsonpath='{.spec.csi.volumeHandle}')")
     done
     w delete statefulset "${pod%-0}" --timeout=120s >&2
     w wait --for=delete "pod/$pod" --timeout=180s >&2
-    w delete pvc "$home" "$scratch" --timeout=120s >&2
+    w delete pvc "$home" "$scratch" "$source_scratch" --timeout=120s >&2
     k wait --for=delete "${pvs[@]}" --timeout=180s >&2
     mounted=$(findmnt -rn -o TARGET)
     if grep -F "$kubelet/pods/$uid/" <<< "$mounted"; then exit 1; fi
@@ -327,7 +371,7 @@ case $1 in
       if grep -Fxq "$handle" <<< "$remaining"; then exit 1; fi
     done
     k delete runtimeclass "$variant" >&2
-    jq -n '{node_unpublish_observed:true,pv_and_lv_reclaimed:true}'
+    jq -n '{flat_source_retained:true,node_unpublish_observed:true,pv_and_lv_reclaimed:true}'
     ;;
   *) exit 2 ;;
 esac

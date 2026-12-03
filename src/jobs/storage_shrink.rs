@@ -83,7 +83,9 @@ impl WorkspaceReconcileHandler {
                 }
                 operation.error = Some(error);
                 operation.updated_at = now;
-                if operation.phase == StorageShrinkPhase::Queued {
+                if operation.phase == StorageShrinkPhase::Queued
+                    && !operation.request.upgrade_scratch_runtime
+                {
                     self.database
                         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
                         .await
@@ -94,7 +96,7 @@ impl WorkspaceReconcileHandler {
                 }
                 operation.phase = StorageShrinkPhase::RollingBack;
                 self.database
-                    .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
+                    .save_storage_shrink(&operation, rollback_begin(&operation))
                     .await
                     .map_err(job_error)?;
                 pending("migration failed; stopping and preserving recovery volumes")
@@ -112,6 +114,10 @@ impl WorkspaceReconcileHandler {
     ) -> Result<(), JobHandlerError> {
         use StorageShrinkPhase as Phase;
         match operation.phase {
+            Phase::Queued if operation.request.upgrade_scratch_runtime => {
+                self.advance_scratch_runtime_upgrade(workspace, operation, now)
+                    .await
+            }
             Phase::Queued if operation.request.move_to.is_some() => {
                 self.prepare_storage_move(workspace, operation, now).await
             }
@@ -131,6 +137,37 @@ impl WorkspaceReconcileHandler {
             Phase::Reclaiming => self.advance_reclaiming(workspace, operation, now).await,
             Phase::Completed | Phase::Failed | Phase::Reclaimed => Ok(()),
         }
+    }
+
+    async fn advance_scratch_runtime_upgrade(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        now: i64,
+    ) -> Result<(), JobHandlerError> {
+        self.coordinator
+            .prepare_scratch_runtime_upgrade(workspace, operation)
+            .await
+            .map_err(job_error)?;
+        if !self
+            .coordinator
+            .scratch_runtime_upgrade_offline(workspace, operation)
+            .await
+            .map_err(job_error)?
+        {
+            return pending("waiting for stopped workspace Pods to release the temporary volume");
+        }
+        operation.phase = if operation.temporary.source.is_some() {
+            StorageShrinkPhase::Measuring
+        } else {
+            StorageShrinkPhase::Switching
+        };
+        operation.updated_at = now;
+        self.database
+            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+            .await
+            .map_err(job_error)?;
+        pending("temporary storage upgrade advanced to its next durable phase")
     }
 
     async fn advance_queued(
@@ -333,7 +370,26 @@ impl WorkspaceReconcileHandler {
         {
             return pending("unmounting copy/verification Pods before the atomic binding exchange");
         }
-        if !self
+        let upgrade = operation.request.upgrade_scratch_runtime;
+        if upgrade {
+            if !self
+                .coordinator
+                .scratch_runtime_upgrade_offline(workspace, operation)
+                .await
+                .map_err(job_error)?
+            {
+                return pending("waiting for exclusive offline claims before switching");
+            }
+            let placement = self
+                .database
+                .resolve_workspace_placement(&workspace.node_pool)
+                .await
+                .map_err(job_error)?;
+            self.coordinator
+                .verify_scratch_runtime_upgrade(workspace, operation, &placement)
+                .await
+                .map_err(job_error)?;
+        } else if !self
             .coordinator
             .stop_for_storage_shrink(workspace, operation)
             .await
@@ -349,13 +405,21 @@ impl WorkspaceReconcileHandler {
         }
         let mut replacement = operation.clone();
         replacement.switched = true;
-        replacement.phase = StorageShrinkPhase::Resuming;
+        replacement.phase = if upgrade {
+            StorageShrinkPhase::Completed
+        } else {
+            StorageShrinkPhase::Resuming
+        };
         replacement.updated_at = now;
         self.database
             .save_storage_shrink(&replacement, ShrinkWorkspaceUpdate::Switch)
             .await
             .map_err(job_error)?;
-        pending("storage migration advanced to its next durable phase")
+        if upgrade {
+            Ok(())
+        } else {
+            pending("storage migration advanced to its next durable phase")
+        }
     }
 
     async fn advance_resuming(
@@ -420,17 +484,19 @@ impl WorkspaceReconcileHandler {
         {
             return pending("removing migration Pods before recovery");
         }
-        if !self
-            .coordinator
-            .stop_for_storage_shrink(workspace, operation)
-            .await
-            .map_err(job_error)?
+        let upgrade = operation.request.upgrade_scratch_runtime;
+        if !upgrade
+            && !self
+                .coordinator
+                .stop_for_storage_shrink(workspace, operation)
+                .await
+                .map_err(job_error)?
         {
             return pending(
                 "waiting for offline recovery; source and destination claims are retained",
             );
         }
-        if operation.request.move_to.is_some()
+        if (upgrade || operation.request.move_to.is_some())
             && !operation.switched
             && !self
                 .clean_failed_move_destinations(workspace, operation)
@@ -442,7 +508,9 @@ impl WorkspaceReconcileHandler {
         }
         operation.phase = StorageShrinkPhase::Failed;
         operation.updated_at = now;
-        let update = if operation.switched {
+        let update = if upgrade {
+            ShrinkWorkspaceUpdate::None
+        } else if operation.switched {
             ShrinkWorkspaceUpdate::Stopped
         } else {
             ShrinkWorkspaceUpdate::Rollback
@@ -562,7 +630,9 @@ impl WorkspaceReconcileHandler {
             "background migration exhausted retries; recovery is preserving all volumes".to_owned()
         });
         operation.updated_at = now;
-        if operation.phase == StorageShrinkPhase::Queued {
+        if operation.phase == StorageShrinkPhase::Queued
+            && !operation.request.upgrade_scratch_runtime
+        {
             self.database
                 .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
                 .await?;
@@ -588,7 +658,7 @@ impl WorkspaceReconcileHandler {
         }
         operation.phase = StorageShrinkPhase::RollingBack;
         self.database
-            .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
+            .save_storage_shrink(&operation, rollback_begin(&operation))
             .await?;
         self.database
             .enqueue_job(
@@ -602,6 +672,14 @@ impl WorkspaceReconcileHandler {
             )
             .await?;
         Ok(())
+    }
+}
+
+fn rollback_begin(operation: &StorageShrinkOperation) -> ShrinkWorkspaceUpdate {
+    if operation.request.upgrade_scratch_runtime {
+        ShrinkWorkspaceUpdate::None
+    } else {
+        ShrinkWorkspaceUpdate::Stopping
     }
 }
 

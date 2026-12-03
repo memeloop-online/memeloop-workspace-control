@@ -85,7 +85,7 @@ class CopyVerifyRegression(unittest.TestCase):
             )
         return result
 
-    def run_stage(self, stage, script=None, success=True):
+    def run_stage(self, stage, script=None, success=True, destination_layout=""):
         script = script or os.environ[f"SHRINK_{stage.upper()}_SCRIPT"]
         script = (script.replace("/tmp/", str(self.scratch) + "/")
                   .replace("/source", str(self.source))
@@ -93,7 +93,8 @@ class CopyVerifyRegression(unittest.TestCase):
                   .replace("/dev/termination-log", str(self.termination)))
         result = subprocess.run(
             ["/bin/bash", "-c", script], capture_output=True, text=True,
-            env={**os.environ, "TARGET_BYTES": str(1 << 62)}, timeout=60,
+            env={**os.environ, "TARGET_BYTES": str(1 << 62),
+                 "MWC_STORAGE_DESTINATION_LAYOUT": destination_layout}, timeout=60,
         )
         self.assertEqual(result.returncode == 0, success, result.stderr)
         self.assertEqual(self.snapshot(), self.original, "source changed")
@@ -130,6 +131,28 @@ failure_step=restore-metadata'''
         self.original = self.snapshot()
         self.run_stage("copy")
         self.run_stage("verify")
+
+    def test_flat_scratch_is_copied_and_verified_inside_data(self):
+        source_private_name = self.source / "runtime-private"
+        source_private_name.mkdir()
+        user_file = source_private_name / "user-file"
+        user_file.write_bytes(b"workspace data")
+        self.original = self.snapshot()
+
+        self.run_stage("copy", destination_layout="scratch-data")
+        copied = self.destination / "data"
+        self.assertEqual(list(self.destination.iterdir()), [copied])
+        self.assertEqual((copied / "runtime-private/user-file").read_bytes(),
+                         b"workspace data")
+        self.run_stage("verify", destination_layout="scratch-data")
+
+        copied_data = copied / "data"
+        metadata = copied_data.stat()
+        copied_data.write_bytes(b"corrupted payload")
+        os.chmod(copied_data, stat.S_IMODE(metadata.st_mode))
+        os.utime(copied_data, ns=(metadata.st_atime_ns, metadata.st_mtime_ns))
+        failure = self.run_stage("verify", success=False, destination_layout="scratch-data")
+        self.assertEqual(failure["step"], "size-checksum")
 
     def test_socket_creation_failure_is_closed_and_path_free(self):
         injection = '''import socket

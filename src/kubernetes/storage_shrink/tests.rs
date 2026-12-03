@@ -45,6 +45,40 @@ fn workspace() -> Workspace {
     }
 }
 
+#[test]
+fn installed_runtime_candidates_still_obey_original_placement_and_pv_node() {
+    let mut workspace = workspace();
+    workspace.template.automatic_excluded_hosts = vec!["westlake".to_owned()];
+    let mut placement = ResolvedPlacement {
+        required_hosts: vec!["westlake".to_owned()],
+        ..Default::default()
+    };
+    let node: Node = serde_json::from_value(json!({
+        "metadata": {"name": "westlake", "labels": {"kubernetes.io/hostname": "westlake"}}
+    }))
+    .unwrap();
+    assert!(!upgrade_runtime_node_matches(
+        &node, &workspace, &placement, None
+    ));
+    workspace.node_name = Some("westlake".to_owned());
+    assert!(upgrade_runtime_node_matches(
+        &node,
+        &workspace,
+        &placement,
+        Some("westlake")
+    ));
+    assert!(!upgrade_runtime_node_matches(
+        &node,
+        &workspace,
+        &placement,
+        Some("chenhouse")
+    ));
+    placement.required_hosts = vec!["chenhouse".to_owned()];
+    assert!(!upgrade_runtime_node_matches(
+        &node, &workspace, &placement, None
+    ));
+}
+
 fn binding(name: &str, capacity_gib: u64) -> WorkspaceHomeVolumeBinding {
     WorkspaceHomeVolumeBinding {
         namespace: crate::workspace_runtime::WORKSPACE_NAMESPACE.to_owned(),
@@ -62,6 +96,7 @@ fn operation(workspace: &Workspace) -> StorageShrinkOperation {
             temporary_storage_gib: None,
             expected_generation: 1,
             reclaim_source: false,
+            upgrade_scratch_runtime: false,
             move_to: None,
         },
         workspace.owner_id,
