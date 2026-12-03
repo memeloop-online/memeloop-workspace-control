@@ -72,7 +72,7 @@ async fn sqlite_offered_load_timing() {
             .await
             .expect("committed enqueue did not notify");
         if let Some(timing) = timing {
-            stages[0]["pool_lifecycle"] = timing.finish();
+            stages[0]["pool_lifecycle"] = timing.finish(accepted_ids.len());
         }
     })
     .catch_unwind()

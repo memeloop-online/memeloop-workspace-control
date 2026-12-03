@@ -26,57 +26,12 @@ jobs:
         with:
           key: rust-1.98.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
           save-if: false
-      - name: Add the Drop timing point to the runner's locked SQLx source
+      - name: Add holder timing to the runner's locked SQLx source
         shell: bash
         run: |
           cargo fetch --locked
-          manifest=$(cargo metadata --locked --offline --format-version=1 | jq -er '
-            [.packages[] | select(.name == "sqlx-core" and .version == "0.8.6" and
-              .source == "registry+https://github.com/rust-lang/crates.io-index") | .manifest_path]
-            | if length == 1 then .[0] else error("expected one registry sqlx-core 0.8.6") end
-          ')
-          python3 - "$manifest" <<'PY'
-          import hashlib
-          from pathlib import Path
-          import sys
-          import tarfile
-          import tomllib
-
-          package, = [p for p in tomllib.loads(Path("Cargo.lock").read_text())["package"]
-                      if (p["name"], p["version"], p.get("source")) ==
-                      ("sqlx-core", "0.8.6", "registry+https://github.com/rust-lang/crates.io-index")]
-          source = Path(sys.argv[1]).parent
-          archive = source.parents[2] / "cache" / source.parent.name / f"{source.name}.crate"
-          if hashlib.sha256(archive.read_bytes()).hexdigest() != package["checksum"]:
-              raise SystemExit("sqlx-core archive does not match Cargo.lock")
-          member = "src/pool/connection.rs"
-          with tarfile.open(archive) as crate:
-              original = crate.extractfile(f"{source.name}/{member}").read()
-          target = source / member
-          if target.read_bytes() != original:
-              raise SystemExit("sqlx-core unpacked source does not match the locked archive")
-          anchor = b"""        if self.live.is_some() || self.pool.options.min_connections > 0 {
-                      crate::rt::spawn(self.return_to_pool());
-                  }
-          """
-          probe = b"""        if self.live.is_some() || self.pool.options.min_connections > 0 {
-                      let drop_started = Instant::now();
-                      let returning = self.return_to_pool();
-                      let spawn_ready = Instant::now();
-                      crate::rt::spawn(async move {
-                          let first_poll = Instant::now();
-                          tracing::warn!(target: "mwc_ci_pool_drop",
-                              preparation_secs = (spawn_ready - drop_started).as_secs_f64(),
-                              queued_secs = (first_poll - spawn_ready).as_secs_f64());
-                          returning.await;
-                      });
-                  }
-          """
-          if original.count(anchor) != 1:
-              raise SystemExit("unexpected sqlx-core PoolConnection::drop source")
-          target.write_bytes(original.replace(anchor, probe, 1))
-          PY
-          cargo clean -p sqlx-core@0.8.6
+          cargo metadata --locked --offline --format-version=1             | python3 tests/api_workspaces/creation_capacity/sqlite_probe.py
+          cargo clean -p sqlx-core@0.8.6 -p sqlx-sqlite@0.8.6
       - name: Build both variants with the same test fixture
         shell: bash
         run: |
@@ -100,7 +55,7 @@ jobs:
             cp "$executable" "$RUNNER_TEMP/$variant"
           done
           printf 'A %s\nB %s + src diff %s..%s\n' "$baseline" "$baseline" "$old_base" "$candidate"
-      - name: Measure Drop and return during independent SQLite waves
+      - name: Measure held connections during independent SQLite waves
         shell: bash
         env:
           ORDER: ${{ matrix.order }}
@@ -108,7 +63,7 @@ jobs:
         run: |
           output="$RUNNER_TEMP/mwc-create-paired"
           mkdir -p "$output"
-          printf '%s\n' 'Pool lifecycle and Drop timing only; no query logging.' '' \
+          printf '%s\n' 'Pool lifecycle and anonymized SQLite command timing; no query logging.' '' \
             '| Sample | Variant | Namespace delay | P95 | P99 | After window | Drain |' \
             '| ---: | :---: | ---: | ---: | ---: | ---: | ---: |' >> "$GITHUB_STEP_SUMMARY"
           failed=0
@@ -142,7 +97,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: workspace-create-paired-drop-${{ matrix.order }}
+          name: workspace-create-paired-holder-${{ matrix.order }}
           path: ${{ runner.temp }}/mwc-create-paired
           if-no-files-found: error
           retention-days: 7
