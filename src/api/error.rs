@@ -26,7 +26,6 @@ pub enum ApiError {
     IdentityAlreadyLinked,
     EncryptionUnavailable,
     WorkspaceNotConnectable,
-    ProductNamespaceConflict,
     KubernetesUnavailable,
     Kubernetes(kube::Error),
     Injection(crate::injections::InjectionError),
@@ -85,7 +84,6 @@ impl ApiError {
             | Self::IdentityAlreadyLinked
             | Self::EncryptionUnavailable
             | Self::WorkspaceNotConnectable
-            | Self::ProductNamespaceConflict
             | Self::KubernetesUnavailable
             | Self::Kubernetes(_)) => operational_response(error),
             Self::Injection(error) => injection_response(error),

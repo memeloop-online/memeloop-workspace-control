@@ -412,6 +412,10 @@ pub enum ReconcileError {
     WebShellIngressTerminating,
     #[error("waiting for an immutable workspace StatefulSet to be recreated")]
     StatefulSetRecreationPending,
+    #[error("product namespace ownership conflict: {0}")]
+    ProductNamespaceOwnership(#[source] OwnershipError),
+    #[error("waiting for the product namespace to finish terminating")]
+    ProductNamespaceTerminating,
     #[error("waiting for temporary scratch PVC removal or concurrent creation")]
     ScratchVolumeRecreationPending,
 }

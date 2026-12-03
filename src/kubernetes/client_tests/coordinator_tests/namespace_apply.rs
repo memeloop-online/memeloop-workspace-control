@@ -147,36 +147,28 @@ async fn foreign_unowned_or_workspace_labeled_namespace_is_rejected_before_any_p
         let requests = Arc::new(Mutex::new(Vec::new()));
         assert!(matches!(
             reconcile_namespace(Some(namespace), requests.clone(), None).await,
-            Err(ReconcileError::Ownership(_))
+            Err(ReconcileError::ProductNamespaceOwnership(_))
         ));
-        let requests = requests.lock().unwrap();
-        assert!(requests.contains(&(Method::GET, NAMESPACE.to_owned())));
-        assert!(requests.iter().all(|(method, path)| {
-            method == Method::GET && matches!(path.as_str(), NAMESPACE | WORKLOAD)
-        }));
+        assert_only_namespace_and_plan_reads(&requests);
     }
 }
 
 #[tokio::test]
-async fn terminating_namespace_keeps_the_existing_patch_path_even_with_satisfied_labels() {
+async fn terminating_namespace_waits_without_writing_any_resources() {
     let mut namespace = owned_namespace();
     namespace["metadata"]["deletionTimestamp"] = json!("2026-10-23T00:00:00Z");
     let requests = Arc::new(Mutex::new(Vec::new()));
-    continued_after_namespace(
-        reconcile_namespace(Some(namespace), requests.clone(), Some(true)).await,
-    );
+    assert!(matches!(
+        reconcile_namespace(Some(namespace), requests.clone(), None).await,
+        Err(ReconcileError::ProductNamespaceTerminating)
+    ));
+    assert_only_namespace_and_plan_reads(&requests);
+}
+
+fn assert_only_namespace_and_plan_reads(requests: &Mutex<Vec<(Method, String)>>) {
     let requests = requests.lock().unwrap();
-    assert_eq!(
-        requests
-            .iter()
-            .filter(|(_, path)| path == NAMESPACE)
-            .cloned()
-            .collect::<Vec<_>>(),
-        [
-            (Method::GET, NAMESPACE.to_owned()),
-            (Method::PATCH, NAMESPACE.to_owned()),
-        ]
-    );
-    assert_eq!(requests.len(), 3);
-    assert!(requests.contains(&(Method::GET, WORKLOAD.to_owned())));
+    assert!(requests.contains(&(Method::GET, NAMESPACE.to_owned())));
+    assert!(requests.iter().all(|(method, path)| {
+        method == Method::GET && matches!(path.as_str(), NAMESPACE | WORKLOAD)
+    }));
 }

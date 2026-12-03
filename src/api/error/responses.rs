@@ -58,11 +58,6 @@ pub(super) fn operational_response(error: ApiError) -> ErrorResponse {
             "workspace_not_connectable",
             "new Web Shell and SSH authorization requires a ready workspace",
         ),
-        ApiError::ProductNamespaceConflict => response(
-            StatusCode::CONFLICT,
-            "product_namespace_conflict",
-            "the product namespace has conflicting installation ownership",
-        ),
         ApiError::KubernetesUnavailable => response(
             StatusCode::SERVICE_UNAVAILABLE,
             "kubernetes_unavailable",

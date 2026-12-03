@@ -92,7 +92,10 @@ async fn failed_or_foreign_namespace_never_writes_workspace_resources_after_plan
         mock.release_request.add_permits(1);
         let error = task.await.unwrap().unwrap_err();
         if failure == "foreign" {
-            assert!(matches!(error, ReconcileError::Ownership(_)));
+            assert!(matches!(
+                error,
+                ReconcileError::ProductNamespaceOwnership(_)
+            ));
         } else {
             assert!(matches!(error, ReconcileError::Kubernetes(_)));
         }
