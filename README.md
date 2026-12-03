@@ -8,13 +8,13 @@ reviewed templates and an image allowlist, injects encrypted credentials and
 files at startup, and provides access over SSH, a browser terminal, and
 authenticated port mappings.
 
-![Workspace resource overview captured in CI with sanitized demo data](docs-site/static/img/screenshots/workspaces-desktop.png)
+![Workspace resource overview with synthetic demo data](docs-site/static/img/screenshots/workspaces-desktop.png)
 
 ## Capabilities
 
 - **Workspace lifecycle** — template-based create, start, stop, restart, and
   delete, with persistent home volumes, bounded temporary storage, and
-  node-pool scheduling.
+  a choice of node pool or individual node.
 - **Storage shrink** — offline, checksum-verified Home and CSI scratch migration,
   automatic recovery, and consent-based source reclamation. See [the guide](docs/storage-shrink.md).
 - **Environment variables and files** — organization, user, and workspace scopes with
@@ -29,7 +29,7 @@ authenticated port mappings.
 - **WebAssembly plugins** — creation policies, API middleware, custom routes,
   and console surfaces through a versioned WIT interface.
 
-![Unified Settings captured in CI with sanitized MWC Demo data](docs-site/static/img/screenshots/settings-desktop.png)
+![Unified Settings with synthetic demo data](docs-site/static/img/screenshots/settings-desktop.png)
 
 ## Architecture
 

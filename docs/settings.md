@@ -10,10 +10,9 @@ sidebar_position: 6
 The console has one **Settings** navigation entry for personal preferences and
 administrative controls. Older `#administration` links continue to open it.
 
-![Unified Settings in the CI browser with sanitized MWC Demo data](/img/screenshots/settings-desktop.png)
+![Unified Settings with synthetic MWC Demo data](/img/screenshots/settings-desktop.png)
 
-All screenshots on this page are CI browser captures of sanitized demo data,
-not production accounts or secrets.
+These screenshots use the deployed console with synthetic accounts and data.
 
 ## Find a setting
 
@@ -41,7 +40,7 @@ should be stored in a password manager. Authorized administrators can copy a
 different user's retained key in **Organization → Users and roles → Credential
 configuration**. Access is governed by the same permissions as key management.
 
-![Personal API-key summary in the sanitized demo; no token value is shown](/img/screenshots/user-api-keys.png)
+![Personal API-key summary with synthetic demo data; no token value is shown](/img/screenshots/user-api-keys.png)
 
 Older hash-only keys have no recoverable plaintext. Copy cannot reconstruct
 them. Create a replacement key intentionally and revoke the old one after

@@ -53,7 +53,24 @@ export API_KEY='<保存的 MWC_ADMIN_TOKEN 值>'
 curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 ```
 
-Web 控制台由同一监听器提供。健康端点：
+Web 控制台由同一监听器提供。
+
+## 登录控制台
+
+如果部署启用了 OpenID Connect，请选择 **统一登录**。首次关联身份时，选择
+**绑定统一登录**，再使用具有当前 MWC 账号完整权限的有效 API 密钥确认。受限密钥
+不能用于绑定。控制台也支持 **使用 API 密钥登录**，REST API 仍接受带权限范围的密钥。
+
+![控制台登录方式](/img/screenshots/sign-in.png)
+
+在 Helm Chart 中设置 `oidc.origin`、`oidc.issuer`、`oidc.clientId` 和 `oidc.clientSecretName`。
+Secret 中的键默认为 `client-secret`，可用 `oidc.clientSecretKey` 修改。再在身份
+提供方的机密客户端中登记回调地址
+`<origin>/api/v1/auth/oidc/callback`，即可启用统一登录。
+
+## 健康检查与 Kubernetes 访问
+
+健康端点：
 
 - `GET /livez` —— 进程存活。
 - `GET /readyz` —— 数据库连通性检查。

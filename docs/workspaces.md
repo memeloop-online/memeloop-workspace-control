@@ -11,11 +11,11 @@ A workspace is an isolated, per-user Kubernetes workload created from a
 reviewed template. The control plane owns its full lifecycle: provisioning,
 credential injection, state transitions, reconciliation, and teardown.
 
-![Workspace list with sanitized demo resource usage captured in CI](/img/screenshots/workspaces-desktop.png)
+![Workspace list with synthetic resource usage](/img/screenshots/workspaces-desktop.png)
 
 The same resource summary and lifecycle actions adapt to narrow screens:
 
-![Mobile workspace navigation captured in CI with sanitized demo data](/img/screenshots/workspaces-mobile.png)
+![Mobile navigation with synthetic demo data](/img/screenshots/workspaces-mobile.png)
 
 ## Lifecycle
 
@@ -93,10 +93,11 @@ the node itself, such as a full image filesystem.
 ## Placement and node pools
 
 A node pool is a group of locations for running a workspace. A template can
-limit which pools are available. Leave placement automatic to use the template's
-default pool, select a pool to let Kubernetes choose a node in it, or select a
-specific node if the pool lists its members. Manual-only nodes are excluded
-from automatic and pool-wide placement.
+limit which pools are available. In **Create workspace → Run location**, leave
+**Automatic (template default)** selected to use the template's default pool.
+Search by pool or node name and expand a pool to see its nodes. Choose the
+pool to let Kubernetes pick a node, or choose an individual node. A node
+marked **manual only** must be selected directly when creating a workspace.
 
 `GET /api/v1/node-pools` lists enabled pools, whether each pool can be selected as
 a group, and the individually selectable nodes. On create, omit `node_pool`
@@ -104,7 +105,7 @@ for the template default; for a specific node, send both `node_pool` and
 `node_name`. The workspace's `node_name` is the requested hostname; the runtime
 endpoint reports the node where the Pod is running.
 
-Administrators can change placement on a stopped workspace via
+Administrators can open **Change workspace location** on a stopped workspace or use
 `PUT /api/v1/workspaces/{workspace_id}/placement`. If its persistent Home or
 retained temporary volume is tied to a node, the new placement must include
 that node. Changing placement does not move storage.

@@ -10,9 +10,9 @@ sidebar_position: 6
 控制台只有一个 **设置** 入口，合并个人偏好与管理功能。旧的
 `#administration` 链接仍可打开设置。
 
-![CI 浏览器截取的统一设置，使用脱敏 MWC Demo 数据](/img/screenshots/settings-desktop.png)
+![统一设置，使用合成的 MWC Demo 数据](/img/screenshots/settings-desktop.png)
 
-本页截图均由 CI 浏览器使用脱敏演示数据生成，不包含生产账号或密钥。
+本页截图使用已部署的控制台，账号和数据均为合成示例。
 
 ## 查找设置
 
@@ -34,7 +34,7 @@ sidebar_position: 6
 其保存到密码管理器。获授权的管理员可在 **组织 → 用户与角色 → 凭据配置**
 中复制其他用户已保留明文的密钥，权限规则与密钥管理一致。
 
-![脱敏演示中的个人 API 密钥摘要，不显示密钥明文](/img/screenshots/user-api-keys.png)
+![合成示例中的个人 API 密钥摘要，不显示密钥明文](/img/screenshots/user-api-keys.png)
 
 旧的仅存哈希的密钥无法恢复明文。请主动创建替换密钥，更新使用方后吊销
 旧密钥；系统不会自动轮换。

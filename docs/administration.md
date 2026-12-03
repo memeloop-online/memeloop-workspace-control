@@ -67,7 +67,18 @@ Quotas cap resource consumption at both levels:
 - Organization: `GET`/`PUT /api/v1/organizations/{organization_id}/quota`.
 - User: `GET`/`PUT /api/v1/admin/users/{user_id}/quota`.
 
-## Node pools and scaling
+## Run locations and scaling
+
+Open **Settings → System → Run locations** to manage the node pools that
+templates and workspaces use. A location ID is stable and cannot be changed
+after creation. Required hostnames restrict placement; preferred hostnames
+influence scheduling when those nodes have room. Neither setting reserves
+capacity. To keep a location assigned to existing workspaces while removing
+it from new workspace choices, disable it.
+
+![Run locations in System settings](/img/screenshots/run-locations-desktop.png)
+
+![Location editor with required and preferred hostnames](/img/screenshots/run-location-editor.png)
 
 - `GET`/`PUT`/`DELETE /api/v1/admin/node-pools[/{name}]` — manage node pools
   that templates and placements reference.

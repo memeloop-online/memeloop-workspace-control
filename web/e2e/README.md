@@ -17,3 +17,20 @@ CI runs separate system-administrator-to-target-user and organization-administra
 The same helper also runs `production-scaling-concurrency.test.mjs`, which edits the system Scaling job worker concurrency through the real UI, verifies the API read-back and persistence across reload, and restores the original value in cleanup. It exercises only the ephemeral CI backend.
 
 Set `E2E_NODE_WORKSPACE_ID` to a running workspace in the selected organization to compare its runtime node with the workspace card and check that the full image is accessible through Environment details. The injection editor test changes only an unsaved browser draft; it does not write an injection.
+
+## Refresh the documentation screenshots
+
+Run from `web/` with an existing Playwright and Chromium setup. Point
+`E2E_BASE_URL` at the deployed console's root and write the images to a
+temporary directory before reviewing and copying them into
+`docs-site/static/img/screenshots/`:
+
+```sh
+E2E_BASE_URL=https://workspace.example.org/ \
+SCREENSHOT_DIR=/tmp/mwc-docs-screenshots \
+node e2e/capture-settings-docs.mjs
+```
+
+The browser uses a fresh context, loads the console's static files, and
+intercepts the API with synthetic fixtures. It does not need a real session
+or API key. Review the images before publishing them.
