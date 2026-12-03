@@ -118,7 +118,7 @@ fn pod_spec(
         affinity: placement_affinity(
             placement,
             workspace.node_name.as_deref(),
-            &builder.manual_only_workspace_nodes,
+            &workspace.template.automatic_excluded_hosts,
         ),
         node_selector: (!placement.selector.is_empty()).then(|| placement.selector.clone()),
         security_context: pod.pod_security_context(),

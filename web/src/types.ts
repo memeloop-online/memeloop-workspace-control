@@ -304,6 +304,7 @@ export interface Workspace {
   node_pool: string;
   /** Explicit host choice. The runtime reports the actual Pod host. */
   node_name: string | null;
+  automatic_excluded_hosts?: string[];
   image: string;
   access_mode: AccessMode;
   pod_requests: PodResourceRequest;

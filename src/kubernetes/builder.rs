@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use k8s_openapi::{
     api::{
@@ -57,7 +57,6 @@ pub struct ResourceBuilder {
     pub higress_gateway_name: String,
     pub higress_https_section_name: String,
     pub internal_ssh_node_port_enabled: bool,
-    pub manual_only_workspace_nodes: Arc<Vec<String>>,
 }
 
 #[derive(Debug)]

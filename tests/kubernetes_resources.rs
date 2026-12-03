@@ -45,7 +45,6 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress-gateway".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
-        manual_only_workspace_nodes: Default::default(),
     }
 }
 
@@ -105,12 +104,9 @@ fn metadata_name(metadata: &k8s_openapi::apimachinery::pkg::apis::meta::v1::Obje
 }
 
 #[test]
-fn manual_only_hosts_are_available_only_for_an_explicit_node_choice() {
+fn manual_only_hosts_apply_to_new_workspaces_without_changing_existing_placement() {
     let mut workspace = workspace(WorkspaceState::Ready);
-    let builder = ResourceBuilder {
-        manual_only_workspace_nodes: vec!["westlake".to_owned()].into(),
-        ..builder()
-    };
+    let builder = builder();
     let pool = ResolvedPlacement {
         selector: BTreeMap::from([("workspace-pool".to_owned(), "dev".to_owned())]),
         required_hosts: vec!["haixia".to_owned(), "westlake".to_owned()],
@@ -135,6 +131,17 @@ fn manual_only_hosts_are_available_only_for_an_explicit_node_choice() {
             ["nodeSelectorTerms"]
             .clone()
     };
+    let westlake_pool = ResolvedPlacement {
+        required_hosts: vec!["westlake".to_owned()],
+        ..Default::default()
+    };
+    assert_eq!(
+        required(render(&workspace, &westlake_pool)),
+        serde_json::json!([{"matchExpressions": [
+            {"key": "kubernetes.io/hostname", "operator": "In", "values": ["westlake"]}
+        ]}])
+    );
+    workspace.template.automatic_excluded_hosts = vec!["westlake".to_owned()];
     let pool_pod = render(&workspace, &pool);
     assert_eq!(pool_pod["nodeSelector"], serde_json::json!(pool.selector));
     assert_eq!(

@@ -16,7 +16,8 @@ use super::{
 
 #[derive(Clone, Copy)]
 pub struct WorkspacePlacementUpdate<'a> {
-    pub choice: WorkspacePlacementChoice<'a>,
+    pub node_pool: Option<&'a str>,
+    pub node_name: Option<&'a str>,
     pub expected_generation: u64,
     pub actor_user_id: Uuid,
     pub now: i64,
@@ -93,14 +94,19 @@ async fn update_sqlite(
         .await?;
     ensure_stopped_at_generation(workspace, update.expected_generation)?;
     let placement = current_placement_sqlite(connection, installation_id, workspace).await?;
+    let choice = WorkspacePlacementChoice {
+        node_pool: update.node_pool,
+        node_name: update.node_name,
+        manual_only_nodes: &workspace.template.automatic_excluded_hosts,
+    };
     let (selected, pool_placement) = super::node_pool_store::select_node_pool_sqlite(
         connection,
         installation_id,
         &placement,
-        update.choice,
+        choice,
     )
     .await?;
-    ensure_storage_can_follow(&pool_placement, update)?;
+    ensure_storage_can_follow(&pool_placement, choice, update.storage_affinities)?;
     let snapshot_yaml = apply_placement(workspace, snapshot_yaml, placement, selected, update)?;
     let affected = sqlx::query("UPDATE workspaces SET node_pool = ?1, node_name = ?2, template_snapshot_yaml = ?3, generation = ?4, updated_at = ?5 WHERE installation_id = ?6 AND id = ?7 AND state = 'stopped' AND generation = ?8")
         .bind(&workspace.node_pool)
@@ -138,14 +144,19 @@ async fn update_postgres(
         .await?;
     ensure_stopped_at_generation(workspace, update.expected_generation)?;
     let placement = current_placement_postgres(connection, installation_id, workspace).await?;
+    let choice = WorkspacePlacementChoice {
+        node_pool: update.node_pool,
+        node_name: update.node_name,
+        manual_only_nodes: &workspace.template.automatic_excluded_hosts,
+    };
     let (selected, pool_placement) = super::node_pool_store::select_node_pool_postgres(
         connection,
         installation_id,
         &placement,
-        update.choice,
+        choice,
     )
     .await?;
-    ensure_storage_can_follow(&pool_placement, update)?;
+    ensure_storage_can_follow(&pool_placement, choice, update.storage_affinities)?;
     let snapshot_yaml = apply_placement(workspace, snapshot_yaml, placement, selected, update)?;
     let affected = sqlx::query("UPDATE workspaces SET node_pool = $1, node_name = $2, template_snapshot_yaml = $3, generation = $4, updated_at = $5 WHERE installation_id = $6 AND id = $7 AND state = 'stopped' AND generation = $8")
         .bind(&workspace.node_pool)
@@ -223,31 +234,25 @@ fn ensure_stopped_at_generation(
 
 fn ensure_storage_can_follow(
     placement: &ResolvedPlacement,
-    update: &WorkspacePlacementUpdate<'_>,
+    choice: WorkspacePlacementChoice<'_>,
+    storage_affinities: &[NodeSelector],
 ) -> Result<(), StorageError> {
     let can_mount = |host: &str| {
-        update.storage_affinities.iter().all(|affinity| {
+        storage_affinities.iter().all(|affinity| {
             affinity_nodes(affinity, &placement.selector, Some(host))
                 .is_none_or(|allowed| allowed.contains(host))
         })
     };
-    let automatically_eligible = |host: &str| {
-        !update
-            .choice
-            .manual_only_nodes
-            .iter()
-            .any(|node| node == host)
-            && can_mount(host)
-    };
-    let compatible = if let Some(host) = update.choice.node_name {
+    let automatically_eligible =
+        |host: &str| !choice.manual_only_nodes.iter().any(|node| node == host) && can_mount(host);
+    let compatible = if let Some(host) = choice.node_name {
         can_mount(host)
     } else if let Some(hosts) = pool_hosts(placement) {
         hosts.into_iter().any(automatically_eligible)
     } else {
         // A bound volume can supply the candidate list even for an open pool.
         // If none does, leave the unknown hosts to Kubernetes.
-        update
-            .storage_affinities
+        storage_affinities
             .iter()
             .find_map(|affinity| affinity_nodes(affinity, &placement.selector, None))
             .is_none_or(|hosts| hosts.iter().any(|host| automatically_eligible(host)))
@@ -345,7 +350,7 @@ fn apply_placement(
         .map_err(|_| StorageError::InvalidWorkspace)?;
     workspace.template.placement = placement;
     workspace.node_pool = node_pool;
-    workspace.node_name = update.choice.node_name.map(str::to_owned);
+    workspace.node_name = update.node_name.map(str::to_owned);
     workspace.generation = workspace
         .generation
         .checked_add(1)

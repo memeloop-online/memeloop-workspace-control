@@ -73,7 +73,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         else if (path === "/api/v1/templates") body = [{ id: "fixture-template", name: "Fixture", enabled: true, placement: currentPlacement }];
         else if (path === "/api/v1/node-pools") body = [
           { name: "default", display_name: "Default", selectable: true, nodes: [] },
-          { name: "replacement", display_name: "Replacement", selectable: true, nodes: [{ name: "test-worker", manual_only: false }] },
+          { name: "replacement", display_name: "Replacement", selectable: false, nodes: [{ name: "test-worker", manual_only: true }] },
         ];
         else if (path.endsWith("/port-mappings")) body = mappings;
         else if (path.startsWith("/api/v1/injections/") || path === "/api/v1/me/api-keys") body = [];
@@ -222,6 +222,11 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     const saveLocation = placementDialog.getByRole("button", { name: messages.saveLocation, exact: true });
     assert.equal(await location.innerText(), "Default", "the current location stays visible even after the template changes");
     await location.click();
+    assert.equal(
+      await page.getByRole("treeitem", { name: "Replacement", exact: true }).getAttribute("aria-selected"),
+      "false",
+      "the creation policy does not prevent automatic placement when editing a workspace created before it",
+    );
     await page.getByRole("treeitem", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
     assert.equal(await saveLocation.isEnabled(), true, "Automatic now resolves to a different pool");
     await saveLocation.click();

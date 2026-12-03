@@ -92,9 +92,11 @@ Pod scale-down. Read [the product guide](../../../docs/storage-shrink.md) for
 one-click `reclaim_source`, retained-backup confirmation and xattr limitations.
 
 Set `workspace.manualOnlyNodes` to the `kubernetes.io/hostname` labels that
-users must explicitly select. Automatic and pool placement exclude these nodes.
-Move existing auto-placed workspaces and their local volumes off those nodes
-before changing this setting.
+users must explicitly select when creating a workspace. New workspaces keep this
+rule for automatic and pool placement; existing workspace placement does not change.
+Leave it empty until every template's default pool has an eligible automatic node.
+Clearing the setting stops applying the rule to future creations. Once a nonempty
+rule has been saved, keep a controller version that understands it.
 
 ## Access
 

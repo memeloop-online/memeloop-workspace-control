@@ -272,6 +272,17 @@ mod tests {
     async fn creation_chooses_configured_pool_nodes_without_discovering_kubernetes_nodes() {
         let (mut state, actor, mut request, template, organization_id) =
             setup(NamespaceFixture::Owned).await;
+        let before_policy = create_admitted_workspace(&state, &actor, &request, &template, 3)
+            .await
+            .unwrap();
+        assert!(before_policy.template.automatic_excluded_hosts.is_empty());
+        assert!(
+            serde_json::to_value(&before_policy)
+                .unwrap()
+                .get("automatic_excluded_hosts")
+                .is_none()
+        );
+        request.workspace.name.push_str("-after-policy");
         state.set_manual_only_workspace_nodes(Arc::new(vec!["westlake".to_owned()]));
         state
             .database
@@ -319,23 +330,38 @@ mod tests {
                 crate::storage::StorageError::WorkspaceNodeNotAllowed
             ))
         ));
-        assert!(
+        assert_eq!(
             state
                 .database
                 .list_workspaces(organization_id)
                 .await
-                .unwrap()
-                .is_empty()
+                .unwrap(),
+            [before_policy]
         );
-        request.node_name = Some("westlake".to_owned());
-        let workspace = create_admitted_workspace(&state, &actor, &request, &template, 10)
+        request.node_pool = None;
+        request.node_name = None;
+        let automatic = create_admitted_workspace(&state, &actor, &request, &template, 10)
             .await
             .unwrap();
-        assert_eq!(workspace.node_name.as_deref(), Some("westlake"));
-        assert_eq!(
-            state.database.get_workspace(workspace.id).await.unwrap(),
-            workspace
-        );
+        assert!(automatic.node_name.is_none());
+        assert_eq!(automatic.template.automatic_excluded_hosts, ["westlake"]);
+
+        request.workspace.name.push_str("-explicit");
+        request.node_pool = Some("default".to_owned());
+        request.node_name = Some("westlake".to_owned());
+        let explicit = create_admitted_workspace(&state, &actor, &request, &template, 10)
+            .await
+            .unwrap();
+        assert_eq!(explicit.node_name.as_deref(), Some("westlake"));
+
+        state.set_manual_only_workspace_nodes(Arc::default());
+        for created in [automatic, explicit] {
+            assert_eq!(created.template.automatic_excluded_hosts, ["westlake"]);
+            assert_eq!(
+                state.database.get_workspace(created.id).await.unwrap(),
+                created
+            );
+        }
     }
 
     async fn setup(

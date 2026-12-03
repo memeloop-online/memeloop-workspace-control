@@ -37,6 +37,9 @@ pub struct WorkspaceTemplateSpec {
     /// existing workspace snapshots preserve their original requests without oversubscription.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cpu_overcommit_ratio: Option<u16>,
+    /// Installation policy captured at creation; explicit nodes are unaffected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub automatic_excluded_hosts: Vec<String>,
     pub workspace_user: String,
     pub workspace_home: String,
     #[serde(default)]
@@ -194,6 +197,20 @@ impl WorkspaceTemplateDocument {
         Ok(document)
     }
 
+    pub(crate) fn parse_catalog(yaml: &str) -> Result<Self, TemplateError> {
+        // The catalog must not persist runtime-only fields, even if serialized as empty.
+        let document: serde_yaml_ng::Value =
+            serde_yaml_ng::from_str(yaml).map_err(|_| TemplateError::Yaml)?;
+        if document
+            .get("spec")
+            .and_then(|spec| spec.get("automatic_excluded_hosts"))
+            .is_some()
+        {
+            return Err(TemplateError::Placement);
+        }
+        Self::parse(yaml)
+    }
+
     pub fn new(name: impl Into<String>, spec: WorkspaceTemplateSpec) -> Self {
         Self {
             api_version: TEMPLATE_API_VERSION.to_owned(),
@@ -293,6 +310,7 @@ impl WorkspaceTemplateSpec {
                 memory_mib: resources.memory_mib,
             },
             cpu_overcommit_ratio: None,
+            automatic_excluded_hosts: Vec::new(),
             workspace_user: "workspace".to_owned(),
             workspace_home: "/workspace".to_owned(),
             buildkit: false,

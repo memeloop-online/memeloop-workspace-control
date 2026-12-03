@@ -110,6 +110,49 @@ fn storage_policy_round_trips_and_rejects_removed_fields() {
 }
 
 #[test]
+fn catalog_cannot_supply_the_workspace_creation_policy() {
+    let mut document = WorkspaceTemplateDocument::new(
+        "development",
+        WorkspaceTemplateSpec::standard(
+            "registry.example/dev:latest",
+            AccessMode::Internal,
+            Resources {
+                cpu_millis: 1_000,
+                memory_mib: 1_024,
+                gpu_count: 0,
+                disk_gib: 20,
+            },
+        ),
+    );
+    let old_yaml = document.to_yaml().unwrap();
+    assert!(!old_yaml.contains("automatic_excluded_hosts"));
+    assert_eq!(
+        WorkspaceTemplateDocument::parse_catalog(&old_yaml).unwrap(),
+        document
+    );
+    let empty_catalog_policy =
+        old_yaml.replace("spec:\n", "spec:\n  automatic_excluded_hosts: []\n");
+    assert_eq!(
+        WorkspaceTemplateDocument::parse_catalog(&empty_catalog_policy),
+        Err(TemplateError::Placement)
+    );
+
+    document
+        .spec
+        .automatic_excluded_hosts
+        .push("westlake".to_owned());
+    let workspace_snapshot = document.to_yaml().unwrap();
+    assert_eq!(
+        WorkspaceTemplateDocument::parse(&workspace_snapshot).unwrap(),
+        document
+    );
+    assert_eq!(
+        WorkspaceTemplateDocument::parse_catalog(&workspace_snapshot),
+        Err(TemplateError::Placement)
+    );
+}
+
+#[test]
 fn runtime_class_name_is_optional_and_must_be_a_dns_label() {
     let mut spec = WorkspaceTemplateSpec::standard(
         "registry.example/dev:latest",

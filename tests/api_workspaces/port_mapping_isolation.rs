@@ -247,7 +247,6 @@ fn resource_builder(database: &Database) -> ResourceBuilder {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
-        manual_only_workspace_nodes: Default::default(),
     }
 }
 

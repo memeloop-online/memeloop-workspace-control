@@ -22,6 +22,13 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
 }
 
 async fn stopped_workspace_in(database: Database) -> (Database, Workspace, Uuid) {
+    stopped_workspace_with_manual_nodes(database, &[]).await
+}
+
+async fn stopped_workspace_with_manual_nodes(
+    database: Database,
+    manual_nodes: &[String],
+) -> (Database, Workspace, Uuid) {
     database.migrate().await.unwrap();
     database
         .upsert_image_policy(WORKSPACE_IMAGE, true, 1)
@@ -79,8 +86,8 @@ async fn stopped_workspace_in(database: Database) -> (Database, Workspace, Uuid)
         .await
         .unwrap();
     let workspace = database
-        .create_workspace(
-            CreateWorkspace {
+        .create_workspace_with_admitted_template(crate::storage::AdmittedWorkspaceCreation {
+            command: CreateWorkspace {
                 organization_id: organization.id,
                 owner_id: admin.user_id,
                 name: "Stopped storage shrink".to_owned(),
@@ -91,10 +98,17 @@ async fn stopped_workspace_in(database: Database) -> (Database, Workspace, Uuid)
                 organization_injection_refs: None,
                 user_injection_refs: None,
             },
-            true,
-            admin.user_id,
-            4,
-        )
+            placement: WorkspacePlacementChoice {
+                manual_only_nodes: manual_nodes,
+                ..Default::default()
+            },
+            inline_injections: None,
+            admitted_template_yaml: &template.yaml,
+            cpu_overcommit_ratio: 10,
+            allow_cluster_access: true,
+            actor_user_id: admin.user_id,
+            now: 4,
+        })
         .await
         .unwrap();
     let stopping = database
@@ -342,7 +356,9 @@ async fn set_move_test_generation(database: &Database, workspace_id: Uuid, gener
 }
 
 async fn assert_atomic_node_move(database: Database) -> Database {
-    let (database, stopped, actor) = stopped_workspace_in(database).await;
+    let manual_nodes = ["east-one".to_owned()];
+    let (database, stopped, actor) =
+        stopped_workspace_with_manual_nodes(database, &manual_nodes).await;
     let target = StorageMoveRequest {
         node_pool: "east".to_owned(),
         node_name: "east-one".to_owned(),
@@ -528,6 +544,7 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         (target.node_pool, Some(target.node_name))
     );
     assert_eq!(moved.template.placement, document.spec.placement);
+    assert_eq!(moved.template.automatic_excluded_hosts, manual_nodes);
     assert_eq!(moved.template.image, stopped.template.image);
     assert_eq!(
         moved.template.resources.disk_gib,
