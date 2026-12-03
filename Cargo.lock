@@ -2359,6 +2359,7 @@ dependencies = [
  "hickory-resolver",
  "hmac",
  "http-body-util",
+ "hyper",
  "ipnet",
  "jemalloc_pprof",
  "jsonschema",

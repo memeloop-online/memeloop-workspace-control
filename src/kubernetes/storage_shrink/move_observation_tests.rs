@@ -1,0 +1,197 @@
+use std::{
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+
+use axum::{
+    Json, Router,
+    http::{Method, Uri},
+};
+use serde_json::Value;
+use tokio::{io::AsyncReadExt, net::TcpListener};
+
+use super::*;
+
+#[tokio::test]
+async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs() {
+    use crate::kubernetes::ResourceBuilder;
+    use crate::storage::StorageShrinkPhase;
+
+    let workspace = super::super::super::tests::workspace();
+    let mut operation = operation(true);
+    operation.workspace_id = workspace.id;
+    operation.phase = StorageShrinkPhase::Copying;
+    let namespace = workspace.runtime.namespace();
+    let core = format!("/api/v1/namespaces/{namespace}");
+    let networking = format!("/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies");
+    let import_policy = format!("{networking}/{}", Side::Import.resource_name(&operation));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let objects = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
+    let router = Router::new().fallback({
+        let objects = objects.clone();
+        let calls = calls.clone();
+        move |method: Method, uri: Uri| {
+            assert_eq!(method, Method::GET, "must not recreate either helper");
+            let path = uri.path();
+            if path == import_policy {
+                calls.fetch_add(1, Ordering::Relaxed);
+            }
+            let object = objects.lock().unwrap()[path].clone();
+            async move { Json(object) }
+        }
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        // Accept the first GET and close before sending any response headers.
+        let (mut interrupted, _) = listener.accept().await.unwrap();
+        let mut request = [0; 8192];
+        assert!(interrupted.read(&mut request).await.unwrap() > 0);
+        drop(interrupted);
+        axum::serve(listener, router).await.unwrap();
+    });
+    let coordinator = KubernetesCoordinator::new(
+        crate::kubernetes::request_client(kube::Config::new(
+            format!("http://{address}").parse().unwrap(),
+        ))
+        .unwrap(),
+        ResourceBuilder {
+            installation_id: "move-observation".parse().unwrap(),
+            ttyd_image: "example/ttyd:1".to_owned(),
+            buildkit_image: "moby/buildkit:test".to_owned(),
+            ttyd_mtls: None,
+            higress_namespace: "higress-system".to_owned(),
+            higress_pod_labels: BTreeMap::new(),
+            higress_source_cidrs: Vec::new(),
+            internet_egress: None,
+            jump_host_namespace: "access".to_owned(),
+            jump_host_pod_labels: BTreeMap::new(),
+            storage_class_name: None,
+            scratch_storage_class_name: "local-nvme-scratch".to_owned(),
+            web_shell_domain: None,
+            port_mapping_domain: None,
+            higress_gateway_name: "higress".to_owned(),
+            higress_https_section_name: "https".to_owned(),
+            internal_ssh_node_port_enabled: false,
+        },
+    );
+    let image = "example/move:fixture";
+    let peer = "10.10.0.11".parse().unwrap();
+    {
+        let mut responses = objects.lock().unwrap();
+        for (side, node) in [(Side::Import, "chenhouse"), (Side::Export, "westlake")] {
+            let mut metadata = coordinator.move_metadata(&workspace, &operation, side);
+            let name = side.resource_name(&operation);
+            let uid = format!("{}-uid", side.name());
+            metadata.uid = Some(uid.clone());
+            operation.helper_pod_uids.insert(name.clone(), uid);
+            let policy = move_policy(&operation, side, metadata.clone()).unwrap();
+            responses.insert(format!("{networking}/{name}"), json!(policy));
+            let mut pod = move_pod(
+                &operation,
+                metadata,
+                &MovePod {
+                    side,
+                    node,
+                    peer_ip: (side == Side::Export).then_some(peer),
+                    image,
+                },
+            )
+            .unwrap();
+            pod.spec.as_mut().unwrap().node_name = Some(node.to_owned());
+            let checksum = |role| if role == "home" { "a" } else { "b" }.repeat(64);
+            let volumes: BTreeMap<_, _> = selected_volumes(&operation)
+                .map(|(role, volume)| {
+                    (
+                        role,
+                        json!({"claim_uid": side_binding(side, volume).unwrap().claim_uid,
+                    "entries": 7, "sha256": checksum(role)}),
+                    )
+                })
+                .collect();
+            let proof =
+                json!({"operation_id": operation.id, "role": side.name(), "volumes": volumes});
+            pod.status = Some(serde_json::from_value(json!({"phase": "Succeeded", "containerStatuses": [{
+                "name": "migrate", "image": image, "imageID": "fixture", "ready": false, "restartCount": 0,
+                "state": {"terminated": {"exitCode": 0, "message": proof.to_string()}}
+            }]})).unwrap());
+            responses.insert(format!("{core}/pods/{name}"), json!(pod));
+        }
+        let labels = coordinator.builder.labels(workspace.id);
+        for (role, volume) in [
+            ("home", &mut operation.home),
+            ("temporary", &mut operation.temporary),
+        ] {
+            let binding = volume.source.as_ref().unwrap();
+            let identity = StorageVolumeIdentity {
+                pv_name: format!("{role}-source-pv"),
+                pv_uid: format!("{role}-source-pv-uid"),
+                csi_driver: "topolvm.io".to_owned(),
+                csi_volume_handle: format!("{role}-source-lv"),
+                storage_class_name: "local".to_owned(),
+                longhorn_volume_uid: None,
+                longhorn_namespace: None,
+            };
+            responses.insert(format!("{core}/persistentvolumeclaims/{}", binding.claim_name), json!({
+                "metadata": {"name": binding.claim_name, "namespace": namespace, "uid": binding.claim_uid, "labels": labels},
+                "spec": {"volumeName": identity.pv_name, "resources": {"requests": {"storage": "10Gi"}}},
+                "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}}
+            }));
+            responses.insert(format!("/api/v1/persistentvolumes/{}", identity.pv_name), json!({
+                "metadata": {"name": identity.pv_name, "uid": identity.pv_uid},
+                "spec": {"storageClassName": identity.storage_class_name,
+                    "csi": {"driver": identity.csi_driver, "volumeHandle": identity.csi_volume_handle},
+                    "claimRef": {"namespace": namespace, "name": binding.claim_name, "uid": binding.claim_uid},
+                    "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{
+                        "key": "topology.topolvm.io/node", "operator": "In", "values": ["westlake"]
+                    }]}]}}}
+            }));
+            volume.source_volume = Some(identity);
+        }
+    }
+    let helpers = operation.helper_pod_uids.clone();
+    let deadline_epoch = operation.updated_at;
+    let error = tokio::time::timeout(
+        Duration::from_secs(4),
+        coordinator.observe_move_copy(&workspace, &mut operation, image),
+    )
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(error.retryable_observation());
+    assert_eq!(operation.phase, StorageShrinkPhase::Copying);
+    assert_eq!(operation.updated_at, deadline_epoch);
+    assert!(!operation.home.verified);
+    assert!(
+        coordinator
+            .observe_move_copy(&workspace, &mut operation, image)
+            .await
+            .unwrap()
+    );
+    assert_eq!(operation.helper_pod_uids, helpers);
+    assert_eq!(operation.home.digest, Some("a".repeat(64)));
+    assert_eq!(operation.temporary.digest, Some("b".repeat(64)));
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+    server.abort();
+}
+
+#[test]
+fn only_transient_observation_errors_can_defer_rollback() {
+    for (code, retryable) in [
+        (403, false),
+        (404, false),
+        (422, false),
+        (429, true),
+        (503, true),
+    ] {
+        let status = serde_json::from_value(json!({"status": "Failure", "code": code})).unwrap();
+        assert_eq!(
+            MoveError::Observe(kube::Error::Api(Box::new(status))).retryable_observation(),
+            retryable
+        );
+    }
+    assert!(!MoveError::from("verified helper Pod UID changed").retryable_observation());
+}
