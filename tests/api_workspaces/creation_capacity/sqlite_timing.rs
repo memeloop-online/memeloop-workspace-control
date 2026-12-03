@@ -9,7 +9,9 @@ use memeloop_workspace_control::storage::Database;
 use serde::Serialize;
 use serde_json::{Value, json};
 use tracing::{Event, Subscriber, field};
-use tracing_subscriber::{Layer, filter::filter_fn, layer::Context, prelude::*};
+use tracing_subscriber::{
+    Layer, filter::filter_fn, layer::Context, prelude::*, registry::LookupSpan,
+};
 
 #[derive(Serialize)]
 struct Sample {
@@ -37,6 +39,7 @@ enum CommandPoint {
         dispatch_secs: f64,
         work_secs: f64,
         after_ready_secs: f64,
+        family: Option<&'static str>,
     },
     Holder {
         holder_secs: f64,
@@ -66,6 +69,7 @@ impl Capture {
                         | "mwc_ci_pool_drop"
                         | "mwc_ci_sqlite_worker"
                         | "mwc_ci_sqlite_holder"
+                        | "mwc_ci_sqlite_family"
                 ) && *meta.level() == tracing::Level::WARN
             })));
         tracing::subscriber::set_global_default(subscriber).unwrap();
@@ -166,8 +170,16 @@ impl Capture {
             .retain(|item| (samples[start].at_secs..=samples[end].at_secs).contains(&item.at_secs));
         commands.sort_unstable_by(|a, b| a.at_secs.total_cmp(&b.at_secs));
         for kind in [2, 3] {
-            assert_eq!(commands.iter().filter(|item| matches!(item.point, CommandPoint::Worker {kind: value, ..} if value == kind)).count(),
+            assert_eq!(commands.iter().filter(|item| matches!(item.point, CommandPoint::Worker {kind: value, family: Some("create_txn"), ..} if value == kind)).count(),
                 accepted, "expected one BEGIN and COMMIT per admitted create");
+        }
+        for family in [
+            "idempotency_expire",
+            "idempotency_reserve",
+            "idempotency_finish",
+        ] {
+            assert_eq!(commands.iter().filter(|item| matches!(item.point, CommandPoint::Worker {kind: 1, family: Some(value), ..} if value == family)).count(),
+                accepted, "expected one command per admitted create for {family}");
         }
         assert_eq!(
             commands
@@ -231,8 +243,8 @@ impl field::Visit for Durations {
     }
 }
 
-impl<S: Subscriber> Layer<S> for Capture {
-    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+impl<S: Subscriber + for<'span> LookupSpan<'span>> Layer<S> for Capture {
+    fn on_event(&self, event: &Event<'_>, ctx: Context<'_, S>) {
         let at = Instant::now();
         let mut duration = Durations::default();
         event.record(&mut duration);
@@ -245,6 +257,22 @@ impl<S: Subscriber> Layer<S> for Capture {
                 after_ready_secs: duration
                     .after_ready
                     .expect("missing SQLite result-ready duration"),
+                family: ctx.event_scope(event).and_then(|scope| {
+                    scope
+                        .filter(|span| span.metadata().target() == "mwc_ci_sqlite_family")
+                        .find_map(|span| match span.metadata().name() {
+                            name @ ("auth"
+                            | "template"
+                            | "settings"
+                            | "create_injections"
+                            | "response_injections"
+                            | "create_txn"
+                            | "idempotency_expire"
+                            | "idempotency_reserve"
+                            | "idempotency_finish") => Some(name),
+                            _ => None,
+                        })
+                }),
             },
             "mwc_ci_sqlite_holder" => CommandPoint::Holder {
                 holder_secs: duration.holder.expect("missing SQLite holder duration"),

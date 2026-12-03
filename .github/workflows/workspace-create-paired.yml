@@ -46,6 +46,7 @@ jobs:
             if [[ "$variant" == B ]]; then
               git diff "$old_base" "$candidate" -- src | git apply --3way
             fi
+            python3 tests/api_workspaces/creation_capacity/sqlite_probe.py --families
             cargo test --locked --all-features --test api_workspaces --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
             executable=$(jq -ers '
               map(select(.reason == "compiler-artifact" and .target.name == "api_workspaces" and .executable))
@@ -53,6 +54,9 @@ jobs:
               | if length == 1 then .[0] else error("expected one test executable") end
             ' "$RUNNER_TEMP/build.jsonl")
             cp "$executable" "$RUNNER_TEMP/$variant"
+            # Restore only the temporary labels; B's candidate patch is in the index.
+            git restore --worktree -- src/api/workspaces.rs src/api/workspaces/creation.rs \
+              src/api/workspace_response.rs src/storage/idempotency.rs
           done
           printf 'A %s\nB %s + src diff %s..%s\n' "$baseline" "$baseline" "$old_base" "$candidate"
       - name: Measure held connections during independent SQLite waves
@@ -63,7 +67,7 @@ jobs:
         run: |
           output="$RUNNER_TEMP/mwc-create-paired"
           mkdir -p "$output"
-          printf '%s\n' 'Pool lifecycle and anonymized SQLite command timing; no query logging.' '' \
+          printf '%s\n' 'SQLite command timing by logical family; no query logging.' '' \
             '| Sample | Variant | Namespace delay | P95 | P99 | After window | Drain |' \
             '| ---: | :---: | ---: | ---: | ---: | ---: | ---: |' >> "$GITHUB_STEP_SUMMARY"
           failed=0
@@ -97,7 +101,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: workspace-create-paired-holder-${{ matrix.order }}
+          name: workspace-create-paired-families-${{ matrix.order }}
           path: ${{ runner.temp }}/mwc-create-paired
           if-no-files-found: error
           retention-days: 7

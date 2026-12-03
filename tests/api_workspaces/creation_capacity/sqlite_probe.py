@@ -100,8 +100,8 @@ def worker_probe(source):
                         Command::Rollback { .. } => 4,
                         _ => 0,
                     };
-                    let mut timing = WorkerTiming { worker, seq, kind, sent, start, ready: None };
-                    let _guard = span.enter();""",
+                    let _guard = span.enter();
+                    let mut timing = WorkerTiming { worker, seq, kind, sent, start, ready: None };""",
     )
     for arm in ("Begin { tx, statement }", "Commit { tx }", "Rollback { tx }"):
         start = source.index(f"                        Command::{arm} => {{")
@@ -186,11 +186,76 @@ def patch(package, member, transform):
     target.write_bytes(transform(original.decode()).encode())
 
 
-lock = tomllib.loads(Path("Cargo.lock").read_text())["package"]
-packages = json.load(sys.stdin)["packages"]
-for name, path, apply in (
-    ("sqlx-core", "src/pool/connection.rs", pool_probe),
-    ("sqlx-sqlite", "src/connection/worker.rs", worker_probe),
-):
-    package, = [p for p in packages if (p["name"], p["version"], p["source"]) == (name, VERSION, REGISTRY)]
-    patch(package, path, apply)
+def label(expr, family):
+    return ('tracing::Instrument::instrument(\n' + expr + ',\n'
+            f'    tracing::warn_span!(target: "mwc_ci_sqlite_family", "{family}"),\n)')
+
+
+def section(source, begin, end, transform):
+    left = source.index(begin)
+    right = source.index(end, left + len(begin))
+    return source[:left] + transform(source[left:right]) + source[right:]
+
+
+def label_route(source):
+    def apply(body):
+        for expr, family in (("principal(&state, &headers)", "auth"),
+                             ("authorize_creation(&state, &actor, &command)", "template")):
+            body = replace(body, expr, label(expr, family))
+        return body
+    return section(source, "pub(super) async fn create(", "\n#[utoipa::path(", apply)
+
+
+def label_creation(source):
+    expr = "state.database.cpu_overcommit_ratio()"
+    source = replace(source, f"None => {expr}.await?", f"None => {label(expr, 'settings')}.await?")
+    expr = "validate_inline_injections(\n        state,\n        command,\n        template,\n        &request.inline_workspace_injections,\n    )"
+    source = replace(source, expr, label(expr, "create_injections"))
+    begin = "state\n        .database\n        .create_workspace_with_admitted_template("
+    return section(source, begin, "\n        .await?", lambda expr: label(expr, "create_txn"))
+
+
+def label_response(source):
+    expr = "injection_sources(state, &workspace)"
+    return replace(source, expr, label(expr, "response_injections"))
+
+
+def label_idempotency(source):
+    def reserve(body):
+        # Select the two expressions by the order of the locked SQLite-only arm.
+        for family in ("idempotency_expire", "idempotency_reserve"):
+            left = body.index("sqlx::query(") if family.endswith("expire") else body.rindex("sqlx::query(")
+            right = body.index(".execute(pool)", left) + len(".execute(pool)")
+            body = body[:left] + label(body[left:right], family) + body[right:]
+        return body
+
+    source = section(source, "pub async fn begin_idempotency(", "Self::Postgres {", reserve)
+    return section(source, "pub(in crate::storage) async fn finish_sqlite", "    .await?", finish_sqlite)
+
+
+def finish_sqlite(body):
+    left = body.index("sqlx::query(")
+    expr = body[left:]
+    if not expr.endswith(".execute(executor)\n"):
+        raise SystemExit("unexpected SQLite idempotency finish source")
+    return body[:left] + label(expr.rstrip(), "idempotency_finish") + "\n"
+
+
+if sys.argv[1:] == ["--families"]:
+    for name, transform in (
+        ("api/workspaces.rs", label_route),
+        ("api/workspaces/creation.rs", label_creation),
+        ("api/workspace_response.rs", label_response),
+        ("storage/idempotency.rs", label_idempotency),
+    ):
+        path = Path("src") / name
+        path.write_text(transform(path.read_text()))
+else:
+    lock = tomllib.loads(Path("Cargo.lock").read_text())["package"]
+    packages = json.load(sys.stdin)["packages"]
+    for name, path, apply in (
+        ("sqlx-core", "src/pool/connection.rs", pool_probe),
+        ("sqlx-sqlite", "src/connection/worker.rs", worker_probe),
+    ):
+        package, = [p for p in packages if (p["name"], p["version"], p["source"]) == (name, VERSION, REGISTRY)]
+        patch(package, path, apply)
