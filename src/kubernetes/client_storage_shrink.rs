@@ -37,6 +37,77 @@ mod move_tls;
 #[path = "storage_shrink/workload_apply.rs"]
 mod workload_apply;
 
+#[derive(Debug)]
+pub(crate) enum MoveError {
+    Observe(kube::Error),
+    Fail(String),
+}
+
+impl MoveError {
+    pub(crate) fn retryable_observation(&self) -> bool {
+        match self {
+            Self::Observe(kube::Error::Api(status)) => {
+                matches!(status.code, 408 | 429 | 500 | 502..=504)
+            }
+            Self::Observe(error @ (kube::Error::Service(_) | kube::Error::HyperError(_))) => {
+                use std::{error::Error, io};
+
+                std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
+                    cause.downcast_ref::<hyper::Error>().is_some_and(|error| {
+                        error.is_closed()
+                            || error.is_canceled()
+                            || error.is_incomplete_message()
+                            || error.is_timeout()
+                    }) || cause.downcast_ref::<io::Error>().is_some_and(|error| {
+                        matches!(
+                            error.kind(),
+                            io::ErrorKind::TimedOut
+                                | io::ErrorKind::ConnectionReset
+                                | io::ErrorKind::ConnectionAborted
+                                | io::ErrorKind::ConnectionRefused
+                                | io::ErrorKind::UnexpectedEof
+                                | io::ErrorKind::BrokenPipe
+                        )
+                    })
+                })
+            }
+            _ => false,
+        }
+    }
+}
+
+impl std::fmt::Display for MoveError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Observe(kube::Error::Api(status)) => write!(
+                f,
+                "Kubernetes storage move read failed (HTTP {})",
+                status.code
+            ),
+            Self::Observe(_) => f.write_str("Kubernetes storage move read failed"),
+            Self::Fail(error) => f.write_str(error),
+        }
+    }
+}
+
+impl From<String> for MoveError {
+    fn from(error: String) -> Self {
+        Self::Fail(error)
+    }
+}
+
+impl From<&str> for MoveError {
+    fn from(error: &str) -> Self {
+        Self::Fail(error.to_owned())
+    }
+}
+
+impl From<MoveError> for String {
+    fn from(error: MoveError) -> Self {
+        error.to_string()
+    }
+}
+
 struct ShrinkWorkload {
     set: StatefulSet,
     current: serde_json::Value,
@@ -857,14 +928,26 @@ impl KubernetesCoordinator {
         binding: &WorkspaceHomeVolumeBinding,
         bound: bool,
     ) -> Result<PersistentVolumeClaim, String> {
+        Ok(self.observe_shrink_claim(workspace, binding, bound).await?)
+    }
+
+    async fn observe_shrink_claim(
+        &self,
+        workspace: &Workspace,
+        binding: &WorkspaceHomeVolumeBinding,
+        bound: bool,
+    ) -> Result<PersistentVolumeClaim, MoveError> {
         if !binding.is_valid() || binding.namespace != workspace.runtime.namespace() {
-            return Err("invalid storage migration claim namespace or binding".to_owned());
+            return Err("invalid storage migration claim namespace or binding".into());
         }
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
             workspace.runtime.namespace(),
         );
-        let claim = claims.get(&binding.claim_name).await.map_err(safe_error)?;
+        let claim = claims
+            .get(&binding.claim_name)
+            .await
+            .map_err(MoveError::Observe)?;
         self.shrink_owned(&claim.metadata, workspace)?;
         let spec = claim.spec.as_ref().ok_or("claim spec is missing")?;
         let bytes = binding
@@ -897,9 +980,7 @@ impl KubernetesCoordinator {
                     != Some("Bound")
                     || capacity != Some(bytes))
         {
-            return Err(
-                "claim UID, filesystem mode or capacity changed during migration".to_owned(),
-            );
+            return Err("claim UID, filesystem mode or capacity changed during migration".into());
         }
         Ok(claim)
     }

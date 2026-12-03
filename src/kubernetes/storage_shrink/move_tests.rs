@@ -1,6 +1,9 @@
 use super::*;
 use crate::storage::{StorageMoveRequest, StorageShrinkRequest};
 
+#[path = "move_observation_tests.rs"]
+mod observation;
+
 fn operation(with_tmp: bool) -> StorageShrinkOperation {
     let mut operation = StorageShrinkOperation::new(
         uuid::Uuid::now_v7(),

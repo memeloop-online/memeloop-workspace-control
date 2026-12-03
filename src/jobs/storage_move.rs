@@ -136,8 +136,19 @@ impl WorkspaceReconcileHandler {
                 .await
                 .map_err(job_error)?;
         }
-        if !result.map_err(job_error)? {
-            return pending("waiting for both authenticated volume copies and digest verification");
+        match result {
+            Ok(true) => {}
+            Ok(false) => {
+                return pending(
+                    "waiting for both authenticated volume copies and digest verification",
+                );
+            }
+            Err(error) if error.retryable_observation() => {
+                return pending(
+                    "Kubernetes temporarily unavailable while observing the storage move",
+                );
+            }
+            Err(error) => return Err(job_error(error)),
         }
         let mut switching = operation.clone();
         switching.phase = StorageShrinkPhase::Switching;

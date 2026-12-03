@@ -17,7 +17,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<String, String> {
+    ) -> Result<String, MoveError> {
         let mut source_node = None;
         for (_, volume) in selected_volumes(operation) {
             let binding = side_binding(Side::Export, volume)?;
@@ -31,14 +31,14 @@ impl KubernetesCoordinator {
                 .is_some_and(|existing| existing != &node)
             {
                 return Err(
-                    "workspace Home and temporary volumes are on different source nodes".to_owned(),
+                    "workspace Home and temporary volumes are on different source nodes".into(),
                 );
             }
             source_node = Some(node);
         }
         let source_node = source_node.ok_or("source Home volume is missing")?;
         if source_node == move_target_node(operation)? {
-            return Err("source and destination nodes must differ for a storage move".to_owned());
+            return Err("source and destination nodes must differ for a storage move".into());
         }
         Ok(source_node)
     }
@@ -77,20 +77,20 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         binding: &WorkspaceHomeVolumeBinding,
         identity: &StorageVolumeIdentity,
-    ) -> Result<String, String> {
+    ) -> Result<String, MoveError> {
         if identity.csi_driver != "topolvm.io" {
-            return Err("cross-node move supports TopoLVM local volumes".to_owned());
+            return Err("cross-node move supports TopoLVM local volumes".into());
         }
-        let claim = self.shrink_claim(workspace, binding, true).await?;
+        let claim = self.observe_shrink_claim(workspace, binding, true).await?;
         if claim.spec.and_then(|spec| spec.volume_name).as_ref() != Some(&identity.pv_name) {
-            return Err("claim no longer references the recorded PV".to_owned());
+            return Err("claim no longer references the recorded PV".into());
         }
         let pv = Api::<PersistentVolume>::all(self.client.clone())
             .get(&identity.pv_name)
             .await
-            .map_err(safe_error)?;
+            .map_err(MoveError::Observe)?;
         validate_pv_identity(&pv, binding, identity)?;
-        topolvm_node(&pv).ok_or_else(|| "TopoLVM PV is not pinned to exactly one node".to_owned())
+        topolvm_node(&pv).ok_or_else(|| "TopoLVM PV is not pinned to exactly one node".into())
     }
 
     pub(crate) async fn prepare_move_importer(
@@ -161,9 +161,18 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
-    ) -> Result<bool, String> {
-        let target = move_target_node(operation)?.to_owned();
+    ) -> Result<bool, MoveError> {
         let image = storage_shrink_image().map_err(safe_error)?;
+        self.observe_move_copy(workspace, operation, &image).await
+    }
+
+    async fn observe_move_copy(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        image: &str,
+    ) -> Result<bool, MoveError> {
+        let target = move_target_node(operation)?.to_owned();
         let importer = self
             .ensure_move_pod(
                 workspace,
@@ -172,7 +181,7 @@ impl KubernetesCoordinator {
                     side: Side::Import,
                     node: &target,
                     peer_ip: None,
-                    image: &image,
+                    image,
                 },
                 None,
             )
@@ -190,7 +199,7 @@ impl KubernetesCoordinator {
                     side: Side::Export,
                     node: &source,
                     peer_ip: Some(peer_ip),
-                    image: &image,
+                    image,
                 },
                 existing_exporter,
             )
@@ -208,23 +217,27 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
         importer: &Pod,
-    ) -> Result<(IpAddr, Option<Pod>), String> {
+    ) -> Result<(IpAddr, Option<Pod>), MoveError> {
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let exporter_name = Side::Export.resource_name(operation);
-        if let Some(exporter) = pods.get_opt(&exporter_name).await.map_err(safe_error)? {
+        if let Some(exporter) = pods
+            .get_opt(&exporter_name)
+            .await
+            .map_err(MoveError::Observe)?
+        {
             self.validate_move_metadata(workspace, operation, Side::Export, &exporter.metadata)?;
             if operation
                 .helper_pod_uids
                 .get(&exporter_name)
                 .is_some_and(|uid| exporter.metadata.uid.as_ref() != Some(uid))
             {
-                return Err("storage move exporter Pod UID changed".to_owned());
+                return Err("storage move exporter Pod UID changed".into());
             }
             return Ok((select_move_peer(importer, Some(&exporter))?, Some(exporter)));
         }
         if operation.helper_pod_uids.contains_key(&exporter_name) {
             return Err(
-                "storage move exporter Pod disappeared; refusing a new copy attempt".to_owned(),
+                "storage move exporter Pod disappeared; refusing a new copy attempt".into(),
             );
         }
         Ok((select_move_peer(importer, None)?, None))
@@ -236,7 +249,7 @@ impl KubernetesCoordinator {
         operation: &mut StorageShrinkOperation,
         plan: &MovePod<'_>,
         existing: Option<Pod>,
-    ) -> Result<Pod, String> {
+    ) -> Result<Pod, MoveError> {
         let name = plan.side.resource_name(operation);
         let metadata = self.move_metadata(workspace, operation, plan.side);
         self.ensure_move_policy(workspace, operation, plan.side, metadata.clone())
@@ -244,7 +257,7 @@ impl KubernetesCoordinator {
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let desired = move_pod(operation, metadata, plan)?;
         let existing = if plan.side == Side::Import {
-            pods.get_opt(&name).await.map_err(safe_error)?
+            pods.get_opt(&name).await.map_err(MoveError::Observe)?
         } else {
             existing
         };
@@ -254,7 +267,8 @@ impl KubernetesCoordinator {
                 return Err(format!(
                     "storage move {} Pod disappeared; refusing a new copy attempt",
                     plan.side.name()
-                ));
+                )
+                .into());
             }
             None => pods
                 .create(&PostParams::default(), &desired)
@@ -269,7 +283,7 @@ impl KubernetesCoordinator {
             .entry(name)
             .or_insert_with(|| uid.clone());
         if *expected_uid != uid {
-            return Err("storage move helper Pod UID changed".to_owned());
+            return Err("storage move helper Pod UID changed".into());
         }
         // The scheduler sets nodeName; Scheduled Pod observations must still agree
         // with the required hostname and the replacement PV topology.
@@ -279,7 +293,7 @@ impl KubernetesCoordinator {
             .and_then(|spec| spec.node_name.as_deref())
             .is_some_and(|node| node != plan.node)
         {
-            return Err("storage move helper was scheduled on an unexpected node".to_owned());
+            return Err("storage move helper was scheduled on an unexpected node".into());
         }
         Ok(pod)
     }
@@ -453,14 +467,14 @@ impl KubernetesCoordinator {
         operation: &StorageShrinkOperation,
         side: Side,
         metadata: ObjectMeta,
-    ) -> Result<(), String> {
+    ) -> Result<(), MoveError> {
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let desired = move_policy(operation, side, metadata)?;
         let policy = match policies
             .get_opt(&side.resource_name(operation))
             .await
-            .map_err(safe_error)?
+            .map_err(MoveError::Observe)?
         {
             Some(policy) => policy,
             None if !operation
@@ -472,10 +486,10 @@ impl KubernetesCoordinator {
                     .await
                     .map_err(safe_error)?
             }
-            None => return Err("storage move helper lost its transport NetworkPolicy".to_owned()),
+            None => return Err("storage move helper lost its transport NetworkPolicy".into()),
         };
         self.validate_move_metadata(workspace, operation, side, &policy.metadata)?;
-        validate_move_policy(&policy, &desired)
+        Ok(validate_move_policy(&policy, &desired)?)
     }
 
     async fn ensure_move_credentials(
