@@ -1,0 +1,95 @@
+name: Workspace create paired timing
+
+on:
+  push:
+    branches: [measure/workspace-create-paired-dec02]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  same-runner:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        order: [ABBA, BAAB]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
+        with:
+          key: rust-1.98.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          save-if: false
+      - name: Build both variants with the same test fixture
+        shell: bash
+        run: |
+          baseline=b987ee3555a6f984dbdd175d12ac43b06e69c80f
+          old_base=8da6cdaa9c8904a794d69de37d25f34b9d836ad8
+          candidate=f51c8e170fccb1dfe8a77f9eae72fc4248789224
+          git diff --exit-code "$baseline" HEAD -- src Cargo.toml Cargo.lock web
+          # RustEmbed needs an asset directory, but this test serves no UI assets.
+          mkdir -p web/dist
+          printf 'CI fixture\n' > web/dist/index.html
+          for variant in A B; do
+            if [[ "$variant" == B ]]; then
+              git diff "$old_base" "$candidate" -- src | git apply --3way
+            fi
+            cargo test --locked --all-features --test api_workspaces --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
+            executable=$(jq -ers '
+              map(select(.reason == "compiler-artifact" and .target.name == "api_workspaces" and .executable))
+              | map(.executable) | unique
+              | if length == 1 then .[0] else error("expected one test executable") end
+            ' "$RUNNER_TEMP/build.jsonl")
+            cp "$executable" "$RUNNER_TEMP/$variant"
+          done
+          printf 'A %s\nB %s + src diff %s..%s\n' "$baseline" "$baseline" "$old_base" "$candidate"
+      - name: Measure independent SQLite waves
+        shell: bash
+        env:
+          ORDER: ${{ matrix.order }}
+        run: |
+          output="$RUNNER_TEMP/mwc-create-paired"
+          mkdir -p "$output"
+          echo 'Diagnostic trace enabled. Use the timings to locate queues; confirm any performance gain without tracing.' >> "$GITHUB_STEP_SUMMARY"
+          echo >> "$GITHUB_STEP_SUMMARY"
+          echo '| Sample | Variant | Namespace delay | P95 | P99 | After window | Drain |' >> "$GITHUB_STEP_SUMMARY"
+          echo '| ---: | :---: | ---: | ---: | ---: | ---: | ---: |' >> "$GITHUB_STEP_SUMMARY"
+          failed=0
+          for sample in 0 1 2 3; do
+            variant=${ORDER:sample:1}
+            delays=(0 100)
+            if ((sample % 2 != 0)); then delays=(100 0); fi
+            for delay in "${delays[@]}"; do
+              name="$ORDER-$sample-$variant-${delay}ms"
+              log="$output/$name.log"
+              json="$output/$name.json"
+              MWC_TEST_NAMESPACE_DELAY_MS="$delay" "$RUNNER_TEMP/$variant" \
+                creation_capacity::sqlite_offered_load_timing --exact --ignored --test-threads=1 \
+                > "$log" 2>&1 || failed=1
+              awk '/MWC_CREATION_ACCEPTANCE / {sub(/^.*MWC_CREATION_ACCEPTANCE /, ""); print}' "$log" > "$json"
+              if jq -es 'length == 1 and .[0].completed and .[0].stages[0].accepted == 300' "$json" > /dev/null; then
+                jq -r --arg variant "$variant" --arg sample "$sample" '
+                  .stages[0] | "| \($sample) | \($variant) | \(.simulated_namespace_delay_ms) ms | \(.latency_seconds.p95) s | \(.latency_seconds.p99) s | \(.accepted_after_window) | \(.drain_seconds) s |"
+                ' "$json" >> "$GITHUB_STEP_SUMMARY"
+              else
+                echo "::error::$name did not complete and produce one receipt"
+                failed=1
+              fi
+              # JSON contains the data; keep the short log for assertion failures.
+              sed -i '/MWC_CREATION_ACCEPTANCE /d' "$log"
+            done
+          done
+          exit "$failed"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: workspace-create-paired-${{ matrix.order }}
+          path: ${{ runner.temp }}/mwc-create-paired
+          if-no-files-found: error
+          retention-days: 7

@@ -14,11 +14,85 @@ use memeloop_workspace_control::{
     kubernetes::OWNER_INSTALLATION_LABEL, storage::CreateOrganization,
 };
 use sqlx::Row;
-use tokio::{sync::Barrier, task::JoinSet};
+use tokio::{
+    sync::{Barrier, Notify},
+    task::JoinSet,
+};
 use tower::service_fn;
 
 const TOTAL: usize = 32;
 const NAMESPACE: &str = "memeloop-workspace-control";
+
+#[path = "creation_capacity/sqlite_timing.rs"]
+mod sqlite_timing;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "run by the paired GitHub Actions workflow"]
+async fn sqlite_offered_load_timing() {
+    let delay_ms = std::env::var("MWC_TEST_NAMESPACE_DELAY_MS")
+        .unwrap()
+        .parse()
+        .unwrap();
+    let directory = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite://{}?mode=rwc",
+        directory.path().join("acceptance.sqlite").display()
+    );
+    let installation_id = "creation-acceptance".parse().unwrap();
+    let Database::Sqlite {
+        pool,
+        installation_id,
+    } = Database::connect(&url, installation_id).await.unwrap()
+    else {
+        unreachable!()
+    };
+    let options = pool.options().clone();
+    let connect = pool.connect_options();
+    pool.close().await;
+    // Use the product connection/pool settings; only turn on SQLx timing events.
+    let pool = options
+        .acquire_slow_threshold(Duration::ZERO)
+        .connect_with((*connect).clone())
+        .await
+        .unwrap();
+    let database = Database::Sqlite {
+        pool,
+        installation_id,
+    };
+    let (mut state, owner) = test_state(database.clone(), &url).await;
+    let wakeup = Arc::new(Notify::new());
+    state.set_job_wakeup(wakeup.clone());
+    let timing = sqlite_timing::Capture::start();
+    let mut http = AcceptanceHttp::start(state).await;
+    let mut stages = Vec::new();
+    let outcome = AssertUnwindSafe(async {
+        let mut accepted_ids = HashSet::new();
+        tokio::time::timeout(
+            Duration::from_secs(30),
+            exercise_offered_load(
+                &database,
+                &http,
+                owner,
+                delay_ms,
+                &mut accepted_ids,
+                &mut stages,
+            ),
+        )
+        .await
+        .expect("offered load did not drain");
+        tokio::time::timeout(Duration::from_secs(1), wakeup.notified())
+            .await
+            .expect("committed enqueue did not notify");
+        stages[0]["offer_trace"] = timing.finish(accepted_ids.len());
+    })
+    .catch_unwind()
+    .await;
+    http.stop().await;
+    write_report("sqlite", &stages, outcome.is_ok());
+    if let Err(failure) = outcome {
+        std::panic::resume_unwind(failure);
+    }
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_http_acceptance_and_quota_preserve_durable_queue() {
@@ -134,6 +208,7 @@ fn namespace_client(requests: Arc<AtomicUsize>, delay_ms: Arc<AtomicUsize>) -> k
     let service = service_fn(move |request: Request<kube::client::Body>| {
         let requests = requests.clone();
         let delay = delay_ms.load(Ordering::Relaxed);
+        tracing::debug!(target: "mwc_ci_offer", point = "namespace_enter");
         async move {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(
@@ -148,6 +223,7 @@ fn namespace_client(requests: Arc<AtomicUsize>, delay_ms: Arc<AtomicUsize>) -> k
                 "name": NAMESPACE,
                 "labels": {(OWNER_INSTALLATION_LABEL): "creation-acceptance"}
             }});
+            tracing::debug!(target: "mwc_ci_offer", point = "namespace_exit");
             Ok::<_, Infallible>(
                 axum::response::Response::builder()
                     .header("content-type", "application/json")
@@ -177,6 +253,11 @@ impl AcceptanceHttp {
             namespace_delay_ms.clone(),
         ));
         let app = router(Arc::new(state));
+        let app = if tracing::enabled!(target: "mwc_ci_offer", tracing::Level::DEBUG) {
+            app.layer(axum::middleware::from_fn(sqlite_timing::trace_request))
+        } else {
+            app
+        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://{}/api/v1/workspaces",
@@ -480,6 +561,7 @@ async fn exercise_offered_load(
     let start = Instant::now() + Duration::from_millis(100);
     let window_end = start + Duration::from_secs(SECONDS as u64);
     let appointment = |index| start + Duration::from_millis((index * 1000 / RATE) as u64);
+    let heartbeat = sqlite_timing::heartbeat();
     let mut tasks = JoinSet::new();
     // Fixed arrival schedule: each request is offered even while older ones wait.
     for index in 0..COUNT {
@@ -490,13 +572,23 @@ async fn exercise_offered_load(
         let (client, url) = (http.client.clone(), http.url.clone());
         tasks.spawn(async move {
             tokio::time::sleep_until(planned.into()).await;
-            post(&client, &url, &key, &request, index).await
+            tracing::debug!(target: "mwc_ci_offer", index, point = "client_start",
+                lag_secs = planned.elapsed().as_secs_f64());
+            let result = post(&client, &url, &key, &request, index).await;
+            tracing::debug!(target: "mwc_ci_offer", index, point = "client_complete",
+                latency_secs = result.seconds);
+            result
         });
     }
     let mut results = Vec::with_capacity(COUNT);
     while let Some(result) = tasks.join_next().await {
         results.push(result.expect("scheduled HTTP create task failed"));
     }
+    if let Some(heartbeat) = heartbeat {
+        heartbeat.abort();
+        let _ = heartbeat.await;
+    }
+    tracing::debug!(target: "mwc_ci_offer", point = "wave_complete");
     let accepted = |r: &&PostResult| r.complete && r.status == 201;
     let all_accepted = results.iter().filter(accepted).count();
     let stats = |mut values: Vec<f64>| {
@@ -522,6 +614,10 @@ async fn exercise_offered_load(
         "non_201_statuses": results.iter().filter(|r| !accepted(r)).map(|r| r.status).collect::<Vec<_>>(),
     }));
     assert_eq!(all_accepted, COUNT);
+    assert_eq!(
+        http.namespace_requests.load(Ordering::Relaxed) - requests_before,
+        COUNT
+    );
     for r in &results {
         let workspace: Value =
             serde_json::from_slice(&r.body).expect("decode HTTP create response");
@@ -530,7 +626,9 @@ async fn exercise_offered_load(
         assert!(accepted_ids.insert(workspace["workspace"]["id"].as_str().unwrap().to_owned()));
     }
     let queue = verify_replay(database, http, &payload, &prefix, &results[0], accepted_ids).await;
-    stages.last_mut().unwrap()["queue"] = queue;
+    let stage = stages.last_mut().unwrap();
+    stage["queue"] = queue;
+    stage["idempotency_replay_and_conflict_verified"] = json!(true);
 }
 
 async fn queue_evidence(database: &Database, accepted_ids: &HashSet<String>) -> Value {
