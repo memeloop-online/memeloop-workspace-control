@@ -28,13 +28,17 @@ TOML
 TOML
 }
 
-restart_online_daemon() {
- local executable="$1" config="$2"
+stop_online_daemon() {
  kill -TERM "$containerd_pid"
  timeout 20 tail --pid="$containerd_pid" -f /dev/null
  local status=0
  wait "$containerd_pid" || status=$?
+ containerd_pid=''
  test "$status" -eq 0 || test "$status" -eq 143
+}
+
+start_online_daemon() {
+ local executable="$1" config="$2"
  "$executable" --config "$config" >> "$out/containerd.log" 2>&1 & containerd_pid=$!
  for _ in {1..60}; do
   if cri --timeout 3s info 2>/dev/null | jq -e 'any(.status.conditions[]; .type=="RuntimeReady" and .status)' >/dev/null; then
@@ -44,6 +48,29 @@ restart_online_daemon() {
   sleep 1
  done
  return 1
+}
+
+record_online_log_mount_users() {
+ local mount_id
+ mount_id="$(findmnt -n -M "$pod_log_root" -o ID)"
+ python3 - "$mount_id" <<'PY'
+from pathlib import Path
+import sys
+
+wanted = "mnt_id:\t" + sys.argv[1]
+for proc in Path("/proc").iterdir():
+    if not proc.name.isdecimal():
+        continue
+    try:
+        for fd in (proc / "fdinfo").iterdir():
+            try:
+                if wanted in fd.read_text().splitlines():
+                    print(proc.name, (proc / "comm").read_text().strip(), fd.name)
+            except (FileNotFoundError, PermissionError, ProcessLookupError):
+                pass
+    except (FileNotFoundError, PermissionError, ProcessLookupError):
+        pass
+PY
 }
 
 start_online_stock_pod() {
@@ -207,7 +234,7 @@ reclaim_online_pv() {
 run_online_bundle_proof() {
  online_out="$out/online-bundle-proof"
  mkdir -p "$online_out"
- local kubectl_version host_boot runtime
+ local kubectl_version host_boot runtime unmount_status=0
  kubectl_version="$(kube version -o json | jq -er .serverVersion.gitVersion)"
  host_boot="$(cat /proc/sys/kernel/random/boot_id)"
  kube apply -f - <<'YAML'
@@ -228,18 +255,27 @@ YAML
  start_online_stock_pod ci-stock-gvisor ci-stock-runsc
  check_online_stock_pods before
  pin_product_log_root
- restart_online_daemon "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof" "$base/containerd-online.toml"
+ stop_online_daemon
+ start_online_daemon "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof" "$base/containerd-online.toml"
  check_online_stock_pods after-restart
  check_online_new_stock ci-new-stock-native "" io.containerd.runc.v2
  check_online_new_stock ci-new-stock-gvisor ci-stock-runsc io.containerd.runsc.v1
  for runtime in mwc-native mwc-runsc; do check_online_managed_pod "$runtime"; done
- restart_online_daemon "$containerd_daemon" "$base/containerd.toml"
- umount "$pod_log_root"
- test "$(stat -c %d:%i "$pod_log_root")" = "$log_inode"
+ # Stop the candidate before attempting to remove the log bind. Start the
+ # stock daemon even if existing processes still pin the mount.
+ stop_online_daemon
+ if umount "$pod_log_root"; then
+  test "$(stat -c %d:%i "$pod_log_root")" = "$log_inode" || unmount_status=1
+ else
+  unmount_status=$?
+  record_online_log_mount_users > "$online_out/log-bind-open-fds.txt" || true
+ fi
+ start_online_daemon "$containerd_daemon" "$base/containerd.toml"
  check_online_stock_pods after-rollback
  test "$(cat /proc/sys/kernel/random/boot_id)" = "$host_boot"
  kube delete pod ci-stock-native ci-stock-gvisor --wait --timeout=120s
  reclaim_online_pv default ci-stock-native ci-stock-gvisor
+ test "$unmount_status" -eq 0
  jq -n --arg k3s "$kubectl_version" --arg linux "$(uname -r)" \
   '{k3s:$k3s,linux:$linux,process_only_restart:true,stock_runc_runsc_and_real_csi_preserved:true,new_stock_overlays_propagated:true,rollback_preserved_stock:true,release_candidate:false}' > "$online_out/receipt.json"
 }
