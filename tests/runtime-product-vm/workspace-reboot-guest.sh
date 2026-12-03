@@ -120,7 +120,7 @@ fi
 
 pod=$(jq -er .names.pod "$fixture")
 home=$(jq -er .names.home "$fixture")
-legacy_scratch=$(jq -er .names.scratch "$fixture")
+source_scratch=$(jq -er .names.scratch "$fixture")
 scratch=shrink-ci-temporary
 scratch_bytes=$(jq -er '.scope.scratch_gib * 1073741824' "$fixture")
 pod_json() { w get pod "$pod" -o json --request-timeout=5s; }
@@ -132,7 +132,7 @@ workspace_ssh() {
 
 scratch_helper() {
   local helper="mwc-ci-scratch-$1" script=$2 source_ro=$3 target_ro=${4:-null}
-  jq -n --arg name "$helper" --arg source "$legacy_scratch" --arg target "$scratch" \
+  jq -n --arg name "$helper" --arg source "$source_scratch" --arg target "$scratch" \
     --arg script "$script" --arg bytes "$scratch_bytes" --arg image "$(jq -er .workspace_image "$src/public-input-identity.json")" \
     --argjson source_ro "$source_ro" --argjson target_ro "$target_ro" '
     ([{name:"source",claim:$source,ro:$source_ro}] +
@@ -194,7 +194,7 @@ case $1 in
       mkdir /source/workspace-cache
       printf scratch-before-reboot > /source/workspace-cache/ci-scratch-reboot
       sync -f /source' false
-    w get pvc "$legacy_scratch" -o jsonpath='{.metadata.uid}' > "$state/legacy-scratch-uid"
+    w get pvc "$source_scratch" -o jsonpath='{.metadata.uid}' > "$state/source-scratch-uid"
     scratch_helper copy "$(<"$src/copy.sh")" true false
     scratch_helper verify "$(<"$src/verify.sh")" true true
     w create secret generic "$(jq -er .identity.metadata.name "$fixture")" \
@@ -352,17 +352,17 @@ case $1 in
     ;;
   reclaim)
     uid=$(pod_json | jq -er .metadata.uid)
-    test "$(w get pvc "$legacy_scratch" -o jsonpath='{.metadata.uid}')" = "$(<"$state/legacy-scratch-uid")"
+    test "$(w get pvc "$source_scratch" -o jsonpath='{.metadata.uid}')" = "$(<"$state/source-scratch-uid")"
     scratch_helper retained 'test "$(cat /source/workspace-cache/ci-scratch-reboot)" = scratch-before-reboot' true
     pvs=(); handles=()
-    for claim in "$home" "$scratch" "$legacy_scratch"; do
+    for claim in "$home" "$scratch" "$source_scratch"; do
       pv=$(w get "pvc/$claim" -o jsonpath='{.spec.volumeName}')
       pvs+=("pv/$pv")
       handles+=("$(k get "pv/$pv" -o jsonpath='{.spec.csi.volumeHandle}')")
     done
     w delete statefulset "${pod%-0}" --timeout=120s >&2
     w wait --for=delete "pod/$pod" --timeout=180s >&2
-    w delete pvc "$home" "$scratch" "$legacy_scratch" --timeout=120s >&2
+    w delete pvc "$home" "$scratch" "$source_scratch" --timeout=120s >&2
     k wait --for=delete "${pvs[@]}" --timeout=180s >&2
     mounted=$(findmnt -rn -o TARGET)
     if grep -F "$kubelet/pods/$uid/" <<< "$mounted"; then exit 1; fi
@@ -371,7 +371,7 @@ case $1 in
       if grep -Fxq "$handle" <<< "$remaining"; then exit 1; fi
     done
     k delete runtimeclass "$variant" >&2
-    jq -n '{legacy_flat_source_retained:true,node_unpublish_observed:true,pv_and_lv_reclaimed:true}'
+    jq -n '{flat_source_retained:true,node_unpublish_observed:true,pv_and_lv_reclaimed:true}'
     ;;
   *) exit 2 ;;
 esac

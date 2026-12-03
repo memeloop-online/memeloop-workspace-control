@@ -133,9 +133,9 @@ failure_step=restore-metadata'''
         self.run_stage("verify")
 
     def test_flat_scratch_is_copied_and_verified_inside_data(self):
-        legacy_private_name = self.source / "runtime-private"
-        legacy_private_name.mkdir()
-        user_file = legacy_private_name / "user-file"
+        source_private_name = self.source / "runtime-private"
+        source_private_name.mkdir()
+        user_file = source_private_name / "user-file"
         user_file.write_bytes(b"workspace data")
         self.original = self.snapshot()
 
