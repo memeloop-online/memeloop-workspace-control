@@ -16,6 +16,8 @@ struct Sample {
     at_secs: f64,
     point: &'static str,
     duration_secs: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    preparation_secs: Option<f64>,
 }
 
 #[derive(Clone)]
@@ -28,12 +30,13 @@ impl Capture {
     pub(super) fn start() -> Self {
         let capture = Self {
             origin: Instant::now(),
-            samples: Arc::new(Mutex::new(Vec::with_capacity(16_000))),
+            samples: Arc::new(Mutex::new(Vec::with_capacity(24_000))),
         };
         // One process per wave; SQLx warnings on any runtime thread use this layer.
         let subscriber =
             tracing_subscriber::registry().with(capture.clone().with_filter(filter_fn(|meta| {
-                meta.target() == "sqlx::pool::acquire" && *meta.level() == tracing::Level::WARN
+                matches!(meta.target(), "sqlx::pool::acquire" | "mwc_ci_pool_drop")
+                    && *meta.level() == tracing::Level::WARN
             })));
         tracing::subscriber::set_global_default(subscriber).unwrap();
         capture
@@ -86,12 +89,16 @@ impl Capture {
     }
 
     fn record(&self, at: Instant, point: &'static str, duration_secs: Option<f64>) {
-        let at_secs = at.duration_since(self.origin).as_secs_f64();
-        self.samples.lock().unwrap().push(Sample {
-            at_secs,
+        self.push(Sample {
+            at_secs: at.duration_since(self.origin).as_secs_f64(),
             point,
             duration_secs,
+            preparation_secs: None,
         });
+    }
+
+    fn push(&self, sample: Sample) {
+        self.samples.lock().unwrap().push(sample);
     }
 
     pub(super) fn mark(&self, at: Instant, point: &'static str) {
@@ -110,7 +117,7 @@ impl Capture {
             .position(|sample| sample.point == "wave_end")
             .unwrap();
         let wave = &samples[start..=end];
-        for point in ["checkout", "return_start", "acquired"] {
+        for point in ["checkout", "return_task_polled", "return_start", "acquired"] {
             assert!(
                 wave.iter().any(|sample| sample.point == point),
                 "missing pool sample: {point}"
@@ -130,20 +137,28 @@ impl Capture {
             "clock": "monotonic seconds from test capture start",
             "checkout_duration": "time since SQLx recorded the connection idle, includes checkout ping",
             "acquired_duration": "SQLx permit wait plus checkout work",
+            "return_task_polled_duration": "spawn-ready to first poll; preparation_secs is Drop-to-spawn-ready",
         })
     }
 }
 
 #[derive(Default)]
-struct AcquireSeconds(Option<f64>);
+struct Durations {
+    acquire: Option<f64>,
+    prepare: Option<f64>,
+    queued: Option<f64>,
+}
 
-impl field::Visit for AcquireSeconds {
+impl field::Visit for Durations {
     fn record_debug(&mut self, _: &field::Field, _: &dyn fmt::Debug) {}
 
     fn record_f64(&mut self, field: &field::Field, seconds: f64) {
-        // SQLx 0.8.6 uses this exact spelling.
-        if field.name() == "aquired_after_secs" {
-            self.0 = Some(seconds);
+        let value = Some(seconds).filter(|n| n.is_finite() && *n >= 0.0);
+        match field.name() {
+            "aquired_after_secs" => self.acquire = value, // SQLx 0.8.6 spelling.
+            "preparation_secs" => self.prepare = value,
+            "queued_secs" => self.queued = value,
+            _ => {}
         }
     }
 }
@@ -151,12 +166,29 @@ impl field::Visit for AcquireSeconds {
 impl<S: Subscriber> Layer<S> for Capture {
     fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
         let at = Instant::now();
-        let mut duration = AcquireSeconds::default();
+        let mut duration = Durations::default();
         event.record(&mut duration);
-        let seconds = duration
-            .0
-            .filter(|n| n.is_finite() && *n >= 0.0)
-            .expect("invalid SQLx acquire duration");
-        self.record(at, "acquired", Some(seconds));
+        if event.metadata().target() == "mwc_ci_pool_drop" {
+            self.push(Sample {
+                at_secs: at.duration_since(self.origin).as_secs_f64(),
+                point: "return_task_polled",
+                duration_secs: Some(
+                    duration
+                        .queued
+                        .expect("invalid SQLx return scheduling duration"),
+                ),
+                preparation_secs: Some(
+                    duration
+                        .prepare
+                        .expect("invalid SQLx Drop preparation duration"),
+                ),
+            });
+        } else {
+            self.record(
+                at,
+                "acquired",
+                Some(duration.acquire.expect("invalid SQLx acquire duration")),
+            );
+        }
     }
 }
