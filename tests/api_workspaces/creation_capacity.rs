@@ -38,18 +38,18 @@ async fn sqlite_offered_load_timing() {
         "sqlite://{}?mode=rwc",
         directory.path().join("acceptance.sqlite").display()
     );
-    let trace = std::env::var("MWC_TEST_OFFER_TRACE").as_deref() == Ok("1");
+    let pool_timing = std::env::var("MWC_TEST_POOL_TIMING").as_deref() == Ok("1");
+    let timing = pool_timing.then(sqlite_timing::Capture::start);
     let installation_id = "creation-acceptance".parse().unwrap();
     let database = Database::connect(&url, installation_id).await.unwrap();
-    let database = if trace {
-        sqlite_timing::enable_pool_timing(database).await
+    let database = if let Some(timing) = &timing {
+        timing.enable(database).await
     } else {
         database
     };
     let (mut state, owner) = test_state(database.clone(), &url).await;
     let wakeup = Arc::new(Notify::new());
     state.set_job_wakeup(wakeup.clone());
-    let timing = trace.then(sqlite_timing::Capture::start);
     let mut http = AcceptanceHttp::start(state).await;
     let mut stages = Vec::new();
     let outcome = AssertUnwindSafe(async {
@@ -63,6 +63,7 @@ async fn sqlite_offered_load_timing() {
                 delay_ms,
                 &mut accepted_ids,
                 &mut stages,
+                timing.as_ref(),
             ),
         )
         .await
@@ -70,9 +71,8 @@ async fn sqlite_offered_load_timing() {
         tokio::time::timeout(Duration::from_secs(1), wakeup.notified())
             .await
             .expect("committed enqueue did not notify");
-        stages[0]["tracing_enabled"] = json!(trace);
         if let Some(timing) = timing {
-            stages[0]["offer_trace"] = timing.finish(accepted_ids.len());
+            stages[0]["pool_lifecycle"] = timing.finish();
         }
     })
     .catch_unwind()
@@ -166,7 +166,16 @@ async fn exercise(url: &str, stages: &mut Vec<Value>) {
         .await;
     }
     for delay_ms in [0, 100] {
-        exercise_offered_load(&database, &http, owner, delay_ms, &mut accepted_ids, stages).await;
+        exercise_offered_load(
+            &database,
+            &http,
+            owner,
+            delay_ms,
+            &mut accepted_ids,
+            stages,
+            None,
+        )
+        .await;
     }
     http.namespace_delay_ms.store(0, Ordering::Relaxed);
     let quota_owner = database
@@ -198,7 +207,6 @@ fn namespace_client(requests: Arc<AtomicUsize>, delay_ms: Arc<AtomicUsize>) -> k
     let service = service_fn(move |request: Request<kube::client::Body>| {
         let requests = requests.clone();
         let delay = delay_ms.load(Ordering::Relaxed);
-        tracing::debug!(target: "mwc_ci_offer", point = "namespace_enter");
         async move {
             assert_eq!(request.method(), Method::GET);
             assert_eq!(
@@ -213,7 +221,6 @@ fn namespace_client(requests: Arc<AtomicUsize>, delay_ms: Arc<AtomicUsize>) -> k
                 "name": NAMESPACE,
                 "labels": {(OWNER_INSTALLATION_LABEL): "creation-acceptance"}
             }});
-            tracing::debug!(target: "mwc_ci_offer", point = "namespace_exit");
             Ok::<_, Infallible>(
                 axum::response::Response::builder()
                     .header("content-type", "application/json")
@@ -243,11 +250,6 @@ impl AcceptanceHttp {
             namespace_delay_ms.clone(),
         ));
         let app = router(Arc::new(state));
-        let app = if tracing::enabled!(target: "mwc_ci_offer", tracing::Level::DEBUG) {
-            app.layer(axum::middleware::from_fn(sqlite_timing::trace_request))
-        } else {
-            app
-        };
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!(
             "http://{}/api/v1/workspaces",
@@ -540,6 +542,7 @@ async fn exercise_offered_load(
     delay_ms: usize,
     accepted_ids: &mut HashSet<String>,
     stages: &mut Vec<Value>,
+    timing: Option<&sqlite_timing::Capture>,
 ) {
     const RATE: usize = 100;
     const SECONDS: usize = 3;
@@ -551,7 +554,9 @@ async fn exercise_offered_load(
     let start = Instant::now() + Duration::from_millis(100);
     let window_end = start + Duration::from_secs(SECONDS as u64);
     let appointment = |index| start + Duration::from_millis((index * 1000 / RATE) as u64);
-    let heartbeat = sqlite_timing::heartbeat();
+    if let Some(timing) = timing {
+        timing.mark(start, "wave_start");
+    }
     let mut tasks = JoinSet::new();
     // Fixed arrival schedule: each request is offered even while older ones wait.
     for index in 0..COUNT {
@@ -562,23 +567,16 @@ async fn exercise_offered_load(
         let (client, url) = (http.client.clone(), http.url.clone());
         tasks.spawn(async move {
             tokio::time::sleep_until(planned.into()).await;
-            tracing::debug!(target: "mwc_ci_offer", index, point = "client_start",
-                lag_secs = planned.elapsed().as_secs_f64());
-            let result = post(&client, &url, &key, &request, index).await;
-            tracing::debug!(target: "mwc_ci_offer", index, point = "client_complete",
-                latency_secs = result.seconds);
-            result
+            post(&client, &url, &key, &request, index).await
         });
     }
     let mut results = Vec::with_capacity(COUNT);
     while let Some(result) = tasks.join_next().await {
         results.push(result.expect("scheduled HTTP create task failed"));
     }
-    if let Some(heartbeat) = heartbeat {
-        heartbeat.abort();
-        let _ = heartbeat.await;
+    if let Some(timing) = timing {
+        timing.mark(Instant::now(), "wave_end");
     }
-    tracing::debug!(target: "mwc_ci_offer", point = "wave_complete");
     let accepted = |r: &&PostResult| r.complete && r.status == 201;
     let all_accepted = results.iter().filter(accepted).count();
     let stats = |mut values: Vec<f64>| {

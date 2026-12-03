@@ -1,202 +1,162 @@
-//! Test-only tracing, sharing the create handler and SQLx timings with production.
+//! Test-only SQLx connection lifecycle sampling; never collects SQL or bind values.
 use std::{
-    io::{self, Write},
+    fmt,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
-use axum::{extract::Request, middleware::Next, response::Response};
 use memeloop_workspace_control::storage::Database;
+use serde::Serialize;
 use serde_json::{Value, json};
-use tokio::task::JoinHandle;
-use tracing::Instrument;
+use tracing::{Event, Subscriber, field};
+use tracing_subscriber::{Layer, filter::filter_fn, layer::Context, prelude::*};
 
-pub(super) async fn enable_pool_timing(database: Database) -> Database {
-    let Database::Sqlite {
-        pool,
-        installation_id,
-    } = database
-    else {
-        unreachable!()
-    };
-    let options = pool.options().clone();
-    let connect = pool.connect_options();
-    pool.close().await;
-    // Use the product connection/pool settings; only turn on SQLx timing events.
-    let pool = options
-        .acquire_slow_threshold(Duration::ZERO)
-        .connect_with((*connect).clone())
-        .await
-        .unwrap();
-    Database::Sqlite {
-        pool,
-        installation_id,
-    }
+#[derive(Serialize)]
+struct Sample {
+    at_secs: f64,
+    point: &'static str,
+    duration_secs: Option<f64>,
 }
 
-#[derive(Clone, Default)]
-pub(super) struct Capture(Arc<Mutex<Vec<u8>>>);
-
-fn seconds(fields: &Value, key: &str) -> f64 {
-    fields[key]
-        .as_f64()
-        .filter(|value| value.is_finite() && *value >= 0.0)
-        .unwrap_or_else(|| panic!("missing or invalid timing field: {key}"))
-}
-
-impl Write for Capture {
-    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-        self.0.lock().unwrap().write(buf)
-    }
-
-    fn flush(&mut self) -> io::Result<()> {
-        Ok(())
-    }
+#[derive(Clone)]
+pub(super) struct Capture {
+    origin: Instant,
+    samples: Arc<Mutex<Vec<Sample>>>,
 }
 
 impl Capture {
     pub(super) fn start() -> Self {
-        let capture = Self::default();
-        let writer = capture.clone();
-        // The workflow runs exactly this one test per process. Install globally so
-        // the Tokio workers and SQLx's SQLite connection thread can emit events.
-        tracing_subscriber::fmt()
-            .json()
-            .with_timer(tracing_subscriber::fmt::time::uptime())
-            .with_env_filter("mwc_ci_offer=debug,sqlx::pool::acquire=warn,sqlx::query=debug")
-            .with_writer(move || writer.clone())
-            .try_init()
-            .unwrap();
+        let capture = Self {
+            origin: Instant::now(),
+            samples: Arc::new(Mutex::new(Vec::with_capacity(16_000))),
+        };
+        // One process per wave; SQLx warnings on any runtime thread use this layer.
+        let subscriber =
+            tracing_subscriber::registry().with(capture.clone().with_filter(filter_fn(|meta| {
+                meta.target() == "sqlx::pool::acquire" && *meta.level() == tracing::Level::WARN
+            })));
+        tracing::subscriber::set_global_default(subscriber).unwrap();
         capture
     }
 
-    pub(super) fn finish(self, count: usize) -> Value {
-        let data = std::mem::take(&mut *self.0.lock().unwrap());
-        let mut requests = vec![Vec::new(); count];
-        let mut heartbeat = Vec::new();
-        let mut inflight = 0;
-        let mut namespace_high_water = 0;
-        for line in data.split(|b| *b == b'\n').filter(|line| !line.is_empty()) {
-            let entry: Value = serde_json::from_slice(line).unwrap();
-            let fields = &entry["fields"];
-            let timestamp = &entry["timestamp"];
-            let point = fields["point"].as_str();
-            match point {
-                Some("wave_complete") => break,
-                Some("heartbeat") => {
-                    heartbeat.push(json!([timestamp, seconds(fields, "lag_secs")]));
-                    continue;
-                }
-                _ => {}
-            }
-            let index = fields["index"].as_u64().or_else(|| {
-                entry["spans"]
-                    .as_array()?
-                    .iter()
-                    .find_map(|span| span["index"].as_u64())
-            });
-            let Some(index) = index else { continue };
-            let event = match (entry["target"].as_str(), point) {
-                (Some("sqlx::pool::acquire"), _) => {
-                    // SQLx 0.8.6 spells this field "aquired".
-                    json!([
-                        timestamp,
-                        "pool_acquire",
-                        seconds(fields, "aquired_after_secs")
-                    ])
-                }
-                (Some("sqlx::query"), _) => {
-                    let statement = fields["db.statement"].as_str().unwrap_or_default();
-                    let kind = if statement.contains("FROM injection_items") {
-                        "injection_sql"
-                    } else {
-                        "sql"
-                    };
-                    json!([timestamp, kind, seconds(fields, "elapsed_secs")])
-                }
-                (_, Some("namespace_enter")) => {
-                    inflight += 1;
-                    namespace_high_water = namespace_high_water.max(inflight);
-                    json!([timestamp, "namespace_enter"])
-                }
-                (_, Some("namespace_exit")) => {
-                    inflight -= 1;
-                    json!([timestamp, "namespace_exit"])
-                }
-                (_, Some("client_start")) => {
-                    json!([timestamp, "client_start", seconds(fields, "lag_secs")])
-                }
-                (_, Some("client_complete")) => {
-                    json!([
-                        timestamp,
-                        "client_complete",
-                        seconds(fields, "latency_secs")
-                    ])
-                }
-                (_, Some(point)) => json!([timestamp, point]),
-                _ => continue,
-            };
-            requests[index as usize].push(event);
-        }
-        assert!(!heartbeat.is_empty(), "missing runtime timer samples");
-        assert_eq!(inflight, 0, "incomplete Namespace timing");
-        for request in &requests {
-            for mandatory in [
-                "client_start",
-                "server_enter",
-                "namespace_enter",
-                "namespace_exit",
-                "pool_acquire",
-                "injection_sql",
-                "server_exit",
-                "client_complete",
-            ] {
-                assert!(
-                    request.iter().any(|ev| ev[1] == mandatory),
-                    "missing {mandatory}"
+    pub(super) async fn enable(&self, database: Database) -> Database {
+        let Database::Sqlite {
+            pool,
+            installation_id,
+        } = database
+        else {
+            unreachable!()
+        };
+        let options = pool.options().clone();
+        assert_eq!(
+            options.get_max_connections(),
+            1,
+            "lifecycle analysis expects one connection"
+        );
+        let connect = pool.connect_options();
+        pool.close().await;
+        let (checkout, release, connect_done) = (self.clone(), self.clone(), self.clone());
+        // Preserve the standard pool limit and ping behavior. Emit the existing
+        // slow-acquisition event for each acquisition so pending work is observable.
+        let pool = options
+            .acquire_slow_threshold(Duration::ZERO)
+            .before_acquire(move |_, meta| {
+                checkout.record(
+                    Instant::now(),
+                    "checkout",
+                    Some(meta.idle_for.as_secs_f64()),
                 );
-            }
+                Box::pin(async { Ok(true) })
+            })
+            .after_release(move |_, _| {
+                release.mark(Instant::now(), "return_start");
+                Box::pin(async { Ok(true) })
+            })
+            .after_connect(move |_, _| {
+                connect_done.mark(Instant::now(), "connected");
+                Box::pin(async { Ok(()) })
+            })
+            .connect_with((*connect).clone())
+            .await
+            .unwrap();
+        Database::Sqlite {
+            pool,
+            installation_id,
         }
-        json!({"timestamp": "monotonic process uptime", "requests_by_offer_index": requests,
-            "namespace_max_inflight": namespace_high_water, "runtime_timer_lag_seconds": heartbeat})
     }
-}
 
-pub(super) async fn trace_request(request: Request, next: Next) -> Response {
-    let index = request
-        .headers()
-        .get("Idempotency-Key")
-        .and_then(|value| value.to_str().ok())
-        .and_then(|key| key.rsplit_once('-'))
-        .and_then(|(prefix, index)| {
-            prefix
-                .starts_with("offered-")
-                .then(|| index.parse::<u64>().ok())
-                .flatten()
+    fn record(&self, at: Instant, point: &'static str, duration_secs: Option<f64>) {
+        let at_secs = at.duration_since(self.origin).as_secs_f64();
+        self.samples.lock().unwrap().push(Sample {
+            at_secs,
+            point,
+            duration_secs,
         });
-    let Some(index) = index else {
-        return next.run(request).await;
-    };
-    async {
-        tracing::debug!(target: "mwc_ci_offer", point = "server_enter");
-        let response = next.run(request).await;
-        tracing::debug!(target: "mwc_ci_offer", point = "server_exit");
-        response
     }
-    .instrument(tracing::debug_span!(target: "mwc_ci_offer", "offer", index))
-    .await
+
+    pub(super) fn mark(&self, at: Instant, point: &'static str) {
+        self.record(at, point, None);
+    }
+
+    pub(super) fn finish(self) -> Value {
+        let mut samples = std::mem::take(&mut *self.samples.lock().unwrap());
+        samples.sort_unstable_by(|a, b| a.at_secs.total_cmp(&b.at_secs));
+        let start = samples
+            .iter()
+            .position(|sample| sample.point == "wave_start")
+            .unwrap();
+        let end = samples
+            .iter()
+            .position(|sample| sample.point == "wave_end")
+            .unwrap();
+        let wave = &samples[start..=end];
+        for point in ["checkout", "return_start", "acquired"] {
+            assert!(
+                wave.iter().any(|sample| sample.point == point),
+                "missing pool sample: {point}"
+            );
+        }
+        let connections_before_wave = samples[..start]
+            .iter()
+            .filter(|sample| sample.point == "connected")
+            .count();
+        assert!(
+            connections_before_wave > 0,
+            "missing initial SQLite connection"
+        );
+        json!({
+            "samples": wave,
+            "connections_before_wave": connections_before_wave,
+            "clock": "monotonic seconds from test capture start",
+            "checkout_duration": "time since SQLx recorded the connection idle, includes checkout ping",
+            "acquired_duration": "SQLx permit wait plus checkout work",
+        })
+    }
 }
 
-pub(super) fn heartbeat() -> Option<JoinHandle<()>> {
-    tracing::enabled!(target: "mwc_ci_offer", tracing::Level::DEBUG).then(|| {
-        tokio::spawn(async {
-            let mut timer = tokio::time::interval(Duration::from_millis(20));
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                let lag_secs = timer.tick().await.elapsed().as_secs_f64();
-                tracing::debug!(target: "mwc_ci_offer", point = "heartbeat",
-                    lag_secs);
-            }
-        })
-    })
+#[derive(Default)]
+struct AcquireSeconds(Option<f64>);
+
+impl field::Visit for AcquireSeconds {
+    fn record_debug(&mut self, _: &field::Field, _: &dyn fmt::Debug) {}
+
+    fn record_f64(&mut self, field: &field::Field, seconds: f64) {
+        // SQLx 0.8.6 uses this exact spelling.
+        if field.name() == "aquired_after_secs" {
+            self.0 = Some(seconds);
+        }
+    }
+}
+
+impl<S: Subscriber> Layer<S> for Capture {
+    fn on_event(&self, event: &Event<'_>, _: Context<'_, S>) {
+        let at = Instant::now();
+        let mut duration = AcquireSeconds::default();
+        event.record(&mut duration);
+        let seconds = duration
+            .0
+            .filter(|n| n.is_finite() && *n >= 0.0)
+            .expect("invalid SQLx acquire duration");
+        self.record(at, "acquired", Some(seconds));
+    }
 }
