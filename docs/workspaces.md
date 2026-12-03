@@ -93,7 +93,7 @@ the node itself, such as a full image filesystem.
 ## Placement and node pools
 
 A node pool is a group of locations for running a workspace. A template can
-limit which pools are available. In **Create workspace → Run location**, leave
+limit which pools are available. In **New workspace → Run location**, leave
 **Automatic (template default)** selected to use the template's default pool.
 Search by pool or node name and expand a pool to see its nodes. Choose the
 pool to let Kubernetes pick a node, or choose an individual node. A node

@@ -109,6 +109,8 @@ function fixture(path) {
 }
 
 async function labelDemo(page) {
+  await page.locator('img[src="/memeloop-workspace-control-icon.png"]').first()
+    .evaluate((img) => img.decode());
   await page.evaluate(() => {
     const badge = document.createElement("div");
     badge.textContent = "MWC DEMO · SYNTHETIC DATA";
