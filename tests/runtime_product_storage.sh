@@ -578,11 +578,13 @@ state = '$containerd_state'
       ConfigPath = '$base/runsc.toml'
 TOML
 if [ "$online_bundle_proof" = true ]; then
+ set -E
+ trap 'printf "Online bundle proof failed at %s:%s\n" "${BASH_SOURCE[0]}" "$LINENO" >&2' ERR
  source "$GITHUB_WORKSPACE/ops/scratch-runtime/ci/online-bundle-proof.sh"
  prepare_online_bundle_proof
  containerd_daemon="$base/k3s/data/current/bin/containerd"
  "$containerd_daemon" --version | tee "$out/containerd-stock-version.txt"
- grep -F 'v2.3.2-k3s2 ' "$out/containerd-stock-version.txt"
+ test "$(awk '$1=="containerd" {print $3}' "$out/containerd-stock-version.txt")" = v2.3.2-k3s2
 fi
 "$containerd_daemon" --config "$base/containerd.toml" > "$out/containerd.log" 2>&1 & containerd_pid=$!
 for n in $(seq 1 60); do if cri info > "$out/cri-info.json" 2>/dev/null; then break; fi; sleep 1; done
