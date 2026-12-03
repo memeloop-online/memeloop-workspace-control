@@ -49,17 +49,17 @@ jobs:
             cp "$executable" "$RUNNER_TEMP/$variant"
           done
           printf 'A %s\nB %s + src diff %s..%s\n' "$baseline" "$baseline" "$old_base" "$candidate"
-      - name: Measure independent SQLite waves
+      - name: Measure independent SQLite waves without tracing
         shell: bash
         env:
           ORDER: ${{ matrix.order }}
+          MWC_TEST_OFFER_TRACE: '0'
         run: |
           output="$RUNNER_TEMP/mwc-create-paired"
           mkdir -p "$output"
-          echo 'Diagnostic trace enabled. Use the timings to locate queues; confirm any performance gain without tracing.' >> "$GITHUB_STEP_SUMMARY"
-          echo >> "$GITHUB_STEP_SUMMARY"
-          echo '| Sample | Variant | Namespace delay | P95 | P99 | After window | Drain |' >> "$GITHUB_STEP_SUMMARY"
-          echo '| ---: | :---: | ---: | ---: | ---: | ---: | ---: |' >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' 'Tracing off; standard product SQLite connection settings.' '' \
+            '| Sample | Variant | Namespace delay | P95 | P99 | After window | Drain |' \
+            '| ---: | :---: | ---: | ---: | ---: | ---: | ---: |' >> "$GITHUB_STEP_SUMMARY"
           failed=0
           for sample in 0 1 2 3; do
             variant=${ORDER:sample:1}
@@ -73,7 +73,9 @@ jobs:
                 creation_capacity::sqlite_offered_load_timing --exact --ignored --test-threads=1 \
                 > "$log" 2>&1 || failed=1
               awk '/MWC_CREATION_ACCEPTANCE / {sub(/^.*MWC_CREATION_ACCEPTANCE /, ""); print}' "$log" > "$json"
-              if jq -es 'length == 1 and .[0].completed and .[0].stages[0].accepted == 300' "$json" > /dev/null; then
+              if jq -es 'length == 1 and .[0].completed and
+                (.[0].stages[0] | .accepted == 300 and .tracing_enabled == false and (has("offer_trace") | not))' \
+                "$json" > /dev/null; then
                 jq -r --arg variant "$variant" --arg sample "$sample" '
                   .stages[0] | "| \($sample) | \($variant) | \(.simulated_namespace_delay_ms) ms | \(.latency_seconds.p95) s | \(.latency_seconds.p99) s | \(.accepted_after_window) | \(.drain_seconds) s |"
                 ' "$json" >> "$GITHUB_STEP_SUMMARY"
@@ -89,7 +91,7 @@ jobs:
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         if: always()
         with:
-          name: workspace-create-paired-${{ matrix.order }}
+          name: workspace-create-paired-untraced-${{ matrix.order }}
           path: ${{ runner.temp }}/mwc-create-paired
           if-no-files-found: error
           retention-days: 7

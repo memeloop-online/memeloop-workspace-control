@@ -38,31 +38,18 @@ async fn sqlite_offered_load_timing() {
         "sqlite://{}?mode=rwc",
         directory.path().join("acceptance.sqlite").display()
     );
+    let trace = std::env::var("MWC_TEST_OFFER_TRACE").as_deref() == Ok("1");
     let installation_id = "creation-acceptance".parse().unwrap();
-    let Database::Sqlite {
-        pool,
-        installation_id,
-    } = Database::connect(&url, installation_id).await.unwrap()
-    else {
-        unreachable!()
-    };
-    let options = pool.options().clone();
-    let connect = pool.connect_options();
-    pool.close().await;
-    // Use the product connection/pool settings; only turn on SQLx timing events.
-    let pool = options
-        .acquire_slow_threshold(Duration::ZERO)
-        .connect_with((*connect).clone())
-        .await
-        .unwrap();
-    let database = Database::Sqlite {
-        pool,
-        installation_id,
+    let database = Database::connect(&url, installation_id).await.unwrap();
+    let database = if trace {
+        sqlite_timing::enable_pool_timing(database).await
+    } else {
+        database
     };
     let (mut state, owner) = test_state(database.clone(), &url).await;
     let wakeup = Arc::new(Notify::new());
     state.set_job_wakeup(wakeup.clone());
-    let timing = sqlite_timing::Capture::start();
+    let timing = trace.then(sqlite_timing::Capture::start);
     let mut http = AcceptanceHttp::start(state).await;
     let mut stages = Vec::new();
     let outcome = AssertUnwindSafe(async {
@@ -83,7 +70,10 @@ async fn sqlite_offered_load_timing() {
         tokio::time::timeout(Duration::from_secs(1), wakeup.notified())
             .await
             .expect("committed enqueue did not notify");
-        stages[0]["offer_trace"] = timing.finish(accepted_ids.len());
+        stages[0]["tracing_enabled"] = json!(trace);
+        if let Some(timing) = timing {
+            stages[0]["offer_trace"] = timing.finish(accepted_ids.len());
+        }
     })
     .catch_unwind()
     .await;

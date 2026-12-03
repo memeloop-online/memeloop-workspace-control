@@ -6,9 +6,33 @@ use std::{
 };
 
 use axum::{extract::Request, middleware::Next, response::Response};
+use memeloop_workspace_control::storage::Database;
 use serde_json::{Value, json};
 use tokio::task::JoinHandle;
 use tracing::Instrument;
+
+pub(super) async fn enable_pool_timing(database: Database) -> Database {
+    let Database::Sqlite {
+        pool,
+        installation_id,
+    } = database
+    else {
+        unreachable!()
+    };
+    let options = pool.options().clone();
+    let connect = pool.connect_options();
+    pool.close().await;
+    // Use the product connection/pool settings; only turn on SQLx timing events.
+    let pool = options
+        .acquire_slow_threshold(Duration::ZERO)
+        .connect_with((*connect).clone())
+        .await
+        .unwrap();
+    Database::Sqlite {
+        pool,
+        installation_id,
+    }
+}
 
 #[derive(Clone, Default)]
 pub(super) struct Capture(Arc<Mutex<Vec<u8>>>);
