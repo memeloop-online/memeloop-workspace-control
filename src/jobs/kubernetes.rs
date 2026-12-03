@@ -310,7 +310,7 @@ impl WorkspaceReconcileHandler {
                     .await?
                 {
                     self.coordinator
-                        .recover_scratch_scheduling(workspace)
+                        .recover_scratch_scheduling(workspace, runtime_observation)
                         .await
                         .map_err(|error| JobHandlerError::Pending(error.to_string()))?;
                     return Err(JobHandlerError::Pending(
@@ -329,7 +329,7 @@ impl WorkspaceReconcileHandler {
                     self.record_observation(workspace, WorkspaceObservation::NotReady)
                         .await?;
                     self.coordinator
-                        .recover_scratch_scheduling(workspace)
+                        .recover_scratch_scheduling(workspace, runtime_observation)
                         .await
                         .map_err(|error| JobHandlerError::Pending(error.to_string()))?;
                     return Err(JobHandlerError::Pending(
