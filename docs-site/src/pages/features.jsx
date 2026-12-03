@@ -9,7 +9,8 @@ const SECTIONS = [
     title: translate({ id: 'features.workspaces.title', message: 'Workspaces' }),
     body: translate({
       id: 'features.workspaces.body',
-      message: 'Full lifecycle (start, stop, restart, delete) from reviewed templates, with durable home volumes, bounded temporary storage, node-pool placement, and optional sandboxed runtime classes.',
+      message:
+        'Create, start, stop, restart, and delete workspaces built from reviewed templates. Home files persist when a workspace is stopped. Choose a node pool or a specific node, with optional sandboxed runtime classes.',
     }),
     to: '/docs/workspaces',
   },
@@ -17,7 +18,8 @@ const SECTIONS = [
     title: translate({ id: 'features.credentials.title', message: 'Environment variables and files' }),
     body: translate({
       id: 'features.credentials.body',
-      message: 'Three-scope injection cascade (organization, user, workspace) with encrypted storage, template selectors, locked organization items, and per-workspace selection.',
+      message:
+        'Give workspaces the API keys, config files, and SSH keys they need. Define them for the whole organization, one user, or one workspace — and administrators can lock organization-wide items.',
     }),
     to: '/docs/credentials-and-files',
   },
@@ -25,7 +27,8 @@ const SECTIONS = [
     title: translate({ id: 'features.access.title', message: 'Access' }),
     body: translate({
       id: 'features.access.body',
-      message: 'SSH, a browser terminal with single-use tickets, and authenticated HTTPS port mappings when enabled by the deployment and template.',
+      message:
+        'Open a browser terminal from the console, connect over SSH, or reach workspace ports through authenticated HTTPS mappings — enabled per deployment and template.',
     }),
     to: '/docs/access',
   },
@@ -33,7 +36,8 @@ const SECTIONS = [
     title: translate({ id: 'features.admin.title', message: 'Settings' }),
     body: translate({
       id: 'features.admin.body',
-      message: 'One searchable, permission-aware place for Personal, Organization, and System settings: profile, API keys, image allowlist, members, quotas, and scaling. Operation records remain a separate view.',
+      message:
+        'Search one settings tree for profile, appearance, API keys, image allowlist, templates, members, and quotas — filtered to what you have permission to see. Operation records are a separate view.',
     }),
     to: '/docs/settings',
   },
@@ -41,7 +45,8 @@ const SECTIONS = [
     title: translate({ id: 'features.api.title', message: 'API' }),
     body: translate({
       id: 'features.api.body',
-      message: 'Scoped API keys with mandatory expiry, cursor pagination, SSE event stream, signed webhooks, and an OpenAPI contract served by every deployment.',
+      message:
+        'Automate workspace operations with the REST API: scoped API keys with mandatory expiry, cursor pagination, an SSE event stream, signed webhooks, and an OpenAPI contract served by every deployment.',
     }),
     to: '/docs/api',
   },
@@ -49,7 +54,8 @@ const SECTIONS = [
     title: translate({ id: 'features.plugins.title', message: 'Plugin development' }),
     body: translate({
       id: 'features.plugins.body',
-      message: 'Sandboxed WebAssembly components that enforce creation policies, intercept requests, add API routes, and render console UI surfaces.',
+      message:
+        'Extend MWC with sandboxed WebAssembly components: enforce creation policies, intercept API requests, add routes, and render console pages.',
     }),
     to: '/docs/plugin-development',
   },
@@ -77,8 +83,8 @@ export default function Features() {
         </h1>
         <p>
           <Translate id="features.intro">
-            MWC serves four audiences: workspace users, platform administrators, API
-            consumers, and plugin developers. Each section below links to the
+            Create workspaces, connect to them, pass in credentials, then manage and
+            automate the rest. Each section below starts from a job and links to the
             matching documentation.
           </Translate>
         </p>

@@ -19,13 +19,13 @@ export default function Preview() {
         </h1>
         <p className={styles.heroIntro}>
           <Translate id="preview.intro">
-            Explore the surfaces workspace users touch every day: live status and resource meters,
-            plus the credential scopes that decide what gets injected where.
+            See what everyday work in MWC looks like: check what your workspaces are doing, and
+            see the keys and config files they start with.
           </Translate>
         </p>
         <p className={styles.heroNote}>
           <Translate id="preview.note">
-            Try the workspace and credential views with demo data.
+            Try the console with demo data.
           </Translate>
         </p>
       </header>
@@ -36,8 +36,8 @@ export default function Preview() {
           </h2>
           <p className={styles.sectionCaption}>
             <Translate id="preview.status.caption">
-              Pick a workspace to see its lifecycle state and CPU, memory, disk, and ephemeral
-              usage against template limits.
+              Pick a workspace to see whether it is running and how much CPU, memory, and storage
+              it uses against the limits of its template.
             </Translate>
           </p>
           <WorkspacePreview />
@@ -48,8 +48,8 @@ export default function Preview() {
           </h2>
           <p className={styles.sectionCaption}>
             <Translate id="preview.scopes.caption">
-              Switch between organization, user, and workspace scopes to see which credentials
-              each level provides.
+              Switch between organization, user, and workspace scopes to see which keys and files
+              each level hands to a workspace at start.
             </Translate>
           </p>
           <CredentialPreview />
@@ -60,7 +60,8 @@ export default function Preview() {
           </h2>
           <p className={styles.sectionCaption}>
             <Translate id="preview.next.caption">
-              Follow the quick start to deploy the control plane and launch your first workspace.
+              Follow the quick start to sign in, create a workspace, and give your agent a
+              place to work.
             </Translate>
           </p>
           <p>

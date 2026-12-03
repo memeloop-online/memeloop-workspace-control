@@ -7,9 +7,11 @@ sidebar_position: 8
 
 # Plugin development
 
-MWC plugins are WebAssembly components that extend the control plane with
-creation policies, API middleware, custom API routes, and console UI surfaces.
-Plugins run sandboxed; all host interaction crosses a versioned WIT interface.
+Use a plugin to add a policy that decides which
+workspaces may be created, middleware that checks matching API requests, your
+own API routes, or new surfaces in the console. A plugin is a WebAssembly
+component that runs sandboxed; all host interaction crosses a versioned WIT
+interface.
 
 ## Interface
 

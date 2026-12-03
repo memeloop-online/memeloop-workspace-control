@@ -7,18 +7,19 @@ sidebar_position: 6
 
 # Administration in Settings
 
-The console has one **Settings** entry. Organization and System categories
-contain the management sections described here; they are not a separate
-Administration page. Sections are permission-filtered before search. See the
-[Settings guide](./settings.md) for navigation and personal settings. Management
-operations are also available through the REST API.
+This page is for administrators setting up a team to use AI workspaces: define
+the templates people create workspaces from, allow the images those templates
+reference, assign roles and quotas, and review what changed. Find these tools under **Settings**, in the Organization and System categories. See the [Settings guide](./settings.md) for
+navigation and personal settings. Every management operation is also available
+through the REST API.
 
 ## Roles
 
 MWC has three roles:
 
 - **System administrator** — full control of images, users, organizations,
-  node pools, and platform settings. Operation records use a separate navigation entry.
+  node pools, and platform settings. Operation records have their own
+  navigation entry.
 - **Organization administrator** — manages members, quotas, locked injection
   items, and workspaces within their organization.
 - **Member** — creates and operates their own workspaces and personal

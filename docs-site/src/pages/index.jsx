@@ -7,45 +7,51 @@ import styles from './index.module.css';
 
 const FEATURES = [
   {
-    title: translate({ id: 'home.feature.workspaces.title', message: 'Isolated workspaces' }),
+    title: translate({ id: 'home.feature.workspaces.title', message: 'Create workspaces for your agents' }),
     body: translate({
       id: 'home.feature.workspaces.body',
-      message: 'Per-user Kubernetes workloads from reviewed templates and an image allowlist.',
+      message:
+        'Each workspace is an isolated Linux environment from a reviewed template, with a persistent Home volume. Stop it when idle; the files are still there when you start it again.',
     }),
   },
   {
-    title: translate({ id: 'home.feature.injections.title', message: 'Credential injection' }),
+    title: translate({ id: 'home.feature.injections.title', message: 'Pass in keys and config' }),
     body: translate({
       id: 'home.feature.injections.body',
-      message: 'Environment variables, files, and SSH keys injected at start, encrypted at rest.',
+      message:
+        'Define environment variables, files, and SSH keys for an organization, a user, or one workspace. MWC injects them when the workspace starts — this is how an agent gets its API keys and tool configuration.',
     }),
   },
   {
-    title: translate({ id: 'home.feature.access.title', message: 'Workspace access' }),
+    title: translate({ id: 'home.feature.access.title', message: 'Connect your way' }),
     body: translate({
       id: 'home.feature.access.body',
-      message: 'SSH, a browser terminal, and authenticated port mappings configured for each deployment.',
+      message:
+        'Open a shell in the workspace from your browser, or connect your own tools over SSH. Reach workspace ports through authenticated HTTPS mappings when you need them.',
     }),
   },
   {
-    title: translate({ id: 'home.feature.governance.title', message: 'Unified Settings' }),
+    title: translate({ id: 'home.feature.governance.title', message: 'Manage settings in one place' }),
     body: translate({
       id: 'home.feature.governance.body',
-      message: 'Search permission-aware Personal, Organization, and System settings; view operation records separately.',
+      message:
+        'Search profile, API keys, templates, members, and quotas across Personal, Organization, and System settings. Operation records have their own entry.',
     }),
   },
   {
-    title: translate({ id: 'home.feature.api.title', message: 'API-first' }),
+    title: translate({ id: 'home.feature.api.title', message: 'Automate with the API' }),
     body: translate({
       id: 'home.feature.api.body',
-      message: 'Scoped API keys, cursor pagination, SSE events, and signed webhooks.',
+      message:
+        'Create and manage workspaces with the REST API, and subscribe to events and signed webhooks.',
     }),
   },
   {
-    title: translate({ id: 'home.feature.plugins.title', message: 'WebAssembly plugins' }),
+    title: translate({ id: 'home.feature.plugins.title', message: 'Extend with plugins' }),
     body: translate({
       id: 'home.feature.plugins.body',
-      message: 'Creation policies, API middleware, routes, and console surfaces over a versioned WIT ABI.',
+      message:
+        'Add creation policies, API middleware, routes, and console pages with sandboxed WebAssembly plugins.',
     }),
   },
 ];
@@ -57,20 +63,20 @@ const STORIES = [
     body: translate({
       id: 'home.story.workspaces.body',
       message:
-        'The console rolls up fleet-wide CPU, memory, and storage, then lets you drill into each workspace for live usage, lifecycle actions, and event history.',
+        'See which workspaces are running and how much CPU, memory, and storage each one uses. Start, stop, restart, or delete from the same screen, and open the event history when something looks off.',
     }),
     points: [
       translate({
         id: 'home.story.workspaces.point.1',
-        message: 'Organization-level resource meters with per-workspace breakdowns',
+        message: 'Resource usage for the whole organization and per workspace',
       }),
       translate({
         id: 'home.story.workspaces.point.2',
-        message: 'Start, stop, restart, and delete with guardrails from reviewed templates',
+        message: 'Lifecycle actions within the limits set by the workspace template',
       }),
       translate({
         id: 'home.story.workspaces.point.3',
-        message: 'One-click SSH, browser terminal, and authenticated port mappings',
+        message: 'Browser terminal in the console, copy-ready SSH commands, and authenticated port mappings',
       }),
     ],
     image: 'img/screenshots/workspaces-desktop.png',
@@ -83,24 +89,24 @@ const STORIES = [
   },
   {
     eyebrow: translate({ id: 'home.story.credentials.eyebrow', message: 'Environment variables and files' }),
-    title: translate({ id: 'home.story.credentials.title', message: 'Secrets, scoped and injected' }),
+    title: translate({ id: 'home.story.credentials.title', message: 'Give agents the keys they need' }),
     body: translate({
       id: 'home.story.credentials.body',
       message:
-        'Define credentials once at the organization, user, or workspace scope. MWC injects them as environment variables or files at start — encrypted at rest, versioned on change.',
+        'Set an API key or config file once for the whole organization or one user, or set it for a single workspace. MWC delivers it when the workspace starts.',
     }),
     points: [
       translate({
         id: 'home.story.credentials.point.1',
-        message: 'Three-scope cascade with template selectors and organization-locked items',
+        message: 'Organization, user, and workspace scopes, with locked items for admins',
       }),
       translate({
         id: 'home.story.credentials.point.2',
-        message: 'File mode, ownership, and target path controls for POSIX-correct delivery',
+        message: 'Choose the target path, owner, and permissions for delivered files',
       }),
       translate({
         id: 'home.story.credentials.point.3',
-        message: 'Versioned updates on change, with effective-source previews',
+        message: 'Preview which scope a value comes from before you start',
       }),
     ],
     image: 'img/screenshots/credentials-desktop.png',
@@ -178,20 +184,21 @@ export default function Home() {
       title={translate({ id: 'home.title', message: 'Memeloop Workspace Control' })}
       description={translate({
         id: 'home.description',
-        message: 'Kubernetes workspaces with secure injection and unified, searchable settings',
+        message: 'An open-source cloud workspace that gives AI coding agents a Linux environment to work in',
       })}>
       <header className={styles.hero}>
         <div className={styles.heroInner}>
           <p className={styles.heroBadge}>
-            <Translate id="home.hero.badge">Kubernetes-native workspace control</Translate>
+            <Translate id="home.hero.badge">Open-source cloud workspaces for AI agents</Translate>
           </p>
           <h1 className={styles.heroTitle}>
             <Translate id="home.hero.title">Memeloop Workspace Control</Translate>
           </h1>
           <p className={styles.heroTagline}>
             <Translate id="home.hero.tagline">
-              Provision isolated development workspaces on Kubernetes, inject credentials safely,
-              and reach them over SSH, a browser terminal, or authenticated port mappings.
+              Give your coding agent — Codex CLI or another — a Linux environment to work in:
+              open a project, run commands, install tools. Open a browser terminal or connect
+              over SSH to step in; Home files stay put when the workspace is stopped.
             </Translate>
           </p>
           <div className={styles.heroButtons}>
@@ -231,12 +238,12 @@ export default function Home() {
         </section>
         <section className={styles.ctaBand}>
           <h2 className={styles.ctaTitle}>
-            <Translate id="home.cta.title">Ship workspaces your team can trust</Translate>
+            <Translate id="home.cta.title">Give your agents a place to work</Translate>
           </h2>
           <p className={styles.ctaBody}>
             <Translate id="home.cta.body">
-              Deploy the control plane, connect a cluster, and launch the first workspace in
-              minutes — or explore the console preview first.
+              Sign in, create a workspace, and hand your agent a place to work — the quick start
+              walks you through it. Or click through the console preview first.
             </Translate>
           </p>
           <div className={styles.heroButtons}>

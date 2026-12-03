@@ -7,8 +7,8 @@ sidebar_position: 9
 
 # Security model
 
-This page summarizes the guarantees the platform is designed to provide and
-the responsibilities that remain with deployers.
+This page covers workspace isolation, network and cluster access, how MWC
+stores credentials, and what administrators configure at deployment.
 
 ## Isolation
 

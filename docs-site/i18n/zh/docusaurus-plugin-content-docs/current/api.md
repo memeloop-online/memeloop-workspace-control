@@ -7,8 +7,9 @@ sidebar_position: 7
 
 # API 参考
 
-REST API 在 `/api/v1` 下版本化。每个部署在 `GET /api/v1/openapi.json`
-提供权威的机器可读契约；本页概述集成模型。
+用工具或脚本调用 REST API，可以创建工作区、管理密钥、模板和组织。
+接口位于 `/api/v1`，各实例的 OpenAPI 定义见 `GET /api/v1/openapi.json`。本页说明认证、分页、
+事件与错误处理的方式。
 
 ## 认证
 
