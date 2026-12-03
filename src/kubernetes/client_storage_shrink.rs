@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use k8s_openapi::{
     api::{
         apps::v1::StatefulSet,
-        core::v1::{PersistentVolume, PersistentVolumeClaim, Pod, PodStatus},
+        core::v1::{Node, PersistentVolume, PersistentVolumeClaim, Pod, PodStatus},
         networking::v1::NetworkPolicy,
+        node::v1::RuntimeClass,
         storage::v1::StorageClass,
     },
     apimachinery::pkg::apis::meta::v1::ObjectMeta,
@@ -21,7 +22,7 @@ use super::super::{OWNER_INSTALLATION_LABEL, STORAGE_ROLE_LABEL, WORKSPACE_ID_LA
 use super::{KubernetesCoordinator, home_volume_capacity_bytes};
 use crate::{
     storage::{StorageShrinkOperation, StorageShrinkVolume, StorageVolumeIdentity},
-    workspaces::{Workspace, WorkspaceHomeVolumeBinding},
+    workspaces::{ResolvedPlacement, Workspace, WorkspaceHomeVolumeBinding},
 };
 
 const OPERATION_LABEL: &str = "workspace.memeloop.dev/storage-shrink";
@@ -75,6 +76,202 @@ pub(crate) struct ShrinkUsage {
 }
 
 impl KubernetesCoordinator {
+    pub(crate) async fn scratch_runtime_upgrade_offline(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        let names = self.builder.runtime_names(workspace).map_err(safe_error)?;
+        if let Some(workload) = self
+            .shrink_workload(workspace, &names.resources.stateful_set)
+            .await?
+        {
+            self.shrink_owned(&workload.set.metadata, workspace)?;
+            if workload.set.spec.and_then(|spec| spec.replicas) != Some(0) {
+                return Err(
+                    "stop the workspace before upgrading managed temporary storage".to_owned(),
+                );
+            }
+        }
+        self.migration_claims_detached(workspace, operation).await
+    }
+
+    pub(crate) async fn prepare_scratch_runtime_upgrade(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<(), String> {
+        let storage = Api::<StorageClass>::all(self.client.clone())
+            .get(&self.builder.scratch_storage_class_name)
+            .await
+            .map_err(safe_error)?;
+        if storage.provisioner != "topolvm.io"
+            || storage.volume_binding_mode.as_deref() != Some("WaitForFirstConsumer")
+        {
+            return Err("managed temporary storage requires a local scratch class that binds on the workspace node".to_owned());
+        }
+        if operation.temporary.source.is_none() {
+            self.discover_scratch_source(workspace, operation).await?;
+        }
+        if let Some(source) = operation.temporary.source.as_ref() {
+            let claim = self.shrink_claim(workspace, source, true).await?;
+            if claim
+                .metadata
+                .owner_references
+                .is_some_and(|owners| !owners.is_empty())
+            {
+                return Err(
+                    "the temporary volume still has a Kubernetes garbage collection owner"
+                        .to_owned(),
+                );
+            }
+            operation.temporary.source_volume =
+                Some(self.shrink_volume_identity(workspace, source).await?);
+            operation.temporary.target_gib = Some(source.capacity_gib);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn verify_scratch_runtime_upgrade(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        placement: &ResolvedPlacement,
+    ) -> Result<(), String> {
+        let fixed_node = self
+            .scratch_upgrade_volume_node(workspace, operation)
+            .await?;
+        let runtime = operation
+            .request
+            .managed_scratch_runtime(workspace)
+            .ok_or("workspace runtime cannot be upgraded")?;
+        let runtime_class = Api::<RuntimeClass>::all(self.client.clone())
+            .get(runtime)
+            .await
+            .map_err(|error| {
+                format!(
+                    "managed runtime {runtime} is not available: {}",
+                    safe_error(error)
+                )
+            })?;
+        let mut selector = runtime_class
+            .scheduling
+            .and_then(|scheduling| scheduling.node_selector)
+            .filter(|selector| {
+                selector.contains_key("workspace.memeloop.dev/scratch-runtime-ready")
+            })
+            .ok_or("managed runtime has no installed-worker selector")?;
+        if runtime_class.handler != runtime {
+            return Err(
+                "managed RuntimeClass does not use the matching runtime handler".to_owned(),
+            );
+        }
+        for (key, value) in &placement.selector {
+            if selector
+                .insert(key.clone(), value.clone())
+                .is_some_and(|existing| existing != *value)
+            {
+                return Err(
+                    "the managed runtime and workspace pool require different node labels"
+                        .to_owned(),
+                );
+            }
+        }
+        let selector = selector
+            .iter()
+            .map(|(key, value)| format!("{key}={value}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let nodes = Api::<Node>::all(self.client.clone())
+            .list(&ListParams::default().labels(&selector))
+            .await
+            .map_err(safe_error)?;
+        if nodes.items.iter().any(|node| {
+            upgrade_runtime_node_matches(node, workspace, placement, fixed_node.as_deref())
+        }) {
+            Ok(())
+        } else {
+            Err("no eligible node for this workspace has the managed runtime installed".to_owned())
+        }
+    }
+
+    async fn scratch_upgrade_volume_node(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<Option<String>, String> {
+        let temporary = &operation.temporary;
+        let Some(source) = temporary.source.as_ref() else {
+            let mut observed = operation.clone();
+            self.discover_scratch_source(workspace, &mut observed)
+                .await?;
+            if observed.temporary.source.is_some() {
+                return Err("the original temporary claim appeared during the upgrade; retry to preserve it".to_owned());
+            }
+            return self.scratch_upgrade_home_node(workspace).await;
+        };
+        let original = temporary
+            .source_volume
+            .as_ref()
+            .ok_or("source PV identity is missing")?;
+        let destination = temporary
+            .destination
+            .as_ref()
+            .ok_or("replacement claim is missing")?;
+        let replacement = temporary
+            .destination_volume
+            .as_ref()
+            .ok_or("replacement PV identity is missing")?;
+        if replacement.storage_class_name != self.builder.scratch_storage_class_name {
+            return Err(
+                "replacement temporary volume does not use the configured scratch class".to_owned(),
+            );
+        }
+        let node = self.move_volume_node(workspace, source, original).await?;
+        if self
+            .move_volume_node(workspace, destination, replacement)
+            .await?
+            != node
+        {
+            return Err("replacement temporary volume is not on the original node".to_owned());
+        }
+        Ok(Some(node))
+    }
+
+    async fn scratch_upgrade_home_node(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<Option<String>, String> {
+        let pv = if let Some(home) = workspace.home_volume_binding.as_ref() {
+            self.shrink_claim(workspace, home, true)
+                .await?
+                .spec
+                .and_then(|spec| spec.volume_name)
+        } else {
+            let names = self.builder.runtime_names(workspace).map_err(safe_error)?;
+            let claims = Api::<PersistentVolumeClaim>::namespaced(
+                self.client.clone(),
+                workspace.runtime.namespace(),
+            );
+            if let Some(claim) = claims
+                .get_opt(&names.resources.data_pvc_ordinal_zero())
+                .await
+                .map_err(safe_error)?
+            {
+                self.shrink_owned(&claim.metadata, workspace)?;
+                claim.spec.and_then(|spec| spec.volume_name)
+            } else {
+                None
+            }
+        };
+        let Some(pv) = pv else { return Ok(None) };
+        let pv = Api::<PersistentVolume>::all(self.client.clone())
+            .get(&pv)
+            .await
+            .map_err(safe_error)?;
+        Ok(move_controller::topolvm_node(&pv))
+    }
+
     async fn shrink_workload(
         &self,
         workspace: &Workspace,
@@ -794,6 +991,11 @@ impl KubernetesCoordinator {
             .as_ref()
             .map_or_else(|| names.scratch_pvc(), |binding| binding.claim_name.clone());
         let Some(claim) = claims.get_opt(&claim_name).await.map_err(safe_error)? else {
+            if operation.request.upgrade_scratch_runtime
+                && workspace.scratch_volume_binding.is_some()
+            {
+                return Err("the recorded temporary volume is missing".to_owned());
+            }
             if operation.request.move_to.is_some()
                 && workspace.state != crate::workspaces::WorkspaceState::Stopped
             {
@@ -1036,10 +1238,15 @@ impl KubernetesCoordinator {
         let mut labels = self.builder.labels(workspace.id);
         labels.insert(OPERATION_LABEL.to_owned(), operation.id.to_string());
         labels.insert(STORAGE_ROLE_LABEL.to_owned(), role.to_owned());
+        let storage_class = if operation.request.upgrade_scratch_runtime {
+            Some(self.builder.scratch_storage_class_name.as_str())
+        } else {
+            spec.storage_class_name.as_deref()
+        };
         let existing = match claims.get_opt(&name).await.map_err(safe_error)? {
             Some(existing) => existing,
             None => {
-                let desired: PersistentVolumeClaim = serde_json::from_value(json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name,"namespace":workspace.runtime.namespace(),"labels":labels},"spec":{"accessModes":spec.access_modes,"storageClassName":spec.storage_class_name,"volumeMode":"Filesystem","resources":{"requests":{"storage":format!("{target_gib}Gi")}}}})).map_err(safe_error)?;
+                let desired: PersistentVolumeClaim = serde_json::from_value(json!({"apiVersion":"v1","kind":"PersistentVolumeClaim","metadata":{"name":name,"namespace":workspace.runtime.namespace(),"labels":labels},"spec":{"accessModes":spec.access_modes,"storageClassName":storage_class,"volumeMode":"Filesystem","resources":{"requests":{"storage":format!("{target_gib}Gi")}}}})).map_err(safe_error)?;
                 claims
                     .create(&PostParams::default(), &desired)
                     .await
@@ -1324,6 +1531,38 @@ impl KubernetesCoordinator {
     }
 }
 
+fn upgrade_runtime_node_matches(
+    node: &Node,
+    workspace: &Workspace,
+    placement: &ResolvedPlacement,
+    fixed_node: Option<&str>,
+) -> bool {
+    let hostname = node
+        .metadata
+        .labels
+        .as_ref()
+        .and_then(|labels| labels.get("kubernetes.io/hostname"));
+    let Some(hostname) = hostname else {
+        return false;
+    };
+    fixed_node.is_none_or(|name| node.metadata.name.as_deref() == Some(name))
+        && (placement.required_hosts.is_empty() || placement.required_hosts.contains(hostname))
+        && workspace.node_name.as_ref().map_or_else(
+            || {
+                !workspace
+                    .template
+                    .automatic_excluded_hosts
+                    .contains(hostname)
+            },
+            |chosen| chosen == hostname,
+        )
+        && !node
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.unschedulable)
+            .unwrap_or(false)
+}
+
 fn mount_root_mtime_policy(
     operation: &StorageShrinkOperation,
     source: &WorkspaceHomeVolumeBinding,
@@ -1358,6 +1597,16 @@ fn migration_pod(
     } else {
         "strict"
     };
+    let mut env = vec![
+        json!({"name":"TARGET_BYTES","value":destination.map(|binding| (binding.capacity_gib * (1 << 30)).to_string()).unwrap_or_else(|| "0".to_owned())}),
+        json!({"name":"OPERATION_ID","value":operation.id.to_string()}),
+        json!({"name":"MOUNT_ROOT_MTIME_POLICY","value":root_mtime_policy}),
+    ];
+    if operation.request.upgrade_scratch_runtime
+        && matches!(stage, ShrinkPodStage::Copy | ShrinkPodStage::Verify)
+    {
+        env.push(json!({"name":"MWC_STORAGE_DESTINATION_LAYOUT","value":"scratch-data"}));
+    }
     let mut volumes = vec![
         json!({"name":"source","persistentVolumeClaim":{"claimName":source.claim_name,"readOnly":true}}),
         json!({"name":"tmp","emptyDir":{"medium":"Memory","sizeLimit":"128Mi"}}),
@@ -1374,7 +1623,7 @@ fn migration_pod(
         volumes.push(json!({"name":"destination","persistentVolumeClaim":{"claimName":destination.claim_name,"readOnly":matches!(stage, ShrinkPodStage::Verify).then_some(true)}}));
         mounts.push(json!({"name":"destination","mountPath":"/destination","readOnly":matches!(stage, ShrinkPodStage::Verify).then_some(true)}));
     }
-    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{"restartPolicy":"Never","activeDeadlineSeconds":86400,"automountServiceAccountToken":false,"enableServiceLinks":false,"securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"migrate","image":image,"command":["/bin/bash","-c"],"args":[stage.script()],"env":[{"name":"TARGET_BYTES","value":destination.map(|binding| (binding.capacity_gib * (1 << 30)).to_string()).unwrap_or_else(|| "0".to_owned())},{"name":"OPERATION_ID","value":operation.id.to_string()},{"name":"MOUNT_ROOT_MTIME_POLICY","value":root_mtime_policy}],"securityContext":{"allowPrivilegeEscalation":false,"privileged":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},"terminationMessagePolicy":"File","volumeMounts":mounts}],"volumes":volumes}})).map_err(safe_error)
+    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{"restartPolicy":"Never","activeDeadlineSeconds":86400,"automountServiceAccountToken":false,"enableServiceLinks":false,"securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"migrate","image":image,"command":["/bin/bash","-c"],"args":[stage.script()],"env":env,"securityContext":{"allowPrivilegeEscalation":false,"privileged":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},"terminationMessagePolicy":"File","volumeMounts":mounts}],"volumes":volumes}})).map_err(safe_error)
 }
 
 fn parse_usage_evidence(status: Option<&PodStatus>) -> Result<ShrinkUsage, String> {

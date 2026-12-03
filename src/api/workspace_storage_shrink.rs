@@ -246,7 +246,7 @@ pub(super) async fn create(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
-    if request.move_to.is_some() {
+    if request.move_to.is_some() || request.upgrade_scratch_runtime {
         if !may_move(&actor) {
             return Err(ApiError::Forbidden);
         }

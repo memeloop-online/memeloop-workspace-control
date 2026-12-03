@@ -85,6 +85,10 @@ pub enum StorageError {
     )]
     InvalidWorkspaceStorageShrink,
     #[error(
+        "managed scratch requires a stopped workspace with the default or gVisor runtime and cannot be combined with another storage change"
+    )]
+    InvalidWorkspaceScratchRuntimeUpgrade,
+    #[error(
         "a node move keeps the current disk sizes and requires verified replacements for existing local data"
     )]
     InvalidWorkspaceStorageMove,

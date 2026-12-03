@@ -29,7 +29,7 @@ USER root
 # Keep rustup and its proxy binaries in the image, outside that mounted Home.
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo
 RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
- ca-certificates jq openssh-client openssh-server sudo tini \
+ ca-certificates jq openssh-client openssh-server python3 sudo tini \
  && groupadd --gid 1000 user \
  && useradd --uid 1000 --gid 1000 --create-home --shell /bin/bash user \
  && passwd --delete user \

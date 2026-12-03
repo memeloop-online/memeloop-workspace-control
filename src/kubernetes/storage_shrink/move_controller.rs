@@ -72,7 +72,7 @@ impl KubernetesCoordinator {
         Ok(Some(address))
     }
 
-    async fn move_volume_node(
+    pub(super) async fn move_volume_node(
         &self,
         workspace: &Workspace,
         binding: &WorkspaceHomeVolumeBinding,
@@ -592,7 +592,7 @@ fn select_move_peer(importer: &Pod, existing_exporter: Option<&Pod>) -> Result<I
         .ok_or_else(|| "active destination importer has no Pod IP".to_owned())
 }
 
-fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
+pub(super) fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
     let terms = &pv
         .spec
         .as_ref()?

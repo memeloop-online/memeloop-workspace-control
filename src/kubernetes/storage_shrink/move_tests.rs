@@ -9,6 +9,7 @@ fn operation(with_tmp: bool) -> StorageShrinkOperation {
             temporary_storage_gib: None,
             expected_generation: 1,
             reclaim_source: false,
+            upgrade_scratch_runtime: false,
             move_to: Some(StorageMoveRequest {
                 node_pool: "development".to_owned(),
                 node_name: "chenhouse".to_owned(),
