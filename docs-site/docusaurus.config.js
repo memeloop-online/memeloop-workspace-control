@@ -41,7 +41,7 @@ function sharedProductUiPlugin() {
 /** @type {import('@docusaurus/types').Config} */
 const config = {
   title: 'Memeloop Workspace Control',
-  tagline: 'A Kubernetes control plane for isolated, per-user development workspaces',
+  tagline: 'An open-source cloud workspace that gives AI coding agents a Linux environment to work in',
   url: 'https://memeloop-online.github.io',
   baseUrl: '/memeloop-workspace-control/',
   organizationName: 'memeloop-online',

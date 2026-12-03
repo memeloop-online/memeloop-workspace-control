@@ -8,23 +8,29 @@ slug: /
 
 # Memeloop Workspace Control documentation
 
-Memeloop Workspace Control (MWC) is a Kubernetes workspace control plane. It
-provisions isolated, per-user development workspaces from reviewed templates,
-injects credentials and files at creation time, and exposes each workspace over
-SSH, a browser terminal, and authenticated HTTP port mappings.
+Memeloop Workspace Control (MWC) is an open-source cloud workspace for AI
+agents. Create a workspace, and your coding agent — Codex CLI or another —
+gets its own Linux environment: open a project, run commands, install and use
+the tools the job needs. You can open a shell through a browser terminal or
+SSH whenever you want to step in, and files in Home stay put when the
+workspace is stopped.
 
-This documentation is organized by audience:
+MWC builds each workspace on Kubernetes from a reviewed
+template and injects the credentials and files you define at start.
 
-- **Users** — create and connect to workspaces, manage personal credentials and
-  API keys in [Settings](./settings.md): start with [Quick start](./quickstart.md), then
-  [Workspaces](./workspaces.md), [Environment variables and files](./credentials-and-files.md),
-  and [Access: SSH, web terminal, port mappings](./access.md).
-- **Administrators** — manage images, templates, users, organizations, quotas,
-  and node pools in the same Settings entry: see [Administration](./administration.md).
-- **API consumers** — authenticate with scoped API keys and integrate through
-  the REST API: see [API reference](./api.md).
-- **Plugin developers** — build WebAssembly policy and UI plugins against the
-  WIT interface: see [Plugin development](./plugin-development.md).
+Where to start depends on what you want to do:
+
+- **Use workspaces** — sign in, create a workspace, and connect to it: start
+  with [Quick start](./quickstart.md), then [Workspaces](./workspaces.md),
+  [Environment variables and files](./credentials-and-files.md), and
+  [Access: SSH, web terminal, port mappings](./access.md). Manage personal
+  MWC API keys in [Settings](./settings.md).
+- **Run MWC for a team** — manage images, templates, users, organizations,
+  quotas, and node pools: see [Administration](./administration.md).
+- **Automate and integrate** — authenticate with scoped API keys and work
+  through the REST API: see [API reference](./api.md).
+- **Extend MWC** — build WebAssembly policy and UI plugins against the WIT
+  interface: see [Plugin development](./plugin-development.md).
 
 Cross-cutting topics:
 

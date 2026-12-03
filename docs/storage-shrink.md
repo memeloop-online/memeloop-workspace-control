@@ -6,10 +6,12 @@ sidebar_label: Storage shrink
 
 # Shrink workspace storage
 
-Shrink durable Home and CSI temporary storage without discarding their current
-contents. The control plane creates smaller claims, stops the workspace, copies
-offline, verifies the replacement, atomically exchanges the bindings, and restores
-a workspace that was originally Ready. A workspace that was stopped stays stopped.
+If a workspace's Home or temporary disk is larger than it needs to be, you can
+shrink it and keep the files on it. The control plane creates smaller
+claims, stops the workspace, copies the contents offline, verifies the
+replacement, and atomically exchanges the bindings. A workspace that was
+originally Ready is restored; one that was stopped stays stopped. Both durable
+Home and CSI temporary storage can be shrunk.
 
 ## Enable the feature
 

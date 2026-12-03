@@ -7,9 +7,10 @@ sidebar_position: 7
 
 # API reference
 
-The REST API is versioned under `/api/v1`. Each deployment serves the
+Use the REST API to drive MWC from your own tool or script — create and operate
+workspaces, and manage keys, templates, and organizations. The API is versioned under `/api/v1`. Each deployment serves the
 authoritative machine-readable contract at `GET /api/v1/openapi.json`; this
-page summarizes the integration model.
+page explains how authentication, pagination, events, and errors work.
 
 ## Authentication
 
@@ -34,9 +35,9 @@ roles → Credential configuration**. Users manage their own keys from
   additional restriction, `[]` means the key cannot create workspaces from any
   template.
 
-`GET /api/v1/me/api-keys/{key_id}/token` explicitly retrieves only the
-authenticated user's own active, unexpired key. The authenticating key must
-have `manage_api_keys`. Use `read_workspace` for workspace reads. A successful
+`GET /api/v1/me/api-keys/{key_id}/token` retrieves only the authenticated
+user's own active, unexpired key. The authenticating key must have
+`manage_api_keys`. Use `read_workspace` for workspace reads. A successful
 response is `{"token":"..."}` with `Cache-Control: no-store`. Store tokens in a
 credential manager. Missing, other-user, other-installation, revoked, and
 expired keys return `404`. A key stored only as a hash returns
@@ -95,6 +96,7 @@ System administrators can resize a stopped workspace's temporary storage with
 `temporary_storage_gib` (1–2,048) and `expected_generation`. Include an
 `Idempotency-Key`; the accepted snapshot and accounting update are reconciled
 on the next start.
+
 ## Adopt or bind an existing workspace Home PVC
 
 `PUT /api/v1/workspaces/{workspace_id}/home-pvc` requires an unrestricted system

@@ -7,11 +7,32 @@ sidebar_position: 2
 
 # 快速开始
 
-本页让控制面在本地运行起来，并走完创建第一个工作区的流程。在 Kubernetes
-上的生产部署请使用仓库中的 Helm Chart
-`deploy/helm/memeloop-workspace-control`。
+创建一个工作区，打开终端，在项目里运行你的编程智能体。
 
-## 本地运行控制面
+## 登录控制台
+
+打开团队的 MWC 控制台，填入 API 密钥，点击 **登录** 或 **使用 API 密钥登录**。
+团队启用了统一登录时，也可以选择 **统一登录**。首次关联身份时，选择 **绑定统一登录**，用具有当前
+MWC 账号完整权限的有效 API 密钥确认。
+
+![控制台登录方式](/img/screenshots/sign-in.png)
+
+## 创建第一个工作区
+
+1. 打开 **工作区**，选择 **新建工作区**。
+2. 在 **工作区模板** 中选一个带有所需工具的模板，填写 **名称**。
+3. 选择 **提交创建**，等工作区卡片显示 **就绪**。
+4. 打开 **网页终端**，或者点 **添加 SSH 连接**，复制 SSH 命令。
+5. 克隆项目，或在终端中进入已有的项目目录，然后运行你的编程智能体。
+   如果模板已安装 Codex CLI，可以运行 `codex`。
+6. 用完后 **停止** 工作区。Home 中的文件在停止和启动之间保留。
+
+完整生命周期见[工作区](./workspaces.md)，SSH 细节和发布应用端口见
+[访问](./access.md)。
+
+## 管理员指南
+
+### 本地运行控制面
 
 MWC 是单个 Rust 可执行文件。先创建数据库目录和首位系统管理员：
 
@@ -45,30 +66,18 @@ cargo run -- \
   --instance-id local
 ```
 
-打开第二个终端，设置服务地址和已保存的首个 API 密钥：
+Web 控制台由同一监听器提供。在 Kubernetes 上的生产部署请使用仓库中的
+Helm Chart `deploy/helm/memeloop-workspace-control`，并从 Secret 注入加密
+密钥与内部鉴权令牌；Chart 会将这些值传入控制面。
 
-```bash
-export BASE='http://127.0.0.1:8080'
-export API_KEY='<保存的 MWC_ADMIN_TOKEN 值>'
-curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
-```
-
-Web 控制台由同一监听器提供。
-
-## 登录控制台
-
-如果部署启用了 OpenID Connect，请选择 **统一登录**。首次关联身份时，选择
-**绑定统一登录**，再使用具有当前 MWC 账号完整权限的有效 API 密钥确认。控制台也支持
-**使用 API 密钥登录**，REST API 接受带权限范围的密钥。
-
-![控制台登录方式](/img/screenshots/sign-in.png)
+### 启用统一登录
 
 在 Helm Chart 中设置 `oidc.origin`、`oidc.issuer`、`oidc.clientId` 和 `oidc.clientSecretName`。
 Secret 中的键默认为 `client-secret`，可用 `oidc.clientSecretKey` 修改。再在身份
 提供方的机密客户端中登记回调地址
 `<origin>/api/v1/auth/oidc/callback`，即可启用统一登录。
 
-## 健康检查与 Kubernetes 访问
+### 健康检查与 Kubernetes 访问
 
 健康端点：
 
@@ -85,10 +94,15 @@ export MWC_TTYD_IMAGE='tsl0922/ttyd:1.7.7'
 export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 ```
 
-Kubernetes 部署应从 Secret 注入加密密钥与内部鉴权令牌；Helm Chart 会将
-这些值传入控制面。
+### 通过 API 创建工作区
 
-## 创建第一个工作区
+将示例指向运行中的服务和已保存的首个 API 密钥：
+
+```bash
+export BASE='http://127.0.0.1:8080'
+export API_KEY='<保存的 MWC_ADMIN_TOKEN 值>'
+curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
+```
 
 1. **放行镜像。** 工作区镜像默认拒绝（Image Contract v1）。系统管理员必须
    先通过管理控制台或 `PUT /api/v1/admin/images` 明确放行镜像。

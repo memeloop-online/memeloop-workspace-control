@@ -7,11 +7,35 @@ sidebar_position: 2
 
 # Quick start
 
-This page gets a local control plane running and walks through creating a first
-workspace. For production deployment on Kubernetes, use the Helm chart under
-`deploy/helm/memeloop-workspace-control` in the repository.
+Create a workspace, open a terminal, and run your coding agent in your project.
 
-## Run the control plane locally
+## Sign in to the console
+
+Open your team’s MWC console and enter your API key. Choose **Sign in** or
+**Sign in with API key**. If your team uses single sign-on, you can choose
+**Sign in with single sign-on**.
+The first time you connect an identity, choose **Link single sign-on** and
+confirm with a current API key that has your MWC account's full permissions.
+
+![Console sign-in options](/img/screenshots/sign-in.png)
+
+## Create your first workspace
+
+1. Open **Workspaces** and choose **New workspace**.
+2. Under **Workspace template**, pick one with the tools your agent needs, and fill in **Name**.
+3. Choose **Create** and wait until the workspace card shows **Ready**.
+4. Open **Web Shell**, or choose **Add SSH connection** and copy the SSH command.
+5. Clone your project or open its existing directory in the terminal, then run
+   your agent. If the template includes Codex CLI, run `codex`.
+6. When you are done, **Stop** the workspace. Files in Home persist across
+   stop and start.
+
+See [Workspaces](./workspaces.md) for the full lifecycle and
+[Access](./access.md) for SSH details and publishing application ports.
+
+## For administrators
+
+### Run the control plane locally
 
 MWC is a single Rust binary. Create the database directory and an initial
 system administrator before starting the server:
@@ -48,33 +72,20 @@ cargo run -- \
   --instance-id local
 ```
 
-Open a second terminal and set the API examples to use the running server and
-the saved initial key:
+The web console is served from the same listener. For production deployment on
+Kubernetes, use the Helm chart under `deploy/helm/memeloop-workspace-control`
+in the repository, and inject the encryption and internal-auth values from
+Secrets; the chart wires them into the control plane.
 
-```bash
-export BASE='http://127.0.0.1:8080'
-export API_KEY='<saved MWC_ADMIN_TOKEN value>'
-curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
-```
+### Enable single sign-on
 
-The web console is served from the same listener.
+Set the chart's `oidc.origin`, `oidc.issuer`, `oidc.clientId`, and
+`oidc.clientSecretName`. The Secret key defaults to `client-secret`; change it
+with `oidc.clientSecretKey` if needed. Register
+`<origin>/api/v1/auth/oidc/callback` on the identity provider's confidential
+client.
 
-## Sign in to the console
-
-On deployments with OpenID Connect enabled, choose **Sign in with single sign-on**.
-The first time you connect an identity, choose **Link single sign-on** and
-confirm with a current API key that has your MWC account's full permissions.
-You can also choose **Sign in with API key**. The REST API accepts scoped
-API keys.
-
-![Console sign-in options](/img/screenshots/sign-in.png)
-
-To enable single sign-on, set the chart's `oidc.origin`, `oidc.issuer`,
-`oidc.clientId`, and `oidc.clientSecretName`. The Secret key defaults to
-`client-secret`; change it with `oidc.clientSecretKey` if needed. Register
-`<origin>/api/v1/auth/oidc/callback` on the identity provider's confidential client.
-
-## Health checks and Kubernetes access
+### Health checks and Kubernetes access
 
 Health endpoints:
 
@@ -91,10 +102,15 @@ export MWC_TTYD_IMAGE='tsl0922/ttyd:1.7.7'
 export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 ```
 
-For Kubernetes deployments, inject the encryption and internal-auth values
-from Secrets. The Helm chart wires these values into the control plane.
+### Create a workspace through the API
 
-## Create your first workspace
+Point the examples at the running server and the saved initial key:
+
+```bash
+export BASE='http://127.0.0.1:8080'
+export API_KEY='<saved MWC_ADMIN_TOKEN value>'
+curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
+```
 
 1. **Allow an image.** Workspace images are default-deny (Image Contract v1). A
    system administrator must first allow an image through the admin console or

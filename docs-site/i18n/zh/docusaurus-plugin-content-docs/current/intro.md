@@ -8,21 +8,24 @@ slug: /
 
 # Memeloop Workspace Control 文档
 
-Memeloop Workspace Control（MWC）是一个 Kubernetes 工作区控制面。它从经过
-评审的模板交付隔离的、按用户分配的开发工作区，在创建时注入凭据与文件，
-并通过 SSH、浏览器终端和带鉴权的 HTTP 端口映射暴露每个工作区。
+Memeloop Workspace Control（MWC）是一个面向 AI 智能体的开源云工作区。
+创建一个工作区，你的编程智能体（比如 Codex CLI）就有了自己的 Linux 环境：
+打开项目、运行命令、按任务需要安装和使用工具。需要自己动手时，随时通过
+浏览器终端或 SSH 连进去；工作区停止后，Home 目录里的文件会保留。
 
-本文档按使用者组织：
+MWC 在 Kubernetes 上按经过评审的模板创建工作区，并在启动时注入你设置的凭据与文件。
 
-- **用户** —— 创建并连接工作区，管理个人凭据与 API 密钥：从
-  [快速开始](./quickstart.md) 开始，然后阅读 [工作区](./workspaces.md)、
-  [环境变量与文件](./credentials-and-files.md)、[设置](./settings.md)和
-  [访问：SSH、网页终端、端口映射](./access.md)。
-- **管理员** —— 管理镜像、模板、用户、组织、配额与节点池：见
+从哪里开始，取决于你想做什么：
+
+- **使用工作区** —— 登录、创建并连接工作区：从 [快速开始](./quickstart.md)
+  开始，然后阅读 [工作区](./workspaces.md)、[环境变量与文件](./credentials-and-files.md)
+  和 [访问：SSH、网页终端、端口映射](./access.md)。个人 MWC API 密钥在
+  [设置](./settings.md) 中管理。
+- **为团队运维 MWC** —— 管理镜像、模板、用户、组织、配额与节点池：见
   [设置中的管理功能](./administration.md)。
-- **API 使用者** —— 使用带 scope 的 API 密钥认证并通过 REST API 集成：见
+- **自动化与集成** —— 使用带 scope 的 API 密钥认证，通过 REST API 集成：见
   [API 参考](./api.md)。
-- **插件开发者** —— 基于 WIT 接口构建 WebAssembly 策略与界面插件：见
+- **扩展 MWC** —— 基于 WIT 接口构建 WebAssembly 策略与界面插件：见
   [插件开发](./plugin-development.md)。
 
 跨领域主题：

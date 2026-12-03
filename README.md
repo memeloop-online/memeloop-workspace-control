@@ -2,32 +2,37 @@
 
 **[简体中文](README.zh-CN.md)** · **[Documentation](https://memeloop-online.github.io/memeloop-workspace-control/)**
 
-Memeloop Workspace Control (MWC) is an open-source Kubernetes control plane
-for isolated, per-user development workspaces. It delivers workspaces from
-reviewed templates and an image allowlist, injects encrypted credentials and
-files at startup, and provides access over SSH, a browser terminal, and
-authenticated port mappings.
+Memeloop Workspace Control (MWC) is an open-source cloud workspace for AI
+agents. When you create a workspace, your coding agent — Codex CLI or
+another — gets a Linux environment to work in: open a project, run commands,
+install and use the tools the job needs. You can open a shell from a browser
+terminal or over SSH whenever you want to step in, and everything in Home is
+still there when you start the workspace again after a stop.
 
 ![Workspace resource overview](docs-site/static/img/screenshots/workspaces-desktop.png)
 
 ## Capabilities
 
-- **Workspace lifecycle** — template-based create, start, stop, restart, and
-  delete, with persistent home volumes, bounded temporary storage, and
-  a choice of node pool or individual node.
-- **Storage shrink** — offline, checksum-verified Home and CSI scratch migration,
-  automatic recovery, and consent-based source reclamation. See [the guide](docs/storage-shrink.md).
-- **Environment variables and files** — organization, user, and workspace scopes with
-  encrypted storage and organization-locked items.
-- **Workspace access** — OpenSSH, a web terminal, and authenticated HTTPS
-  port mappings, enabled per deployment and template.
-- **Unified Settings** — searchable, permission-filtered Personal, Organization,
-  and System sections for profile, appearance, API keys, image allowlist,
-  templates, members, and quotas. Operation records have a separate navigation entry.
-- **API-first** — scoped API keys, cursor pagination, SSE events, signed
-  webhooks, and an OpenAPI contract.
-- **WebAssembly plugins** — creation policies, API middleware, custom routes,
-  and console surfaces through a versioned WIT interface.
+- **Workspace lifecycle** — create, start, stop, restart, and delete
+  workspaces from templates your admins have reviewed. Home volumes persist
+  across stops, temporary storage stays bounded, and you can pick a node pool
+  or an individual node.
+- **Storage shrink** — move Home and scratch data to smaller volumes offline,
+  with checksums verifying every copy and automatic recovery if a migration
+  fails; the old volume is reclaimed only after you confirm. See [the guide](docs/storage-shrink.md).
+- **Environment variables and files** — hand workspaces the API keys, config
+  files, and SSH keys they need, scoped to an organization, a user, or one
+  workspace. Administrators can lock organization-wide items.
+- **Workspace access** — open a web terminal, connect over OpenSSH, or publish
+  workspace ports through authenticated HTTPS mappings, enabled per deployment
+  and template.
+- **Unified Settings** — profile, appearance, API keys, image allowlist,
+  templates, members, and quotas in one searchable tree, filtered to what you
+  have permission to see. Operation records have a separate navigation entry.
+- **REST API** — create and manage workspaces from scripts, with scoped API keys,
+  cursor pagination, SSE events, signed webhooks, and an OpenAPI contract.
+- **WebAssembly plugins** — add creation policies, API middleware, custom
+  routes, and console surfaces through a versioned WIT interface.
 
 ![Settings overview](docs-site/static/img/screenshots/settings-desktop.png)
 
@@ -42,6 +47,10 @@ port-mapping proxies. Every operation flows through the REST API, which the
 web console, scoped API keys, and sandboxed WebAssembly plugins all build on.
 
 ## Quick start
+
+[Sign in, create a workspace, and run your agent](docs/quickstart.md).
+
+### Run locally
 
 ```bash
 cargo run -- \
