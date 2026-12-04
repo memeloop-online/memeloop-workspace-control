@@ -5,6 +5,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
+use sqlx::Row;
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -21,7 +22,7 @@ mod write;
 
 use persistence::{
     decode_summary_postgres, decode_summary_sqlite, decrypt_postgres, decrypt_sqlite,
-    encrypted_sql, readable_item_sql, summary, summary_sql,
+    encrypted_sql, readable_item_sql, summary, summary_sql, workspace_scopes_sql,
 };
 pub(super) use write::{
     insert_initial_workspace_injection_postgres, insert_initial_workspace_injection_sqlite,
@@ -231,6 +232,105 @@ impl Database {
                 acquire_ms,
                 query_ms,
                 decode_ms,
+                success = result.is_ok(),
+                "workspace response storage read",
+            );
+        }
+        result
+    }
+
+    /// Returns organization, user and workspace items in precedence order.
+    pub(crate) async fn load_workspace_injection_scopes(
+        &self,
+        cipher: &EnvelopeCipher,
+        organization_id: Uuid,
+        user_id: Uuid,
+        workspace_id: Option<Uuid>,
+    ) -> Result<[Vec<InjectionItem>; 3], StorageError> {
+        let started = Instant::now();
+        let (mut acquire, mut query, mut decode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
+        macro_rules! load {
+            ($pool:expr, $installation:expr, $decrypt:ident, $params:expr) => {{
+                let acquire_started = Instant::now();
+                let acquired = $pool.acquire().await;
+                acquire = acquire_started.elapsed();
+                let mut connection = acquired?;
+                let query_started = Instant::now();
+                let fetched = sqlx::query(&workspace_scopes_sql($params))
+                    .bind($installation.as_str())
+                    .bind(organization_id.to_string())
+                    .bind(user_id.to_string())
+                    .bind(workspace_id.map(|id| id.to_string()))
+                    .fetch_all(&mut *connection)
+                    .await;
+                query = query_started.elapsed();
+                drop(connection);
+                let rows = fetched?;
+                let decode_started = Instant::now();
+                let decoded = rows.into_iter().try_fold(
+                    [Vec::new(), Vec::new(), Vec::new()],
+                    |mut items, row| {
+                        let scope: String = row.try_get("scope")?;
+                        let scope = InjectionScope::from_database(&scope)
+                            .ok_or(StorageError::UnknownInjectionScope(scope))?;
+                        let slot = match scope {
+                            InjectionScope::Organization => 0,
+                            InjectionScope::User => 1,
+                            InjectionScope::Workspace => 2,
+                        };
+                        let scope_id: String = row.try_get("scope_id")?;
+                        let scope_id = Uuid::parse_str(&scope_id)?;
+                        items[slot].push($decrypt(
+                            cipher,
+                            $installation.as_str(),
+                            InjectionScopeRef { scope, scope_id },
+                            row,
+                        )?);
+                        Ok(items)
+                    },
+                );
+                decode = decode_started.elapsed();
+                decoded
+            }};
+        }
+        let result = async {
+            match self {
+                Self::Sqlite {
+                    pool,
+                    installation_id,
+                } => {
+                    load!(
+                        pool,
+                        installation_id,
+                        decrypt_sqlite,
+                        ["?1", "?2", "?3", "?4"]
+                    )
+                }
+                Self::Postgres {
+                    pool,
+                    installation_id,
+                } => {
+                    load!(
+                        pool,
+                        installation_id,
+                        decrypt_postgres,
+                        ["$1", "$2", "$3", "$4"]
+                    )
+                }
+            }
+        }
+        .await;
+        if started.elapsed() >= Duration::from_secs(1) || result.is_err() {
+            tracing::info!(
+                operation = "load_injections",
+                scope_kind = if workspace_id.is_some() {
+                    "organization_user_workspace"
+                } else {
+                    "organization_user"
+                },
+                acquire_ms = acquire.as_secs_f64() * 1000.0,
+                query_ms = query.as_secs_f64() * 1000.0,
+                decode_ms = decode.as_secs_f64() * 1000.0,
                 success = result.is_ok(),
                 "workspace response storage read",
             );

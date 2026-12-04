@@ -2,10 +2,9 @@ use axum::{http::StatusCode, response::Response};
 
 use crate::{
     injections::{
-        InjectionScope, InjectionSelection, ResolvedInjectionSummary, filter_injection_refs,
-        resolve_injections, select_injections,
+        InjectionSelection, ResolvedInjectionSummary, filter_injection_refs, resolve_injections,
+        select_injections,
     },
-    storage::InjectionScopeRef,
     workspaces::{AccessMode, Workspace, WorkspaceState},
 };
 
@@ -303,14 +302,15 @@ async fn injection_sources(
     let Some(cipher) = state.cipher.as_ref() else {
         return Ok(Vec::new());
     };
-    let load = |scope, scope_id| {
-        state
-            .database
-            .load_injections(cipher, InjectionScopeRef { scope, scope_id })
-    };
-    let organization = load(InjectionScope::Organization, workspace.organization_id).await?;
-    let user = load(InjectionScope::User, workspace.owner_id).await?;
-    let workspace_items = load(InjectionScope::Workspace, workspace.id).await?;
+    let [organization, user, workspace_items] = state
+        .database
+        .load_workspace_injection_scopes(
+            cipher,
+            workspace.organization_id,
+            workspace.owner_id,
+            Some(workspace.id),
+        )
+        .await?;
     let selection = InjectionSelection {
         workspace_id: Some(workspace.id),
         organization_id: workspace.organization_id,
