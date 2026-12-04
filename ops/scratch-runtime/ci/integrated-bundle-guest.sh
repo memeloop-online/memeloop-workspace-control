@@ -291,6 +291,7 @@ if $installer; then
  done
  (cd "$package"; sha256sum k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 > SHA256SUMS)
  /bin/bash "$src/haixia-k3s.sh" stage "$package" "$(sha256sum "$package/SHA256SUMS" | cut -d ' ' -f 1)" "$(hostname)" > "$online_out/staged-unit-signature.txt"
+ (cd /var/lib/mwc-online-k3s; sha256sum switch k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 SHA256SUMS) > "$online_out/installer-inputs.sha256"
  /var/lib/mwc-online-k3s/switch activate
 else
  mount --bind "$pod_log_root" "$pod_log_root"

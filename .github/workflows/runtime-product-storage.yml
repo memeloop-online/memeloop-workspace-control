@@ -23,6 +23,10 @@ on:
         description: Also execute the actual switch and watchdog in the exact-kernel VM
         type: boolean
         default: false
+      attest_haixia_installer:
+        description: Attest the exact passing rehearsal and input hashes (requires haixia_installer_proof)
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -54,6 +58,7 @@ jobs:
           bash -n ops/scratch-runtime/ci/integrated-bundle-guest.sh
           bash -n ops/scratch-runtime/ci/package-integrated-proof.sh
           bash -n ops/scratch-runtime/ci/haixia-kernel.sh
+          bash -n ops/scratch-runtime/ci/pack-haixia-installer.sh
           bash -n ops/scratch-runtime/online/haixia-k3s.sh
           python3 -m py_compile tests/runtime_product_storage_bdi.py tests/runtime-product-vm/*.py
       - uses: dtolnay/rust-toolchain@1.98.0
@@ -254,6 +259,15 @@ jobs:
           done
           if [[ -s "$proof/integrated-evidence.tar" ]]; then tar -xf "$proof/integrated-evidence.tar" -C artifacts/integrated-worker; fi
           exit "$status"
+      - name: Package the exact installer and input hashes from this rehearsal
+        if: inputs.haixia_installer_proof && inputs.attest_haixia_installer
+        run: bash ops/scratch-runtime/ci/pack-haixia-installer.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: inputs.haixia_installer_proof && inputs.attest_haixia_installer
+        with:
+          name: haixia-installer-rehearsed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/haixia-installer-archive/*.tar.gz
+          if-no-files-found: error
       - name: Package the runtime files from this passing CSI run
         if: ${{ !inputs.online_bundle_proof && !inputs.integrated_worker_proof && !inputs.haixia_kernel_proof && !inputs.haixia_installer_proof }}
         run: |
@@ -272,6 +286,44 @@ jobs:
           path: artifacts/
           retention-days: 14
           if-no-files-found: error
+  attest-haixia-installer:
+    needs: rust-topolvm
+    if: github.event_name == 'workflow_dispatch' && inputs.haixia_installer_proof && inputs.attest_haixia_installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: haixia-installer-rehearsed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: provenance
+        with:
+          subject-path: release/mwc-haixia-online-${{ github.sha }}.tar.gz
+      - name: Record the attestation and archive digest
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp -- "$BUNDLE" "release/provenance.sigstore.json"
+          cd release
+          archive="mwc-haixia-online-$GITHUB_SHA.tar.gz"
+          gh attestation verify "$archive" --bundle provenance.sigstore.json --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/runtime-product-storage.yml" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          sha256sum "$archive" > archive.sha256
+          { printf 'Exact rehearsed Haixia installer (no rollout): `'; cat archive.sha256; printf '`\n'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: haixia-installer-attested-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
   publish-runtime-bundle:
     needs: rust-topolvm
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
