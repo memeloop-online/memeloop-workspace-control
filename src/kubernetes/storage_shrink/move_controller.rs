@@ -666,10 +666,21 @@ fn validate_move_secret_pair(import: &Secret, export: &Secret) -> Result<(), Str
 }
 
 #[derive(Deserialize)]
-struct MoveEvidence {
+struct MoveEvidence<'a> {
     operation_id: uuid::Uuid,
     role: String,
     volumes: BTreeMap<String, VolumeEvidence>,
+    #[serde(skip)]
+    message: &'a str,
+}
+
+impl<'a> MoveEvidence<'a> {
+    fn parse(message: &'a str) -> Result<Self, String> {
+        let mut evidence: Self = serde_json::from_str(message)
+            .map_err(|_| "storage move helper did not return valid proof")?;
+        evidence.message = message;
+        Ok(evidence)
+    }
 }
 
 #[derive(Deserialize)]
@@ -677,6 +688,23 @@ struct VolumeEvidence {
     claim_uid: String,
     sha256: String,
     entries: u64,
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn proof_category_differs(
+    origin: &serde_json::Value,
+    received: &serde_json::Value,
+    category: &str,
+) -> Option<bool> {
+    let origin = origin.get(category)?.as_str()?;
+    let received = received.get(category)?.as_str()?;
+    (is_sha256(origin) && is_sha256(received)).then_some(origin != received)
 }
 
 fn move_pod_failed(pod: &Pod) -> Result<bool, String> {
@@ -690,7 +718,7 @@ fn move_pod_failed(pod: &Pod) -> Result<bool, String> {
         == Some("Failed"))
 }
 
-fn move_pod_evidence(side: Side, pod: &Pod) -> Result<Option<MoveEvidence>, String> {
+fn move_pod_evidence(side: Side, pod: &Pod) -> Result<Option<MoveEvidence<'_>>, String> {
     if move_pod_failed(pod)? {
         return Err(move_helper_failure(side, pod));
     }
@@ -710,9 +738,7 @@ fn move_pod_evidence(side: Side, pod: &Pod) -> Result<Option<MoveEvidence>, Stri
         .and_then(|state| state.terminated.as_ref())
         .filter(|terminated| terminated.exit_code == 0)
         .ok_or("successful storage move helper has no successful container termination")?;
-    let evidence: MoveEvidence =
-        serde_json::from_str(termination.message.as_deref().unwrap_or_default())
-            .map_err(|_| "storage move helper did not return valid proof")?;
+    let evidence = MoveEvidence::parse(termination.message.as_deref().unwrap_or_default())?;
     Ok(Some(evidence))
 }
 
@@ -761,7 +787,7 @@ fn move_helper_failure(side: Side, pod: &Pod) -> String {
 fn validate_move_evidence(
     operation: &StorageShrinkOperation,
     side: Side,
-    evidence: &MoveEvidence,
+    evidence: &MoveEvidence<'_>,
 ) -> Result<(), String> {
     if evidence.operation_id != operation.id
         || evidence.role != side.name()
@@ -777,13 +803,7 @@ fn validate_move_evidence(
             .volumes
             .get(role)
             .ok_or("storage move proof is missing a selected volume")?;
-        if proof.claim_uid != binding.claim_uid
-            || proof.sha256.len() != 64
-            || !proof
-                .sha256
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-        {
+        if proof.claim_uid != binding.claim_uid || !is_sha256(&proof.sha256) {
             return Err(format!(
                 "{role} storage move evidence does not match its claim or SHA-256 format"
             ));
@@ -794,24 +814,50 @@ fn validate_move_evidence(
 
 fn record_move_evidence(
     operation: &mut StorageShrinkOperation,
-    import: &MoveEvidence,
-    export: &MoveEvidence,
+    import: &MoveEvidence<'_>,
+    export: &MoveEvidence<'_>,
 ) -> Result<(), String> {
     validate_move_evidence(operation, Side::Import, import)?;
     validate_move_evidence(operation, Side::Export, export)?;
+    let mut mismatch = None;
+    let mut diagnostics = None;
     for (role, received) in &import.volumes {
         let origin = &export.volumes[role];
-        if origin.entries != received.entries {
-            return Err(format!(
-                "{role} storage move entry counts differ (source {}, replacement {})",
-                origin.entries, received.entries
-            ));
+        if origin.entries == received.entries && origin.sha256 == received.sha256 {
+            continue;
         }
-        if origin.sha256 != received.sha256 {
-            return Err(format!(
-                "{role} storage move metadata or content checksums differ with matching entry counts"
-            ));
-        }
+        // Keep diagnostics in the controller log before rollback removes the helpers.
+        // Parse optional diagnostics only after the authoritative verification fails.
+        let (source_json, replacement_json) = diagnostics.get_or_insert_with(|| {
+            let parse =
+                |message| serde_json::from_str::<serde_json::Value>(message).unwrap_or_default();
+            (parse(export.message), parse(import.message))
+        });
+        let source_categories = &source_json["volumes"][role]["proof_categories"];
+        let replacement_categories = &replacement_json["volumes"][role]["proof_categories"];
+        tracing::warn!(
+            operation_id = %operation.id,
+            volume_role = role.as_str(),
+            source_entries = origin.entries,
+            replacement_entries = received.entries,
+            paths_differ = proof_category_differs(source_categories, replacement_categories, "paths"),
+            metadata_differ = proof_category_differs(source_categories, replacement_categories, "metadata"),
+            content_differ = proof_category_differs(source_categories, replacement_categories, "content"),
+            "storage move volume proofs differ"
+        );
+        mismatch.get_or_insert_with(|| {
+            if origin.entries != received.entries {
+                format!(
+                    "{role} storage move entry counts differ (source {}, replacement {})",
+                    origin.entries, received.entries
+                )
+            } else {
+                format!("{role} storage move metadata or content checksums differ with matching entry counts")
+            }
+        });
+    }
+    if let Some(error) = mismatch {
+        return Err(error);
     }
     for (role, proof) in &import.volumes {
         let volume = if role == "home" {

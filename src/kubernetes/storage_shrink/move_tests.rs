@@ -98,10 +98,15 @@ fn topology_move_mounts_exact_claims_and_scopes_transfer_to_its_peer() {
     }
 }
 
-fn evidence(operation: &StorageShrinkOperation, side: Side, scratch_hash: &str) -> MoveEvidence {
+fn evidence(
+    operation: &StorageShrinkOperation,
+    side: Side,
+    scratch_hash: &str,
+) -> MoveEvidence<'static> {
     MoveEvidence {
         operation_id: operation.id,
         role: side.name().to_owned(),
+        message: "",
         volumes: selected_volumes(operation)
             .map(|(role, volume)| {
                 (
@@ -183,6 +188,43 @@ fn mismatched_tmp_proof_does_not_mark_either_volume_verified() {
     export.volumes.get_mut("temporary").unwrap().entries = 1;
     record_move_evidence(&mut operation, &import, &export).unwrap();
     assert!(operation.home.verified && operation.temporary.verified);
+}
+
+#[test]
+fn proof_categories_are_optional_and_cannot_change_the_canonical_comparison() {
+    let mut operation = operation(false);
+    let message = |side: Side, extra: &str| {
+        let binding = side_binding(side, &operation.home).unwrap();
+        json!({"operation_id": operation.id, "role": side.name(), "volumes": {"home": {
+            "claim_uid": binding.claim_uid, "entries": 1, "sha256": "f".repeat(64), "extra": 0,
+        }}})
+        .to_string()
+        .replace("\"extra\":0", extra)
+    };
+    let source =
+        json!({"paths": "a".repeat(64), "metadata": "b".repeat(64), "content": "c".repeat(64)});
+    let destination = json!({"paths": "a".repeat(64), "metadata": "d".repeat(64), "content": 1});
+    assert_eq!(
+        proof_category_differs(&source, &destination, "paths"),
+        Some(false)
+    );
+    assert_eq!(
+        proof_category_differs(&source, &destination, "metadata"),
+        Some(true)
+    );
+    assert_eq!(
+        proof_category_differs(&source, &destination, "content"),
+        None
+    );
+    let export_message = message(Side::Export, &format!("\"proof_categories\":{source}"));
+    let import_message = message(
+        Side::Import,
+        &format!("\"proof_categories\":null,\"proof_categories\":{destination}"),
+    );
+    let import = MoveEvidence::parse(&import_message).unwrap();
+    let export = MoveEvidence::parse(&export_message).unwrap();
+    record_move_evidence(&mut operation, &import, &export).unwrap();
+    assert!(operation.home.verified);
 }
 
 #[test]
