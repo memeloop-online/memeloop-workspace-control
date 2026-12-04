@@ -113,12 +113,13 @@ scp -q "${options[@]}" -P 22345 "$dir/k3s" "$src"/{mwc-scratch-mounts.sh,mwc-scr
   "$src/ci/guest.sh" ubuntu@127.0.0.1:mwc-ci/
 if [[ $mode == integrated-online ]]; then
   (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
+  cp "$MWC_PRODUCT_STORAGE_INPUTS/SHA256SUMS" "$dir/public-input-sha256sums"
   bzip2 -dc "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" | gzip -n > "$dir/gvisor.tar.gz"
   scp -q "${options[@]}" -P 22345 "$src/ci/"{integrated-bundle-guest.sh,online-bundle-proof.sh} \
     "$GITHUB_WORKSPACE/tests/runtime-product-vm/topolvm-values.yaml" "$RUNNER_TEMP/product-storage-fixtures/"*-buildkit-false.json \
-    "$RUNNER_TEMP/product-storage-bin/"{k3s-integrated-bundle-proof,containerd-private-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper} \
+    "$RUNNER_TEMP/product-storage-bin/"{k3s-integrated-bundle-proof,containerd-private-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper,integrated-packaging.json} \
     "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
-    "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "$dir/gvisor.tar.gz" ubuntu@127.0.0.1:mwc-ci/
+    "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "$dir/"{gvisor.tar.gz,public-input-sha256sums} ubuntu@127.0.0.1:mwc-ci/
   status=0
   guest sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh run 2>&1 | tee "$dir/integrated-proof.log" || status=$?
   guest sudo tar -C /var/lib/mwc-ci-integrated -cf - evidence > "$dir/integrated-evidence.tar" || status=1

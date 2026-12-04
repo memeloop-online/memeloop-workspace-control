@@ -7,6 +7,7 @@ case "$(systemd-detect-virt --vm)" in kvm|qemu) ;; *) exit 2 ;; esac
 src=/home/ubuntu/mwc-ci
 base=/var/lib/mwc-ci-integrated
 agent=/var/lib/rancher/k3s
+data_dir="$agent/data"
 worker_runtime_dir=/run/k3s/containerd
 worker_cri_socket="$worker_runtime_dir/containerd.sock"
 bundle_root="$worker_runtime_dir/io.containerd.runtime.v2.task/k8s.io"
@@ -17,6 +18,7 @@ node=mwc-ci-worker
 fixtures=$src
 online_out="$base/evidence"
 kubeconfig=/var/lib/mwc-ci-server/k3s.yaml
+pause_image=registry.k8s.io/pause:3.10@sha256:ee6521f290b2168b6e0935a181d4cff9be1ac3f505666ef0e3c98fae8199917a
 kube() { KUBECONFIG="$kubeconfig" "$base/k3s" kubectl "$@"; }
 cri() { "$base/k3s" crictl --runtime-endpoint "unix://$worker_cri_socket" "$@"; }
 ctr_ci() { "$base/k3s" ctr -a "$worker_cri_socket" -n k8s.io "$@"; }
@@ -65,6 +67,48 @@ check_worker_services() {
  check_online_stock_pods "$phase"
 }
 
+package_links() {
+ local current previous='' cni
+ current=$(readlink "$data_dir/current")
+ if [[ -L $data_dir/previous ]]; then previous=$(readlink "$data_dir/previous"); else test ! -e "$data_dir/previous"; fi
+ cni=$(find "$data_dir/cni" -maxdepth 1 -type l -printf '%f %l\n' | LC_ALL=C sort)
+ jq -n --arg current "$current" --arg previous "$previous" --arg cni "$cni" \
+  '{current:$current,previous:$previous,cni_links:($cni|split("\n"))}'
+}
+
+restore_stock_links() (
+ # The two versioned assets are immutable. Use the loader's extraction lock
+ # and replace only the exact links produced by this test's candidate boot.
+ test "$(systemctl show k3s.service -p MainPID --value)" = 0
+ pids=$(jq -er '[.worker_pid,.daemon_pid] | join(" ")' "$online_out/worker-after-restart.json")
+ for pid in $pids; do
+  test ! -e "/proc/$pid"
+ done
+ test "$(realpath -e "$data_dir")" = "$data_dir"
+ test "$(realpath -e "$data_dir/cni")" = "$data_dir/cni"
+ [[ -f $data_dir/.lock && ! -L $data_dir/.lock ]]
+ exec 9<>"$data_dir/.lock"
+ flock -x -w 10 9
+ test "$(readlink "$data_dir/current")" = "$candidate_asset"
+ test "$(readlink "$data_dir/previous")" = "$asset"
+ # K3s also retargets each packaged CNI alias to the same candidate binary.
+ original_cni=$(jq -er '.cni_links[]' "$online_out/links-before.json")
+ while read -r name target; do
+  [[ $name =~ ^[a-zA-Z0-9-]+$ && $target == "$asset/bin/cni" ]]
+  test "$(readlink "$data_dir/cni/$name")" = "$candidate_asset/bin/cni"
+ done <<< "$original_cni"
+ staging=$(mktemp -d "$data_dir/.mwc-ci-stock-links.XXXXXX")
+ cni_staging=$(mktemp -d "$data_dir/cni/.mwc-ci-stock-links.XXXXXX")
+ ln -s "$asset" "$staging/current"
+ while read -r name target; do
+  ln -s "$target" "$cni_staging/$name"
+  mv -T "$cni_staging/$name" "$data_dir/cni/$name"
+ done <<< "$original_cni"
+ mv -T "$staging/current" "$data_dir/current"
+ rm "$data_dir/previous"
+ rmdir "$staging" "$cni_staging"
+)
+
 if [[ $1 == diagnostics ]]; then
  journalctl -b -n 150 -u k3s.service -u mwc-ci-control-plane.service --no-pager
  timeout 15s kube get nodes,pod,pvc -A -o wide || true
@@ -77,7 +121,17 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lvm2 t
 install -m 0755 "$src/k3s" "$src/k3s-integrated-bundle-proof" "$src/mwc-runtime-wrapper" "$src/mwc-runsc-wrapper" "$base/"
 tar -xzf "$src/gvisor.tar.gz" -C "$base/gvisor"
 "$base/k3s" ctr version --help >/dev/null
-asset=$(realpath -e "$agent/data/current")
+asset=$(realpath -e "$data_dir/current")
+stock_sha=$(jq -er '.stock_asset_sha256 | select(test("^[0-9a-f]{64}$"))' "$src/integrated-packaging.json")
+candidate_sha=$(jq -er '.candidate_asset_sha256 | select(test("^[0-9a-f]{64}$"))' "$src/integrated-packaging.json")
+candidate_asset="$data_dir/$candidate_sha"
+test "$asset" = "$data_dir/$stock_sha"
+test "$asset" != "$candidate_asset"
+test "$(readlink "$data_dir/current")" = "$asset"
+test "$(readlink "$data_dir/cni/cni")" = "$asset/bin/cni"
+[[ ! -L $data_dir/previous && ! -e $data_dir/previous ]]
+cp "$src/"{integrated-packaging.json,public-input-identity.json,public-input-sha256sums} "$online_out/"
+package_links > "$online_out/links-before.json"
 ln -s "$asset/bin/containerd-shim-runc-v2" "$base/shims/containerd-shim-runc-v2"
 ln -s "$base/gvisor/containerd-shim-runsc-v1" "$base/shims/containerd-shim-runsc-v1"
 test -x "$base/shims/containerd-shim-runc-v2"
@@ -169,7 +223,7 @@ Restart=always
 RestartSec=5s
 ExecStartPre=-/sbin/modprobe br_netfilter
 ExecStartPre=-/sbin/modprobe overlay
-ExecStart=$base/worker agent --server=https://127.0.0.1:6443 --lb-server-port=16444 --token-file=/var/lib/mwc-ci-server/join-token --prefer-bundled-bin --node-name=$node
+ExecStart=$base/worker agent --server=https://127.0.0.1:6443 --lb-server-port=16444 --token-file=/var/lib/mwc-ci-server/join-token --prefer-bundled-bin --node-name=$node --pause-image=$pause_image
 UNIT
 systemctl daemon-reload
 systemctl start --no-block k3s.service
@@ -201,6 +255,8 @@ test "$(findmnt -N "$online_bundle_peer_pid" -n -T "$bundle_root" -o PROPAGATION
 start_online_stock_pod ci-stock-native ""
 start_online_stock_pod ci-stock-gvisor ci-stock-runsc
 check_worker_services before
+jq -s --arg pause "$pause_image" '{pause:$pause,managed:map({runtime:.pod.spec.runtimeClassName,images:((.pod.spec.initContainers + .pod.spec.containers)|map({name,image}))})}' \
+ "$fixtures/"*-buildkit-false.json > "$online_out/fixture-image-references.json"
 log_inode=$(stat -c '%d:%i' "$pod_log_root")
 mount --bind "$pod_log_root" "$pod_log_root"
 cp "$base/candidate.tmpl" "$template"
@@ -208,11 +264,16 @@ ln -sfn "$base/k3s-integrated-bundle-proof" "$base/worker"
 timeout 120s systemctl restart k3s.service
 wait_agent
 worker_identity "$src/containerd-private-bundle-proof" > "$online_out/worker-after-restart.json"
+test "$(realpath -e "$data_dir/current")" = "$candidate_asset"
+test "$(readlink "$data_dir/cni/cni")" = "$candidate_asset/bin/cni"
+test "$(sha256sum "$candidate_asset/bin/containerd" | cut -d ' ' -f1)" = "$(jq -er .candidate_daemon_sha256 "$src/integrated-packaging.json")"
+package_links > "$online_out/links-after-restart.json"
 check_worker_services after-restart
 check_online_new_stock ci-new-stock-native "" io.containerd.runc.v2
 check_online_new_stock ci-new-stock-gvisor ci-stock-runsc io.containerd.runsc.v1
 for variant in mwc-native mwc-runsc; do check_online_managed_pod "$variant"; done
 systemctl stop k3s.service
+restore_stock_links
 unmount_status=0
 if umount "$pod_log_root"; then
  test "$(stat -c '%d:%i' "$pod_log_root")" = "$log_inode" || unmount_status=1
@@ -225,10 +286,14 @@ ln -sfn "$base/k3s" "$base/worker"
 systemctl start --no-block k3s.service
 wait_agent
 worker_identity "$asset/bin/containerd" > "$online_out/worker-after-rollback.json"
-current_asset=$(realpath -e "$agent/data/current")
-# K3s reuses its unpacked stock asset without rotating data/current. Record
-# the loader pointer separately; the verified service and CRI are restored.
+package_links > "$online_out/links-after-rollback.json"
+cmp "$online_out/links-before.json" "$online_out/links-after-rollback.json"
+test "$(sha256sum "$data_dir/current/bin/containerd" | cut -d ' ' -f1)" = "$(jq -er .daemon_sha256 "$online_out/worker-before.json")"
+cmp "$base/stock.tmpl" "$template"
 check_worker_services after-rollback
+check_online_new_stock ci-rollback-stock-native "" io.containerd.runc.v2
+check_online_new_stock ci-rollback-stock-gvisor ci-stock-runsc io.containerd.runsc.v1
+ctr_ci images ls > "$online_out/observed-image-references.txt"
 test "$node_uid" = "$(kube get node "$node" -o jsonpath='{.metadata.uid}')"
 test "$unmount_status" -eq 0
 jq -es 'length==3 and (map(.boot_id)|unique|length)==1 and (map(.worker_pid)|unique|length)==3 and
@@ -236,6 +301,6 @@ jq -es 'length==3 and (map(.boot_id)|unique|length)==1 and (map(.worker_pid)|uni
  "$online_out/worker-before.json" "$online_out/worker-after-restart.json" "$online_out/worker-after-rollback.json"
 kube delete pod ci-stock-native ci-stock-gvisor --wait --timeout=120s
 reclaim_online_pv default ci-stock-native ci-stock-gvisor
-jq -n --arg stock "$asset" --arg current "$current_asset" \
+jq -n \
  '{integrated_agent:true,stock_ids_and_volumes_preserved:true,stock_csi_pods_preserved:true,
-   service_and_cri_rollback:true,data_current_pointer_reverted:($stock==$current),release_candidate:false}' > "$online_out/receipt.json"
+   service_and_cri_rollback:true,stable_package_links_reverted:true,new_stock_after_rollback:true,release_candidate:false}' > "$online_out/receipt.json"

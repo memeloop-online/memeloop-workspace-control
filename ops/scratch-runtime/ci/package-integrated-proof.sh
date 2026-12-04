@@ -6,8 +6,10 @@ source_dir=$1
 bin=$RUNNER_TEMP/product-storage-bin
 stage=$(mktemp -d "$RUNNER_TEMP/k3s-integrated-proof.XXXXXX")
 stock=$stage/k3s
+stock_sha=65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de
+source_sha=01b6f04aaa69e8b09303f0393d4b4f1811da23aa
 curl -fsSL --retry 2 'https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s' -o "$stock"
-printf '%s  %s\n' 65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de "$stock" | sha256sum -c -
+printf '%s  %s\n' "$stock_sha" "$stock" | sha256sum -c -
 chmod 0755 "$stock"
 K3S_DATA_DIR="$stage/stock" "$stock" ctr version --help >/dev/null
 asset=$(realpath -e "$stage/stock/data/current")
@@ -22,10 +24,10 @@ install -m 0755 "$bin/containerd-private-bundle-proof" "$asset/bin/containerd"
  sed -i '/^containerd /d' .links
 )
 archive=$stage/asset.tar.zst
-tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$asset" -cf - ./bin ./etc | zstd -q -T0 -o "$archive"
+tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner -C "$asset" -cf - ./bin ./etc | zstd -q -T1 -o "$archive"
 sha=$(sha256sum "$archive" | cut -d ' ' -f1)
 cd "$source_dir"
-test "$(git rev-parse HEAD)" = 01b6f04aaa69e8b09303f0393d4b4f1811da23aa
+test "$(git rev-parse HEAD)" = "$source_sha"
 install -m 0644 "$archive" "pkg/data/embed/$sha.tar.zst"
 CGO_ENABLED=0 go build -tags urfave_cli_no_docs -buildvcs=false -trimpath \
  -ldflags '-X github.com/k3s-io/k3s/pkg/version.Version=v1.36.2+k3s1 -X github.com/k3s-io/k3s/pkg/version.GitCommit=01b6f04a -w -s' \
@@ -35,3 +37,14 @@ candidate=$(realpath -e "$stage/candidate/data/current")
 cmp "$candidate/bin/containerd" "$bin/containerd-private-bundle-proof"
 cmp "$candidate/bin/k3s" "$asset/bin/k3s"
 diff -rq --no-dereference "$candidate/bin" "$asset/bin"
+sum() { sha256sum "$1" | cut -d ' ' -f 1; }
+jq -n --arg stock "$stock_sha" --arg stock_asset "${asset##*/}" --arg src "$source_sha" --arg archive "$sha" \
+ --arg containerd_base "$CONTAINERD_BASE_SHA" --arg cleanup "$CONTAINERD_CLEANUP_SHA" \
+ --arg patch "$(sum "$GITHUB_WORKSPACE/ops/scratch-runtime/ci/containerd-private-bundle.patch")" \
+ --arg launcher "$(sum "$bin/k3s-integrated-bundle-proof")" --arg daemon "$(sum "$candidate/bin/containerd")" \
+ --arg worker "$(sum "$candidate/bin/k3s")" --arg cni "$(sum "$candidate/bin/cni")" \
+ --arg go "$(go version)" --arg zstd "$(zstd --version)" --arg tar "$(tar --version | head -1)" \
+ '{k3s_source_sha:$src,stock_release_sha256:$stock,stock_asset_sha256:$stock_asset,candidate_asset_sha256:$archive,
+   containerd_source_sha:$containerd_base,containerd_cleanup_commit:$cleanup,private_bundle_patch_sha256:$patch,
+   candidate_launcher_sha256:$launcher,candidate_daemon_sha256:$daemon,stock_worker_sha256:$worker,cni_sha256:$cni,
+   go:$go,zstd:$zstd,tar:$tar}' > "$bin/integrated-packaging.json"
