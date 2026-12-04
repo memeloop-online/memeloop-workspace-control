@@ -108,6 +108,7 @@ def file_digest(path):
 
 def canonical_proof(root, claim_uid):
     digest = hashlib.sha256()
+    categories = {name: hashlib.sha256() for name in ("paths", "metadata", "content")}
     links = {}
     count = 0
     for relative, path, meta in entries(root):
@@ -119,15 +120,22 @@ def canonical_proof(root, claim_uid):
             if meta.st_nlink > 1:
                 first_link = links.setdefault((meta.st_dev, meta.st_ino), relative)
                 row.append(first_link)
-        if stat.S_ISREG(mode) and first_link == relative:
-            row.extend((meta.st_size, file_digest(path)))
-        elif stat.S_ISLNK(mode):
+        if stat.S_ISLNK(mode):
             row.append(os.readlink(path))
         elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
             row.append(meta.st_rdev)
+        categories["paths"].update(encoded([relative, stat.S_IFMT(mode)]) + b"\n")
+        categories["metadata"].update(encoded(row[1:]) + b"\n")
+        if stat.S_ISREG(mode) and first_link == relative:
+            content = [meta.st_size, file_digest(path)]
+            row.extend(content)
+            categories["content"].update(encoded(content) + b"\n")
         digest.update(encoded(row) + b"\n")
         count += 1
-    return {"claim_uid": claim_uid, "sha256": digest.hexdigest(), "entries": count}
+    return {
+        "claim_uid": claim_uid, "sha256": digest.hexdigest(), "entries": count,
+        "proof_categories": {name: value.hexdigest() for name, value in categories.items()},
+    }
 
 
 def tar_process(arguments, **streams):

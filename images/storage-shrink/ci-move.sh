@@ -5,10 +5,10 @@ image=${1:?provide the built helper image}
 mode=${2:-}
 case $mode in
   "") ;;
-  --xfs-tmp)
+  --xfs)
     test "${RUNNER_ENVIRONMENT:-}" = github-hosted
     ;;
-  *) echo 'usage: ci-move.sh IMAGE [--xfs-tmp]' >&2; exit 2 ;;
+  *) echo 'usage: ci-move.sh IMAGE [--xfs]' >&2; exit 2 ;;
 esac
 fixture="$(cd "$(dirname "$0")" && pwd)/ci-move.py"
 temp="$(mktemp -d)"
@@ -24,9 +24,9 @@ cleanup() {
   local status=$? mountpoint probe live released=true
   docker rm -f "$run-import" "$run-export" >/dev/null 2>&1 || true
   docker network rm "$run" >/dev/null 2>&1 || true
-  if [[ $mode == --xfs-tmp ]]; then
+  if [[ $mode == --xfs ]]; then
     if live="$(docker container ls -aq --filter "name=^/?${run}-(import|export)$")" && [[ -z $live ]]; then
-      for mountpoint in "$temp"/{source,target}-tmp; do
+      for mountpoint in "$temp"/{source,target}-{home,tmp}; do
         if [[ ! -d $mountpoint ]]; then
           continue
         fi
@@ -69,17 +69,17 @@ for role in import export wrong-role; do
     -CAcreateserial -days 1 -extfile "$temp/$role.extensions" -out "$temp/$role/tls.crt" 2>/dev/null
 done
 mkdir "$temp"/{source,target}-{home,tmp}
-if [[ $mode == --xfs-tmp ]]; then
-  for side in source target; do
-    disk="$temp/$side.xfs"
-    mountpoint="$temp/$side-tmp"
+if [[ $mode == --xfs ]]; then
+  for volume in source-home source-tmp target-home target-tmp; do
+    disk="$temp/$volume.xfs"
+    mountpoint="$temp/$volume"
     truncate -s 512M "$disk"
     mkfs.xfs -q "$disk"
     sudo mount -t xfs -o loop -- "$disk" "$mountpoint"
     test "$(findmnt -nro FSTYPE --mountpoint "$mountpoint")" = xfs
   done
-  test "$(stat -c %d "$temp/source-tmp")" != "$(stat -c %d "$temp/target-tmp")"
-  echo 'Source and replacement TMP are mounted on two distinct XFS devices.'
+  test "$(stat -c %d "$temp"/{source,target}-{home,tmp} | sort -u | wc -l)" -eq 4
+  echo 'Source and replacement Home and TMP use four distinct XFS devices.'
 fi
 touch "$temp"/{import,export}.json
 docker network create --internal "$run" >/dev/null
@@ -87,7 +87,7 @@ docker run --rm --network none "${caps[@]}" --entrypoint python3 \
   -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
   -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed
 # A new ext4 target may already contain this filesystem-created empty directory.
-mkdir "$temp/target-home/lost+found"
+sudo mkdir -m 0700 -- "$temp/target-home/lost+found"
 
 start_import() {
   docker run -d --name "$run-import" --network "$run" --read-only "${caps[@]}" \
@@ -154,8 +154,10 @@ with socket.create_connection((sys.argv[1], 7443), timeout=5) as connection:
 start_export wrong-role "$ip"
 wait_role export 1
 test ! -s "$temp/import.json"
-test -z "$(ls -A "$temp/target-tmp")"
-test "$(ls -A "$temp/target-home")" = lost+found
+tmp_entries="$(ls -A "$temp/target-tmp")"
+home_entries="$(ls -A "$temp/target-home")"
+test -z "$tmp_entries"
+test "$home_entries" = lost+found
 docker rm "$run-export" >/dev/null
 : > "$temp/export.json"
 
@@ -165,6 +167,7 @@ wait_role import 0
 
 docker run --rm --network none "${caps[@]}" --entrypoint python3 \
   -v "$temp/target-home:/home-volume" -v "$temp/target-tmp:/temporary-volume" \
+  -v "$temp/source-home:/proof/source-home:ro" -v "$temp/source-tmp:/proof/source-tmp:ro" \
   -v "$temp/import.json:/proof/import:ro" -v "$temp/export.json:/proof/export:ro" \
   -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py verify \
     "$operation" "$source_home" "$source_tmp" "$target_home" "$target_tmp"
