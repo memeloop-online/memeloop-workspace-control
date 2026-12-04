@@ -236,6 +236,8 @@ UNIT
 if $installer; then
  install -Dm 0755 "$src/k3s" /usr/local/bin/k3s
  install -d /etc/rancher/k3s
+ # Former server data must neither block an active agent nor be altered.
+ install -D -m 0600 /dev/null "$agent/server/old-server-marker"
  install -m 0600 /dev/null /etc/rancher/k3s/haixia-agent.yaml
  cat > /etc/rancher/k3s/haixia-agent.yaml <<YAML
 server: https://127.0.0.1:6443
@@ -349,6 +351,7 @@ check_online_new_stock ci-rollback-stock-gvisor ci-stock-runsc io.containerd.run
 ctr_ci images ls > "$online_out/observed-image-references.txt"
 test "$node_uid" = "$(kube get node "$node" -o jsonpath='{.metadata.uid}')"
 test "$unmount_status" -eq 0
+if $installer; then test -f "$agent/server/old-server-marker"; fi
 jq -es 'length==3 and (map(.boot_id)|unique|length)==1 and (map(.worker_pid)|unique|length)==3 and
  (map(.daemon_pid)|unique|length)==3 and .[0].daemon_sha256==.[2].daemon_sha256 and .[0].daemon_sha256!=.[1].daemon_sha256' \
  "$online_out/worker-before.json" "$online_out/worker-after-restart.json" "$online_out/worker-after-rollback.json"

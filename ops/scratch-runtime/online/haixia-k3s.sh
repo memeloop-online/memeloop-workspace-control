@@ -27,7 +27,6 @@ engine() { pgrep -P "$1" -x containerd; }
 absent() { [[ ! -e $1 && ! -L $1 ]]; }
 host_guard() {
  [[ $EUID == 0 && $(readlink /proc/self/ns/mnt) == "$(readlink /proc/1/ns/mnt)" ]] || die 'Use the host mount namespace directly'
- [[ ! -d $k3s/server ]] || die 'Requires an agent-only host'
  [[ $(systemctl show "$service" -p KillMode --value) == process ]] || die 'K3s must use KillMode=process'
  for property in ExecStop ExecStopPost; do
   bus "$property" | jq -e '.data | length == 0' >/dev/null || die "Unexpected K3s ${property}"
@@ -55,11 +54,17 @@ environment_signature() {
  } | sha256sum | cut -d ' ' -f 1
 }
 service_ready() {
- local exe=$1 pid ep
+ local exe=$1 launch=$2 pid ep
+ local -a argv
  systemctl is-active --quiet "$service" || return 1
  pid=$(active_main) || return 1
  ep=$(engine "$pid") || return 1
  [[ $pid =~ ^[1-9][0-9]*$ && $ep =~ ^[1-9][0-9]*$ ]] || return 1
+ mapfile -d '' -t argv < "/proc/$pid/cmdline" || return 1
+ # The worker replaces its argv with this exact title to hide credentials.
+ [[ ${argv[0]:-} == "$launch agent" || ( ${argv[0]:-} == "$launch" && ${argv[1]:-} == agent ) ]] || return 1
+ [[ $(sum "/proc/$pid/exe") == "$(jq -er .stock_worker_sha256 "$base/integrated-packaging.json")" ]] || return 1
+ [[ $(readlink "/proc/$ep/ns/mnt") == "$(readlink /proc/1/ns/mnt)" ]] || return 1
  [[ $(sum "/proc/$ep/exe") == "$exe" ]] || return 1
  timeout 5 "$stock/bin/crictl" --runtime-endpoint unix:///run/k3s/containerd/containerd.sock info | jq -e 'any(.status.conditions[]; .type == "RuntimeReady" and .status)' >/dev/null
 }
@@ -71,6 +76,9 @@ stop_worker() {
   [[ -z $ep || $ep =~ ^[1-9][0-9]*$ ]] || die 'Could not identify integrated containerd'
  fi
  timeout 90 systemctl stop "$service"
+ if [[ $(systemctl show "$service" -p ActiveState --value) == failed && $(active_main) == 0 ]]; then
+  systemctl reset-failed "$service"
+ fi
  [[ $(active_main) == 0 && $(systemctl show "$service" -p ActiveState --value) == inactive ]]
  [[ ( $pid == 0 || ! -e /proc/$pid ) && ( -z $ep || ! -e /proc/$ep ) ]] || die 'Original K3s or containerd process survived the stop'
 }
@@ -222,7 +230,7 @@ stage() {
     $(sum "$stock/bin/cni") == "$(jq -er .cni_sha256 "$base/integrated-packaging.json")" ]] || die 'Stock or staged release identity differs from rehearsal'
  absent "$candidate" || die 'Candidate asset is already extracted; only a fresh verified candidate is supported'
  sum "$stock/bin/containerd" > "$base/stock-daemon"
- service_ready "$(cat "$base/stock-daemon")"
+ service_ready "$(cat "$base/stock-daemon")" "$original"
  find "$data/cni" -maxdepth 1 -type l -lname "$stock/bin/cni" -printf '%f\n' | sort > "$base/cni-links"
  grep -qx cni "$base/cni-links"
  unit_signature > "$base/exec.sha256"
@@ -239,7 +247,7 @@ activate() {
  check_argv "$original"
  test "$(unit_signature)" = "$(cat "$base/exec.sha256")"
  test "$(environment_signature)" = "$(cat "$base/environment.sha256")"
- service_ready "$(cat "$base/stock-daemon")"
+ service_ready "$(cat "$base/stock-daemon")" "$original"
  absent "$candidate" || die 'Candidate asset is already extracted; stop was not requested'
  for path in "$dropin" "$logunit" "$fragment" "$native_cfg" "$runsc_cfg"; do absent "$path" || die "Already present: $path"; done
  systemd-run --unit="$watchdog" --property=Type=oneshot --on-active=5m --timer-property=AccuracySec=1s "$base/switch" rollback-watchdog
@@ -271,7 +279,7 @@ prepare_logs() {
 check_candidate() {
  check_argv "$base/k3s-integrated-bundle-proof"
  test "$(environment_signature)" = "$(cat "$base/environment.sha256")"
- service_ready "$daemon"
+ service_ready "$daemon" "$base/k3s-integrated-bundle-proof"
  [[ $(readlink "$data/current") == "$candidate" && $(readlink "$data/previous") == "$stock" ]]
  while IFS= read -r name; do [[ $(readlink "$data/cni/$name") == "$candidate/bin/cni" ]] || return 1; done < "$base/cni-links"
 }
@@ -308,10 +316,10 @@ rollback() {
  local stock_daemon deadline=$((SECONDS + 60))
  stock_daemon=$(cat "$base/stock-daemon")
  while ((SECONDS < deadline)); do
-  if service_ready "$stock_daemon"; then break; fi
+  if service_ready "$stock_daemon" "$original"; then break; fi
   sleep 1
  done
- service_ready "$stock_daemon" || die 'Stock agent or CRI did not recover; rollback receipt retained'
+ service_ready "$stock_daemon" "$original" || die 'Stock agent or CRI did not recover; rollback receipt retained'
  [[ $log_failure == 0 && $(stat -c %d:%i "$logs") == "$(cat "$base/log-inode")" ]] || die 'Stock is running; original log mount needs console verification'
  [[ $(readlink "$data/current") == "$stock" ]] || die 'Unexpected package pointer after stock agent start'
  if systemctl is-active --quiet "$watchdog.timer"; then systemctl stop "$watchdog.timer"; fi
