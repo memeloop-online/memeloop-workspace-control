@@ -40,98 +40,264 @@ diff --git a/core/runtime/v2/task_manager.go b/core/runtime/v2/task_manager.go
  	log.G(ctx).WithFields(log.Fields{
  		"id":      taskID,
 diff --git a/core/runtime/v2/bundle.go b/core/runtime/v2/bundle.go
+index 3d301b2..c017c16 100644
 --- a/core/runtime/v2/bundle.go
 +++ b/core/runtime/v2/bundle.go
-@@ -138,6 +138,9 @@
+@@ -130,6 +130,10 @@ type Bundle struct {
+ 
+ // Delete a bundle atomically
+ func (b *Bundle) Delete() error {
++	recorded, attached, err := b.privateMountState()
++	if err != nil {
++		return fmt.Errorf("inspect private task bundle: %w", err)
++	}
+ 	work, werr := os.Readlink(filepath.Join(b.Path, "work"))
+ 	rootfs := filepath.Join(b.Path, "rootfs")
+ 	if err := mount.UnmountRecursive(rootfs, 0); err != nil {
+@@ -138,7 +142,10 @@ func (b *Bundle) Delete() error {
  	if err := os.Remove(rootfs); err != nil && !os.IsNotExist(err) {
  		return fmt.Errorf("failed to remove bundle rootfs: %w", err)
  	}
-+	if err := b.removePrivateMount(); err != nil {
+-	err := atomicDelete(b.Path)
++	if err := b.removePrivateMount(recorded, attached); err != nil {
 +		return fmt.Errorf("remove private task bundle: %w", err)
 +	}
- 	err := atomicDelete(b.Path)
++	err = atomicDelete(b.Path)
  	if err == nil {
  		if werr == nil {
+ 			return atomicDelete(work)
 diff --git a/core/runtime/v2/bundle_private_linux.go b/core/runtime/v2/bundle_private_linux.go
 new file mode 100644
+index 0000000..234c60c
 --- /dev/null
 +++ b/core/runtime/v2/bundle_private_linux.go
-@@ -0,0 +1,70 @@
+@@ -0,0 +1,100 @@
 +package v2
 +
 +import (
 +	"errors"
-+	"fmt"
 +	"os"
 +	"path/filepath"
 +	"strconv"
++
++	"golang.org/x/sys/unix"
++)
++
++func (b *Bundle) privateMountMarker() string {
++	// Keep the marker outside the mount so an overmount cannot hide it.
++	return filepath.Join(filepath.Dir(b.Path), ".mwc-private-"+filepath.Base(b.Path))
++}
++
++func (b *Bundle) makePrivate() error {
++	fd, err := b.preparePrivateMount()
++	if err != nil {
++		return err
++	}
++	defer unix.Close(fd)
++	if err := b.attachPrivateMount(fd); err != nil {
++		return err
++	}
++	return unix.Mount("", b.Path, "", unix.MS_PRIVATE, "")
++}
++
++func (b *Bundle) preparePrivateMount() (int, error) {
++	fd, err := unix.OpenTree(unix.AT_FDCWD, b.Path, unix.OPEN_TREE_CLONE|unix.OPEN_TREE_CLOEXEC)
++	if err != nil {
++		return -1, err
++	}
++	id, err := uniqueMountID(fd, "", unix.AT_EMPTY_PATH)
++	if err == nil {
++		err = os.WriteFile(b.privateMountMarker(), []byte(strconv.FormatUint(id, 10)), 0600)
++	}
++	if err != nil {
++		unix.Close(fd)
++		return -1, err
++	}
++	return fd, nil
++}
++
++func (b *Bundle) attachPrivateMount(fd int) error {
++	return unix.MoveMount(fd, "", unix.AT_FDCWD, b.Path, unix.MOVE_MOUNT_F_EMPTY_PATH)
++}
++
++func uniqueMountID(fd int, path string, flags int) (uint64, error) {
++	var stat unix.Statx_t
++	if err := unix.Statx(fd, path, flags, unix.STATX_MNT_ID_UNIQUE, &stat); err != nil {
++		return 0, err
++	}
++	if stat.Mask&unix.STATX_MNT_ID_UNIQUE == 0 {
++		return 0, errors.New("task bundle needs unique Linux mount IDs")
++	}
++	return stat.Mnt_id, nil
++}
++
++// Check before either startup shim recovery or Delete can touch rootfs.
++// The detached tree's unique ID is persisted before it can be attached.
++func (b *Bundle) privateMountState() (recorded, attached bool, err error) {
++	marker, err := os.ReadFile(b.privateMountMarker())
++	if errors.Is(err, os.ErrNotExist) {
++		return false, false, nil // ordinary bundle
++	}
++	if err != nil {
++		return false, false, err
++	}
++	actual, err := uniqueMountID(unix.AT_FDCWD, b.Path, 0)
++	if errors.Is(err, os.ErrNotExist) {
++		return true, false, nil
++	}
++	if err != nil {
++		return true, false, err
++	}
++	if strconv.FormatUint(actual, 10) == string(marker) {
++		return true, true, nil
++	}
++	parent, err := uniqueMountID(unix.AT_FDCWD, filepath.Dir(b.Path), 0)
++	if err != nil {
++		return true, false, err
++	}
++	if actual != parent {
++		return true, false, errors.New("task bundle mount identity changed")
++	}
++	return true, false, nil // interrupted before attach or after unmount
++}
++
++func (b *Bundle) removePrivateMount(recorded, attached bool) error {
++	if attached {
++		if err := unix.Unmount(b.Path, 0); err != nil {
++			return err
++		}
++	}
++	if recorded {
++		return os.Remove(b.privateMountMarker())
++	}
++	return nil
++}
+diff --git a/core/runtime/v2/bundle_private_linux_test.go b/core/runtime/v2/bundle_private_linux_test.go
+new file mode 100644
+index 0000000..8143901
+--- /dev/null
++++ b/core/runtime/v2/bundle_private_linux_test.go
+@@ -0,0 +1,114 @@
++package v2
++
++import (
++	"context"
++	"errors"
++	"os"
++	"os/exec"
++	"path/filepath"
++	"syscall"
++	"testing"
 +
 +	"github.com/moby/sys/mountinfo"
 +	"golang.org/x/sys/unix"
 +)
 +
-+// Only TaskManager's explicitly configured runtime paths get this mount.
-+// The shim mounts the task overlay under this private parent.
-+const privateMountMarker = ".mwc-private-mount-id"
-+
-+func (b *Bundle) makePrivate() (retErr error) {
-+	if err := unix.Mount(b.Path, b.Path, "", unix.MS_BIND, ""); err != nil {
-+		return err
-+	}
-+	defer func() {
-+		if retErr != nil {
-+			retErr = errors.Join(retErr, unix.Unmount(b.Path, 0))
++// Runs in a disposable hosted mount namespace, leaving ordinary tests unprivileged.
++func TestPrivateBundleInterrupted(t *testing.T) {
++	if path := os.Getenv("MWC_TEST_INTERRUPTED_BUNDLE"); path != "" {
++		b := Bundle{Path: path}
++		stage := os.Getenv("MWC_TEST_INTERRUPTED_STAGE")
++		fd, err := b.preparePrivateMount()
++		requireNoMountError(t, err)
++		if stage != "recorded" {
++			requireNoMountError(t, b.attachPrivateMount(fd))
 +		}
-+	}()
-+	if err := unix.Mount("", b.Path, "", unix.MS_PRIVATE, ""); err != nil {
-+		return err
++		requireNoMountError(t, unix.Close(fd))
++		if stage == "private" || stage == "detached" {
++			requireNoMountError(t, unix.Mount("", path, "", unix.MS_PRIVATE, ""))
++		}
++		if stage == "detached" {
++			requireNoMountError(t, unix.Unmount(path, 0))
++		}
++		requireNoMountError(t, unix.Kill(unix.Getpid(), unix.SIGKILL))
++		t.Fatal("SIGKILL did not terminate the interrupted creator")
 +	}
-+	m, err := b.exactBundleMount()
-+	if err != nil {
-+		return err
++	if os.Getenv("MWC_TEST_PRIVATE_MOUNT_NAMESPACE") != "1" {
++		t.Skip("requires disposable privileged mount namespace")
 +	}
-+	return os.WriteFile(filepath.Join(b.Path, privateMountMarker), []byte(strconv.Itoa(m.ID)), 0600)
++	parent := t.TempDir()
++	requireNoMountError(t, unix.Mount("tmpfs", parent, "tmpfs", 0, "size=8m"))
++	t.Cleanup(func() { requireNoMountError(t, unix.Unmount(parent, 0)) })
++	requireNoMountError(t, unix.Mount("", parent, "", unix.MS_SHARED, ""))
++	for _, stage := range []string{"recorded", "bound", "private", "detached"} {
++		t.Run(stage, func(t *testing.T) {
++			b := Bundle{Path: filepath.Join(parent, stage)}
++			requireNoMountError(t, os.MkdirAll(filepath.Join(b.Path, "rootfs"), 0700))
++			cmd := exec.Command(os.Args[0], "-test.run", "^TestPrivateBundleInterrupted$")
++			cmd.Env = append(os.Environ(), "MWC_TEST_INTERRUPTED_BUNDLE="+b.Path, "MWC_TEST_INTERRUPTED_STAGE="+stage)
++			out, err := cmd.CombinedOutput()
++			var e *exec.ExitError
++			if !errors.As(err, &e) || e.Sys().(syscall.WaitStatus).Signal() != syscall.SIGKILL {
++				t.Fatalf("writer did not reach interruption point: %v\n%s", err, out)
++			}
++			requireNoMountError(t, b.Delete())
++			if _, err := os.Stat(b.Path); !errors.Is(err, os.ErrNotExist) {
++				t.Fatalf("bundle remains after recovery: %v", err)
++			}
++		})
++	}
++
++	// Both shim loading and complete deletion must reject a different mount
++	// instance before touching its nested rootfs, even if the source is identical.
++	for _, kind := range []string{"different-source", "same-source"} {
++		t.Run(kind, func(t *testing.T) {
++			b := Bundle{Path: filepath.Join(parent, kind)}
++			foreign := b.Path
++			if kind == "different-source" {
++				foreign = filepath.Join(parent, "other")
++			}
++			requireNoMountError(t, os.Mkdir(b.Path, 0700))
++			requireNoMountError(t, os.MkdirAll(filepath.Join(foreign, "rootfs"), 0700))
++			fd, err := b.preparePrivateMount()
++			requireNoMountError(t, err)
++			requireNoMountError(t, b.attachPrivateMount(fd))
++			requireNoMountError(t, unix.Close(fd))
++			requireNoMountError(t, unix.Unmount(b.Path, 0))
++			requireNoMountError(t, unix.Mount(foreign, b.Path, "", unix.MS_BIND, ""))
++			rootfs := filepath.Join(b.Path, "rootfs")
++			requireNoMountError(t, unix.Mount("tmpfs", rootfs, "tmpfs", 0, "size=2m"))
++			m := &ShimManager{}
++			if err := m.loadShim(context.Background(), &b); err == nil {
++				t.Fatal("shim recovery accepted an unrelated mount")
++			}
++			if err := b.Delete(); err == nil {
++				t.Fatal("bundle deletion accepted an unrelated mount")
++			}
++			for _, path := range []string{rootfs, b.Path} {
++				mounted, err := mountinfo.Mounted(path)
++				requireNoMountError(t, err)
++				if !mounted {
++					t.Fatalf("unrelated mount at %s was removed", path)
++				}
++				requireNoMountError(t, unix.Unmount(path, 0))
++			}
++			requireNoMountError(t, b.Delete())
++		})
++	}
++	st := &Bundle{Path: filepath.Join(parent, "stock")}
++	requireNoMountError(t, os.Mkdir(st.Path, 0700))
++	requireNoMountError(t, unix.Mount(st.Path, st.Path, "", unix.MS_BIND, ""))
++	recorded, attached, err := st.privateMountState()
++	requireNoMountError(t, err)
++	if recorded || attached {
++		t.Fatal("ordinary bundle was treated as managed")
++	}
++	requireNoMountError(t, unix.Unmount(st.Path, 0))
 +}
 +
-+func (b *Bundle) removePrivateMount() error {
-+	marker := filepath.Join(b.Path, privateMountMarker)
-+	id, err := os.ReadFile(marker)
-+	if errors.Is(err, os.ErrNotExist) {
-+		return nil // ordinary bundle
-+	}
++func requireNoMountError(t *testing.T, err error) {
++	t.Helper()
 +	if err != nil {
-+		return err
++		t.Fatal(err)
 +	}
-+	m, err := b.exactBundleMount()
-+	if err != nil {
-+		return err
-+	}
-+	if strconv.Itoa(m.ID) != string(id) {
-+		return fmt.Errorf("task bundle mount identity changed")
-+	}
-+	if err := unix.Unmount(b.Path, 0); err != nil {
-+		return err
-+	}
-+	return os.Remove(marker)
-+}
-+
-+func (b *Bundle) exactBundleMount() (*mountinfo.Info, error) {
-+	mounts, err := mountinfo.GetMounts(func(m *mountinfo.Info) (bool, bool) {
-+		return m.Mountpoint != b.Path, false
-+	})
-+	if err != nil {
-+		return nil, err
-+	}
-+	if len(mounts) != 1 || mounts[0].Optional != "" {
-+		return nil, fmt.Errorf("expected exactly one private task bundle mount")
-+	}
-+	return mounts[0], nil
 +}
 diff --git a/core/runtime/v2/bundle_private_other.go b/core/runtime/v2/bundle_private_other.go
 new file mode 100644
+index 0000000..14721a0
 --- /dev/null
 +++ b/core/runtime/v2/bundle_private_other.go
-@@ -0,0 +1,11 @@
+@@ -0,0 +1,13 @@
 +//go:build !linux
 +
 +package v2
@@ -142,4 +308,20 @@ new file mode 100644
 +	return errors.New("private task bundles are supported only on Linux")
 +}
 +
-+func (*Bundle) removePrivateMount() error { return nil }
++func (*Bundle) privateMountState() (bool, bool, error) { return false, false, nil }
++
++func (*Bundle) removePrivateMount(bool, bool) error { return nil }
+diff --git a/core/runtime/v2/shim_load.go b/core/runtime/v2/shim_load.go
+index 4d8e621..d0fd619 100644
+--- a/core/runtime/v2/shim_load.go
++++ b/core/runtime/v2/shim_load.go
+@@ -125,6 +125,9 @@ func (m *ShimManager) loadShims(ctx context.Context, stateDir string) error {
+ }
+ 
+ func (m *ShimManager) loadShim(ctx context.Context, bundle *Bundle) error {
++	if _, _, err := bundle.privateMountState(); err != nil {
++		return fmt.Errorf("inspect private task bundle: %w", err)
++	}
+ 	var (
+ 		runtime string
+ 		id      = bundle.ID

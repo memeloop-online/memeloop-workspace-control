@@ -121,6 +121,9 @@ jobs:
           candidate="$GITHUB_WORKSPACE/ops/scratch-runtime/ci/containerd-private-bundle.patch"
           git apply --check "$candidate"
           git apply "$candidate"
+          go test -c -o "$RUNNER_TEMP/private-bundle-test" ./core/runtime/v2
+          sudo unshare --mount --propagation private env MWC_TEST_PRIVATE_MOUNT_NAMESPACE=1 \
+            "$RUNNER_TEMP/private-bundle-test" -test.v -test.run='^TestPrivateBundleInterrupted$'
           make VERSION=v2.3.2-k3s2-private-bundle-proof REVISION="$CONTAINERD_BASE_SHA+$CONTAINERD_CLEANUP_SHA" bin/containerd
           install -m 0755 bin/containerd "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
