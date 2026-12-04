@@ -1,9 +1,9 @@
 use crate::{
     injections::{
-        InjectionItem, InjectionScope, InjectionSelection, filter_injection_refs,
-        resolve_injections, select_injections, validate_injection_item,
+        InjectionItem, InjectionSelection, filter_injection_refs, resolve_injections,
+        select_injections, validate_injection_item,
     },
-    storage::{CreateWorkspace, InjectionScopeRef, WorkspaceTemplate},
+    storage::{CreateWorkspace, WorkspaceTemplate},
     workspaces::{Workspace, WorkspaceState},
 };
 
@@ -33,25 +33,9 @@ pub(super) async fn validate_inline_injections(
             Err(ApiError::EncryptionUnavailable)
         };
     };
-    let organization = state
+    let [organization, user, _] = state
         .database
-        .load_injections(
-            cipher,
-            InjectionScopeRef {
-                scope: InjectionScope::Organization,
-                scope_id: command.organization_id,
-            },
-        )
-        .await?;
-    let user = state
-        .database
-        .load_injections(
-            cipher,
-            InjectionScopeRef {
-                scope: InjectionScope::User,
-                scope_id: command.owner_id,
-            },
-        )
+        .load_workspace_injection_scopes(cipher, command.organization_id, command.owner_id, None)
         .await?;
     if !template.enabled
         || template
