@@ -21,7 +21,7 @@ fetch k3s 'https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s' \
 disk_args=()
 case "$mode" in
   ordinary|agent) disk_size=16G; cpus=2; memory=4096 ;;
-  workspace|integrated-online|integrated-haixia-kernel)
+  workspace|integrated-online|integrated-haixia-kernel|integrated-haixia-installer)
     disk_size=24G; cpus=3; memory=5120
     truncate -s 14G "$dir/home.raw"
     truncate -s 7G "$dir/scratch.raw"
@@ -67,7 +67,7 @@ launch_guest() {
     -nic user,model=virtio,hostfwd=tcp:127.0.0.1:22345-:22 -serial "file:$dir/$log" "$@" &
   vm_pid=$!
 }
-if [[ $mode == integrated-haixia-kernel ]]; then
+if [[ $mode == integrated-haixia-* ]]; then
   bash "$src/ci/haixia-kernel.sh" fetch "$dir"
   launch_guest k3s-bootstrap-guest.log
 else
@@ -79,7 +79,7 @@ cleanup() {
     if [[ $mode == workspace ]]; then
       timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
-    elif [[ $mode == integrated-online || $mode == integrated-haixia-kernel ]]; then
+    elif [[ $mode == integrated-* ]]; then
       timeout 30s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh diagnostics \
         > "$dir/integrated-diagnostics.log" 2>&1 || true
@@ -121,7 +121,7 @@ reboot_guest() {
 
 first=$(boot_id)
 guest 'cloud-init status --wait && mkdir -m 0755 ~/mwc-ci'
-if [[ $mode == integrated-haixia-kernel ]]; then
+if [[ $mode == integrated-haixia-* ]]; then
   scp -q "${options[@]}" -P 22345 "$src/ci/haixia-kernel.sh" "$dir/haixia-kernel.pkg.tar.zst" ubuntu@127.0.0.1:mwc-ci/
   guest sudo bash /home/ubuntu/mwc-ci/haixia-kernel.sh guest 2>&1 | tee "$dir/haixia-prepare.log"
   scp -q "${options[@]}" -P 22345 'ubuntu@127.0.0.1:mwc-ci/haixia-vmlinuz' 'ubuntu@127.0.0.1:mwc-ci/haixia-initrd' "$dir/"
@@ -136,7 +136,7 @@ if [[ $mode == integrated-haixia-kernel ]]; then
 fi
 scp -q "${options[@]}" -P 22345 "$dir/k3s" "$src"/{mwc-scratch-mounts.sh,mwc-scratch-mounts.service,30-mwc-scratch-mounts.conf} \
   "$src/ci/guest.sh" ubuntu@127.0.0.1:mwc-ci/
-if [[ $mode == integrated-online || $mode == integrated-haixia-kernel ]]; then
+if [[ $mode == integrated-* ]]; then
   (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
   cp "$MWC_PRODUCT_STORAGE_INPUTS/SHA256SUMS" "$dir/public-input-sha256sums"
   bzip2 -dc "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" | gzip -n > "$dir/gvisor.tar.gz"
@@ -145,8 +145,11 @@ if [[ $mode == integrated-online || $mode == integrated-haixia-kernel ]]; then
     "$RUNNER_TEMP/product-storage-bin/"{k3s-integrated-bundle-proof,containerd-private-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper,integrated-packaging.json} \
     "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
     "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "$dir/"{gvisor.tar.gz,public-input-sha256sums} ubuntu@127.0.0.1:mwc-ci/
+  if [[ $mode == integrated-haixia-installer ]]; then
+    scp -q "${options[@]}" -P 22345 "$src/online/haixia-k3s.sh" "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" ubuntu@127.0.0.1:mwc-ci/
+  fi
   status=0
-  guest sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh run 2>&1 | tee "$dir/integrated-proof.log" || status=$?
+  guest sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh "$mode" 2>&1 | tee "$dir/integrated-proof.log" || status=$?
   guest sudo tar -C /var/lib/mwc-ci-integrated -cf - evidence > "$dir/integrated-evidence.tar" || status=1
   exit "$status"
 fi

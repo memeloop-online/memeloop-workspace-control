@@ -194,8 +194,11 @@ check_online_managed_pod() {
  workspace_id="$(jq -er '.status.containerStatuses[]|select(.name=="workspace" and .ready)|.containerID|sub("^containerd://";"")' <<< "$doc")"
  app_ids="$(jq -er '.status.containerStatuses[]|select(.ready)|.containerID|sub("^containerd://";"")' <<< "$doc")"
  grep -Fxq "$workspace_id" <<< "$app_ids"
- publish="$(jq -er --arg uid "$uid" 'select(.phase=="created" and .pod_uid==$uid)|.scratch.path' "$base/state/$runtime/$workspace_id.json")"
- upper="$(jq -er .upper "$base/state/$runtime/$workspace_id.json")"
+ local config=/etc/mwc-runtime-wrapper.json receipt
+ if [[ $runtime == mwc-runsc ]]; then config=/etc/mwc-runsc-wrapper.json; fi
+ receipt="$(jq -er .state_root "$config")/$workspace_id.json"
+ publish="$(jq -er --arg uid "$uid" 'select(.phase=="created" and .pod_uid==$uid)|.scratch.path' "$receipt")"
+ upper="$(jq -er .upper "$receipt")"
  test "$(findmnt -n -M "$publish" -o FSTYPE)" = xfs
  local -a ids
  mapfile -t ids <<< "$app_ids"

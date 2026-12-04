@@ -114,10 +114,14 @@ if [[ $1 == diagnostics ]]; then
  timeout 15s kube get nodes,pod,pvc -A -o wide || true
  exit
 fi
-test "$1" = run
+case "$1" in
+ integrated-haixia-installer) installer=true ;;
+ integrated-haixia-kernel|integrated-online) installer=false ;;
+ *) exit 2 ;;
+esac
 mkdir -p "$base"/{gvisor,shims,state/mwc-native,state/mwc-runsc,evidence} /var/lib/mwc-ci-server
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs jq
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs jq bzip2
 install -m 0755 "$src/k3s" "$src/k3s-integrated-bundle-proof" "$src/mwc-runtime-wrapper" "$src/mwc-runsc-wrapper" "$base/"
 tar -xzf "$src/gvisor.tar.gz" -C "$base/gvisor"
 "$base/k3s" ctr version --help >/dev/null
@@ -136,13 +140,16 @@ ln -s "$asset/bin/containerd-shim-runc-v2" "$base/shims/containerd-shim-runc-v2"
 ln -s "$base/gvisor/containerd-shim-runsc-v1" "$base/shims/containerd-shim-runsc-v1"
 test -x "$base/shims/containerd-shim-runc-v2"
 
+scratch_vg=mwc-ci-scratch
+if $installer; then scratch_vg=mwc-scratch-thin; fi
 for kind in home scratch; do
  disk="/dev/disk/by-id/virtio-mwc-ci-$kind"
- if [[ $kind == home ]]; then size=12G; else size=6G; fi
+ if [[ $kind == home ]]; then size=12G; group=mwc-ci-home; else size=6G; group=$scratch_vg; fi
  pvcreate "$disk"
- vgcreate "mwc-ci-$kind" "$disk"
- lvcreate -L "$size" --poolmetadatasize 32M -T "mwc-ci-$kind/pool"
+ vgcreate "$group" "$disk"
+ lvcreate -L "$size" --poolmetadatasize 32M -T "$group/pool"
 done
+if ! $installer; then
 vg=$(vgs --noheadings -o vg_uuid mwc-ci-scratch | tr -d '[:space:]-')
 pool_name=$(dmsetup ls --target thin-pool | awk '$1 ~ /^mwc--ci--scratch-/ {print $1}')
 pool=$(dmsetup info -c --noheadings -o uuid "$pool_name" | tr -d '[:space:]')
@@ -156,6 +163,7 @@ jq -n --arg runc "$(realpath -e "$asset/bin/runc")" --arg base "$base" --arg ns 
  > /etc/mwc-runtime-wrapper.json
 jq --arg base "$base" '.real_runtime=($base+"/gvisor/runsc") | .state_root=($base+"/state/mwc-runsc")' \
  /etc/mwc-runtime-wrapper.json > /etc/mwc-runsc-wrapper.json
+fi
 cat > "$base/runsc.toml" <<TOML
 binary_name = '$base/mwc-runsc-wrapper'
 root = '$base/runsc-state'
@@ -225,6 +233,20 @@ ExecStartPre=-/sbin/modprobe br_netfilter
 ExecStartPre=-/sbin/modprobe overlay
 ExecStart=$base/worker agent --server=https://127.0.0.1:6443 --lb-server-port=16444 --token-file=/var/lib/mwc-ci-server/join-token --prefer-bundled-bin --node-name=$node --pause-image=$pause_image
 UNIT
+if $installer; then
+ install -Dm 0755 "$src/k3s" /usr/local/bin/k3s
+ install -d /etc/rancher/k3s
+ install -m 0600 /dev/null /etc/rancher/k3s/haixia-agent.yaml
+ cat > /etc/rancher/k3s/haixia-agent.yaml <<YAML
+server: https://127.0.0.1:6443
+lb-server-port: 16444
+token-file: /var/lib/mwc-ci-server/join-token
+prefer-bundled-bin: true
+node-name: $node
+pause-image: $pause_image
+YAML
+ sed -i 's|^ExecStart=.*$|ExecStart=/usr/local/bin/k3s agent --config /etc/rancher/k3s/haixia-agent.yaml|' /etc/systemd/system/k3s.service
+fi
 systemctl daemon-reload
 systemctl start --no-block k3s.service
 wait_agent
@@ -239,8 +261,9 @@ for _ in {1..30}; do
 done
 test "$(jq -er .status.id "$online_out/workspace-image.json")" = "$(jq -er .workspace_config_digest "$src/public-input-identity.json")"
 tar -xf "$src/helm.tgz" -C "$base"
+sed "s/volume-group: mwc-ci-scratch/volume-group: $scratch_vg/" "$src/topolvm-values.yaml" > "$base/topolvm-values.yaml"
 KUBECONFIG="$kubeconfig" "$base/linux-amd64/helm" install topolvm "$src/topolvm.tgz" -n topolvm-system \
- --create-namespace -f "$src/topolvm-values.yaml" --wait --timeout 5m
+ --create-namespace -f "$base/topolvm-values.yaml" --wait --timeout 5m
 for handler in ci-stock-runsc mwc-native mwc-runsc; do
  jq -n --arg name "$handler" '{apiVersion:"node.k8s.io/v1",kind:"RuntimeClass",metadata:{name:$name},handler:$name}' | kube apply -f -
 done
@@ -258,32 +281,58 @@ check_worker_services before
 jq -s --arg pause "$pause_image" '{pause:$pause,managed:map({runtime:.pod.spec.runtimeClassName,images:((.pod.spec.initContainers + .pod.spec.containers)|map({name,image}))})}' \
  "$fixtures/"*-buildkit-false.json > "$online_out/fixture-image-references.json"
 log_inode=$(stat -c '%d:%i' "$pod_log_root")
-mount --bind "$pod_log_root" "$pod_log_root"
-cp "$base/candidate.tmpl" "$template"
-ln -sfn "$base/k3s-integrated-bundle-proof" "$base/worker"
-timeout 120s systemctl restart k3s.service
+if $installer; then
+ package="$base/installation-input"
+ install -d -m 0700 "$package"
+ for name in k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2; do
+  cp "$src/$name" "$package/"
+ done
+ (cd "$package"; sha256sum k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 > SHA256SUMS)
+ /bin/bash "$src/haixia-k3s.sh" stage "$package" "$(sha256sum "$package/SHA256SUMS" | cut -d ' ' -f 1)" "$(hostname)" > "$online_out/staged-unit-signature.txt"
+ /var/lib/mwc-online-k3s/switch activate
+else
+ mount --bind "$pod_log_root" "$pod_log_root"
+ cp "$base/candidate.tmpl" "$template"
+ ln -sfn "$base/k3s-integrated-bundle-proof" "$base/worker"
+ timeout 120s systemctl restart k3s.service
+fi
 wait_agent
 worker_identity "$src/containerd-private-bundle-proof" > "$online_out/worker-after-restart.json"
 test "$(realpath -e "$data_dir/current")" = "$candidate_asset"
 test "$(readlink "$data_dir/cni/cni")" = "$candidate_asset/bin/cni"
 test "$(sha256sum "$candidate_asset/bin/containerd" | cut -d ' ' -f1)" = "$(jq -er .candidate_daemon_sha256 "$src/integrated-packaging.json")"
 package_links > "$online_out/links-after-restart.json"
+if $installer; then
+ /var/lib/mwc-online-k3s/switch status
+ systemctl is-active --quiet mwc-online-k3s-rollback.timer
+fi
 check_worker_services after-restart
 check_online_new_stock ci-new-stock-native "" io.containerd.runc.v2
 check_online_new_stock ci-new-stock-gvisor ci-stock-runsc io.containerd.runsc.v1
 for variant in mwc-native mwc-runsc; do check_online_managed_pod "$variant"; done
-systemctl stop k3s.service
-restore_stock_links
 unmount_status=0
-if umount "$pod_log_root"; then
- test "$(stat -c '%d:%i' "$pod_log_root")" = "$log_inode" || unmount_status=1
+if $installer; then
+ # Run the actual watchdog service without keeping a console process alive.
+ # MWC managed Pods are deliberately removed first; stock Pods stay live.
+ systemctl start mwc-online-k3s-rollback.service
+ test ! -e /var/lib/mwc-online-k3s/armed
+ if mountpoint -q "$pod_log_root" || [[ $(stat -c '%d:%i' "$pod_log_root") != "$log_inode" ]]; then
+  unmount_status=1
+ fi
 else
- unmount_status=$?
- record_online_log_mount_users > "$online_out/log-bind-open-fds.txt" || true
+ systemctl stop k3s.service
+ restore_stock_links
+ unmount_status=0
+ if umount "$pod_log_root"; then
+  test "$(stat -c '%d:%i' "$pod_log_root")" = "$log_inode" || unmount_status=1
+ else
+  unmount_status=$?
+  record_online_log_mount_users > "$online_out/log-bind-open-fds.txt" || true
+ fi
+ cp "$base/stock.tmpl" "$template"
+ ln -sfn "$base/k3s" "$base/worker"
+ systemctl start --no-block k3s.service
 fi
-cp "$base/stock.tmpl" "$template"
-ln -sfn "$base/k3s" "$base/worker"
-systemctl start --no-block k3s.service
 wait_agent
 worker_identity "$asset/bin/containerd" > "$online_out/worker-after-rollback.json"
 package_links > "$online_out/links-after-rollback.json"
@@ -301,6 +350,6 @@ jq -es 'length==3 and (map(.boot_id)|unique|length)==1 and (map(.worker_pid)|uni
  "$online_out/worker-before.json" "$online_out/worker-after-restart.json" "$online_out/worker-after-rollback.json"
 kube delete pod ci-stock-native ci-stock-gvisor --wait --timeout=120s
 reclaim_online_pv default ci-stock-native ci-stock-gvisor
-jq -n \
- '{integrated_agent:true,stock_ids_and_volumes_preserved:true,stock_csi_pods_preserved:true,
+jq -n --argjson installer "$installer" \
+ '{integrated_agent:true,same_installer_and_watchdog_executed:$installer,stock_ids_and_volumes_preserved:true,stock_csi_pods_preserved:true,
    service_and_cri_rollback:true,stable_package_links_reverted:true,new_stock_after_rollback:true,release_candidate:false}' > "$online_out/receipt.json"
