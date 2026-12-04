@@ -11,11 +11,13 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 import uuid
 from contextlib import ExitStack
 
 PORT = 7443
 BLOCK = 1024 * 1024
+PROGRESS_INTERVAL = 60
 MAGIC = b"MWCMOVE\x01"
 READY = Path("/tmp/mwc-move-ready")
 TERMINATION = Path("/dev/termination-log")
@@ -142,7 +144,7 @@ def tar_process(arguments, **streams):
     return subprocess.Popen(["tar", *arguments], stderr=subprocess.DEVNULL, **streams)
 
 
-def send_archive(stream, root):
+def send_archive(stream, root, progress):
     with tar_process(
         ["--create", "--file=-", "--format=pax", f"--directory={root}",
          "--one-file-system", *TAR_METADATA, "."], stdout=subprocess.PIPE,
@@ -150,6 +152,7 @@ def send_archive(stream, root):
         try:
             for block in iter(lambda: archiver.stdout.read(BLOCK), b""):
                 send_frame(stream, block)
+                progress(len(block))
             if archiver.wait() != 0:
                 raise ValueError("archive creation failed")
         finally:
@@ -158,7 +161,7 @@ def send_archive(stream, root):
     send_frame(stream, b"")
 
 
-def receive_archive(stream, root):
+def receive_archive(stream, root, progress):
     # A fresh ext4 volume can have an empty lost+found directory before the copy.
     try:
         os.rmdir(os.path.join(root, "lost+found"))
@@ -170,6 +173,7 @@ def receive_archive(stream, root):
     ) as archiver:
         try:
             for block in frames(stream):
+                progress(len(block))
                 # GNU tar may exit at the zero end-of-archive records before the
                 # sender emits the rest of the padding in its last frame.
                 try:
@@ -273,6 +277,31 @@ class Move:
         self.claims = dict(zip(ROOTS, claims))
         self.handshake = MAGIC + uuid.UUID(operation).bytes + bytes([len(claims)])
         self.stage = "tls-setup"
+        self.archive_bytes = 0
+        self.next_report = 0
+
+    def report_progress(self, stage):
+        self.next_report = time.monotonic() + PROGRESS_INTERVAL
+        try:
+            os.write(2, encoded({
+                "event": "storage_move_progress",
+                "operation_id": self.operation,
+                "role": self.role,
+                "stage": stage,
+                "archive_bytes": self.archive_bytes,
+            }) + b"\n")
+        except OSError:
+            pass  # Observability is not a condition for moving data.
+
+    def start_stage(self, stage):
+        self.stage = stage
+        self.report_progress(stage)
+
+    def archive_progress(self, size):
+        # Count authenticated TAR payload only, including padding and both volumes.
+        self.archive_bytes += size
+        if time.monotonic() >= self.next_report:
+            self.report_progress(self.stage)
 
     def exchange(self, stream):
         self.stage = "protocol"
@@ -282,20 +311,19 @@ class Move:
             raise ValueError("unexpected operation or storage roles")
         for volume in self.claims:
             root = ROOTS[volume]
-            self.stage = volume + "-archive"
+            self.start_stage(volume + "-archive")
             if self.role == "export":
-                send_archive(stream, root)
-                self.stage = volume + "-sockets"
+                send_archive(stream, root, self.archive_progress)
+                self.start_stage(volume + "-sockets")
                 send_sockets(stream, root)
                 if receive(stream, 1) != b"\x01":
                     raise ValueError("unexpected volume receipt")
             else:
-                receive_archive(stream, root)
-                self.stage = volume + "-sockets"
+                receive_archive(stream, root, self.archive_progress)
+                self.start_stage(volume + "-sockets")
                 receive_sockets(stream, root)
                 stream.sendall(b"\x01")
-            print(f"mwc-storage-move {volume} complete", file=sys.stderr, flush=True)
-        self.stage = "close"
+        self.start_stage("close")
         stream.unwrap().close()
 
     def transfer(self, peer_ip=None):
@@ -340,7 +368,7 @@ class Move:
     def proof(self):
         result = {}
         for volume, claim_uid in self.claims.items():
-            self.stage = volume + "-verify"
+            self.start_stage(volume + "-verify")
             root = ROOTS[volume]
             if self.role == "import":
                 subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
@@ -377,6 +405,7 @@ def main():
         move = Move(role, str(uuid.UUID(operation)), arguments)
         move.transfer(peer_ip)
         TERMINATION.write_bytes(encoded(move.proof()))
+        move.report_progress("complete")
     except Exception as error:
         # Diagnostics may identify the phase, never a file path or payload.
         evidence = encoded({
