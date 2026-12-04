@@ -44,6 +44,73 @@ async fn sqlite_workers_park_and_shared_relist_completes_all_before_repair() {
     sqlite_case(ACCEPTANCE).await;
 }
 
+#[tokio::test]
+async fn foreign_namespace_rejects_create_and_a_later_standalone_mapping_job_without_writes() {
+    let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    seed(&database, 1).await;
+    let mock = Arc::new(GateMock::default());
+    let coordinator = coordinator(mock.clone());
+    let namespace = "/api/v1/namespaces/memeloop-workspace-control";
+    mock.objects.lock().unwrap().insert(
+        namespace.to_owned(),
+        json!({"apiVersion":"v1","kind":"Namespace","metadata":{
+            "name":"memeloop-workspace-control", "labels":{(OWNER_INSTALLATION_LABEL):"other-installation"}
+        }}),
+    );
+    let cipher =
+        EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap();
+    let handler = ControlPlaneJobHandler::new(
+        Some(WorkspaceReconcileHandler::new(
+            database.clone(),
+            cipher.clone(),
+            coordinator.builder.clone(),
+            coordinator,
+        )),
+        WebhookDeliveryHandler::new(database.clone(), cipher, Observability::default()).unwrap(),
+    );
+    let worker = JobWorker::new(database.clone(), Arc::new(handler), "namespace-test".into());
+    assert!(worker.run_once(now()).await.unwrap());
+    assert_eq!(database.job_counts().await.unwrap().failed, 1);
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!()
+    };
+    let workspace_id: String = sqlx::query_scalar("SELECT id FROM workspaces")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    let workspace_id = Uuid::parse_str(&workspace_id).unwrap();
+    assert_eq!(
+        database.get_workspace(workspace_id).await.unwrap().state,
+        WorkspaceState::Failed
+    );
+    assert!(mock.writes.lock().unwrap().is_empty());
+
+    // A separately queued route job must not bypass the namespace gate after initial rejection.
+    database
+        .enqueue_job(
+            crate::storage::NewJob {
+                kind: crate::storage::PORT_MAPPING_RECONCILE_JOB.to_owned(),
+                workspace_id: Some(workspace_id),
+                payload: json!({}),
+                available_at: now(),
+            },
+            now(),
+        )
+        .await
+        .unwrap();
+    mock.events.lock().unwrap().clear();
+    assert!(worker.run_once(now()).await.unwrap());
+    assert_eq!(database.job_counts().await.unwrap().failed, 2);
+    assert!(mock.writes.lock().unwrap().is_empty());
+    assert_eq!(
+        *mock.events.lock().unwrap(),
+        [("GET".to_owned(), namespace.to_owned())]
+    );
+}
+
 async fn sqlite_case(load: Load) {
     let directory = tempfile::tempdir().unwrap();
     let url = format!(

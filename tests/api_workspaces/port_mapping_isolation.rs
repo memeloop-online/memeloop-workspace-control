@@ -39,6 +39,15 @@ impl KubernetesFixture {
         assert_ne!(workspace.template.image, LIVE_IMAGE);
         let objects = BTreeMap::from([
             (
+                format!("/api/v1/namespaces/{}", names.namespace),
+                json!({
+                    "apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata",
+                    "metadata":{"name":names.namespace,"labels":{
+                        "workspace.memeloop.dev/owner-installation": database.installation_id().as_str()
+                    }}
+                }),
+            ),
+            (
                 format!(
                     "/api/v1/namespaces/{}/configmaps/{workspace_config}",
                     names.namespace
@@ -84,6 +93,10 @@ impl KubernetesFixture {
         let mut objects = self.objects.lock().unwrap();
         let path_items = path.split('/').collect::<Vec<_>>();
         let (api, kind, resource) = match path_items.as_slice() {
+            ["", "api", "v1", "namespaces", name] if *name == self.namespace => {
+                assert_eq!(method, Method::GET);
+                return axum::Json(objects[&path].clone()).into_response();
+            }
             ["", "api", "v1", "namespaces", _, "services", rest @ ..] => ("v1", "Service", rest),
             [
                 "",

@@ -283,6 +283,17 @@ impl WorkspaceReconcileHandler {
         ) {
             return Ok(());
         }
+        // Standalone mapping jobs do not pass through the lifecycle namespace gate.
+        if !self
+            .coordinator
+            .product_namespace_exists(&workspace)
+            .await
+            .map_err(reconcile_error)?
+        {
+            return Err(JobHandlerError::Pending(
+                "waiting for the product namespace".to_owned(),
+            ));
+        }
         // The worker already holds the workspace lease. Use the current declaration
         // so retries and rapid edits cannot replay a superseded route.
         let mappings = self.desired_port_mappings(&workspace).await?;
@@ -811,7 +822,11 @@ fn job_error(error: impl std::fmt::Display) -> JobHandlerError {
 
 fn reconcile_error(error: ReconcileError) -> JobHandlerError {
     match error {
-        ReconcileError::StatefulSetRecreationPending
+        ReconcileError::ProductNamespaceOwnership(_) => {
+            JobHandlerError::Rejected(error.to_string())
+        }
+        ReconcileError::ProductNamespaceTerminating
+        | ReconcileError::StatefulSetRecreationPending
         | ReconcileError::ScratchVolumeRecreationPending
         | ReconcileError::UnpersistedHomeVolumeBinding { .. } => {
             JobHandlerError::Pending(error.to_string())

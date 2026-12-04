@@ -5,6 +5,7 @@ use k8s_openapi::api::{
     networking::v1::{Ingress, NetworkPolicy},
     rbac::v1::ClusterRoleBinding,
 };
+use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 use kube::{
     Api,
     api::{DeleteParams, Patch, PatchParams, PostParams},
@@ -323,14 +324,24 @@ impl KubernetesCoordinator {
         }
     }
 
-    async fn apply_namespace(
+    pub(crate) async fn product_namespace_exists(
         &self,
         workspace: &Workspace,
-        desired: &DesiredResources,
-    ) -> Result<(), ReconcileError> {
-        let namespace_name = workspace.runtime.namespace();
+    ) -> Result<bool, ReconcileError> {
         let namespaces = Api::<Namespace>::all(self.client.clone());
-        if let Some(existing) = observe_request(
+        Ok(self
+            .product_namespace_metadata(workspace, &namespaces)
+            .await?
+            .is_some())
+    }
+
+    async fn product_namespace_metadata(
+        &self,
+        workspace: &Workspace,
+        namespaces: &Api<Namespace>,
+    ) -> Result<Option<ObjectMeta>, ReconcileError> {
+        let namespace_name = workspace.runtime.namespace();
+        let Some(existing) = observe_request(
             workspace.id,
             "Namespace",
             namespace_name,
@@ -338,32 +349,51 @@ impl KubernetesCoordinator {
             namespaces.get_metadata_opt(namespace_name),
         )
         .await?
+        else {
+            return Ok(None);
+        };
+        self.builder
+            .verify_installation_ownership(&existing.metadata)
+            .map_err(ReconcileError::ProductNamespaceOwnership)?;
+        if let Some(actual) = existing
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|labels| labels.get(super::super::WORKSPACE_ID_LABEL))
         {
-            self.builder
-                .verify_installation_ownership(&existing.metadata)?;
-            if let Some(actual) = existing
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(super::super::WORKSPACE_ID_LABEL))
-            {
-                return Err(super::super::OwnershipError::LabelMismatch {
+            return Err(ReconcileError::ProductNamespaceOwnership(
+                super::super::OwnershipError::LabelMismatch {
                     key: super::super::WORKSPACE_ID_LABEL,
                     expected: "absent from the product namespace".to_owned(),
                     actual: Some(actual.clone()),
-                }
-                .into());
-            }
-            if let (None, Some(current), Some(desired)) = (
-                existing.metadata.deletion_timestamp,
-                existing.metadata.labels.as_ref(),
+                },
+            ));
+        }
+        if existing.metadata.deletion_timestamp.is_some() {
+            return Err(ReconcileError::ProductNamespaceTerminating);
+        }
+        Ok(Some(existing.metadata))
+    }
+
+    async fn apply_namespace(
+        &self,
+        workspace: &Workspace,
+        desired: &DesiredResources,
+    ) -> Result<(), ReconcileError> {
+        let namespace_name = workspace.runtime.namespace();
+        let namespaces = Api::<Namespace>::all(self.client.clone());
+        if let Some(existing) = self
+            .product_namespace_metadata(workspace, &namespaces)
+            .await?
+            && let (Some(current), Some(desired)) = (
+                existing.labels.as_ref(),
                 desired.namespace.metadata.labels.as_ref(),
-            ) && desired
+            )
+            && desired
                 .iter()
                 .all(|(key, value)| current.get(key) == Some(value))
-            {
-                return Ok(());
-            }
+        {
+            return Ok(());
         }
         observe_request(
             workspace.id,

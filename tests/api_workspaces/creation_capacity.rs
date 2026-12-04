@@ -2,23 +2,19 @@
 use super::*;
 use std::{
     collections::HashSet,
-    convert::Infallible,
-    io::Write,
+    io::{self, Write},
     panic::AssertUnwindSafe,
     sync::atomic::{AtomicUsize, Ordering},
     time::{Duration, Instant},
 };
 
 use futures::FutureExt;
-use memeloop_workspace_control::{
-    kubernetes::OWNER_INSTALLATION_LABEL, storage::CreateOrganization,
-};
+use memeloop_workspace_control::storage::CreateOrganization;
 use sqlx::Row;
 use tokio::{sync::Barrier, task::JoinSet};
 use tower::service_fn;
 
 const TOTAL: usize = 32;
-const NAMESPACE: &str = "memeloop-workspace-control";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sqlite_http_acceptance_and_quota_preserve_durable_queue() {
@@ -101,10 +97,7 @@ async fn exercise(url: &str, stages: &mut Vec<Value>) {
         )
         .await;
     }
-    for delay_ms in [0, 100] {
-        exercise_offered_load(&database, &http, owner, delay_ms, &mut accepted_ids, stages).await;
-    }
-    http.namespace_delay_ms.store(0, Ordering::Relaxed);
+    exercise_offered_load(&database, &http, owner, &mut accepted_ids, stages).await;
     let quota_owner = database
         .authenticate(OUTSIDER_TOKEN)
         .await
@@ -130,51 +123,28 @@ async fn exercise(url: &str, stages: &mut Vec<Value>) {
     assert_eq!(before, after, "durable queue changed on reconnect");
 }
 
-fn namespace_client(requests: Arc<AtomicUsize>, delay_ms: Arc<AtomicUsize>) -> kube::Client {
-    let service = service_fn(move |request: Request<kube::client::Body>| {
-        let requests = requests.clone();
-        let delay = delay_ms.load(Ordering::Relaxed);
-        async move {
-            assert_eq!(request.method(), Method::GET);
-            assert_eq!(
-                request.uri().path(),
-                format!("/api/v1/namespaces/{NAMESPACE}")
-            );
-            requests.fetch_add(1, Ordering::Relaxed);
-            if delay > 0 {
-                tokio::time::sleep(Duration::from_millis(delay as u64)).await;
-            }
-            let value = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {
-                "name": NAMESPACE,
-                "labels": {(OWNER_INSTALLATION_LABEL): "creation-acceptance"}
-            }});
-            Ok::<_, Infallible>(
-                axum::response::Response::builder()
-                    .header("content-type", "application/json")
-                    .body(Body::from(value.to_string()))
-                    .unwrap(),
-            )
-        }
-    });
-    kube::Client::new(service, NAMESPACE)
-}
-
 struct AcceptanceHttp {
     url: String,
     client: reqwest::Client,
-    namespace_requests: Arc<AtomicUsize>,
-    namespace_delay_ms: Arc<AtomicUsize>,
+    kubernetes_requests: Arc<AtomicUsize>,
     shutdown: Option<tokio::sync::oneshot::Sender<()>>,
     task: tokio::task::JoinHandle<()>,
 }
 
 impl AcceptanceHttp {
     async fn start(mut state: AppState) -> Self {
-        let namespace_requests = Arc::new(AtomicUsize::new(0));
-        let namespace_delay_ms = Arc::new(AtomicUsize::new(0));
-        state.set_kubernetes_client(namespace_client(
-            namespace_requests.clone(),
-            namespace_delay_ms.clone(),
+        let kubernetes_requests = Arc::new(AtomicUsize::new(0));
+        let requests = kubernetes_requests.clone();
+        state.set_kubernetes_client(kube::Client::new(
+            service_fn(move |_: Request<kube::client::Body>| {
+                requests.fetch_add(1, Ordering::Relaxed);
+                async {
+                    Err::<axum::response::Response, _>(io::Error::from(
+                        io::ErrorKind::ConnectionRefused,
+                    ))
+                }
+            }),
+            "default",
         ));
         let app = router(Arc::new(state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -199,8 +169,7 @@ impl AcceptanceHttp {
         Self {
             url,
             client,
-            namespace_requests,
-            namespace_delay_ms,
+            kubernetes_requests,
             shutdown: Some(shutdown),
             task,
         }
@@ -386,7 +355,7 @@ async fn exercise_batch(
 ) {
     let is_quota = payload["name"] == "quota";
     let prefix = format!("acceptance-{}", payload["name"].as_str().unwrap());
-    let requests_before = http.namespace_requests.load(Ordering::Relaxed);
+    let requests_before = http.kubernetes_requests.load(Ordering::Relaxed);
     let (results, pool, seconds) = batch(database, http, &payload, parallelism, &prefix).await;
     let accepted = results
         .iter()
@@ -405,13 +374,13 @@ async fn exercise_batch(
         "statuses": results.iter().map(|result| result.status).collect::<Vec<_>>(),
         "incomplete_responses": results.iter().filter(|result| !result.complete).count(),
         "pool_occupancy_snapshots_not_acquire_time": pool,
-        "namespace_gets": http.namespace_requests.load(Ordering::Relaxed) - requests_before}));
+        "kubernetes_requests": http.kubernetes_requests.load(Ordering::Relaxed) - requests_before}));
     assert_eq!(results.len(), TOTAL);
     assert_eq!(accepted, if is_quota { 5 } else { TOTAL });
     assert_eq!(rejected, if is_quota { TOTAL - 5 } else { 0 });
     assert_eq!(
-        http.namespace_requests.load(Ordering::Relaxed) - requests_before,
-        TOTAL
+        http.kubernetes_requests.load(Ordering::Relaxed) - requests_before,
+        0
     );
     for result in &results {
         let value: Value = serde_json::from_slice(&result.body).expect("decode create response");
@@ -439,7 +408,7 @@ async fn verify_replay(
     accepted_ids: &HashSet<String>,
 ) -> Value {
     let before = queue_evidence(database, accepted_ids).await;
-    let requests_before = http.namespace_requests.load(Ordering::Relaxed);
+    let requests_before = http.kubernetes_requests.load(Ordering::Relaxed);
     let mut request = payload.clone();
     request["name"] = json!(format!("{prefix}-{}", first.index));
     let key = format!("{prefix}-{}", first.index);
@@ -456,7 +425,7 @@ async fn verify_replay(
     );
     assert_eq!(
         requests_before,
-        http.namespace_requests.load(Ordering::Relaxed)
+        http.kubernetes_requests.load(Ordering::Relaxed)
     );
     assert_eq!(before, queue_evidence(database, accepted_ids).await);
     before
@@ -466,17 +435,15 @@ async fn exercise_offered_load(
     database: &Database,
     http: &AcceptanceHttp,
     owner: Uuid,
-    delay_ms: usize,
     accepted_ids: &mut HashSet<String>,
     stages: &mut Vec<Value>,
 ) {
     const RATE: usize = 100;
     const SECONDS: usize = 3;
     const COUNT: usize = RATE * SECONDS;
-    let prefix = format!("offered-{RATE}-ns-{delay_ms}ms");
+    let prefix = format!("offered-{RATE}-kubernetes-offline");
     let payload = scope_payload(database, owner, &prefix, COUNT as u64).await;
-    http.namespace_delay_ms.store(delay_ms, Ordering::Relaxed);
-    let requests_before = http.namespace_requests.load(Ordering::Relaxed);
+    let requests_before = http.kubernetes_requests.load(Ordering::Relaxed);
     let start = Instant::now() + Duration::from_millis(100);
     let window_end = start + Duration::from_secs(SECONDS as u64);
     let appointment = |index| start + Duration::from_millis((index * 1000 / RATE) as u64);
@@ -506,7 +473,7 @@ async fn exercise_offered_load(
     };
     stages.push(json!({
         "phase": "offered_load", "target_requests_per_second": RATE, "window_seconds": SECONDS,
-        "simulated_namespace_delay_ms": delay_ms,
+        "kubernetes_transport": "offline",
         "attempted": results.len(), "accepted": all_accepted,
         "started_per_second": (0..SECONDS).map(|i| results.iter().filter(|r|
             r.started_at.duration_since(start).as_secs() == i as u64).count()).collect::<Vec<_>>(),
@@ -518,10 +485,14 @@ async fn exercise_offered_load(
         "latency_seconds": stats(results.iter().map(|r| r.seconds).collect()),
         "client_start_lag_seconds": stats(results.iter().map(|r|
             r.started_at.saturating_duration_since(appointment(r.index)).as_secs_f64()).collect()),
-        "namespace_gets": http.namespace_requests.load(Ordering::Relaxed) - requests_before,
+        "kubernetes_requests": http.kubernetes_requests.load(Ordering::Relaxed) - requests_before,
         "non_201_statuses": results.iter().filter(|r| !accepted(r)).map(|r| r.status).collect::<Vec<_>>(),
     }));
     assert_eq!(all_accepted, COUNT);
+    assert_eq!(
+        http.kubernetes_requests.load(Ordering::Relaxed) - requests_before,
+        0
+    );
     for r in &results {
         let workspace: Value =
             serde_json::from_slice(&r.body).expect("decode HTTP create response");
