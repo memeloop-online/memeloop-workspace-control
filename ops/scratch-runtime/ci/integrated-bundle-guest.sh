@@ -314,6 +314,10 @@ unmount_status=0
 if $installer; then
  # Run the actual watchdog service without keeping a console process alive.
  # MWC managed Pods are deliberately removed first; stock Pods stay live.
+ # Recreate K3s's observable loader state if interrupted while replacing links.
+ systemctl stop k3s.service
+ test "$(readlink "$data_dir/previous")" = "$asset"
+ rm -- "$data_dir/current" "$data_dir/cni/cni"
  systemctl start mwc-online-k3s-rollback.service
  test ! -e /var/lib/mwc-online-k3s/armed
  if mountpoint -q "$pod_log_root" || [[ $(stat -c '%d:%i' "$pod_log_root") != "$log_inode" ]]; then

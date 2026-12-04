@@ -79,8 +79,18 @@ publish_file() {
  mkdir -p -- "$(dirname "$dest")"
  temp=$(mktemp "$(dirname "$dest")/.mwc-stage.XXXXXX")
  install -m "$mode" "$src" "$temp"
- if ! ln -- "$temp" "$dest"; then rm -f "$temp"; die "Concurrent file at $dest"; fi
+ stat -c %d:%i "$temp" > "$src.owned"
+ if ! ln -T -- "$temp" "$dest"; then rm -f "$temp"; die "Concurrent file at $dest"; fi
  rm "$temp"
+}
+remove_owned() {
+ local src=$1 dest=$2
+ if absent "$dest"; then return 0; fi
+ if [[ -f $src.owned && -f $dest && ! -L $dest && $(stat -c %d:%i "$dest") == "$(cat "$src.owned")" ]] && cmp -s "$src" "$dest"; then
+  rm -- "$dest"
+ else
+  printf 'Kept unowned file: %s\n' "$dest" >&2
+ fi
 }
 put_link() {
  local dest=$1 target=$2 temp
@@ -95,19 +105,21 @@ restore_links() (
  [[ -f $data/.lock && ! -L $data/.lock ]] || exit 1
  exec 8<>"$data/.lock"
  flock -x -w 10 8
- cur=$(readlink "$data/current")
+ if absent "$data/current"; then cur=''; else cur=$(readlink "$data/current"); fi
  if absent "$data/previous"; then prev=''; else prev=$(readlink "$data/previous"); fi
- [[ $cur == "$stock" || $cur == "$candidate" ]]
+ # K3s rotates current to previous before creating the new link.
+ [[ $cur == "$stock" || $cur == "$candidate" || ( -z $cur && $prev == "$stock" ) ]]
  [[ $prev == "$stock" || $prev == "$previous" ]]
  while IFS= read -r name; do
-  old=$(readlink "$data/cni/$name")
-  [[ $old == "$stock/bin/cni" || $old == "$candidate/bin/cni" ]] || exit 1
+  if absent "$data/cni/$name"; then old=''; else old=$(readlink "$data/cni/$name"); fi
+  # K3s unlinks each packaged CNI alias before replacing it.
+  [[ $old == "$stock/bin/cni" || $old == "$candidate/bin/cni" || ( -z $old && $prev == "$stock" ) ]] || exit 1
  done < "$base/cni-links"
  while IFS= read -r name; do
   put_link "$data/cni/$name" "$stock/bin/cni"
  done < "$base/cni-links"
- if [[ -n $previous ]]; then put_link "$data/previous" "$previous"; else rm -f -- "$data/previous"; fi
  put_link "$data/current" "$stock"
+ if [[ -n $previous ]]; then put_link "$data/previous" "$previous"; else rm -f -- "$data/previous"; fi
 )
 load_receipt() {
  [[ -d $base && $(stat -c '%u:%a' "$base") == 0:700 ]] || die 'Missing root-owned staged transaction'
@@ -226,13 +238,14 @@ activate() {
  for path in "$dropin" "$logunit" "$fragment" "$native_cfg" "$runsc_cfg"; do absent "$path" || die "Already present: $path"; done
  systemd-run --unit="$watchdog" --property=Type=oneshot --on-active=5m --timer-property=AccuracySec=1s "$base/switch" rollback-watchdog
  touch "$base/armed"
- sync -f "$base"
- stop_worker
  publish_file "$base/native.json" "$native_cfg" 0600
  publish_file "$base/runsc.json" "$runsc_cfg" 0600
  publish_file "$base/runtime.toml" "$fragment" 0600
  publish_file "$base/logs.service" "$logunit" 0644
  publish_file "$base/override.conf" "$dropin" 0644
+ touch "$base/stop-attempted"
+ sync -f "$base"
+ stop_worker
  systemctl daemon-reload
  check_argv "$base/k3s-integrated-bundle-proof"
  test "$(environment_signature)" = "$(cat "$base/environment.sha256")"
@@ -260,30 +273,32 @@ rollback() {
  load_receipt
  [[ -f $base/armed ]] || return 0
  local path expected log_failure=0
- # Compare owned files before doing any destructive work.
- for entry in "$native_cfg native.json" "$runsc_cfg runsc.json" "$fragment runtime.toml" "$logunit logs.service" "$dropin override.conf"; do
-  read -r path expected <<< "$entry"
-  if ! absent "$path"; then [[ -f $path && ! -L $path ]] && cmp -s "$path" "$base/$expected" || die "Unrelated change at $path"; fi
- done
- # The stock daemon cannot clean a managed bundle. Drain managed tasks before reverting.
- if compgen -G '/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io/.mwc-private-*' >/dev/null; then
-  die 'Managed container bundles remain; drain them with the candidate daemon before rollback'
- fi
- stop_worker
- if [[ -f $logunit ]]; then systemctl stop mwc-online-k3s-logs.service; fi
- restore_links
- if mountpoint -q "$logs"; then
-  if [[ -f $base/log-mount && $(cat "$base/log-mount") == "$(cat /proc/sys/kernel/random/boot_id) $(findmnt -nr -M "$logs" -o ID)" ]]; then
-   umount "$logs" || log_failure=1
-  else
-   log_failure=1
+ if [[ -f $base/stop-attempted ]]; then
+  # The stock daemon cannot clean a managed bundle; drain those tasks first.
+  if compgen -G '/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io/.mwc-private-*' >/dev/null; then
+   die 'Managed container bundles remain; drain them with the candidate daemon before rollback'
+  fi
+  stop_worker
+  if [[ -f $logunit ]]; then systemctl stop mwc-online-k3s-logs.service; fi
+  restore_links
+  if mountpoint -q "$logs"; then
+   if [[ -f $base/log-mount && $(cat "$base/log-mount") == "$(cat /proc/sys/kernel/random/boot_id) $(findmnt -nr -M "$logs" -o ID)" ]]; then
+    umount "$logs" || log_failure=1
+   else
+    log_failure=1
+   fi
   fi
  fi
- rm -f -- "$dropin" "$logunit" "$fragment" "$native_cfg" "$runsc_cfg"
- systemctl daemon-reload
- check_argv "$original"
- test "$(unit_signature)" = "$(cat "$base/exec.sha256")"
- systemctl start --no-block "$service"
+ for entry in "$native_cfg native.json" "$runsc_cfg runsc.json" "$fragment runtime.toml" "$logunit logs.service" "$dropin override.conf"; do
+  read -r path expected <<< "$entry"
+  remove_owned "$base/$expected" "$path"
+ done
+ if [[ -f $base/stop-attempted ]]; then
+  systemctl daemon-reload
+  check_argv "$original"
+  test "$(unit_signature)" = "$(cat "$base/exec.sha256")"
+  systemctl start --no-block "$service"
+ fi
  local stock_daemon deadline=$((SECONDS + 60))
  stock_daemon=$(cat "$base/stock-daemon")
  while ((SECONDS < deadline)); do
@@ -294,7 +309,7 @@ rollback() {
  [[ $log_failure == 0 && $(stat -c %d:%i "$logs") == "$(cat "$base/log-inode")" ]] || die 'Stock is running; original log mount needs console verification'
  [[ $(readlink "$data/current") == "$stock" ]] || die 'Unexpected package pointer after stock agent start'
  if systemctl is-active --quiet "$watchdog.timer"; then systemctl stop "$watchdog.timer"; fi
- rm -f -- "$base/armed" "$base/confirmed"
+ rm -f -- "$base/armed" "$base/confirmed" "$base/stop-attempted"
 }
 host_guard
 case "${1:-}" in
