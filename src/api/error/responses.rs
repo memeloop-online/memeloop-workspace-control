@@ -329,7 +329,7 @@ fn storage_shrink_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidWorkspaceScratchRuntimeUpgrade => response(
             StatusCode::UNPROCESSABLE_ENTITY,
             "invalid_workspace_scratch_runtime_upgrade",
-            "upgrade managed temporary storage on a stopped default-runtime or gVisor workspace, without resizing or moving it",
+            "upgrade managed temporary storage on a ready or stopped default-runtime or gVisor workspace, without resizing or moving it",
         ),
         _ => return None,
     })
