@@ -173,6 +173,7 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         desired: &DesiredResources,
     ) -> Result<(), ReconcileError> {
+        self.check_workspace_cluster_access(workspace)?;
         let namespace_name = desired
             .namespace
             .metadata
@@ -416,6 +417,9 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         desired: &DesiredResources,
     ) -> Result<(), ReconcileError> {
+        if !self.workspace_cluster_access {
+            return Ok(());
+        }
         let workspace_id = workspace.id;
         let apply = PatchParams::apply(FIELD_MANAGER);
         let runtime_names = self.builder.runtime_names(workspace)?;

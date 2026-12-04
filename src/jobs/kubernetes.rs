@@ -680,6 +680,9 @@ impl JobHandler for WorkspaceReconcileHandler {
             }
             Err(error) => return Err(job_error(error)),
         };
+        self.coordinator
+            .check_workspace_cluster_access(&workspace)
+            .map_err(reconcile_error)?;
         if self
             .database
             .storage_shrink_active(workspace_id)
@@ -799,7 +802,8 @@ fn job_error(error: impl std::fmt::Display) -> JobHandlerError {
 
 fn reconcile_error(error: ReconcileError) -> JobHandlerError {
     match error {
-        ReconcileError::ProductNamespaceOwnership(_) => {
+        ReconcileError::ProductNamespaceOwnership(_)
+        | ReconcileError::WorkspaceClusterAccessDisabled => {
             JobHandlerError::Rejected(error.to_string())
         }
         ReconcileError::ProductNamespaceTerminating

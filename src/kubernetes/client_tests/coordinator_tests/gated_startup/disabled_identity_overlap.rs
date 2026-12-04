@@ -61,6 +61,49 @@ fn workload_patch_count(mock: &GateMock) -> usize {
 }
 
 #[tokio::test]
+async fn installation_without_cluster_access_reconciles_and_deletes_without_named_identity() {
+    let mut workspace = tokenless_workspace();
+    let mock = Arc::new(GateMock::default());
+    let coordinator = coordinator(mock.clone()).with_workspace_cluster_access(false);
+    let paths = identity_paths(&coordinator, &workspace);
+
+    workspace.template.cluster_access = true;
+    assert!(matches!(
+        coordinator.reconcile(&workspace).await,
+        Err(ReconcileError::WorkspaceClusterAccessDisabled)
+    ));
+    assert!(matches!(
+        coordinator.delete_or_confirm(&workspace).await,
+        Err(ReconcileError::WorkspaceClusterAccessDisabled)
+    ));
+    assert!(mock.events.lock().unwrap().is_empty());
+
+    workspace.template.cluster_access = false;
+    coordinator.reconcile(&workspace).await.unwrap();
+    assert!(mock.object("-startup-gate").is_some());
+    workspace.state = WorkspaceState::Stopping;
+    coordinator.reconcile(&workspace).await.unwrap();
+    let set = mock.object("/statefulsets/w-8000000000000001").unwrap();
+    assert_eq!(set["spec"]["replicas"], 0);
+
+    workspace.state = WorkspaceState::Deleting;
+    for _ in 0..10 {
+        if coordinator.delete_or_confirm(&workspace).await.unwrap() == DeleteProgress::Gone {
+            assert!(mock.object("-startup-gate").is_none());
+            assert!(
+                mock.events
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .all(|(_, path)| !paths.contains(path))
+            );
+            return;
+        }
+    }
+    panic!("tokenless workspace resources were not removed");
+}
+
+#[tokio::test]
 async fn new_tokenless_workload_prepares_volumes_while_old_identity_cleanup_is_pending() {
     for index in 0..2 {
         let workspace = tokenless_workspace();

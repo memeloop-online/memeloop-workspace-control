@@ -133,6 +133,7 @@ pub(super) async fn create_template(
     if document.spec.cluster_access && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
+    state.check_workspace_cluster_access(document.spec.cluster_access)?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&command)?;
     let scope = format!("{}:create-template", actor.user_id);
@@ -142,7 +143,11 @@ pub(super) async fn create_template(
     }
     let template = match state
         .database
-        .create_workspace_template(command, actor.may_manage_system(), now)
+        .create_workspace_template(
+            command,
+            actor.may_manage_system() && state.workspace_cluster_access,
+            now,
+        )
         .await
     {
         Ok(template) => template,
@@ -187,6 +192,7 @@ pub(super) async fn replace_template(
     if document.spec.cluster_access && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
+    state.check_workspace_cluster_access(document.spec.cluster_access)?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&(template_id, &request))?;
     let scope = format!("{}:replace-template", actor.user_id);
@@ -196,7 +202,12 @@ pub(super) async fn replace_template(
     }
     let template = match state
         .database
-        .replace_workspace_template(template_id, &request.yaml, actor.may_manage_system(), now)
+        .replace_workspace_template(
+            template_id,
+            &request.yaml,
+            actor.may_manage_system() && state.workspace_cluster_access,
+            now,
+        )
         .await
     {
         Ok(template) => template,
@@ -240,6 +251,7 @@ pub(super) async fn set_template_enabled(
     if current.template.cluster_access && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
+    state.check_workspace_cluster_access(request.enabled && current.template.cluster_access)?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&(template_id, &request))?;
     let scope = format!("{}:set-template-enabled", actor.user_id);
@@ -252,7 +264,7 @@ pub(super) async fn set_template_enabled(
         .set_workspace_template_enabled(
             template_id,
             request.enabled,
-            actor.may_manage_system(),
+            actor.may_manage_system() && (!request.enabled || state.workspace_cluster_access),
             now,
         )
         .await

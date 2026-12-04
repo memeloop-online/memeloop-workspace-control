@@ -25,21 +25,24 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
     ) -> Result<DeleteProgress, ReconcileError> {
+        self.check_workspace_cluster_access(workspace)?;
         let workspace_id = workspace.id;
         let namespace_name = workspace.runtime.namespace();
         let runtime_names = self.builder.runtime_names(workspace)?;
         let names = &runtime_names.resources;
-        let binding_name = self.builder.cluster_admin_binding_name(workspace)?;
-        let cluster_role_bindings = Api::<ClusterRoleBinding>::all(self.client.clone());
-        if delete_owned_if_present(
-            &cluster_role_bindings,
-            &binding_name,
-            &self.builder,
-            workspace_id,
-        )
-        .await?
-        {
-            return Ok(DeleteProgress::DeletionRequested);
+        if self.workspace_cluster_access {
+            let binding_name = self.builder.cluster_admin_binding_name(workspace)?;
+            let cluster_role_bindings = Api::<ClusterRoleBinding>::all(self.client.clone());
+            if delete_owned_if_present(
+                &cluster_role_bindings,
+                &binding_name,
+                &self.builder,
+                workspace_id,
+            )
+            .await?
+            {
+                return Ok(DeleteProgress::DeletionRequested);
+            }
         }
 
         let namespaces = Api::<Namespace>::all(self.client.clone());
@@ -275,14 +278,17 @@ impl KubernetesCoordinator {
         ] {
             present |= delete_owned_if_present(&secrets, name, &self.builder, workspace_id).await?;
         }
-        let service_accounts = Api::<ServiceAccount>::namespaced(self.client.clone(), namespace);
-        present |= delete_owned_if_present(
-            &service_accounts,
-            &names.service_account,
-            &self.builder,
-            workspace_id,
-        )
-        .await?;
+        if self.workspace_cluster_access {
+            let service_accounts =
+                Api::<ServiceAccount>::namespaced(self.client.clone(), namespace);
+            present |= delete_owned_if_present(
+                &service_accounts,
+                &names.service_account,
+                &self.builder,
+                workspace_id,
+            )
+            .await?;
+        }
         if present {
             return Ok(DeleteProgress::DeletionRequested);
         }

@@ -63,6 +63,8 @@ spec:
               value: {{ ternary "1" (.Values.replicaCount | toString) (eq .Values.mode "sqlite") | quote }}
             - name: MWC_KUBERNETES_ENABLED
               value: "true"
+            - name: MWC_WORKSPACE_CLUSTER_ACCESS
+              value: {{ .Values.workspace.clusterAccess | quote }}
             {{- if .Values.workspace.liveMemoryResize }}
             - name: MWC_WORKSPACE_LIVE_MEMORY_RESIZE
               value: "true"
