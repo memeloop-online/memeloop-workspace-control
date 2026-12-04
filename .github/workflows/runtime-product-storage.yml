@@ -11,6 +11,10 @@ on:
         description: Run the experimental per-task isolation proof without publishing
         type: boolean
         default: false
+      integrated_worker_proof:
+        description: Run the integrated K3s service-isolation proof without publishing
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -39,6 +43,8 @@ jobs:
           bash -n tests/runtime-product-vm/workspace-reboot-guest.sh
           bash -n ops/scratch-runtime/stage-release.sh
           bash -n ops/scratch-runtime/ci/online-bundle-proof.sh
+          bash -n ops/scratch-runtime/ci/integrated-bundle-guest.sh
+          bash -n ops/scratch-runtime/ci/package-integrated-proof.sh
           python3 -m py_compile tests/runtime_product_storage_bdi.py tests/runtime-product-vm/*.py
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
@@ -102,7 +108,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/containerd-licenses"
           cp LICENSE NOTICE "$RUNNER_TEMP/containerd-licenses/"
       - name: Build the isolated experimental daemon (CI only)
-        if: inputs.online_bundle_proof
+        if: inputs.online_bundle_proof || inputs.integrated_worker_proof
         working-directory: ci-containerd-source
         env:
           CGO_ENABLED: '1'
@@ -112,6 +118,16 @@ jobs:
           git apply "$candidate"
           make VERSION=v2.3.2-k3s2-private-bundle-proof REVISION="$CONTAINERD_BASE_SHA+$CONTAINERD_CLEANUP_SHA" bin/containerd
           install -m 0755 bin/containerd "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: inputs.integrated_worker_proof
+        with:
+          repository: k3s-io/k3s
+          ref: 01b6f04aaa69e8b09303f0393d4b4f1811da23aa
+          path: ci-k3s-source
+          persist-credentials: false
+      - name: Package the integrated worker candidate (CI only)
+        if: inputs.integrated_worker_proof
+        run: bash ops/scratch-runtime/ci/package-integrated-proof.sh "$GITHUB_WORKSPACE/ci-k3s-source"
       - name: Build exact renderer fixtures and probe (CI only)
         run: |
           mkdir -p artifacts "$RUNNER_TEMP/product-storage-fixtures" "$RUNNER_TEMP/product-storage-bin"
@@ -183,7 +199,7 @@ jobs:
           bash tests/runtime-product-vm/prepare-public-inputs.sh "$RUNNER_TEMP/product-storage-inputs"
           echo "MWC_PRODUCT_STORAGE_INPUTS=$RUNNER_TEMP/product-storage-inputs" >> "$GITHUB_ENV"
       - name: Verify native and gVisor workspace storage across cold boot
-        if: ${{ !inputs.online_bundle_proof }}
+        if: ${{ !inputs.online_bundle_proof && !inputs.integrated_worker_proof }}
         run: |
           status=0
           for runtime in mwc-native mwc-runsc; do
@@ -198,6 +214,7 @@ jobs:
           done
           exit "$status"
       - name: Actual Rust product and TopoLVM lifecycle
+        if: ${{ !inputs.integrated_worker_proof }}
         env:
           MWC_ONLINE_BUNDLE_PROOF: ${{ inputs.online_bundle_proof }}
         run: |
@@ -206,12 +223,24 @@ jobs:
             unshare --mount --propagation private bash tests/runtime_product_storage.sh || status=$?
           sudo chown -R "$(id -u):$(id -g)" artifacts
           exit "$status"
+      - name: Fresh and preserved workloads across integrated worker restarts
+        if: inputs.integrated_worker_proof
+        run: |
+          proof="$RUNNER_TEMP/k3s-integrated-online"
+          status=0
+          bash ops/scratch-runtime/ci/reboot.sh "$proof" integrated-online || status=$?
+          mkdir -p artifacts/integrated-worker
+          for file in k3s-guest.log integrated-proof.log integrated-diagnostics.log; do
+            if [[ -f "$proof/$file" ]]; then cp "$proof/$file" artifacts/integrated-worker/; fi
+          done
+          if [[ -s "$proof/integrated-evidence.tar" ]]; then tar -xf "$proof/integrated-evidence.tar" -C artifacts/integrated-worker; fi
+          exit "$status"
       - name: Package the runtime files from this passing CSI run
-        if: ${{ !inputs.online_bundle_proof }}
+        if: ${{ !inputs.online_bundle_proof && !inputs.integrated_worker_proof }}
         run: |
           bash ops/scratch-runtime/stage-release.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: ${{ !inputs.online_bundle_proof }}
+        if: ${{ !inputs.online_bundle_proof && !inputs.integrated_worker_proof }}
         with:
           name: scratch-runtime-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/scratch-runtime-oci/

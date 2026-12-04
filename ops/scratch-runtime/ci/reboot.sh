@@ -21,7 +21,7 @@ fetch k3s 'https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s' \
 disk_args=()
 case "$mode" in
   ordinary|agent) disk_size=16G; cpus=2; memory=4096 ;;
-  workspace)
+  workspace|integrated-online)
     disk_size=24G; cpus=3; memory=5120
     truncate -s 14G "$dir/home.raw"
     truncate -s 7G "$dir/scratch.raw"
@@ -69,6 +69,10 @@ cleanup() {
     if [[ $mode == workspace ]]; then
       timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
+    elif [[ $mode == integrated-online ]]; then
+      timeout 30s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
+        sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh diagnostics \
+        > "$dir/integrated-diagnostics.log" 2>&1 || true
     elif [[ $mode == agent ]]; then
       timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo env MWC_BOOT_MODE=agent bash /home/ubuntu/mwc-ci/guest.sh diagnostics \
@@ -107,6 +111,19 @@ first=$(boot_id)
 guest 'cloud-init status --wait && mkdir -m 0755 ~/mwc-ci'
 scp -q "${options[@]}" -P 22345 "$dir/k3s" "$src"/{mwc-scratch-mounts.sh,mwc-scratch-mounts.service,30-mwc-scratch-mounts.conf} \
   "$src/ci/guest.sh" ubuntu@127.0.0.1:mwc-ci/
+if [[ $mode == integrated-online ]]; then
+  (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
+  bzip2 -dc "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" | gzip -n > "$dir/gvisor.tar.gz"
+  scp -q "${options[@]}" -P 22345 "$src/ci/"{integrated-bundle-guest.sh,online-bundle-proof.sh} \
+    "$GITHUB_WORKSPACE/tests/runtime-product-vm/topolvm-values.yaml" "$RUNNER_TEMP/product-storage-fixtures/"*-buildkit-false.json \
+    "$RUNNER_TEMP/product-storage-bin/"{k3s-integrated-bundle-proof,containerd-private-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper} \
+    "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
+    "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "$dir/gvisor.tar.gz" ubuntu@127.0.0.1:mwc-ci/
+  status=0
+  guest sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh run 2>&1 | tee "$dir/integrated-proof.log" || status=$?
+  guest sudo tar -C /var/lib/mwc-ci-integrated -cf - evidence > "$dir/integrated-evidence.tar" || status=1
+  exit "$status"
+fi
 if [[ $mode == workspace ]]; then
   fixture="$RUNNER_TEMP/product-storage-fixtures/$runtime-buildkit-true.json"
   vm_tests="$GITHUB_WORKSPACE/tests/runtime-product-vm"
