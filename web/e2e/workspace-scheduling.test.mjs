@@ -72,7 +72,7 @@ function fixture(path) {
   if (path === "/api/v1/me/profile") return { display_name: "Scheduling fixture", avatar_url: null };
   if (path === "/api/v1/organizations") return { items: [{ id: organizationId, name: "Scheduling fixture", created_at: 1_700_000_000 }], next_cursor: null };
   if (path === "/api/v1/workspaces") return { items: workspaces, next_cursor: null, summary };
-  if (path === "/api/v1/workspace-runtimes") return runtimes;
+  if (path === "/api/v1/workspace-runtimes") return runtimes.map(({ workspace_id, runtime: { events, ...status } }) => ({ workspace_id, runtime: status }));
   const runtime = /^\/api\/v1\/workspaces\/scheduling-(\d)\/runtime$/.exec(path);
   if (runtime) return runtimes[Number(runtime[1])].runtime;
   if (path === `/api/v1/organizations/${organizationId}/quota`) return null;
@@ -95,6 +95,8 @@ test("workspace event log preserves native identity and distinguishes local limi
       const context = await browser.newContext();
       const unexpected = [];
       const errors = [];
+      const firstHistory = Promise.withResolvers();
+      let firstHistoryRequests = 0;
       await context.addInitScript(({ locale, organizationId }) => {
         sessionStorage.setItem("mwc.api-token", "scheduling-fixture-token");
         localStorage.setItem("mwc.locale", locale);
@@ -109,6 +111,10 @@ test("workspace event log preserves native identity and distinguishes local limi
         if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: false, signed_in: false } });
         const body = request.method() === "GET" ? fixture(url.pathname) : undefined;
         if (body === undefined) unexpected.push(`${request.method()} ${url.pathname}`);
+        if (url.pathname === "/api/v1/workspaces/scheduling-0/runtime") {
+          firstHistoryRequests++;
+          await firstHistory.promise;
+        }
         await route.fulfill({ status: body === undefined ? 501 : 200, contentType: "application/json", body: JSON.stringify(body ?? null) });
       });
       const page = await context.newPage();
@@ -116,13 +122,26 @@ test("workspace event log preserves native identity and distinguishes local limi
       await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
       for (const [index, name] of names.slice(0, 3).entries()) {
         const card = page.getByRole("group", { name, exact: true });
-        await card.getByRole("button", { name: messages.eventLog, exact: true }).click();
+        const eventButton = card.getByRole("button", { name: messages.eventLog, exact: true });
+        await eventButton.click();
         const eventLog = page.locator(`#workspace-scheduling-${index}-event-log`);
         if (index === 0) {
+          try {
+            await eventLog.getByText(messages.loading, { exact: true }).waitFor();
+            assert.equal(await eventLog.getByText(messages.noEvents, { exact: true }).count(), 0);
+            await eventButton.click();
+            await eventLog.waitFor({ state: "hidden" });
+            await eventButton.click();
+            await eventLog.getByText(messages.loading, { exact: true }).waitFor();
+          } finally {
+            firstHistory.resolve();
+          }
           for (const key of ["eventSchedulingBlockerCpuCapacity", "eventSchedulingBlockerStorageCapacity", "eventSchedulingBlockerNodeAffinity"]) {
             await eventLog.getByText(messages[key], { exact: true }).waitFor();
             assert.equal(await eventLog.getByText(messages[key], { exact: true }).count(), 1);
           }
+          assert.equal(await eventLog.getByText(messages.loading, { exact: true }).count(), 0);
+          assert.equal(firstHistoryRequests, 1);
           assert.equal(await eventLog.getByText(messages.eventCategoryScheduling, { exact: true }).count(), 0);
         } else {
           await eventLog.getByText(messages.eventCategoryScheduling, { exact: true }).waitFor();

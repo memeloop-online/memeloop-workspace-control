@@ -67,8 +67,8 @@ pub(super) fn pod_runtime(pod: &Pod) -> PodRuntime {
     }
 }
 
-/// Pod conditions keep the current scheduling cause visible after Event TTL expiry,
-/// without adding per-workspace event requests to the batched runtime endpoint.
+/// Pod conditions keep the current scheduling cause visible in workspace details
+/// after the Kubernetes Event expires.
 pub(super) fn pod_scheduling_event(pod: &Pod) -> Option<PodEvent> {
     if !is_active_pod(pod)
         || pod

@@ -21,7 +21,7 @@ import { DeleteRegular, DismissRegular } from "@fluentui/react-icons";
 
 import type { ApiClient } from "../api";
 import { useI18n } from "../i18n";
-import type { StorageShrinkOperation, WorkspaceResponse, WorkspaceRuntime } from "../types";
+import type { StorageShrinkOperation, WorkspaceResponse, WorkspaceRuntimeStatus } from "../types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useWorkspaceStyles } from "./workspaceStyles";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
@@ -39,7 +39,7 @@ const POLL_INTERVAL_MS = 4_000;
 interface Props {
   api: ApiClient;
   item: WorkspaceResponse | null;
-  runtime?: WorkspaceRuntime;
+  runtime?: WorkspaceRuntimeStatus;
   onClose: () => void;
   onSettled: () => void;
 }

@@ -40,10 +40,7 @@ use details::{
     WorkspaceStoragePvcIdentities, fetch_workspace_runtime_details, scratch_backing_from_pods,
 };
 use pod_metrics::observed_pod_metrics;
-use pod_views::{
-    has_live_runtime, is_active_pod, newest_events, object_workspace_id, pod_runtime,
-    pod_scheduling_event,
-};
+use pod_views::{has_live_runtime, is_active_pod, newest_events, object_workspace_id, pod_runtime};
 pub(super) use storage_metrics::{
     StorageBacking, StoragePressure, StorageTelemetry, StorageTelemetryCoverage,
 };
@@ -53,7 +50,7 @@ pub(super) const STORAGE_ROLE_HOME: &str = "home";
 pub(super) const STORAGE_ROLE_TEMPORARY: &str = "temporary";
 
 #[derive(Debug, Serialize, ToSchema)]
-pub(super) struct WorkspaceRuntimeResponse {
+pub(super) struct WorkspaceRuntimeStatus {
     allocated: Resources,
     persistent_storage: StorageTelemetry,
     temporary_storage: StorageTelemetry,
@@ -61,17 +58,23 @@ pub(super) struct WorkspaceRuntimeResponse {
     metrics_available: bool,
     /// The node hosting the workspace's active Pod, when it has been scheduled.
     node_name: Option<String>,
-    /// Last failure for the current requested memory limit; populated on the workspace detail endpoint.
-    memory_resize_failure: Option<String>,
     pods: Vec<PodRuntime>,
     metrics: Vec<PodMetric>,
+}
+
+#[derive(Debug, Serialize, ToSchema)]
+pub(super) struct WorkspaceRuntimeResponse {
+    #[serde(flatten)]
+    status: WorkspaceRuntimeStatus,
+    /// Last failure for the current requested memory limit.
+    memory_resize_failure: Option<String>,
     events: Vec<PodEvent>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(super) struct WorkspaceRuntimeEntry {
     workspace_id: Uuid,
-    runtime: WorkspaceRuntimeResponse,
+    runtime: WorkspaceRuntimeStatus,
 }
 
 #[derive(Debug, Deserialize, IntoParams)]
@@ -127,7 +130,6 @@ struct KubernetesRuntimeBatch {
     storage_pvcs: WorkspaceStoragePvcMap,
     scratch_backings: ScratchBackingMap,
     metrics: PodMetricMap,
-    scheduling_events: BTreeMap<Uuid, Vec<PodEvent>>,
 }
 
 #[utoipa::path(get, path = "/api/v1/workspace-runtimes", params(WorkspaceRuntimeListQuery), responses((status = 200, body = [WorkspaceRuntimeEntry]), (status = 403, body = super::ErrorEnvelope), (status = 503, body = super::ErrorEnvelope)))]
@@ -164,21 +166,11 @@ pub(super) async fn list(
     )
     .await?;
     let storage_metrics = state.storage_metrics.snapshot();
-    let observed_now = unix_timestamp();
-    let workspace_ids = workspaces
-        .iter()
-        .map(|workspace| workspace.id)
-        .collect::<Vec<_>>();
-    let incidents = state
-        .database
-        .list_workspace_runtime_incidents(&workspace_ids, observed_now, 50)
-        .await?;
     Ok(Json(build_runtime_entries(
         workspaces,
         kubernetes_runtime,
         &storage_metrics,
-        incidents,
-        observed_now,
+        unix_timestamp(),
     )))
 }
 
@@ -237,22 +229,12 @@ async fn fetch_kubernetes_runtime(
         .collect();
     request.success();
     let (pods, node_names, scratch_backings) = index_pods(&pod_list.items);
-    let mut scheduling_events = BTreeMap::<Uuid, Vec<PodEvent>>::new();
-    for pod in &pod_list.items {
-        if let (Some(id), Some(event)) = (
-            object_workspace_id(&pod.metadata.labels),
-            pod_scheduling_event(pod),
-        ) {
-            scheduling_events.entry(id).or_default().push(event);
-        }
-    }
     Ok(KubernetesRuntimeBatch {
         pods,
         node_names,
         storage_pvcs,
         scratch_backings,
         metrics,
-        scheduling_events,
     })
 }
 
@@ -308,7 +290,6 @@ fn build_runtime_entries(
     workspaces: Vec<Workspace>,
     mut kubernetes: KubernetesRuntimeBatch,
     storage_metrics: &StorageMetricBatch,
-    mut incidents: BTreeMap<Uuid, Vec<WorkspaceRuntimeIncident>>,
     observed_now: i64,
 ) -> Vec<WorkspaceRuntimeEntry> {
     workspaces
@@ -341,7 +322,7 @@ fn build_runtime_entries(
             };
             WorkspaceRuntimeEntry {
                 workspace_id,
-                runtime: WorkspaceRuntimeResponse {
+                runtime: WorkspaceRuntimeStatus {
                     allocated: workspace.template.resources,
                     persistent_storage: storage_metrics.telemetry(
                         storage_pvcs.persistent.as_ref(),
@@ -357,20 +338,8 @@ fn build_runtime_entries(
                     ),
                     metrics_available: !metrics.is_empty(),
                     node_name,
-                    memory_resize_failure: None,
                     pods,
                     metrics,
-                    events: merge_current_events(
-                        incidents.remove(&workspace_id).unwrap_or_default(),
-                        &if show_runtime {
-                            kubernetes
-                                .scheduling_events
-                                .remove(&workspace_id)
-                                .unwrap_or_default()
-                        } else {
-                            Vec::new()
-                        },
-                    ),
                 },
             }
         })
@@ -440,28 +409,30 @@ pub(super) async fn get(
     let storage_metrics = state.storage_metrics.snapshot();
     let mut incidents = incidents?;
     let response = WorkspaceRuntimeResponse {
-        allocated: workspace.template.resources,
-        persistent_storage: storage_metrics.telemetry(
-            details.storage_pvcs.persistent.as_ref(),
-            gibibytes(workspace.template.resources.disk_gib),
-            StorageBacking::PersistentVolume,
-            observed_now,
-        ),
-        temporary_storage: storage_metrics.telemetry(
-            details.storage_pvcs.temporary.as_ref(),
-            gibibytes(workspace.template.storage_policy.temporary_storage_gib),
-            if details.storage_pvcs.temporary.is_some() {
-                StorageBacking::EphemeralVolume
-            } else {
-                details.scratch_backing
-            },
-            observed_now,
-        ),
-        metrics_available: !details.metrics.is_empty(),
-        node_name: details.node_name,
+        status: WorkspaceRuntimeStatus {
+            allocated: workspace.template.resources,
+            persistent_storage: storage_metrics.telemetry(
+                details.storage_pvcs.persistent.as_ref(),
+                gibibytes(workspace.template.resources.disk_gib),
+                StorageBacking::PersistentVolume,
+                observed_now,
+            ),
+            temporary_storage: storage_metrics.telemetry(
+                details.storage_pvcs.temporary.as_ref(),
+                gibibytes(workspace.template.storage_policy.temporary_storage_gib),
+                if details.storage_pvcs.temporary.is_some() {
+                    StorageBacking::EphemeralVolume
+                } else {
+                    details.scratch_backing
+                },
+                observed_now,
+            ),
+            metrics_available: !details.metrics.is_empty(),
+            node_name: details.node_name,
+            pods: details.pods,
+            metrics: details.metrics,
+        },
         memory_resize_failure: memory_resize_failure?,
-        pods: details.pods,
-        metrics: details.metrics,
         events: merge_current_events(
             incidents.remove(&workspace_id).unwrap_or_default(),
             &details.scheduling_events,

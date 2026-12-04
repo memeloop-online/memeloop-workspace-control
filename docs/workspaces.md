@@ -119,5 +119,5 @@ Contract v1 allowlist. The change is reconciled on the next start.
 ## Runtime inspection
 
 - `GET /api/v1/workspaces/{workspace_id}` — authoritative workspace state.
-- `GET /api/v1/workspaces/{workspace_id}/runtime` — live runtime details.
-- `GET /api/v1/workspace-runtimes` — runtimes across visible workspaces.
+- `GET /api/v1/workspaces/{workspace_id}/runtime` — live runtime details, recent events, and the last memory resize failure.
+- `GET /api/v1/workspace-runtimes` — live status and resource usage across visible workspaces.

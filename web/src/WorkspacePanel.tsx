@@ -19,7 +19,7 @@ import type { NodePoolCatalogStatus } from "./forms/WorkspaceLocationPicker";
 import { WorkspaceStats } from "./workspaces/WorkspaceStats";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { Page } from "./design-system/Page";
-import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntime, WorkspaceSort, WorkspaceState, WorkspaceSummary, WorkspaceTemplate } from "./types";
+import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntimeStatus, WorkspaceRuntimeView, WorkspaceSort, WorkspaceState, WorkspaceSummary, WorkspaceTemplate } from "./types";
 
 const PAGE_SIZE = 50;
 const EMPTY_WORKSPACES: WorkspaceResponse[] = [];
@@ -57,7 +57,7 @@ export function WorkspacePanel(props: Props) {
   const [organizationRefs, setOrganizationRefs] = useState<string[]>([]);
   const [userRefs, setUserRefs] = useState<string[]>([]);
   const [submitting, setSubmitting] = useState(false);
-  const [runtime, setRuntime] = useState<Record<string, WorkspaceRuntime>>({});
+  const [runtime, setRuntime] = useState<Record<string, WorkspaceRuntimeView>>({});
   const [search, setSearch] = useState("");
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sort, setSort] = useState<WorkspaceSort>("newest");
@@ -179,7 +179,7 @@ export function WorkspacePanel(props: Props) {
         const batches = workspaceIdBatches(workspaces.map(({ workspace }) => workspace.id));
         const responses = await Promise.all(batches.map((workspaceIds) => props.api.workspaceRuntimes(props.organizationId, workspaceIds)));
         if (!active || runtimeGeneration.current !== nextGeneration) return;
-        setRuntime((current) => Object.fromEntries(responses.flat().map((entry) => [entry.workspace_id, { ...entry.runtime, events: current[entry.workspace_id]?.events ?? [] }])));
+        setRuntime((current) => Object.fromEntries(responses.flat().map((entry) => [entry.workspace_id, { ...entry.runtime, events: current[entry.workspace_id]?.events }])));
         setRuntimeError(null);
       } catch (error) {
         // Keep the last runtime observation visible; it is marked stale, never reset to zero.
@@ -489,8 +489,8 @@ export function WorkspacePanel(props: Props) {
 
 
 
-function currentCpu(runtime: WorkspaceRuntime | undefined) { return runtime ? aggregateRuntimeUsage(runtime).cpuMillis : null; }
-function actionNeedsConfirmation(action: Action, runtime: WorkspaceRuntime | undefined) {
+function currentCpu(runtime: WorkspaceRuntimeStatus | undefined) { return runtime ? aggregateRuntimeUsage(runtime).cpuMillis : null; }
+function actionNeedsConfirmation(action: Action, runtime: WorkspaceRuntimeStatus | undefined) {
   if (action === "start") return false;
   if (action === "stop" || action === "restart") return currentCpu(runtime) !== 0;
   return true;

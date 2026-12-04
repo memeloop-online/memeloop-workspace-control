@@ -371,18 +371,23 @@ export interface WorkspaceSshConnection {
   };
 }
 
-export interface WorkspaceRuntime {
+export interface WorkspaceRuntimeStatus {
   allocated: Resources;
   persistent_storage: WorkspaceStorageTelemetry;
   temporary_storage: WorkspaceStorageTelemetry;
   metrics_available: boolean;
   /** The Kubernetes node hosting the active workspace Pod, when scheduled. */
   node_name: string | null;
-  memory_resize_failure?: string | null;
   pods: WorkspaceRuntimePod[];
   metrics: { pod: string; container: string; cpu: string | null; memory: string | null }[];
+}
+
+export interface WorkspaceRuntime extends WorkspaceRuntimeStatus {
+  memory_resize_failure: string | null;
   events: WorkspaceRuntimeEvent[];
 }
+
+export type WorkspaceRuntimeView = WorkspaceRuntimeStatus & { events?: WorkspaceRuntimeEvent[] };
 
 export interface WorkspaceRuntimePod {
   name: string;
@@ -559,7 +564,7 @@ export interface StorageShrinkOperation {
 
 export interface WorkspaceRuntimeEntry {
   workspace_id: string;
-  runtime: WorkspaceRuntime;
+  runtime: WorkspaceRuntimeStatus;
 }
 
 export interface CreateWorkspace extends WorkspaceLocationChoice {
