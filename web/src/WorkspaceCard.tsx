@@ -3,7 +3,7 @@ import { Badge, Button, Caption1, Divider, Spinner, Text, Title3, Tooltip } from
 import { ArrowClockwiseRegular, ChevronDownRegular, ChevronUpRegular, DeleteRegular, DesktopRegular, EditRegular, LocationRegular, PlayRegular, SaveRegular, StopRegular, WindowConsoleRegular } from "@fluentui/react-icons";
 import { useI18n } from "./i18n";
 import type { Locale, MessageKey } from "./i18n";
-import type { AvailableNodePool, WorkspaceResponse, WorkspaceRuntime, WorkspaceRuntimeEvent, WorkspaceRuntimePod } from "./types";
+import type { AvailableNodePool, WorkspaceResponse, WorkspaceRuntimeEvent, WorkspaceRuntimePod, WorkspaceRuntimeStatus, WorkspaceRuntimeView } from "./types";
 import { WorkspaceConnectionDialog } from "./WorkspaceConnectionDialog";
 import { WorkspacePortMappings } from "./WorkspacePortMappings";
 import type { ApiClient } from "./api";
@@ -24,7 +24,7 @@ type DetailView = "status" | "events";
 interface Props {
   api: ApiClient;
   item: WorkspaceResponse;
-  runtime?: WorkspaceRuntime;
+  runtime?: WorkspaceRuntimeView;
   nodePools: AvailableNodePool[];
   onAction: (item: WorkspaceResponse, action: WorkspaceAction) => void;
   busyAction: WorkspaceAction | null;
@@ -46,6 +46,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
   const [detailView, setDetailView] = useState<DetailView | null>(null);
+  const [eventsLoading, setEventsLoading] = useState(false);
   const [openingDesktop, setOpeningDesktop] = useState(false);
   const workspace = item.workspace;
   const titleId = `workspace-${workspace.id}-title`;
@@ -53,7 +54,10 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
   const eventsId = `workspace-${workspace.id}-event-log`;
   const toggleDetail = (view: DetailView) => {
     setDetailView((current) => current === view ? null : view);
-    if (view === "events" && detailView !== "events") void onRequestRuntime(workspace.id);
+    if (view === "events" && detailView !== "events" && !eventsLoading) {
+      setEventsLoading(true);
+      void onRequestRuntime(workspace.id).finally(() => setEventsLoading(false));
+    }
   };
   const running = workspace.state === "ready";
   const stopped = workspace.state === "stopped";
@@ -118,7 +122,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
       </div>
     </div>
     {runtime && workspace.state !== "stopped" && detailView === "status" && <RuntimeStatus id={statusId} runtime={runtime} />}
-    {runtime && detailView === "events" && <EventLog id={eventsId} runtime={runtime} locale={locale} />}
+    {detailView === "events" && <EventLog id={eventsId} runtime={runtime} loading={eventsLoading} locale={locale} />}
   </WorkspaceStatusCard>;
 }
 
@@ -134,7 +138,7 @@ async function openDesktop(api: ApiClient, workspaceId: string, mappingId: strin
   finally { setOpening(false); }
 }
 
-function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; runtime?: WorkspaceRuntime; locale: Locale }) {
+function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; runtime?: WorkspaceRuntimeStatus; locale: Locale }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const isStopped = item.workspace.state === "stopped";
@@ -151,21 +155,23 @@ function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; 
   </>;
 }
 
-function RuntimeStatus({ id, runtime }: { id: string; runtime: WorkspaceRuntime }) {
+function RuntimeStatus({ id, runtime }: { id: string; runtime: WorkspaceRuntimeStatus }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   return <section id={id} className={styles.statusPanel} aria-label={t("runtimeStatus")}><div className={styles.panelHeading}><Title3 as="h3">{t("containers")}</Title3><Caption1>{runtime.metrics_available ? t("usageAvailable") : t("metricsUnavailable")}</Caption1></div>{runtime.pods.length === 0 && runtime.metrics.length === 0 && <Text>{t("noRuntimeData")}</Text>}<div className={styles.podGrid}>{runtime.pods.map((pod) => <div className={styles.podRow} key={pod.name}><Text className={styles.code}>{pod.name}</Text><Text>{pod.phase ?? "unknown"}</Text><Badge appearance="tint" color={pod.ready ? "success" : "danger"}>{pod.ready ? t("ready") : t("notReady")}</Badge><Caption1>{pod.restarts} {t("restarts")}</Caption1></div>)}</div>{runtime.metrics.length > 0 && <Divider />}{runtime.metrics.length > 0 && <div className={styles.podGrid}>{runtime.metrics.map((metric) => <div className={styles.podRow} key={`${metric.pod}-${metric.container}`}><Text className={styles.code}>{metric.container}</Text><Text>CPU {formatCpuMillis(parseCpuMillis(metric.cpu))}</Text><Text>{t("memory")} {formatMemoryMiB(parseMemoryMiB(metric.memory))}</Text></div>)}</div>}</section>;
 }
 
-function EventLog({ id, runtime, locale }: { id: string; runtime: WorkspaceRuntime; locale: Locale }) {
+function EventLog({ id, runtime, loading, locale }: { id: string; runtime?: WorkspaceRuntimeView; loading: boolean; locale: Locale }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
-  const startupPods = runtime.pods.filter((pod) => pod.startup || (pod.containers && pod.containers.length > 0));
+  const startupPods = runtime?.pods.filter((pod) => pod.startup || (pod.containers && pod.containers.length > 0));
+  const events = runtime?.events;
   return <section id={id} className={styles.statusPanel} aria-label={t("eventLog")}>
     <Title3 as="h3">{t("eventLog")}</Title3>
-    {startupPods.map((pod) => <StartupSummary key={pod.name} pod={pod} />)}
-    {runtime.events.length === 0 && <Text>{t("noEvents")}</Text>}
-    <div className={styles.eventList}>{runtime.events.slice(0, 12).map((event) => <EventEntry key={event.id} event={event} locale={locale} />)}</div>
+    {startupPods?.map((pod) => <StartupSummary key={pod.name} pod={pod} />)}
+    {events === undefined && loading && <Spinner size="tiny" label={t("loading")} />}
+    {events?.length === 0 && <Text>{t("noEvents")}</Text>}
+    {events && events.length > 0 && <div className={styles.eventList}>{events.slice(0, 12).map((event) => <EventEntry key={event.id} event={event} locale={locale} />)}</div>}
   </section>;
 }
 

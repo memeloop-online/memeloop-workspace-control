@@ -86,5 +86,5 @@ MWC 将持久用户数据与可再生数据分离：
 ## 运行时观测
 
 - `GET /api/v1/workspaces/{workspace_id}` —— 权威工作区状态。
-- `GET /api/v1/workspaces/{workspace_id}/runtime` —— 实时运行时详情。
-- `GET /api/v1/workspace-runtimes` —— 可见工作区的运行时列表。
+- `GET /api/v1/workspaces/{workspace_id}/runtime` —— 实时运行详情、近期事件及最近一次内存调整失败原因。
+- `GET /api/v1/workspace-runtimes` —— 可见工作区的运行状态和资源用量。

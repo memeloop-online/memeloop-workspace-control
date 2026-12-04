@@ -1,4 +1,4 @@
-import type { WorkspaceRuntime } from "./types";
+import type { WorkspaceRuntimeStatus } from "./types";
 
 const CPU_FACTORS: Record<string, number> = {
   n: 0.000001,
@@ -47,7 +47,7 @@ export function parseMemoryMiB(quantity: string | null): number | null {
   return Number.isFinite(value) && factor !== undefined ? value * factor : null;
 }
 
-export function aggregateRuntimeUsage(runtime: WorkspaceRuntime): RuntimeUsage {
+export function aggregateRuntimeUsage(runtime: WorkspaceRuntimeStatus): RuntimeUsage {
   const workspaceMetrics = runtime.metrics.filter((metric) => metric.container === "workspace");
   if (workspaceMetrics.length === 0) return { cpuMillis: null, memoryMiB: null };
   let cpuMillis = 0;

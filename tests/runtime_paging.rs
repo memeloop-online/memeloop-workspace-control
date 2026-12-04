@@ -261,7 +261,11 @@ async fn workspace_runtime_query_ids_are_rejected_before_kubernetes() {
 
 #[tokio::test]
 async fn runtime_routes_do_not_wait_for_stalled_disk_telemetry() {
-    use memeloop_workspace_control::workspace_runtime::WORKSPACE_NAMESPACE;
+    use memeloop_workspace_control::{
+        runtime_incidents::RuntimeEventDetails,
+        storage::{NewWorkspaceRuntimeIncident, RuntimeEventCategory},
+        workspace_runtime::WORKSPACE_NAMESPACE,
+    };
     use tokio::{
         net::TcpListener,
         sync::{Notify, watch},
@@ -309,6 +313,26 @@ async fn runtime_routes_do_not_wait_for_stalled_disk_telemetry() {
         20,
     )
     .await;
+    let now = unix_timestamp();
+    let eviction_id = Uuid::now_v7().to_string();
+    database
+        .upsert_workspace_runtime_incidents(
+            id,
+            &[NewWorkspaceRuntimeIncident {
+                id: eviction_id.clone(),
+                details: RuntimeEventDetails {
+                    reason: Some("Evicted".into()),
+                    ..Default::default()
+                },
+                category: RuntimeEventCategory::Evicted,
+                count: 19,
+                observed_at: now - 5,
+                last_observed_at: now,
+            }],
+            now,
+        )
+        .await
+        .unwrap();
     let kube = tower::service_fn(move |request: Request<kube::client::Body>| async move {
         let path = request.uri().path();
         let (api_version, kind, items) = match path.rsplit('/').next() {
@@ -377,7 +401,7 @@ async fn runtime_routes_do_not_wait_for_stalled_disk_telemetry() {
     timeout(Duration::from_secs(2), started.notified())
         .await
         .unwrap();
-    for runtime in timeout(Duration::from_secs(1), async {
+    let [mut detail_before, batch_before] = timeout(Duration::from_secs(1), async {
         let (first, second) = tokio::join!(
             fetch_runtime(detail.clone(), false),
             fetch_runtime(batch.clone(), true)
@@ -385,19 +409,28 @@ async fn runtime_routes_do_not_wait_for_stalled_disk_telemetry() {
         [first, second]
     })
     .await
-    .expect("runtime routes must respond before the storage backend is released")
-    {
-        assert_eq!(runtime["persistent_storage"]["coverage"], "unavailable");
-        assert_eq!(
-            runtime["persistent_storage"]["configured_bytes"],
-            20_u64 << 30
-        );
-        assert_eq!(runtime["pods"][0]["phase"], "Pending");
-        assert_eq!(
-            runtime["events"][0]["details"]["scheduling_blockers"][0],
-            "cpu_capacity"
-        );
-    }
+    .expect("runtime routes must respond before the storage backend is released");
+    let details = detail_before.as_object_mut().unwrap();
+    let events = details.remove("events").unwrap();
+    let events = events.as_array().unwrap();
+    assert!(events.iter().any(|event| {
+        event["id"] == eviction_id && event["category"] == "evicted" && event["count"] == 19
+    }));
+    assert!(events.iter().any(|event| {
+        event["category"] == "scheduling"
+            && event["details"]["scheduling_blockers"][0] == "cpu_capacity"
+    }));
+    assert_eq!(details.remove("memory_resize_failure"), Some(Value::Null));
+    assert_eq!(batch_before, detail_before);
+    assert_eq!(
+        batch_before["persistent_storage"]["coverage"],
+        "unavailable"
+    );
+    assert_eq!(
+        batch_before["persistent_storage"]["configured_bytes"],
+        20_u64 << 30
+    );
+    assert_eq!(batch_before["pods"][0]["phase"], "Pending");
     unblock.notify_one();
     timeout(Duration::from_secs(2), async {
         loop {
@@ -1342,6 +1375,52 @@ async fn workspace_list_and_organization_usage_honor_template_scope() {
         .unwrap()
         .unwrap();
     assert!(String::from_utf8_lossy(&frame).contains(&format!("id: {}", event_ids[3])));
+}
+
+#[tokio::test]
+async fn workspace_runtime_openapi_distinguishes_list_status_from_detail_events() {
+    let (app, _, _) = test_app().await;
+    let response = app
+        .oneshot(request(
+            Method::GET,
+            "/api/v1/openapi.json",
+            Some(ADMIN_TOKEN),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (status, response_body) = body(response).await;
+    assert_eq!(status, StatusCode::OK);
+    let document: Value = serde_json::from_slice(&response_body).unwrap();
+    let response_schema = |path: &str| {
+        &document["paths"][path]["get"]["responses"]["200"]["content"]["application/json"]["schema"]
+    };
+    let schemas = &document["components"]["schemas"];
+    assert_eq!(
+        response_schema("/api/v1/workspace-runtimes")["items"]["$ref"],
+        "#/components/schemas/WorkspaceRuntimeEntry"
+    );
+    let common_ref = "#/components/schemas/WorkspaceRuntimeStatus";
+    assert_eq!(
+        schemas["WorkspaceRuntimeEntry"]["properties"]["runtime"]["$ref"],
+        common_ref
+    );
+    let common = &schemas["WorkspaceRuntimeStatus"]["properties"];
+    assert!(common["pods"].is_object() && common["metrics"].is_object());
+    assert!(common.get("events").is_none() && common.get("memory_resize_failure").is_none());
+    assert_eq!(
+        response_schema("/api/v1/workspaces/{workspace_id}/runtime")["$ref"],
+        "#/components/schemas/WorkspaceRuntimeResponse"
+    );
+    let detail = schemas["WorkspaceRuntimeResponse"]["allOf"]
+        .as_array()
+        .unwrap();
+    assert!(detail.iter().any(|part| part["$ref"] == common_ref));
+    assert!(detail.iter().any(|part| {
+        part["properties"]["events"].is_object()
+            && part["properties"]["memory_resize_failure"].is_object()
+    }));
 }
 
 #[tokio::test]
