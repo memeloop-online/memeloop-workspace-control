@@ -3,7 +3,7 @@ name: Storage move on XFS
 on:
   push:
     branches:
-      - 'test/storage-move-xfs-tmp-*'
+      - 'test/storage-move-home-proof-*'
       - main
     paths:
       - '.github/workflows/storage-move-xfs.yml'
@@ -31,10 +31,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends xfsprogs
       - name: Build the checked out storage helper
+        id: helper
         run: |
           git rev-parse HEAD
           docker build --tag mwc-storage-move-xfs-ci images/storage-shrink
       - name: Verify the ordinary filesystem control
         run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci
-      - name: Verify with separate XFS source and replacement TMP
-        run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs-tmp
+      - name: Verify with four distinct XFS Home and TMP devices
+        if: ${{ !cancelled() && steps.helper.outcome == 'success' }}
+        run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs

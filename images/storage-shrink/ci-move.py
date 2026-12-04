@@ -21,6 +21,7 @@ def fixture_times():
     timestamps = {path: TIMESTAMP + i * 1_000_000_019 for i, path in enumerate(paths)}
     # Hard-linked paths are two names for one inode, whose mtime must agree.
     timestamps[HOME / "hardlink"] = timestamps[HOME / "data"]
+    timestamps[HOME / "project" / "absolute-link-alias"] = timestamps[HOME / "project" / "absolute-link"]
     timestamps[TEMPORARY / "socket-link"] = timestamps[TMP_SOCKET]
     return timestamps
 
@@ -46,6 +47,25 @@ def seed():
         sparse.seek(16 * 1024 * 1024)
         sparse.write(b"last")
     os.mkfifo(HOME / "fifo")
+    os.chown(HOME, 1000, 1000)
+    HOME.chmod(0o2750)
+    os.setxattr(HOME, "user.mwc-root", b"root-owned-metadata-fixture")
+    project = HOME / "project"
+    project.mkdir()
+    os.chown(project, 1000, 1000)
+    project.chmod(0o2750)
+    (project / "absolute-link").symlink_to("/home-volume/data")
+    (project / "parent-link").symlink_to("../data")
+    os.link(project / "absolute-link", project / "absolute-link-alias", follow_symlinks=False)
+    with (project / "database").open("wb") as database:
+        # Unlike the simple sparse file, this has leading/trailing holes and
+        # preallocated but unwritten blocks between two populated byte ranges.
+        os.posix_fallocate(database.fileno(), 4 << 20, 1 << 20)
+        database.seek((3 << 20) + 19)
+        database.write(b"before")
+        database.seek((7 << 20) + 31)
+        database.write(b"after")
+        database.truncate(12 << 20)
     # The Rust workspace mounts these as separate subpaths of the same TMP volume.
     workspace_tmp = TEMPORARY / "workspace-cache" / "tmp" / ".mwc-move-canary"
     workspace_tmp.mkdir(parents=True)
@@ -75,22 +95,54 @@ def seed():
         os.utime(path, ns=(timestamp, timestamp), follow_symlinks=False)
 
 
+def synthetic_proof_differences(move, before, after):
+    def collect(root):
+        records = {}
+        links = {}
+        for path, absolute, meta in move.entries(str(root)):
+            kind = stat.S_IFMT(meta.st_mode)
+            link = links.setdefault((meta.st_dev, meta.st_ino), path) if not stat.S_ISDIR(kind) else None
+            data = (meta.st_size, move.file_digest(absolute)) if stat.S_ISREG(kind) else None
+            records[path] = {
+                "kind-and-mode": meta.st_mode,
+                "owner": (meta.st_uid, meta.st_gid),
+                "mtime": meta.st_mtime_ns,
+                "acl-and-xattrs": move.attributes(absolute),
+                "link-group": (meta.st_nlink, link) if link is not None else None,
+                "regular-bytes": data,
+                "symlink-target": os.readlink(absolute) if stat.S_ISLNK(kind) else None,
+            }
+        return records
+
+    a, b = collect(before), collect(after)
+    diffs = {"path-set"} if a.keys() != b.keys() else set()
+    for path in a.keys() & b.keys():
+        diffs.update(k for k in a[path] if a[path][k] != b[path][k])
+    return sorted(diffs)
+
+
 def verify(operation, source_home, source_tmp, target_home, target_tmp):
     source = json.loads(Path("/proof/export").read_bytes())
     target = json.loads(Path("/proof/import").read_bytes())
     for role, result in (("export", source), ("import", target)):
         assert result["operation_id"] == operation and result["role"] == role, result
         assert result["volumes"].keys() == {"home", "temporary"}, result
-    for path, expected in fixture_times().items():
-        actual = path.lstat().st_mtime_ns
-        assert actual == expected, (path, expected, actual)
-    for volume, source_uid, target_uid in (
-        ("home", source_home, target_home), ("temporary", source_tmp, target_tmp),
+    spec = importlib.util.spec_from_file_location("move", "/usr/local/lib/mwc/storage_move.py")
+    move = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(move)
+    for volume, source_uid, target_uid, before, after in (
+        ("home", source_home, target_home, Path("/proof/source-home"), HOME),
+        ("temporary", source_tmp, target_tmp, Path("/proof/source-tmp"), TEMPORARY),
     ):
         original = source["volumes"][volume]
         copy = target["volumes"][volume]
         assert original["claim_uid"] == source_uid and copy["claim_uid"] == target_uid
-        assert original["sha256"] == copy["sha256"] and original["entries"] == copy["entries"], volume
+        assert original["sha256"] == copy["sha256"] and original["entries"] == copy["entries"], (
+            volume, original["entries"], copy["entries"], synthetic_proof_differences(move, before, after)
+        )
+    for path, expected in fixture_times().items():
+        actual = path.lstat().st_mtime_ns
+        assert actual == expected, (path, expected, actual)
     metadata = (HOME / "data").stat()
     assert (metadata.st_uid, metadata.st_gid) == (31017, 31018)
     assert metadata.st_ino == (HOME / "hardlink").stat().st_ino
@@ -100,6 +152,11 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp):
     assert "system.posix_acl_default" in os.listxattr(HOME)
     sparse = (HOME / "sparse").stat()
     assert sparse.st_blocks * 512 < sparse.st_size
+    db = (HOME / "project" / "database").stat()
+    assert db.st_blocks * 512 < db.st_size
+    assert (HOME / "project" / "absolute-link").lstat().st_ino == (
+        HOME / "project" / "absolute-link-alias"
+    ).lstat().st_ino
     assert stat.S_ISFIFO((HOME / "fifo").stat().st_mode)
     socket_link = (TEMPORARY / "socket-link").stat()
     assert stat.S_ISSOCK(socket_link.st_mode) and socket_link.st_nlink == 2
@@ -114,9 +171,6 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp):
 
     copied.write_bytes(b"Temporary-data")
     os.utime(copied, ns=(tmp_stat.st_atime_ns, tmp_stat.st_mtime_ns))
-    spec = importlib.util.spec_from_file_location("move", "/usr/local/lib/mwc/storage_move.py")
-    move = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(move)
     altered = move.canonical_proof(str(TEMPORARY), target_tmp)
     assert altered["entries"] == target["volumes"]["temporary"]["entries"]
     assert altered["sha256"] != source["volumes"]["temporary"]["sha256"]
