@@ -131,18 +131,24 @@ load_receipt() {
  daemon=$(jq -er .candidate_daemon_sha256 "$base/integrated-packaging.json")
 }
 render() {
- local vg pool dm runc
+ local vg lv dm runc pool_name id
+ local -a pools=()
  dm=$(real "$(command -v dmsetup)")
- vg=$(vgs --noheadings -o vg_uuid mwc-scratch-thin | tr -d '[:space:]-')
- pool=$("$dm" info -c --noheadings -o uuid mwc--scratch--thin-pool-tpool | tr -d '[:space:]')
- [[ $vg =~ ^[[:alnum:]]{32}$ && $pool =~ ^LVM-$vg[[:alnum:]]{32}-tpool$ ]] || die 'The MWC thin pool does not match its volume group'
+ vg=$(vgs --noheadings -o vg_uuid mwc-scratch-thin 9>&- | tr -d '[:space:]-')
+ lv=$(lvs --noheadings -o lv_uuid mwc-scratch-thin/pool 9>&- | tr -d '[:space:]-')
+ [[ $vg =~ ^[[:alnum:]]{32}$ && $lv =~ ^[[:alnum:]]{32}$ ]] || die 'Cannot identify the MWC scratch LV'
+ while IFS= read -r pool_name; do
+  id=$("$dm" info -c --noheadings -o uuid "$pool_name" | tr -d '[:space:]')
+  case "$id" in "LVM-$vg$lv"|"LVM-$vg$lv"-*) pools+=("$id") ;; esac
+ done < <("$dm" ls --target thin-pool | awk '{print $1}')
+ [[ ${#pools[@]} == 1 ]] || die 'The MWC scratch LV has no unique active thin-pool target'
  runc=$(real "$stock/bin/runc")
  mkdir -p "$base"/{gvisor,shims,state/native,state/runsc}
  tar -xjf "$base/gvisor.tar.bz2" -C "$base/gvisor" --no-same-owner
  [[ -x $base/gvisor/runsc && -x $base/gvisor/containerd-shim-runsc-v1 ]] || die 'Incomplete pinned gVisor release'
  ln -s "$stock/bin/containerd-shim-runc-v2" "$base/shims/containerd-shim-runc-v2"
  ln -s "$base/gvisor/containerd-shim-runsc-v1" "$base/shims/containerd-shim-runsc-v1"
- jq -n --arg b "$base" --arg runc "$runc" --arg vg "$vg" --arg pool "$pool" --arg dm "$dm" --arg root "$k3s/agent/containerd" '
+ jq -n --arg b "$base" --arg runc "$runc" --arg vg "$vg" --arg pool "${pools[0]}" --arg dm "$dm" --arg root "$k3s/agent/containerd" '
   {real_runtime:$runc,workspace_namespace:"memeloop-workspace-control",kubelet_root:"/var/lib/kubelet",pod_log_root:"/var/log/pods",
    cri_root:($root+"/io.containerd.grpc.v1.cri"),cri_state_root:"/run/k3s/containerd/io.containerd.grpc.v1.cri",
    bundle_root:"/run/k3s/containerd/io.containerd.runtime.v2.task/k8s.io",snapshot_root:($root+"/io.containerd.snapshotter.v1.overlayfs/snapshots"),
