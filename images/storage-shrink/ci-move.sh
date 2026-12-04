@@ -154,6 +154,8 @@ with socket.create_connection((sys.argv[1], 7443), timeout=5) as connection:
 start_export wrong-role "$ip"
 wait_role export 1
 test ! -s "$temp/import.json"
+import_logs="$(docker logs "$run-import" 2>&1)"
+test -z "$import_logs"
 tmp_entries="$(ls -A "$temp/target-tmp")"
 home_entries="$(ls -A "$temp/target-home")"
 test -z "$tmp_entries"
@@ -164,6 +166,33 @@ docker rm "$run-export" >/dev/null
 start_export export "$ip"
 wait_role export 0
 wait_role import 0
+for role in import export; do
+  docker logs "$run-$role" > "$temp/$role-progress.jsonl" 2>&1
+done
+python3 - "$operation" "$temp/import-progress.jsonl" "$temp/export-progress.jsonl" <<'PY'
+from itertools import groupby
+import json
+from pathlib import Path
+import sys
+
+expected = ["home-archive", "home-sockets", "temporary-archive", "temporary-sockets",
+            "close", "home-verify", "temporary-verify", "complete"]
+milestones = []
+for role, logs in zip(("import", "export"), sys.argv[2:]):
+    records = [json.loads(line) for line in Path(logs).read_text().splitlines()]
+    for record in records:
+        assert record == {"event": "storage_move_progress", "operation_id": sys.argv[1],
+                          "role": role, "stage": record["stage"], "archive_bytes": record["archive_bytes"]}
+    counts = [record["archive_bytes"] for record in records]
+    assert counts == sorted(counts) and counts[0] == 0
+    transitions = [(stage, next(group)["archive_bytes"]) for stage, group in groupby(records, lambda r: r["stage"])]
+    assert [stage for stage, _ in transitions] == expected
+    groups = dict(transitions)
+    home, both = groups["home-sockets"], groups["temporary-sockets"]
+    assert 0 < home == groups["temporary-archive"] < both == counts[-1]
+    milestones.append((home, both))
+assert milestones[0] == milestones[1], milestones
+PY
 
 docker run --rm --network none "${caps[@]}" --entrypoint python3 \
   -v "$temp/target-home:/home-volume" -v "$temp/target-tmp:/temporary-volume" \
