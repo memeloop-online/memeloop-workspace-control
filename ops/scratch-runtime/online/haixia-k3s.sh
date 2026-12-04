@@ -61,7 +61,7 @@ service_ready() {
  ep=$(engine "$pid") || return 1
  [[ $pid =~ ^[1-9][0-9]*$ && $ep =~ ^[1-9][0-9]*$ ]] || return 1
  [[ $(sum "/proc/$ep/exe") == "$exe" ]] || return 1
- timeout 5 "$stock/bin/k3s" crictl --runtime-endpoint unix:///run/k3s/containerd/containerd.sock info | jq -e 'any(.status.conditions[]; .type == "RuntimeReady" and .status)' >/dev/null
+ timeout 5 "$stock/bin/crictl" --runtime-endpoint unix:///run/k3s/containerd/containerd.sock info | jq -e 'any(.status.conditions[]; .type == "RuntimeReady" and .status)' >/dev/null
 }
 stop_worker() {
  local pid ep=''
