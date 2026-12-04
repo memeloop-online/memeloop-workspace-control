@@ -21,7 +21,7 @@ fetch k3s 'https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s' \
 disk_args=()
 case "$mode" in
   ordinary|agent) disk_size=16G; cpus=2; memory=4096 ;;
-  workspace|integrated-online)
+  workspace|integrated-online|integrated-haixia-kernel)
     disk_size=24G; cpus=3; memory=5120
     truncate -s 14G "$dir/home.raw"
     truncate -s 7G "$dir/scratch.raw"
@@ -57,19 +57,29 @@ fi
 printf 'Starting %s guest with %s, %s vCPUs, %s MiB RAM\n' "$mode" "${acceleration[1]}" "$cpus" "$memory"
 # Explicit devices can be enumerated ahead of implicit virtio drives. Always
 # boot the OS disk rather than a newly attached empty CSI disk or the seed.
-qemu-system-x86_64 "${acceleration[@]}" -display none -smp "$cpus" -m "$memory" \
-  -drive "file=$dir/noble.img,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
-  -drive "file=$dir/seed.img,format=raw,if=virtio,readonly=on" \
-  "${disk_args[@]}" \
-  -nic user,model=virtio,hostfwd=tcp:127.0.0.1:22345-:22 -serial "file:$dir/k3s-guest.log" &
-vm_pid=$!
+launch_guest() {
+  local log=$1
+  shift
+  qemu-system-x86_64 "${acceleration[@]}" -display none -smp "$cpus" -m "$memory" \
+    -drive "file=$dir/noble.img,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
+    -drive "file=$dir/seed.img,format=raw,if=virtio,readonly=on" \
+    "${disk_args[@]}" \
+    -nic user,model=virtio,hostfwd=tcp:127.0.0.1:22345-:22 -serial "file:$dir/$log" "$@" &
+  vm_pid=$!
+}
+if [[ $mode == integrated-haixia-kernel ]]; then
+  bash "$src/ci/haixia-kernel.sh" fetch "$dir"
+  launch_guest k3s-bootstrap-guest.log
+else
+  launch_guest k3s-guest.log
+fi
 cleanup() {
   local status=$?
   if [[ $status != 0 ]]; then
     if [[ $mode == workspace ]]; then
       timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
-    elif [[ $mode == integrated-online ]]; then
+    elif [[ $mode == integrated-online || $mode == integrated-haixia-kernel ]]; then
       timeout 30s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh diagnostics \
         > "$dir/integrated-diagnostics.log" 2>&1 || true
@@ -79,8 +89,10 @@ cleanup() {
         > "$dir/agent-diagnostics.log" 2>&1 || true
     fi
   fi
-  kill "$vm_pid" 2>/dev/null || true
-  wait "$vm_pid" 2>/dev/null || true
+  if [[ -n $vm_pid ]]; then
+    kill "$vm_pid" 2>/dev/null || true
+    wait "$vm_pid" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -109,9 +121,22 @@ reboot_guest() {
 
 first=$(boot_id)
 guest 'cloud-init status --wait && mkdir -m 0755 ~/mwc-ci'
+if [[ $mode == integrated-haixia-kernel ]]; then
+  scp -q "${options[@]}" -P 22345 "$src/ci/haixia-kernel.sh" "$dir/haixia-kernel.pkg.tar.zst" ubuntu@127.0.0.1:mwc-ci/
+  guest sudo bash /home/ubuntu/mwc-ci/haixia-kernel.sh guest 2>&1 | tee "$dir/haixia-prepare.log"
+  scp -q "${options[@]}" -P 22345 'ubuntu@127.0.0.1:mwc-ci/haixia-vmlinuz' 'ubuntu@127.0.0.1:mwc-ci/haixia-initrd' "$dir/"
+  guest sudo systemd-run --quiet --on-active=2s /usr/bin/systemctl poweroff
+  timeout 45s tail --pid="$vm_pid" -f /dev/null
+  wait "$vm_pid"
+  vm_pid=''
+  launch_guest k3s-guest.log -kernel "$dir/haixia-vmlinuz" -initrd "$dir/haixia-initrd" \
+    -append 'root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0'
+  boot_id "$first" > "$dir/haixia-boot-id.txt"
+  guest sudo bash /home/ubuntu/mwc-ci/haixia-kernel.sh verify > "$dir/haixia-kernel-readback.txt"
+fi
 scp -q "${options[@]}" -P 22345 "$dir/k3s" "$src"/{mwc-scratch-mounts.sh,mwc-scratch-mounts.service,30-mwc-scratch-mounts.conf} \
   "$src/ci/guest.sh" ubuntu@127.0.0.1:mwc-ci/
-if [[ $mode == integrated-online ]]; then
+if [[ $mode == integrated-online || $mode == integrated-haixia-kernel ]]; then
   (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
   cp "$MWC_PRODUCT_STORAGE_INPUTS/SHA256SUMS" "$dir/public-input-sha256sums"
   bzip2 -dc "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" | gzip -n > "$dir/gvisor.tar.gz"
