@@ -40,3 +40,6 @@ jobs:
       - name: Verify with four distinct XFS Home and TMP devices
         if: ${{ !cancelled() && steps.helper.outcome == 'success' }}
         run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs
+      - name: Verify that the 32-bit XFS timestamp limit changes only TMP metadata proof
+        if: ${{ !cancelled() && steps.helper.outcome == 'success' }}
+        run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs-time32-tmp
