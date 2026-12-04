@@ -835,25 +835,43 @@ fn record_move_evidence(
         });
         let source_categories = &source_json["volumes"][role]["proof_categories"];
         let replacement_categories = &replacement_json["volumes"][role]["proof_categories"];
+        let [paths_differ, metadata_differ, content_differ] =
+            ["paths", "metadata", "content"].map(|category| {
+                proof_category_differs(source_categories, replacement_categories, category)
+            });
         tracing::warn!(
             operation_id = %operation.id,
             volume_role = role.as_str(),
             source_entries = origin.entries,
             replacement_entries = received.entries,
-            paths_differ = proof_category_differs(source_categories, replacement_categories, "paths"),
-            metadata_differ = proof_category_differs(source_categories, replacement_categories, "metadata"),
-            content_differ = proof_category_differs(source_categories, replacement_categories, "content"),
+            paths_differ,
+            metadata_differ,
+            content_differ,
             "storage move volume proofs differ"
         );
         mismatch.get_or_insert_with(|| {
             if origin.entries != received.entries {
-                format!(
+                return format!(
                     "{role} storage move entry counts differ (source {}, replacement {})",
                     origin.entries, received.entries
-                )
-            } else {
-                format!("{role} storage move metadata or content checksums differ with matching entry counts")
+                );
             }
+            let differences = [paths_differ, metadata_differ, content_differ];
+            if let [Some(paths), Some(metadata), Some(content)] = differences
+                && (paths || metadata || content)
+            {
+                let categories = [
+                    paths.then_some("file paths or types"),
+                    metadata.then_some("file metadata"),
+                    content.then_some("file content"),
+                ]
+                .into_iter()
+                .flatten()
+                .collect::<Vec<_>>()
+                .join(", ");
+                return format!("{role} storage move checksums differ ({categories})");
+            }
+            format!("{role} storage move metadata or content checksums differ with matching entry counts")
         });
     }
     if let Some(error) = mismatch {

@@ -191,6 +191,70 @@ fn mismatched_tmp_proof_does_not_mark_either_volume_verified() {
 }
 
 #[test]
+fn failed_move_reports_the_mismatch_category_without_verifying_either_volume() {
+    let mut operation = operation(true);
+    let receipt = |side: Side, scratch_hash: &str, categories: &serde_json::Value| {
+        let mut volumes = serde_json::Map::new();
+        for (role, volume) in selected_volumes(&operation) {
+            let mut proof = json!({
+                "claim_uid": side_binding(side, volume).unwrap().claim_uid,
+                "sha256": if role == "home" { "a".repeat(64) } else { scratch_hash.to_owned() },
+                "entries": 2,
+            });
+            if role == "temporary" {
+                proof["proof_categories"] = categories.clone();
+            }
+            volumes.insert(role.to_owned(), proof);
+        }
+        json!({"operation_id": operation.id, "role": side.name(), "volumes": volumes}).to_string()
+    };
+    let source =
+        json!({"paths": "a".repeat(64), "metadata": "b".repeat(64), "content": "c".repeat(64)});
+    let export_message = receipt(Side::Export, &"e".repeat(64), &source);
+    let changed = |key: &str| {
+        let mut categories = source.clone();
+        categories[key] = json!("d".repeat(64));
+        categories
+    };
+    let mut malformed = changed("metadata");
+    malformed["content"] = json!(1);
+    let unspecified =
+        "temporary storage move metadata or content checksums differ with matching entry counts";
+    let cases = [
+        (
+            changed("paths"),
+            "temporary storage move checksums differ (file paths or types)",
+        ),
+        (
+            changed("metadata"),
+            "temporary storage move checksums differ (file metadata)",
+        ),
+        (
+            changed("content"),
+            "temporary storage move checksums differ (file content)",
+        ),
+        (malformed, unspecified),
+        (source, unspecified),
+    ]
+    .map(|(categories, expected)| {
+        (
+            receipt(Side::Import, &"f".repeat(64), &categories),
+            expected,
+        )
+    });
+    let export = MoveEvidence::parse(&export_message).unwrap();
+    for (message, expected) in cases {
+        let import = MoveEvidence::parse(&message).unwrap();
+        assert_eq!(
+            record_move_evidence(&mut operation, &import, &export).unwrap_err(),
+            expected
+        );
+        assert!(!operation.home.verified && !operation.temporary.verified);
+        assert!(operation.home.digest.is_none() && operation.temporary.digest.is_none());
+    }
+}
+
+#[test]
 fn proof_categories_are_optional_and_cannot_change_the_canonical_comparison() {
     let mut operation = operation(false);
     let message = |side: Side, extra: &str| {
