@@ -23,7 +23,10 @@ case $1 in
   curl --fail --silent --show-error --location --retry 3 --max-time 30 "$archive/a/archlinux-keyring/$keyring_package" -o "$dir/haixia-keyring.pkg.tar.zst"
   printf '%s  %s\n' "$kernel_sha" "$dir/haixia-kernel.pkg.tar.zst" "$keyring_sha" "$dir/haixia-keyring.pkg.tar.zst" | sha256sum -c -
   mkdir -m 0700 "$dir/haixia-gnupg"
-  tar --zstd -xOf "$dir/haixia-keyring.pkg.tar.zst" usr/share/pacman/keyrings/archlinux.gpg > "$dir/haixia-gnupg/archlinux.gpg"
+  # Arch publishes an armored OpenPGP bundle despite the .gpg filename.
+  tar --zstd -xOf "$dir/haixia-keyring.pkg.tar.zst" usr/share/pacman/keyrings/archlinux.gpg > "$dir/haixia-gnupg/archlinux.asc"
+  gpg --no-options --batch --homedir "$dir/haixia-gnupg" --dearmor \
+   --output "$dir/haixia-gnupg/archlinux.gpg" "$dir/haixia-gnupg/archlinux.asc"
   gpgv --homedir "$dir/haixia-gnupg" --keyring "$dir/haixia-gnupg/archlinux.gpg" --status-fd 1 \
    "$dir/haixia-kernel.sig" "$dir/haixia-kernel.pkg.tar.zst" > "$dir/haixia-signature.txt"
   awk -v signer="$signer" '$1=="[GNUPG:]" && $2=="VALIDSIG" && $3==signer {found=1} END {exit !found}' "$dir/haixia-signature.txt"
