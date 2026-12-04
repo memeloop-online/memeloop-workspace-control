@@ -22,6 +22,7 @@ use crate::{
     kubernetes::{OWNER_INSTALLATION_LABEL, STORAGE_ROLE_LABEL, WORKSPACE_ID_LABEL},
     quota::Resources,
     storage::WorkspaceRuntimeIncident,
+    workspace_runtime::WORKSPACE_NAMESPACE,
     workspaces::Workspace,
 };
 
@@ -200,8 +201,8 @@ async fn fetch_kubernetes_runtime(
     observed_metrics: Option<&PodMetricMap>,
 ) -> Result<KubernetesRuntimeBatch, ApiError> {
     let request = observability.begin_upstream(crate::observability::UpstreamKind::Kubernetes);
-    let pods = Api::<Pod>::all(client.clone());
-    let pvcs = Api::<PersistentVolumeClaim>::all(client.clone());
+    let pods = Api::<Pod>::namespaced(client.clone(), WORKSPACE_NAMESPACE);
+    let pvcs = Api::<PersistentVolumeClaim>::namespaced(client.clone(), WORKSPACE_NAMESPACE);
     let params = ListParams::default().labels(selector);
     let (pod_list, pvc_list) =
         tokio::try_join!(pods.list(&params), pvcs.list(&params)).map_err(ApiError::Kubernetes)?;

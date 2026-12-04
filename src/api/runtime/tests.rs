@@ -199,17 +199,19 @@ async fn runtime_batch_returns_while_optional_metrics_request_is_blocked() {
             let barrier = barrier.clone();
             let metrics_started = metrics_started.clone();
             async move {
+                assert!(
+                    request
+                        .uri()
+                        .query()
+                        .unwrap()
+                        .contains("owner-installation%3Dtest")
+                );
                 let kind = match request.uri().path() {
-                    "/api/v1/pods" => "PodList",
-                    "/api/v1/persistentvolumeclaims" => "PersistentVolumeClaimList",
+                    "/api/v1/namespaces/memeloop-workspace-control/pods" => "PodList",
+                    "/api/v1/namespaces/memeloop-workspace-control/persistentvolumeclaims" => {
+                        "PersistentVolumeClaimList"
+                    }
                     "/apis/metrics.k8s.io/v1beta1/namespaces/memeloop-workspace-control/pods" => {
-                        assert!(
-                            request
-                                .uri()
-                                .query()
-                                .unwrap()
-                                .contains("owner-installation%3Dtest")
-                        );
                         metrics_started.notify_one();
                         std::future::pending().await
                     }
