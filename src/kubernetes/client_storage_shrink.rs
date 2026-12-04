@@ -186,10 +186,11 @@ impl KubernetesCoordinator {
         }
         if let Some(source) = operation.temporary.source.as_ref() {
             let claim = self.shrink_claim(workspace, source, true).await?;
-            if claim
-                .metadata
-                .owner_references
-                .is_some_and(|owners| !owners.is_empty())
+            if !operation.resume
+                && claim
+                    .metadata
+                    .owner_references
+                    .is_some_and(|owners| !owners.is_empty())
             {
                 return Err(
                     "the temporary volume still has a Kubernetes garbage collection owner"
@@ -199,8 +200,31 @@ impl KubernetesCoordinator {
             operation.temporary.source_volume =
                 Some(self.shrink_volume_identity(workspace, source).await?);
             operation.temporary.target_gib = Some(source.capacity_gib);
+        } else if operation.resume {
+            return Err("running workspace has no temporary volume to preserve".to_owned());
         }
         Ok(())
+    }
+
+    pub(crate) async fn check_scratch_runtime_upgrade_source(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        placement: &ResolvedPlacement,
+    ) -> Result<(), String> {
+        let source = operation
+            .temporary
+            .source
+            .as_ref()
+            .ok_or("missing temporary source")?;
+        let identity = operation
+            .temporary
+            .source_volume
+            .as_ref()
+            .ok_or("missing temporary source PV")?;
+        let node = self.move_volume_node(workspace, source, identity).await?;
+        self.check_scratch_runtime_placement(workspace, operation, placement, Some(&node))
+            .await
     }
 
     pub(crate) async fn verify_scratch_runtime_upgrade(
@@ -212,6 +236,17 @@ impl KubernetesCoordinator {
         let fixed_node = self
             .scratch_upgrade_volume_node(workspace, operation)
             .await?;
+        self.check_scratch_runtime_placement(workspace, operation, placement, fixed_node.as_deref())
+            .await
+    }
+
+    async fn check_scratch_runtime_placement(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        placement: &ResolvedPlacement,
+        fixed_node: Option<&str>,
+    ) -> Result<(), String> {
         let runtime = operation
             .request
             .managed_scratch_runtime(workspace)
@@ -257,9 +292,11 @@ impl KubernetesCoordinator {
             .list(&ListParams::default().labels(&selector))
             .await
             .map_err(safe_error)?;
-        if nodes.items.iter().any(|node| {
-            upgrade_runtime_node_matches(node, workspace, placement, fixed_node.as_deref())
-        }) {
+        if nodes
+            .items
+            .iter()
+            .any(|node| upgrade_runtime_node_matches(node, workspace, placement, fixed_node))
+        {
             Ok(())
         } else {
             Err("no eligible node for this workspace has the managed runtime installed".to_owned())
