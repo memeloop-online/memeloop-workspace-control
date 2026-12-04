@@ -10,6 +10,8 @@ import sys
 HOME = Path("/home-volume")
 TEMPORARY = Path("/temporary-volume")
 TIMESTAMP = 1700000000123456789
+FUTURE_XFS_MTIME = 2_200_000_000_123_456_789
+BUILD_CACHE_DB = Path("build-cache/state/metadata_v2.db")
 TMP_SOCKET_DIR = TEMPORARY / "build-cache" / "runtime" / ("long-name-" * 14)
 TMP_SOCKET = TMP_SOCKET_DIR / ("socket-node-" * 15)
 
@@ -26,7 +28,7 @@ def fixture_times():
     return timestamps
 
 
-def seed():
+def seed(time32_tmp):
     data = HOME / "data"
     data.write_bytes(b"home-data")
     os.chown(data, 31017, 31018)
@@ -79,7 +81,7 @@ def seed():
     (buildkit / "state").mkdir(parents=True)
     (buildkit / "runtime").mkdir(mode=0o700)
     (TEMPORARY / "codex-session-scratch").mkdir(mode=0o700)
-    database = buildkit / "state" / "metadata_v2.db"
+    database = TEMPORARY / BUILD_CACHE_DB
     database.write_bytes(b"synthetic rootless build cache")
     os.chown(database, 100000, 100000)
     # GNU tar skips this inode: exercise the supplemental transfer and link group
@@ -93,6 +95,9 @@ def seed():
     os.chmod(TMP_SOCKET_DIR, 0o2750)
     for path, timestamp in fixture_times().items():
         os.utime(path, ns=(timestamp, timestamp), follow_symlinks=False)
+    if time32_tmp:
+        os.utime(database, ns=(database.stat().st_atime_ns, FUTURE_XFS_MTIME))
+        assert database.stat().st_mtime_ns == FUTURE_XFS_MTIME
 
 
 def synthetic_proof_differences(move, before, after):
@@ -121,7 +126,18 @@ def synthetic_proof_differences(move, before, after):
     return sorted(diffs)
 
 
-def verify(operation, source_home, source_tmp, target_home, target_tmp):
+def verify_time32_tmp_mismatch(move, before, after, original, copy):
+    assert original["entries"] == copy["entries"]
+    assert original["sha256"] != copy["sha256"]
+    assert original["proof_categories"]["paths"] == copy["proof_categories"]["paths"]
+    assert original["proof_categories"]["content"] == copy["proof_categories"]["content"]
+    assert original["proof_categories"]["metadata"] != copy["proof_categories"]["metadata"]
+    assert (before / BUILD_CACHE_DB).stat().st_mtime_ns == FUTURE_XFS_MTIME
+    assert (after / BUILD_CACHE_DB).stat().st_mtime_ns // 1_000_000_000 == (1 << 31) - 1
+    assert synthetic_proof_differences(move, before, after) == ["mtime"]
+
+
+def verify(operation, source_home, source_tmp, target_home, target_tmp, *, time32_tmp):
     source = json.loads(Path("/proof/export").read_bytes())
     target = json.loads(Path("/proof/import").read_bytes())
     for role, result in (("export", source), ("import", target)):
@@ -137,11 +153,16 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp):
         original = source["volumes"][volume]
         copy = target["volumes"][volume]
         assert original["claim_uid"] == source_uid and copy["claim_uid"] == target_uid
+        if time32_tmp and volume == "temporary":
+            verify_time32_tmp_mismatch(move, before, after, original, copy)
+            continue
         assert original["sha256"] == copy["sha256"] and original["entries"] == copy["entries"], (
             volume, original["entries"], copy["entries"], synthetic_proof_differences(move, before, after)
         )
         assert original["proof_categories"] == copy["proof_categories"]
         assert set(copy["proof_categories"]) == {"paths", "metadata", "content"}
+    if time32_tmp:
+        return
     for path, expected in fixture_times().items():
         actual = path.lstat().st_mtime_ns
         assert actual == expected, (path, expected, actual)
@@ -168,7 +189,7 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp):
     tmp_stat = copied.stat()
     assert (tmp_stat.st_uid, tmp_stat.st_gid, stat.S_IMODE(tmp_stat.st_mode)) == (1000, 1000, 0o640)
     assert os.readlink(workspace_tmp / "symlink") == "marker"
-    cache = (TEMPORARY / "build-cache" / "state" / "metadata_v2.db").stat()
+    cache = (TEMPORARY / BUILD_CACHE_DB).stat()
     assert (cache.st_uid, cache.st_gid) == (100000, 100000)
 
     original = target["volumes"]["temporary"]
@@ -192,7 +213,8 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp):
     assert changed_categories() == {"metadata"}
 
 
+time32_tmp = sys.argv[2] == "--xfs-time32-tmp"
 if sys.argv[1] == "seed":
-    seed()
+    seed(time32_tmp)
 else:
-    verify(*sys.argv[2:])
+    verify(*sys.argv[3:], time32_tmp=time32_tmp)

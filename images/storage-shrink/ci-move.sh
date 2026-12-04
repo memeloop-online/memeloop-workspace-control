@@ -5,10 +5,10 @@ image=${1:?provide the built helper image}
 mode=${2:-}
 case $mode in
   "") ;;
-  --xfs)
+  --xfs|--xfs-time32-tmp)
     test "${RUNNER_ENVIRONMENT:-}" = github-hosted
     ;;
-  *) echo 'usage: ci-move.sh IMAGE [--xfs]' >&2; exit 2 ;;
+  *) echo 'usage: ci-move.sh IMAGE [--xfs|--xfs-time32-tmp]' >&2; exit 2 ;;
 esac
 fixture="$(cd "$(dirname "$0")" && pwd)/ci-move.py"
 temp="$(mktemp -d)"
@@ -24,7 +24,7 @@ cleanup() {
   local status=$? mountpoint probe live released=true
   docker rm -f "$run-import" "$run-export" >/dev/null 2>&1 || true
   docker network rm "$run" >/dev/null 2>&1 || true
-  if [[ $mode == --xfs ]]; then
+  if [[ -n $mode ]]; then
     if live="$(docker container ls -aq --filter "name=^/?${run}-(import|export)$")" && [[ -z $live ]]; then
       for mountpoint in "$temp"/{source,target}-{home,tmp}; do
         if [[ ! -d $mountpoint ]]; then
@@ -69,12 +69,17 @@ for role in import export wrong-role; do
     -CAcreateserial -days 1 -extfile "$temp/$role.extensions" -out "$temp/$role/tls.crt" 2>/dev/null
 done
 mkdir "$temp"/{source,target}-{home,tmp}
-if [[ $mode == --xfs ]]; then
+if [[ -n $mode ]]; then
   for volume in source-home source-tmp target-home target-tmp; do
     disk="$temp/$volume.xfs"
     mountpoint="$temp/$volume"
     truncate -s 512M "$disk"
-    mkfs.xfs -q "$disk"
+    format_options=()
+    case "$mode:$volume" in
+      --xfs-time32-tmp:source-tmp) format_options=(-m bigtime=1) ;;
+      --xfs-time32-tmp:target-tmp) format_options=(-m bigtime=0) ;;
+    esac
+    mkfs.xfs -q "${format_options[@]}" "$disk"
     sudo mount -t xfs -o loop -- "$disk" "$mountpoint"
     test "$(findmnt -nro FSTYPE --mountpoint "$mountpoint")" = xfs
   done
@@ -85,7 +90,7 @@ touch "$temp"/{import,export}.json
 docker network create --internal "$run" >/dev/null
 docker run --rm --network none "${caps[@]}" --entrypoint python3 \
   -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
-  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed
+  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed "$mode"
 # A new ext4 target may already contain this filesystem-created empty directory.
 sudo mkdir -m 0700 -- "$temp/target-home/lost+found"
 
@@ -198,5 +203,5 @@ docker run --rm --network none "${caps[@]}" --entrypoint python3 \
   -v "$temp/target-home:/home-volume" -v "$temp/target-tmp:/temporary-volume" \
   -v "$temp/source-home:/proof/source-home:ro" -v "$temp/source-tmp:/proof/source-tmp:ro" \
   -v "$temp/import.json:/proof/import:ro" -v "$temp/export.json:/proof/export:ro" \
-  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py verify \
+  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py verify "$mode" \
     "$operation" "$source_home" "$source_tmp" "$target_home" "$target_tmp"
