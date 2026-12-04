@@ -371,6 +371,7 @@ pub(super) async fn action(
     {
         return Err(ApiError::Forbidden);
     }
+    state.check_workspace_cluster_access(existing.template.cluster_access)?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&serde_json::json!({
         "workspace_id": workspace_id,

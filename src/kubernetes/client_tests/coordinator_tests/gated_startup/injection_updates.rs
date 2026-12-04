@@ -225,7 +225,11 @@ async fn injection_job_updates_four_inputs_without_reconciling_renderer_drift_or
     );
     // Even terminal failure must not turn an input update into a lifecycle observation.
     handler
-        .on_terminal_failure(&injection_job, 4)
+        .on_terminal_failure(
+            &injection_job,
+            &JobHandlerError::Failed("injection test failure".to_owned()),
+            4,
+        )
         .await
         .unwrap();
     assert_eq!(

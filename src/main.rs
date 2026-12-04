@@ -44,6 +44,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     plugins.synchronize().await?;
     plugins.spawn_catalog_refresher();
     let kubernetes_enabled = env_bool("MWC_KUBERNETES_ENABLED", false)?;
+    let workspace_cluster_access = env_bool("MWC_WORKSPACE_CLUSTER_ACCESS", true)?;
     let manual_only_workspace_nodes = kubernetes_config::manual_only_workspace_nodes()?;
     let diagnostics_enabled = env_bool("MWC_DIAGNOSTICS_ENABLED", false)?;
     #[cfg(target_os = "linux")]
@@ -62,6 +63,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         &database,
         &cipher,
         kubernetes_enabled,
+        workspace_cluster_access,
         shutdown_tx.subscribe(),
         job_wakeup.clone(),
     )
@@ -78,6 +80,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     )?;
     state.set_job_wakeup(job_wakeup.clone());
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
+    state.set_workspace_cluster_access(workspace_cluster_access);
     configure_ssh_node_hosts(&mut state, observations)?;
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
@@ -195,6 +198,7 @@ async fn kubernetes_runtime(
     database: &Database,
     cipher: &Option<EnvelopeCipher>,
     enabled: bool,
+    workspace_cluster_access: bool,
     shutdown: tokio::sync::watch::Receiver<bool>,
     job_wakeup: Arc<Notify>,
 ) -> Result<KubernetesRuntime, Box<dyn std::error::Error>> {
@@ -212,6 +216,7 @@ async fn kubernetes_runtime(
     let stream_client = memeloop_workspace_control::kubernetes::watch_client(kube_config)?;
     let builder = kubernetes_config::resource_builder(config)?;
     let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone())
+        .with_workspace_cluster_access(workspace_cluster_access)
         .with_storage_move_source_node_snat(env_bool("MWC_STORAGE_MOVE_SOURCE_NODE_SNAT", false)?);
     let dynamic_egress = kubernetes_config::dynamic_egress_refresh(&builder)?;
     if let Some(refresh) = &dynamic_egress {

@@ -129,13 +129,18 @@ impl JobHandler for ControlPlaneJobHandler {
         Ok(())
     }
 
-    async fn on_terminal_failure(&self, job: &ClaimedJob, now: i64) -> Result<(), StorageError> {
+    async fn on_terminal_failure(
+        &self,
+        job: &ClaimedJob,
+        error: &JobHandlerError,
+        now: i64,
+    ) -> Result<(), StorageError> {
         if matches!(
             job.kind.as_str(),
             "reconcile_workspace" | "workspace_storage_shrink"
         ) && let Some(workspace) = self.workspace.as_ref()
         {
-            workspace.on_terminal_failure(job, now).await?;
+            workspace.on_terminal_failure(job, error, now).await?;
         }
         Ok(())
     }

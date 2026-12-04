@@ -69,6 +69,7 @@ pub struct AppState {
     pub(super) observability: Observability,
     diagnostics_enabled: bool,
     workspace_live_memory_resize: bool,
+    workspace_cluster_access: bool,
     kubernetes_client: Option<kube::Client>,
     manual_only_workspace_nodes: Arc<Vec<String>>,
     ssh_node_hosts: Option<Arc<SshNodeHosts>>,
@@ -96,6 +97,7 @@ impl AppState {
             observability: Observability::default(),
             diagnostics_enabled: false,
             workspace_live_memory_resize: false,
+            workspace_cluster_access: true,
             kubernetes_client: None,
             manual_only_workspace_nodes: Arc::default(),
             ssh_node_hosts: None,
@@ -122,6 +124,7 @@ impl AppState {
             observability: Observability::default(),
             diagnostics_enabled: false,
             workspace_live_memory_resize: false,
+            workspace_cluster_access: true,
             kubernetes_client: None,
             manual_only_workspace_nodes: Arc::default(),
             ssh_node_hosts: None,
@@ -159,6 +162,19 @@ impl AppState {
 
     pub fn set_kubernetes_client(&mut self, client: kube::Client) {
         self.kubernetes_client = Some(client);
+    }
+
+    pub fn set_workspace_cluster_access(&mut self, enabled: bool) {
+        self.workspace_cluster_access = enabled;
+    }
+
+    fn check_workspace_cluster_access(&self, requested: bool) -> Result<(), ApiError> {
+        if requested && !self.workspace_cluster_access {
+            return Err(ApiError::BadRequest(
+                "workspace cluster access is disabled for this installation",
+            ));
+        }
+        Ok(())
     }
 
     pub fn set_manual_only_workspace_nodes(&mut self, nodes: Arc<Vec<String>>) {

@@ -8,7 +8,7 @@ use crate::{
     workspaces::{Workspace, WorkspaceState},
 };
 
-use super::{WorkspaceReconcileHandler, job_error, unix_timestamp};
+use super::{WorkspaceReconcileHandler, job_error, reconcile_error, unix_timestamp};
 
 #[path = "storage_move.rs"]
 mod storage_move;
@@ -40,6 +40,9 @@ impl WorkspaceReconcileHandler {
             .get_workspace(workspace_id)
             .await
             .map_err(job_error)?;
+        self.coordinator
+            .check_workspace_cluster_access(&workspace)
+            .map_err(reconcile_error)?;
         let now = unix_timestamp()?;
         if operation.phase == StorageShrinkPhase::Queued && operation.error.is_some() {
             return self

@@ -33,6 +33,7 @@ pub trait JobHandler: Send + Sync + 'static {
     fn on_terminal_failure(
         &self,
         _job: &ClaimedJob,
+        _error: &JobHandlerError,
         _now: i64,
     ) -> impl std::future::Future<Output = Result<(), StorageError>> + Send {
         async { Ok(()) }
@@ -208,7 +209,7 @@ impl<H: JobHandler> JobWorker<H> {
         tracing::warn!(job_id = %job.id, attempts = job.attempts, error = %error, "job execution failed");
         if matches!(error, JobHandlerError::Rejected(_)) || job.attempts >= MAX_JOB_ATTEMPTS {
             tracing::error!(job_id = %job.id, attempts = job.attempts, "job failed permanently");
-            self.handler.on_terminal_failure(job, now).await?;
+            self.handler.on_terminal_failure(job, &error, now).await?;
             self.database.fail_job(job.id, &self.lease_owner, now).await
         } else {
             let delay = retry_delay(job.attempts);

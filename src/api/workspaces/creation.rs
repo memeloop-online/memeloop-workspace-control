@@ -77,7 +77,7 @@ pub(super) async fn create_admitted_workspace(
             inline_injections: inline,
             admitted_template_yaml: &template.yaml,
             cpu_overcommit_ratio,
-            allow_cluster_access: actor.may_manage_system(),
+            allow_cluster_access: actor.may_manage_system() && state.workspace_cluster_access,
             actor_user_id: actor.user_id,
             now,
         })
@@ -122,6 +122,7 @@ pub(super) async fn authorize_creation(
     if template.template.cluster_access && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
+    state.check_workspace_cluster_access(template.template.cluster_access)?;
     Ok(template)
 }
 

@@ -42,6 +42,7 @@ pub(crate) use storage_shrink::{ShrinkPodStage, ShrinkUsage};
 pub struct KubernetesCoordinator {
     pub(super) client: Client,
     pub(super) builder: ResourceBuilder,
+    pub(super) workspace_cluster_access: bool,
     storage_move_source_node_snat: bool,
 }
 
@@ -50,8 +51,24 @@ impl KubernetesCoordinator {
         Self {
             client,
             builder,
+            workspace_cluster_access: true,
             storage_move_source_node_snat: false,
         }
+    }
+
+    pub fn with_workspace_cluster_access(mut self, enabled: bool) -> Self {
+        self.workspace_cluster_access = enabled;
+        self
+    }
+
+    pub(crate) fn check_workspace_cluster_access(
+        &self,
+        workspace: &Workspace,
+    ) -> Result<(), ReconcileError> {
+        if workspace.template.cluster_access && !self.workspace_cluster_access {
+            return Err(ReconcileError::WorkspaceClusterAccessDisabled);
+        }
+        Ok(())
     }
 
     pub fn with_storage_move_source_node_snat(mut self, enabled: bool) -> Self {
@@ -365,6 +382,8 @@ pub enum DeleteProgress {
 
 #[derive(Debug, Error)]
 pub enum ReconcileError {
+    #[error("workspace cluster access is disabled for this installation")]
+    WorkspaceClusterAccessDisabled,
     #[error(
         "workspace StatefulSet explicitly uses Home PVC {claim_name} without a persisted binding; adopt this claim before reconciling"
     )]

@@ -17,7 +17,9 @@ use memeloop_workspace_control::{
     crypto::EnvelopeCipher,
     injections::InjectionScope,
     quota::{QuotaResources, Resources},
-    storage::{CreateWorkspaceTemplate, Database, InjectionScopeRef},
+    storage::{
+        CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, InjectionScopeRef,
+    },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::{AccessMode, WorkspaceObservation},
 };
@@ -126,6 +128,129 @@ async fn body(response: axum::response::Response) -> (StatusCode, Vec<u8>) {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, bytes.to_vec())
+}
+
+#[tokio::test]
+async fn disabled_installation_rejects_cluster_access_even_for_a_system_admin() {
+    let database = Database::connect("sqlite::memory:", "api-test".parse().unwrap())
+        .await
+        .unwrap();
+    let (mut state, admin_id) = test_state(database.clone(), "sqlite::memory:").await;
+    let organization_id = database
+        .create_organization(
+            CreateOrganization {
+                name: "Stage".to_owned(),
+                owner_user_id: admin_id,
+            },
+            2,
+        )
+        .await
+        .unwrap()
+        .id;
+    database
+        .set_organization_quota(
+            organization_id,
+            QuotaResources {
+                cpu_millis: 2_000,
+                memory_mib: 4_096,
+                gpu_count: 0,
+                disk_gib: 50,
+                temporary_storage_gib: 100,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    let mut spec = WorkspaceTemplateSpec::standard(
+        "registry.example/workspace:1",
+        AccessMode::Internal,
+        Resources {
+            cpu_millis: 1_000,
+            memory_mib: 1_024,
+            gpu_count: 0,
+            disk_gib: 20,
+        },
+    );
+    spec.cluster_access = true;
+    let yaml = WorkspaceTemplateDocument::new("Privileged", spec)
+        .to_yaml()
+        .unwrap();
+    let template = database
+        .create_workspace_template(
+            CreateWorkspaceTemplate {
+                organization_id: Some(organization_id),
+                yaml: yaml.clone(),
+            },
+            true,
+            3,
+        )
+        .await
+        .unwrap();
+    let command = json!({
+        "organization_id": organization_id, "owner_id": admin_id, "name": "restored", "template_id": template.id,
+    });
+    let restored = database
+        .create_workspace(
+            serde_json::from_value::<CreateWorkspace>(command.clone()).unwrap(),
+            true,
+            admin_id,
+            3,
+        )
+        .await
+        .unwrap();
+    state.set_workspace_cluster_access(false);
+    let app = router(Arc::new(state));
+    for (method, path, payload) in [
+        (
+            Method::POST,
+            "/api/v1/templates".to_owned(),
+            Some(json!({"yaml": yaml})),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/templates/{}", template.id),
+            Some(json!({"yaml": yaml})),
+        ),
+        (
+            Method::PUT,
+            format!("/api/v1/templates/{}/enabled", template.id),
+            Some(json!({"enabled": true})),
+        ),
+        (Method::POST, "/api/v1/workspaces".to_owned(), Some(command)),
+        (
+            Method::POST,
+            format!("/api/v1/workspaces/{}/actions/start", restored.id),
+            None,
+        ),
+        (
+            Method::POST,
+            format!("/api/v1/workspaces/{}/storage-shrink/retry", restored.id),
+            Some(json!({"operation_id": Uuid::nil()})),
+        ),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                method,
+                &path,
+                Some(ADMIN_TOKEN),
+                Some("restricted-stage"),
+                payload,
+            ))
+            .await
+            .unwrap();
+        let (status, payload) = body(response).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{path}");
+        let payload: Value = serde_json::from_slice(&payload).unwrap();
+        assert_eq!(
+            payload["error"]["message"],
+            "workspace cluster access is disabled for this installation",
+            "{path}"
+        );
+    }
+    let reloaded = database.get_workspace(restored.id).await.unwrap();
+    assert_eq!(reloaded.state, restored.state);
+    assert_eq!(reloaded.generation, restored.generation);
 }
 
 #[tokio::test]

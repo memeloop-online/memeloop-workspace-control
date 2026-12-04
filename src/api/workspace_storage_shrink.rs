@@ -99,6 +99,7 @@ pub(super) async fn retry(
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
     let access = maintenance_access(&actor, &workspace)?;
+    state.check_workspace_cluster_access(workspace.template.cluster_access)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
@@ -173,6 +174,7 @@ pub(super) async fn confirm(
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
     let access = maintenance_access(&actor, &workspace)?;
+    state.check_workspace_cluster_access(workspace.template.cluster_access)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
@@ -253,6 +255,7 @@ pub(super) async fn create(
     } else {
         authorize(&actor, &workspace, true)?;
     }
+    state.check_workspace_cluster_access(workspace.template.cluster_access)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
