@@ -12,15 +12,28 @@ use super::{
 };
 use crate::storage::StorageError;
 
+const ENCRYPTED_COLUMNS: &str = "scope, scope_id, key, kind, target, value_encoding, ciphertext, value_nonce, wrapped_data_key, key_nonce, sensitive, locked, version, file_mode, owner_name, group_name, template_selector, labels_json, updated_at";
+
 pub(super) fn encrypted_sql(i: &str, s: &str, id: &str) -> String {
     format!(
-        "SELECT scope, scope_id, key, kind, target, value_encoding, ciphertext, value_nonce, wrapped_data_key, key_nonce, sensitive, locked, version, file_mode, owner_name, group_name, template_selector, labels_json, updated_at FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} ORDER BY key"
+        "SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} ORDER BY key"
+    )
+}
+
+pub(super) fn workspace_scopes_sql([i, org, user, workspace]: [&str; 4]) -> String {
+    let select =
+        format!("SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i}");
+    format!(
+        "{select} AND scope = 'organization' AND scope_id = {org}
+         UNION ALL {select} AND scope = 'user' AND scope_id = {user}
+         UNION ALL {select} AND scope = 'workspace' AND scope_id = {workspace}
+         ORDER BY key"
     )
 }
 
 pub(super) fn readable_item_sql(i: &str, s: &str, id: &str, key: &str) -> String {
     format!(
-        "SELECT scope, scope_id, key, kind, target, value_encoding, ciphertext, value_nonce, wrapped_data_key, key_nonce, sensitive, locked, version, file_mode, owner_name, group_name, template_selector, labels_json, updated_at FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} AND key = {key} AND sensitive = 0 AND kind <> 'secret_file'"
+        "SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} AND key = {key} AND sensitive = 0 AND kind <> 'secret_file'"
     )
 }
 
