@@ -115,7 +115,7 @@ online_stock_identity() {
  publish="/var/lib/kubelet/pods/$uid/volumes/kubernetes.io~csi/$pv/mount"
  test "$(findmnt -n -M "$publish" -o FSTYPE)" = xfs
  test "$(findmnt -n -M "$bundle_root/$id/rootfs" -o PROPAGATION)" = shared
- shim_info="$(python3 - "$bundle_root/$sandbox/bootstrap.json" <<'PY'
+ shim_info="$(python3 - "$bundle_root/$sandbox/bootstrap.json" "$sandbox" "$runtime" <<'PY'
 import json
 import pathlib
 import re
@@ -126,7 +126,21 @@ record = json.loads(pathlib.Path(sys.argv[1]).read_text())
 socket = next(value for key, value in record.items() if key.lower() == "address").removeprefix("unix://")
 pids = {pid for line in subprocess.check_output(["ss", "-H", "-xlnp"], text=True).splitlines()
         if socket in line.split() for pid in re.findall(r"pid=(\d+)", line)}
-pid, = pids
+sandbox, runtime = sys.argv[2:]
+shim = {"io.containerd.runc.v2": "containerd-shim-runc-v2",
+        "io.containerd.runsc.v1": "containerd-shim-runsc-v1"}[runtime]
+owners = []
+for pid in pids:
+    try:
+        argv = pathlib.Path("/proc", pid, "cmdline").read_bytes().rstrip(b"\0").split(b"\0")
+    except (FileNotFoundError, ProcessLookupError):
+        continue
+    if (pathlib.PurePath(argv[0].decode(errors="replace")).name == shim
+            and (b"-id", sandbox.encode()) in zip(argv, argv[1:])):
+        owners.append(pid)
+if len(owners) != 1:
+    raise RuntimeError(f"expected one Task shim owner for {runtime} ({len(owners)} of {len(pids)} socket holders)")
+pid, = owners
 ticks = pathlib.Path("/proc", pid, "stat").read_text().rsplit(")", 1)[1].split()[19]
 print(f"{pid}:{ticks}")
 PY
