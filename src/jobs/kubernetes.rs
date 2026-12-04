@@ -744,8 +744,18 @@ impl JobHandler for WorkspaceReconcileHandler {
         Ok(())
     }
 
-    async fn on_terminal_failure(&self, job: &ClaimedJob, now: i64) -> Result<(), StorageError> {
+    async fn on_terminal_failure(
+        &self,
+        job: &ClaimedJob,
+        error: &JobHandlerError,
+        now: i64,
+    ) -> Result<(), StorageError> {
         if job.kind == "workspace_storage_shrink" {
+            if matches!(error, JobHandlerError::Rejected(_)) {
+                // Admission failed before storage work. Keep the recorded phase
+                // and its lock: an earlier run may already have touched volumes.
+                return Ok(());
+            }
             return self.storage_shrink_terminal_failure(job, now).await;
         }
         if job.kind == "reconcile_workspace"

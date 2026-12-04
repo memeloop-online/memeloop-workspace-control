@@ -12,7 +12,7 @@ use crate::{
     quota::QuotaResources,
     storage::{
         ClaimedJob, CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database,
-        StorageError,
+        ShrinkWorkspaceUpdate, StorageError, StorageShrinkPhase, StorageShrinkRequest,
     },
     templates::WorkspaceTemplateDocument,
 };
@@ -109,6 +109,85 @@ async fn foreign_namespace_rejects_create_and_a_later_standalone_mapping_job_wit
         *mock.events.lock().unwrap(),
         [("GET".to_owned(), namespace.to_owned())]
     );
+}
+
+#[tokio::test]
+async fn rejected_storage_jobs_preserve_the_phase_and_lock_without_requeue() {
+    for phase in [StorageShrinkPhase::Queued, StorageShrinkPhase::Reclaiming] {
+        let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
+            .await
+            .unwrap();
+        database.migrate().await.unwrap();
+        seed(&database, 1).await;
+        let Database::Sqlite { pool, .. } = &database else {
+            unreachable!()
+        };
+        let (id, yaml): (String, String) =
+            sqlx::query_as("SELECT id, template_snapshot_yaml FROM workspaces")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        let mut document = WorkspaceTemplateDocument::parse(&yaml).unwrap();
+        document.spec.cluster_access = true;
+        sqlx::query("UPDATE workspaces SET state = 'stopped', template_snapshot_yaml = $1")
+            .bind(document.to_yaml().unwrap())
+            .execute(pool)
+            .await
+            .unwrap();
+        sqlx::query("DELETE FROM jobs").execute(pool).await.unwrap();
+        let id = Uuid::parse_str(&id).unwrap();
+        let workspace = database.get_workspace(id).await.unwrap();
+        let at = now();
+        let mut operation = database
+            .enqueue_storage_shrink(
+                id,
+                StorageShrinkRequest {
+                    home_gib: Some(8),
+                    temporary_storage_gib: None,
+                    expected_generation: workspace.generation,
+                    reclaim_source: false,
+                    move_to: None,
+                    upgrade_scratch_runtime: false,
+                },
+                workspace.owner_id,
+                at,
+            )
+            .await
+            .unwrap();
+        if phase == StorageShrinkPhase::Reclaiming {
+            operation.phase = phase;
+            operation.switched = true;
+            operation.reclaimable = true;
+            database
+                .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .unwrap();
+        }
+
+        let mock = Arc::new(GateMock::default());
+        let coordinator = coordinator(mock.clone()).with_workspace_cluster_access(false);
+        let cipher =
+            EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap();
+        let handler = ControlPlaneJobHandler::new(
+            Some(WorkspaceReconcileHandler::new(
+                database.clone(),
+                cipher.clone(),
+                coordinator.builder.clone(),
+                coordinator,
+            )),
+            WebhookDeliveryHandler::new(database.clone(), cipher, Observability::default())
+                .unwrap(),
+        );
+        let worker = JobWorker::new(database.clone(), Arc::new(handler), "storage-test".into());
+        assert!(worker.run_once(at).await.unwrap());
+        let counts = database.job_counts().await.unwrap();
+        assert_eq!((counts.failed, counts.pending), (1, 0));
+        assert!(!worker.run_once(at + 120).await.unwrap());
+        assert!(mock.events.lock().unwrap().is_empty());
+        assert!(database.storage_shrink_active(id).await.unwrap());
+        let after = database.latest_storage_shrink(id).await.unwrap().unwrap();
+        assert_eq!(json!(after), json!(operation));
+    }
 }
 
 async fn sqlite_case(load: Load) {
