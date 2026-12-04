@@ -9,7 +9,10 @@ use std::{
 };
 
 use futures::FutureExt;
-use memeloop_workspace_control::storage::CreateOrganization;
+use memeloop_workspace_control::{
+    injections::{InjectionItem, InjectionKind, InjectionValue},
+    storage::CreateOrganization,
+};
 use sqlx::Row;
 use tokio::{sync::Barrier, task::JoinSet};
 use tower::service_fn;
@@ -244,6 +247,43 @@ async fn scope_payload(database: &Database, owner: Uuid, name: &str, slots: u64)
         "name": name, "template_id": template.id})
 }
 
+async fn seed_offered_injections(database: &Database, owner: Uuid, payload: &mut Value) {
+    let organization_id = serde_json::from_value(payload["organization_id"].clone()).unwrap();
+    let item = |name: &str| InjectionItem {
+        key: name.to_owned(),
+        kind: InjectionKind::EnvironmentVariable,
+        target: name.to_owned(),
+        value: InjectionValue::Utf8("synthetic-injection-benchmark-value".to_owned()),
+        sensitive: true,
+        locked: false,
+        version: 0,
+        file_mode: None,
+        owner: None,
+        group: None,
+        template_selector: None,
+        labels: Default::default(),
+    };
+    let cipher = test_cipher();
+    for (scope, scope_id, name) in [
+        (InjectionScope::Organization, organization_id, "FIXTURE_ORG"),
+        (InjectionScope::User, owner, "FIXTURE_OWNER"),
+    ] {
+        database
+            .replace_injection(
+                &cipher,
+                InjectionScopeRef { scope, scope_id },
+                item(name),
+                owner,
+                2,
+            )
+            .await
+            .unwrap();
+    }
+    payload["organization_injection_refs"] = json!(["FIXTURE_ORG"]);
+    payload["user_injection_refs"] = json!(["FIXTURE_OWNER"]);
+    payload["inline_workspace_injections"] = json!([item("FIXTURE_WORKSPACE")]);
+}
+
 struct PostResult {
     index: usize,
     status: u16,
@@ -442,7 +482,8 @@ async fn exercise_offered_load(
     const SECONDS: usize = 3;
     const COUNT: usize = RATE * SECONDS;
     let prefix = format!("offered-{RATE}-kubernetes-offline");
-    let payload = scope_payload(database, owner, &prefix, COUNT as u64).await;
+    let mut payload = scope_payload(database, owner, &prefix, COUNT as u64).await;
+    seed_offered_injections(database, owner, &mut payload).await;
     let requests_before = http.kubernetes_requests.load(Ordering::Relaxed);
     let start = Instant::now() + Duration::from_millis(100);
     let window_end = start + Duration::from_secs(SECONDS as u64);
@@ -499,6 +540,27 @@ async fn exercise_offered_load(
         assert_eq!(workspace["workspace"]["state"], "provisioning");
         assert_eq!(workspace["workspace"]["generation"], 1);
         assert!(accepted_ids.insert(workspace["workspace"]["id"].as_str().unwrap().to_owned()));
+        let mut sources: Vec<_> = workspace["injection_sources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| {
+                assert!(item.get("value").is_none());
+                (
+                    item["key"].as_str().unwrap(),
+                    item["source"].as_str().unwrap(),
+                )
+            })
+            .collect();
+        sources.sort_unstable();
+        assert_eq!(
+            sources,
+            [
+                ("FIXTURE_ORG", "organization"),
+                ("FIXTURE_OWNER", "user"),
+                ("FIXTURE_WORKSPACE", "workspace"),
+            ]
+        );
     }
     let queue = verify_replay(database, http, &payload, &prefix, &results[0], accepted_ids).await;
     stages.last_mut().unwrap()["queue"] = queue;

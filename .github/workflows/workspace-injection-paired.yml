@@ -1,0 +1,92 @@
+name: Workspace injection query paired measurement
+
+on:
+  push:
+    branches: [measure/workspace-injection-scope-current-dec04]
+
+permissions:
+  contents: read
+
+jobs:
+  same-runner:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    services:
+      postgres:
+        image: postgres:17-bookworm
+        env:
+          POSTGRES_DB: mwc_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres
+        ports: ['5432:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres -d mwc_test"
+          --health-interval 5s --health-timeout 5s --health-retries 12
+    env:
+      MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
+        with:
+          key: rust-1.98.0-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('**/Cargo.lock') }}
+          save-if: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci && npm run build
+        working-directory: web
+      - name: Build both revisions with the same fixture and lockfiles
+        shell: bash
+        run: |
+          set -euo pipefail
+          baseline=$(git rev-parse HEAD^)
+          candidate=$(git rev-parse HEAD)
+          git diff --quiet "$baseline" "$candidate" -- Cargo.lock Cargo.toml web tests
+          for variant in baseline candidate; do
+            revision=${!variant}
+            git checkout --detach "$revision"
+            cargo test --locked --all-features --test api_workspaces --no-run --message-format=json > "$RUNNER_TEMP/build.jsonl"
+            executable=$(jq -ers '
+              map(select(.reason == "compiler-artifact" and .target.name == "api_workspaces" and .executable))
+              | map(.executable) | unique
+              | if length == 1 then .[0] else error("expected one test executable") end
+            ' "$RUNNER_TEMP/build.jsonl")
+            cp "$executable" "$RUNNER_TEMP/$variant"
+            printf 'MWC_PAIRED_REVISION %s %s\n' "$variant" "$revision"
+          done
+      - name: Offer 100 creates per second to both builds in counterbalanced waves
+        shell: bash
+        run: |
+          set -euo pipefail
+          for engine in sqlite postgres; do
+            test_name="creation_capacity::${engine}_http_acceptance_and_quota_preserve_durable_queue"
+            for variant in baseline candidate; do
+              "$RUNNER_TEMP/$variant" "$test_name" --exact --test-threads=1 > "$RUNNER_TEMP/warmup.log"
+              grep -q '1 passed' "$RUNNER_TEMP/warmup.log"
+            done
+            wave=0
+            for variant in baseline candidate candidate baseline candidate baseline baseline candidate; do
+              wave=$((wave + 1))
+              "$RUNNER_TEMP/$variant" "$test_name" --exact --test-threads=1 > "$RUNNER_TEMP/sample.log"
+              grep -q '1 passed' "$RUNNER_TEMP/sample.log"
+              sed -n 's/^.*MWC_CREATION_ACCEPTANCE //p' "$RUNNER_TEMP/sample.log" |
+                jq -sec --arg backend "$engine" --arg variant "$variant" --argjson wave "$wave" '
+                  (if length == 1 then first else error("expected one acceptance report") end)
+                  | select(.completed and .backend == $backend) | .stages[]
+                  | select(.phase == "offered_load" and .target_requests_per_second == 100
+                           and .accepted == 300 and .attempted == 300 and .kubernetes_requests == 0)
+                  | . + {backend: $backend, variant: $variant, wave: $wave}' |
+                tee -a "$RUNNER_TEMP/injection-query-paired.jsonl"
+            done
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: injection-query-paired-results
+          path: ${{ runner.temp }}/injection-query-paired.jsonl
