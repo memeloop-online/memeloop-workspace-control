@@ -744,7 +744,7 @@ async fn ready_scratch_upgrade() -> (Database, Workspace, StorageShrinkOperation
     let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", ready.short_id));
     let claim = names.scratch_pvc();
     let configured = ready.template.storage_policy.temporary_storage_gib;
-    operation.temporary.source_volume = Some(scratch_identity(&claim, "legacy-scratch"));
+    operation.temporary.source_volume = Some(scratch_identity(&claim, "old-scratch"));
     operation.temporary.source = Some(binding(&claim, configured + 2));
     operation.temporary.target_gib = Some(configured + 2);
     assert!(matches!(
