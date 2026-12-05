@@ -230,6 +230,15 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_source_node_ip: Option<IpAddr>,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) move_seeds: BTreeMap<String, WorkspaceHomeVolumeBinding>,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) move_seed_complete: bool,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) move_cutover_deadline: Option<i64>,
     // Generation fence shared by node moves and offline runtime upgrades.
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -701,7 +710,9 @@ impl Database {
                     if !matches!(update, ShrinkWorkspaceUpdate::None) {
                         $update_workspace(&mut transaction, installation, &mut workspace, &yaml, &recorded, update).await?;
                     }
-                    if operation.request.upgrade_scratch_runtime && matches!(update, ShrinkWorkspaceUpdate::Rollback) {
+                    if (operation.request.upgrade_scratch_runtime
+                        || (operation.request.move_to.is_some() && operation.resume && !recorded.phase.active()))
+                        && matches!(update, ShrinkWorkspaceUpdate::Rollback) {
                         sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'reconcile_workspace',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
                             .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(workspace.id.to_string()).bind(serde_json::json!({"generation": workspace.generation + 1}).to_string()).bind(operation.updated_at).execute(&mut *transaction).await?;
                     }
@@ -713,6 +724,7 @@ impl Database {
                             .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
                             .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
                     }
+                    if target.is_some() { operation.ensure_cutover_window_open()?; }
                     transaction.commit().await?;
                     Ok(())
                 }
@@ -778,6 +790,18 @@ impl Database {
 }
 
 impl StorageShrinkOperation {
+    pub(crate) fn move_cutover_expired(&self, now: i64) -> bool {
+        self.move_cutover_deadline
+            .is_some_and(|deadline| now >= deadline)
+    }
+
+    fn ensure_cutover_window_open(&self) -> Result<(), StorageError> {
+        if self.move_cutover_expired(super::migration::unix_timestamp()?) {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
+        Ok(())
+    }
+
     fn record_source_workspace(&mut self, workspace: Workspace) {
         self.resume = workspace.state == WorkspaceState::Ready;
         self.original_home_gib = workspace.template.resources.disk_gib;
@@ -825,9 +849,24 @@ impl StorageShrinkOperation {
             return Ok(recorded);
         }
         let switching_move = self.move_cutover_target(update).is_some();
+        let freezing = previous.phase == StorageShrinkPhase::Queued
+            && self.phase == StorageShrinkPhase::Stopping
+            && matches!(update, ShrinkWorkspaceUpdate::Stopping);
         if self.request != previous.request
             || self.move_placement != previous.move_placement
             || self.move_node_selector != previous.move_node_selector
+            || self.resume != previous.resume
+            || (freezing
+                && previous.resume
+                && (!previous.move_seed_complete || self.move_cutover_deadline.is_none()))
+            || (self.move_cutover_deadline != previous.move_cutover_deadline
+                && (previous.move_cutover_deadline.is_some()
+                    || !previous.move_seed_complete
+                    || !freezing
+                    || !previous.resume
+                    || self
+                        .move_cutover_deadline
+                        .is_none_or(|deadline| deadline <= self.updated_at)))
             || self.switched != (previous.switched || switching_move)
             || previous.switched && matches!(update, ShrinkWorkspaceUpdate::Rollback)
             || !previous.switched && previous.move_generation != Some(workspace.generation)
@@ -1008,6 +1047,9 @@ impl StorageShrinkOperation {
         self.move_placement = None;
         self.move_node_selector.clear();
         self.move_source_node_ip = None;
+        self.move_seeds.clear();
+        self.move_seed_complete = false;
+        self.move_cutover_deadline = None;
         self.move_generation = None;
         self
     }
@@ -1039,6 +1081,9 @@ impl StorageShrinkOperation {
             move_placement: None,
             move_node_selector: Default::default(),
             move_source_node_ip: None,
+            move_seeds: BTreeMap::new(),
+            move_seed_complete: false,
+            move_cutover_deadline: None,
             move_generation: None,
         }
     }
@@ -1139,7 +1184,11 @@ fn apply_shrink_workspace_update(
                     operation.original_temporary_storage_gib
                 };
             }
-            workspace.state = WorkspaceState::Stopped;
+            workspace.state = if moving && !switching && operation.resume {
+                WorkspaceState::Starting
+            } else {
+                WorkspaceState::Stopped
+            };
         }
         ShrinkWorkspaceUpdate::Resume => workspace.state = WorkspaceState::Starting,
         ShrinkWorkspaceUpdate::None => unreachable!(),
