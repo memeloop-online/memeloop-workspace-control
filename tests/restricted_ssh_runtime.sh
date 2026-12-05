@@ -119,10 +119,9 @@ for check in 'get clusterrolebindings' "patch namespace/$ns" 'get secret/unrelat
   grep -Eq '^no( - .+)?$' "$dir/auth.result"
 done
 
-base=http://127.0.0.1:18080
 export MWC_INSTALLATION_ID=$installation MWC_INSTANCE_ID=$installation
 export MWC_DATABASE_URL="sqlite://$dir/control-plane.sqlite?mode=rwc"
-export MWC_LISTEN_ADDRESS=127.0.0.1:18080 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:18081
+export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
 export KUBECONFIG="$dir/controller.kubeconfig"
 export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false
 export MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
@@ -136,20 +135,28 @@ binary=target/debug/memeloop-workspace-control
 MWC_ADMIN_TOKEN="$api_token" "$binary" admin create-user \
   --display-name 'Restricted CI setup' --system-admin > "$dir/mwc.log" 2>&1
 unset api_token
-"$binary" > "$dir/mwc.log" 2>&1 &
+RUST_LOG=info "$binary" > "$dir/mwc.log" 2>&1 &
 server_pid=$!
+# Read this process's bound listener so a previous CI service cannot satisfy readiness.
+address=
 for _ in {1..60}; do
-  if curl --fail --silent --max-time 2 "$base/readyz" >/dev/null; then break; fi
   kill -0 "$server_pid"
+  address=$(jq -Rr 'fromjson? | .fields | select(.message == "control plane listening") | .address' "$dir/mwc.log")
+  if [[ -n $address ]]; then break; fi
   sleep 0.5
 done
+base="http://${address:?MWC did not report its bound listener}"
 curl --fail --silent --show-error --max-time 2 "$base/readyz" >/dev/null
 
 api() {
-  local path=$1
+  local path=$1 status
   shift
-  curl --fail-with-body --silent --show-error --max-time 10 -H "@$dir/api.header" \
-    -H 'Content-Type: application/json' "$base/api/v1/$path" "$@"
+  curl --fail --silent --show-error --max-time 10 -H "@$dir/api.header" \
+    -H 'Content-Type: application/json' "$base/api/v1/$path" "$@" || {
+    status=$?
+    printf 'MWC API request failed: /api/v1/%s\n' "$path" >&2
+    return "$status"
+  }
 }
 owner=$(api me | jq -er '.user_id')
 org=$(api organizations -H 'Idempotency-Key: restricted-ci-org' --data \
