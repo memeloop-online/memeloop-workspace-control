@@ -35,6 +35,9 @@ pub fn resources(
         metadata: namespaced_metadata(&name, &runtime.namespace, &labels),
         spec: Some(ServiceSpec {
             type_: Some("ClusterIP".to_owned()),
+            // A failing BuildKit sidecar must not remove a running app's endpoint.
+            // Higress still authorizes requests; clients may see a 502 until the app listens.
+            publish_not_ready_addresses: Some(true),
             selector: Some(pod_labels.clone()),
             ports: Some(vec![ServicePort {
                 name: Some("http".to_owned()),
@@ -160,7 +163,7 @@ mod tests {
         }
     }
     #[test]
-    fn never_creates_a_node_port() {
+    fn publishes_mapping_endpoints_without_a_node_port() {
         let mapping = PortMapping {
             id: Uuid::nil(),
             organization_id: Uuid::nil(),
@@ -178,7 +181,9 @@ mod tests {
             "ports.example.test",
             &mapping,
         );
-        assert_eq!(service.spec.unwrap().type_.as_deref(), Some("ClusterIP"));
+        let service_spec = service.spec.unwrap();
+        assert_eq!(service_spec.type_.as_deref(), Some("ClusterIP"));
+        assert_eq!(service_spec.publish_not_ready_addresses, Some(true));
         let ingress_spec = ingress.spec.unwrap();
         assert_eq!(
             ingress_spec.rules.unwrap()[0].host.as_deref(),
