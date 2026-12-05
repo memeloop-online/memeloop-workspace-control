@@ -127,12 +127,7 @@ pub(super) async fn create(
     if workspace.state != crate::workspaces::WorkspaceState::Ready {
         return Err(ApiError::WorkspaceNotConnectable);
     }
-    if workspace
-        .template
-        .desktop
-        .as_ref()
-        .is_some_and(|desktop| desktop.internal_port == request.internal_port)
-    {
+    if is_desktop_port(&workspace, request.internal_port) {
         return Err(ApiError::BadRequest(
             "the template-owned desktop port mapping cannot be created by users",
         ));
@@ -240,11 +235,7 @@ pub(super) async fn update(
         return Err(StorageError::PortMappingNotFound.into());
     }
     if is_desktop_mapping(&workspace, &current)
-        || workspace
-            .template
-            .desktop
-            .as_ref()
-            .is_some_and(|desktop| desktop.internal_port == request.internal_port)
+        || is_desktop_port(&workspace, request.internal_port)
     {
         return Err(ApiError::BadRequest(
             "the template-owned desktop port mapping cannot be edited by users",
@@ -528,12 +519,15 @@ pub(super) fn purpose_for(
 }
 
 fn is_desktop_mapping(workspace: &crate::workspaces::Workspace, mapping: &PortMapping) -> bool {
-    mapping.workspace_id == workspace.id
-        && workspace
-            .template
-            .desktop
-            .as_ref()
-            .is_some_and(|desktop| desktop.internal_port == mapping.internal_port)
+    mapping.workspace_id == workspace.id && is_desktop_port(workspace, mapping.internal_port)
+}
+
+fn is_desktop_port(workspace: &crate::workspaces::Workspace, port: u16) -> bool {
+    workspace
+        .template
+        .desktop
+        .as_ref()
+        .is_some_and(|desktop| desktop.internal_port == port)
 }
 
 #[cfg(test)]

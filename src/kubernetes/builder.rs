@@ -122,7 +122,6 @@ impl ResourceBuilder {
         let names = self.runtime_names(workspace)?;
         let stable_labels = self.labels(workspace.id);
         let labels = self.workspace_labels(workspace);
-        let namespace_labels = self.installation_labels();
         // StatefulSet selectors and volumeClaimTemplates are immutable. Keep those
         // labels limited to the original ownership identity so an upgrade can add
         // observability labels to existing workspaces without replacing storage.
@@ -140,28 +139,21 @@ impl ResourceBuilder {
         };
 
         let injections = materialization::build(&names, &labels, &[])?;
-        let (web_shell_ingress, web_shell_envoy_filter) = if workspace.template.restricted_ssh {
-            (None, None)
-        } else {
-            self.web_shell_resources(&names, &labels)
-        };
+        let web_shell = !workspace.template.restricted_ssh;
+        let (web_shell_ingress, web_shell_envoy_filter) =
+            self.web_shell_resources(&names, &labels, web_shell);
         Ok(DesiredResources {
             scratch_claim: (replicas > 0 && workspace.scratch_volume_binding.is_none())
                 .then(|| workload::scratch_claim(self, &names, &stable_labels, workspace)),
             namespace: Namespace {
                 metadata: ObjectMeta {
                     name: Some(workspace.runtime.namespace().to_owned()),
-                    labels: Some(namespace_labels),
+                    labels: Some(self.installation_labels()),
                     ..ObjectMeta::default()
                 },
                 ..Namespace::default()
             },
-            service: service(
-                &names,
-                &labels,
-                &selector_labels,
-                !workspace.template.restricted_ssh,
-            ),
+            service: service(&names, &labels, &selector_labels, web_shell),
             internal_ssh_service: internal_ssh_service(
                 &names,
                 &labels,
@@ -250,11 +242,13 @@ impl ResourceBuilder {
         &self,
         names: &WorkspaceRuntimeNames,
         labels: &BTreeMap<String, String>,
+        enabled: bool,
     ) -> (Option<Ingress>, Option<DynamicObject>) {
-        let ingress = self.web_shell_domain.as_ref().map(|domain| {
+        let domain = self.web_shell_domain.as_ref().filter(|_| enabled);
+        let ingress = domain.map(|domain| {
             higress::web_shell_ingress(names, labels, domain, self.ttyd_mtls.as_ref())
         });
-        let filter = self.web_shell_domain.as_ref().and_then(|_| {
+        let filter = domain.and_then(|_| {
             self.ttyd_mtls.as_ref().map(|mtls| {
                 envoy_filter::web_shell_san_filter(
                     names,
