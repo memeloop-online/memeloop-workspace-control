@@ -724,11 +724,7 @@ impl Database {
                             .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
                             .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
                     }
-                    if target.is_some()
-                        && operation.move_cutover_expired(super::migration::unix_timestamp()?)
-                    {
-                        return Err(StorageError::WorkspaceStorageShrinkConflict);
-                    }
+                    if target.is_some() { operation.ensure_cutover_window_open()?; }
                     transaction.commit().await?;
                     Ok(())
                 }
@@ -797,6 +793,13 @@ impl StorageShrinkOperation {
     pub(crate) fn move_cutover_expired(&self, now: i64) -> bool {
         self.move_cutover_deadline
             .is_some_and(|deadline| now >= deadline)
+    }
+
+    fn ensure_cutover_window_open(&self) -> Result<(), StorageError> {
+        if self.move_cutover_expired(super::migration::unix_timestamp()?) {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
+        Ok(())
     }
 
     fn record_source_workspace(&mut self, workspace: Workspace) {
