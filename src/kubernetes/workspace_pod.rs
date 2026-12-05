@@ -73,6 +73,10 @@ impl<'a> WorkspacePod<'a> {
         "yes"
     }
 
+    pub fn restricted_ssh(self) -> bool {
+        self.template.restricted_ssh
+    }
+
     pub fn ssh_set_env(self) -> String {
         let assignments = self
             .session_platform_env()
@@ -286,8 +290,15 @@ impl<'a> WorkspacePod<'a> {
             env(
                 "PATH",
                 &format!(
-                    "{}/.local/bin:{}/.local/share/pnpm:{}/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-                    self.home, self.home, self.home,
+                    "{}{}/.local/bin:{}/.local/share/pnpm:{}/.cargo/bin:/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
+                    if self.template.restricted_ssh {
+                        "/opt/mwc-rust/bin:"
+                    } else {
+                        ""
+                    },
+                    self.home,
+                    self.home,
+                    self.home
                 ),
             ),
             env("HOME", self.home),

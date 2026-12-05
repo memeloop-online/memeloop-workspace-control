@@ -46,7 +46,7 @@ pub(super) async fn issue(
     {
         return Err(ApiError::Forbidden);
     }
-    if workspace.state != WorkspaceState::Ready {
+    if workspace.state != WorkspaceState::Ready || workspace.template.restricted_ssh {
         return Err(ApiError::WorkspaceNotConnectable);
     }
     let issued = state

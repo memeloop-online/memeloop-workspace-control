@@ -313,6 +313,7 @@ export interface Workspace {
   workspace_user: string;
   workspace_home: string;
   buildkit: boolean;
+  restricted_ssh?: boolean;
   storage_policy: WorkspaceStoragePolicy;
   cluster_access: boolean;
   egress_policy: EgressPolicy;

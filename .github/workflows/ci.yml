@@ -8,6 +8,11 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      restricted_ssh_runtime:
+        description: Verify the Restricted Rust workspace API lifecycle and SSH on disposable K3s
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -209,6 +214,8 @@ jobs:
         run: |
           shellcheck tests/workspace_cold_start.sh
           # Permit RootlessKit's nested user namespace on this disposable Ubuntu runner.
+          apparmor_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+          trap 'sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$apparmor_userns"' EXIT
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           buildkit_image="$(awk '$1 == "buildkitImage:" {gsub(/"/, "", $2); print $2; exit}' deploy/helm/memeloop-workspace-control/values.yaml)"
           bash tests/workspace_cold_start.sh mwc-workspace-enospc \
@@ -548,12 +555,20 @@ jobs:
             echo "public Web Shell rendered without a Higress Pod selector" >&2
             exit 1
           fi
+      - name: Verify Restricted Rust workspace API lifecycle and SSH
+        if: github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime
+        timeout-minutes: 15
+        run: |
+          shellcheck images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
+          cargo build --locked --all-features --bin memeloop-workspace-control
+          bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh" linux-amd64/helm
 
   publish-images:
     needs: verify
     if: >-
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      !(github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime) &&
       needs.verify.outputs.image-inputs-changed == 'true'
     runs-on: ubuntu-latest
     permissions:

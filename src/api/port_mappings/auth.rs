@@ -44,7 +44,9 @@ pub(in crate::api) async fn authorize(
         .get_workspace(mapping.workspace_id)
         .await
         .map_err(|_| ApiError::Unauthorized)?;
-    if workspace.state != crate::workspaces::WorkspaceState::Ready {
+    if workspace.state != crate::workspaces::WorkspaceState::Ready
+        || workspace.template.restricted_ssh
+    {
         return Err(ApiError::Unauthorized);
     }
     let now = super::unix_timestamp()?;

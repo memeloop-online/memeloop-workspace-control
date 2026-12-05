@@ -80,6 +80,66 @@ fn workspace(state: WorkspaceState) -> Workspace {
     }
 }
 
+#[test]
+fn restricted_ssh_keeps_the_platform_host_key_outside_the_login_container() {
+    let mut workspace = workspace(WorkspaceState::Ready);
+    workspace.template.restricted_ssh = true;
+    let rendered = builder().build(&workspace).unwrap();
+    assert!(rendered.web_shell_ingress.is_none());
+    assert_eq!(rendered.service.spec.unwrap().ports.unwrap().len(), 1);
+
+    let pod = rendered.stateful_set.spec.unwrap().template.spec.unwrap();
+    let security = pod.security_context.as_ref().unwrap();
+    assert_eq!(security.run_as_non_root, Some(true));
+    assert_eq!(security.fs_group, Some(1000));
+    assert_eq!(
+        security.seccomp_profile.as_ref().unwrap().type_,
+        "RuntimeDefault"
+    );
+    assert_eq!(pod.automount_service_account_token, Some(false));
+    assert_ne!(pod.share_process_namespace, Some(true));
+    let mounts = |container: &k8s_openapi::api::core::v1::Container, name: &str| {
+        container
+            .volume_mounts
+            .iter()
+            .flatten()
+            .any(|mount| mount.name == name)
+    };
+    assert!(mounts(&pod.containers[1], "ssh-identity"));
+    assert!(!mounts(&pod.containers[1], "runtime-ssh"));
+    assert!(!mounts(&pod.containers[0], "ssh-identity"));
+    assert!(!mounts(&pod.containers[0], "restricted-ssh-gateway"));
+    for container in pod
+        .containers
+        .iter()
+        .chain(pod.init_containers.iter().flatten())
+    {
+        let security = container.security_context.as_ref().unwrap();
+        assert_eq!(security.allow_privilege_escalation, Some(false));
+        assert_eq!(
+            security
+                .capabilities
+                .as_ref()
+                .unwrap()
+                .drop
+                .as_ref()
+                .unwrap()[0],
+            "ALL"
+        );
+    }
+}
+
+#[test]
+fn export_regular_root_fixture() {
+    let Some(path) = std::env::var_os("MWC_RESTRICTED_SSH_ROOT_FIXTURE") else {
+        return;
+    };
+    let mut workspace = workspace(WorkspaceState::Ready);
+    workspace.template.image = std::env::var("MWC_RESTRICTED_SSH_IMAGE").unwrap();
+    let regular = builder().build(&workspace).unwrap();
+    std::fs::write(path, serde_json::to_vec(&regular.stateful_set).unwrap()).unwrap();
+}
+
 fn second_workspace(short_id: &str, id: Uuid) -> Workspace {
     let mut workspace = workspace(WorkspaceState::Ready);
     workspace.id = id;

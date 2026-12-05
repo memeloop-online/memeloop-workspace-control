@@ -44,6 +44,9 @@ pub struct WorkspaceTemplateSpec {
     pub workspace_home: String,
     #[serde(default)]
     pub buildkit: bool,
+    /// Isolated SSH-only runtime using the image's non-root workspace account.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restricted_ssh: bool,
     #[serde(default)]
     pub storage_policy: WorkspaceStoragePolicy,
     #[serde(default)]
@@ -275,6 +278,16 @@ impl WorkspaceTemplateSpec {
         {
             return Err(TemplateError::WorkspaceIdentity);
         }
+        if self.restricted_ssh
+            && (self.buildkit
+                || self.cluster_access
+                || self.desktop.is_some()
+                || self.runtime_class_name.is_some()
+                || self.workspace_user != "workspace"
+                || self.workspace_home != "/workspace")
+        {
+            return Err(TemplateError::RestrictedSsh);
+        }
         if self
             .runtime_class_name
             .as_deref()
@@ -314,6 +327,7 @@ impl WorkspaceTemplateSpec {
             workspace_user: "workspace".to_owned(),
             workspace_home: "/workspace".to_owned(),
             buildkit: false,
+            restricted_ssh: false,
             storage_policy: WorkspaceStoragePolicy::default(),
             cluster_access: false,
             egress_policy: EgressPolicy::Unrestricted,
@@ -402,6 +416,10 @@ pub enum TemplateError {
     StoragePolicy,
     #[error("template browser desktop endpoint is invalid")]
     Desktop,
+    #[error(
+        "Restricted SSH requires the standard workspace account and runtime without BuildKit, desktop, or cluster access"
+    )]
+    RestrictedSsh,
 }
 
 #[cfg(test)]
