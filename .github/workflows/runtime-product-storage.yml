@@ -246,6 +246,7 @@ jobs:
         env:
           MWC_HAIXIA_KERNEL_PROOF: ${{ inputs.haixia_kernel_proof }}
           MWC_HAIXIA_INSTALLER_PROOF: ${{ inputs.haixia_installer_proof }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           proof="$RUNNER_TEMP/k3s-integrated-online"
           mode=integrated-online
@@ -261,7 +262,7 @@ jobs:
           exit "$status"
       - name: Package the exact installer and input hashes from this rehearsal
         if: inputs.haixia_installer_proof && inputs.attest_haixia_installer
-        run: bash ops/scratch-runtime/ci/pack-haixia-installer.sh
+        run: bash ops/scratch-runtime/ci/pack-haixia-installer.sh "$RUNNER_TEMP/k3s-integrated-online"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: inputs.haixia_installer_proof && inputs.attest_haixia_installer
         with:

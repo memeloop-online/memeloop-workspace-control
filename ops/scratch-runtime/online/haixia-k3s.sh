@@ -18,6 +18,7 @@ logs=/var/log/pods
 watchdog=mwc-online-k3s-rollback
 logunit=/etc/systemd/system/mwc-online-k3s-logs.service
 unit=/org/freedesktop/systemd1/unit/k3s_2eservice
+jq() { "$base/jq-linux-amd64" "$@"; }
 bus() { busctl --json=short get-property org.freedesktop.systemd1 "$unit" org.freedesktop.systemd1.Service "$1"; }
 die() { printf '%s\n' "$*" >&2; exit 1; }
 sum() { sha256sum "$1" | cut -d ' ' -f 1; }
@@ -25,8 +26,7 @@ real() { realpath -e -- "$1"; }
 active_main() { systemctl show "$service" -p MainPID --value; }
 engine() { pgrep -P "$1" -x containerd; }
 absent() { [[ ! -e $1 && ! -L $1 ]]; }
-host_guard() {
- [[ $EUID == 0 && $(readlink /proc/self/ns/mnt) == "$(readlink /proc/1/ns/mnt)" ]] || die 'Use the host mount namespace directly'
+unit_guard() {
  [[ $(systemctl show "$service" -p KillMode --value) == process ]] || die 'K3s must use KillMode=process'
  for property in ExecStop ExecStopPost; do
   bus "$property" | jq -e '.data | length == 0' >/dev/null || die "Unexpected K3s ${property}"
@@ -208,19 +208,21 @@ ExecStart=$base/switch prepare-logs
 UNIT
 }
 stage() {
- local directory=$1 manifest_sha=$2 host=$3 name
- [[ $(hostname) == "$host" && $manifest_sha =~ ^[0-9a-f]{64}$ ]] || die 'Host or independently verified manifest digest does not match'
- check_argv "$original"
+ local directory=$1 manifest_sha=$2 host=$3 name actual_host
+ IFS= read -r actual_host < /proc/sys/kernel/hostname
+ [[ $actual_host == "$host" && $manifest_sha =~ ^[0-9a-f]{64}$ ]] || die 'Host or independently verified manifest digest does not match'
  for path in "$base" "$dropin" "$logunit" "$fragment" "$native_cfg" "$runsc_cfg"; do absent "$path" || die "Already present: $path"; done
  grep -Fx "imports = [\"$containerd/config-v3.toml.d/*.toml\"]" "$containerd/config.toml" >/dev/null || die 'Existing K3s runtime does not read scoped TOML fragments'
  [[ -d $logs && ! -L $logs ]] && ! mountpoint -q "$logs" || die 'A different setup already owns the Pod log mount'
  mkdir -m 0700 "$base"
- for name in SHA256SUMS k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2; do
+ for name in SHA256SUMS k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 jq-linux-amd64; do
   install -m 0600 "$directory/$name" "$base/"
  done
  test "$(sum "$base/SHA256SUMS")" = "$manifest_sha"
- (cd "$base"; awk 'NF != 2 || $1 !~ /^[a-f0-9]+$/ || length($1)!=64 || $2 !~ /^(k3s-integrated-bundle-proof|integrated-packaging\.json|mwc-runtime-wrapper|mwc-runsc-wrapper|gvisor\.tar\.bz2)$/ {exit 1} {print $2}' SHA256SUMS | sort -u | grep -xcE '.+' | grep -qx 5; sha256sum --strict -c SHA256SUMS)
- chmod 0700 "$base"/{k3s-integrated-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper}
+ (cd "$base"; awk 'NF != 2 || $1 !~ /^[a-f0-9]+$/ || length($1)!=64 || $2 !~ /^(k3s-integrated-bundle-proof|integrated-packaging\.json|mwc-runtime-wrapper|mwc-runsc-wrapper|gvisor\.tar\.bz2|jq-linux-amd64)$/ {exit 1} {print $2}' SHA256SUMS | sort -u | grep -xcE '.+' | grep -qx 6; sha256sum --strict -c SHA256SUMS)
+ chmod 0700 "$base"/{k3s-integrated-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper,jq-linux-amd64}
+ unit_guard
+ check_argv "$original"
  jq -er --arg d "$data" '$d+"/"+.stock_asset_sha256' "$base/integrated-packaging.json" > "$base/stock"
  jq -er --arg d "$data" '$d+"/"+.candidate_asset_sha256' "$base/integrated-packaging.json" > "$base/candidate"
  readlink "$data/previous" > "$base/previous" || test ! -e "$data/previous"
@@ -325,12 +327,13 @@ rollback() {
  if systemctl is-active --quiet "$watchdog.timer"; then systemctl stop "$watchdog.timer"; fi
  rm -f -- "$base/armed" "$base/confirmed" "$base/stop-attempted"
 }
-host_guard
+[[ $EUID == 0 && $(readlink /proc/self/ns/mnt) == "$(readlink /proc/1/ns/mnt)" ]] || die 'Use the host mount namespace directly'
 case "${1:-}" in
  stage|activate|status|confirm) [[ $(uname -rm) == '7.0.12-arch1-1 x86_64' ]] || die 'Requires the rehearsed Arch kernel' ;;
 esac
 exec 9>/run/mwc-online-k3s.lock
 flock -x -w 195 9
+if [[ ${1:-} != stage ]]; then unit_guard; fi
 case "${1:-}" in
  stage) [[ $# == 4 ]]; stage "$2" "$3" "$4" ;;
  activate) activate ;;

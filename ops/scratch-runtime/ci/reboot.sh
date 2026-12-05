@@ -146,7 +146,25 @@ if [[ $mode == integrated-* ]]; then
     "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
     "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "$dir/"{gvisor.tar.gz,public-input-sha256sums} ubuntu@127.0.0.1:mwc-ci/
   if [[ $mode == integrated-haixia-installer ]]; then
-    scp -q "${options[@]}" -P 22345 "$src/online/haixia-k3s.sh" "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" ubuntu@127.0.0.1:mwc-ci/
+    jq_release='https://github.com/jqlang/jq/releases/download/jq-1.8.2'
+    jq_commit=34f7186b86743a083a589741b6cea95293524108
+    jq_sha=b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
+    jq_source_sha=71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af
+    fetch jq-linux-amd64 "$jq_release/jq-linux-amd64" "$jq_sha"
+    fetch jq-1.8.2.tar.gz "$jq_release/jq-1.8.2.tar.gz" "$jq_source_sha"
+    fetch jq-attestation.json "$jq_release/jq-attestation.json" \
+      01e9619236573939473c0f2eb2c5c38dc0f066fbdc89a5357a6f3f2954e00eed
+    for asset in jq-linux-amd64 jq-1.8.2.tar.gz; do
+      gh attestation verify "$dir/$asset" --bundle "$dir/jq-attestation.json" --repo jqlang/jq \
+        --signer-workflow jqlang/jq/.github/workflows/ci.yml --source-digest "$jq_commit" --deny-self-hosted-runners
+    done
+    tar -xOzf "$dir/jq-1.8.2.tar.gz" jq-1.8.2/COPYING > "$dir/jq-COPYING"
+    tar -xOzf "$dir/jq-1.8.2.tar.gz" jq-1.8.2/vendor/oniguruma/COPYING > "$dir/oniguruma-COPYING"
+    jq -n --arg release "$jq_release" --arg commit "$jq_commit" --arg bin "$jq_sha" --arg source "$jq_source_sha" \
+      '{source_commit:$commit,binary_url:($release+"/jq-linux-amd64"),binary_sha256:$bin,
+        source_url:($release+"/jq-1.8.2.tar.gz"),source_sha256:$source}' > "$dir/jq-origin.json"
+    scp -q "${options[@]}" -P 22345 "$src/online/haixia-k3s.sh" "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" \
+      "$dir/jq-linux-amd64" ubuntu@127.0.0.1:mwc-ci/
   fi
   status=0
   guest sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh "$mode" 2>&1 | tee "$dir/integrated-proof.log" || status=$?

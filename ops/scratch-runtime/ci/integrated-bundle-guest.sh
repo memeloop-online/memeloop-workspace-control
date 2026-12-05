@@ -121,7 +121,19 @@ case "$1" in
 esac
 mkdir -p "$base"/{gvisor,shims,state/mwc-native,state/mwc-runsc,evidence} /var/lib/mwc-ci-server
 apt-get update
-DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs jq bzip2
+packages=(lvm2 thin-provisioning-tools xfsprogs bzip2)
+if ! $installer; then packages+=(jq); fi
+DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${packages[@]}"
+if $installer; then
+ # The Ubuntu CI image may include either command. Keep them out of the
+ # disposable guest's PATH, including the systemd watchdog's environment.
+ for tool in jq hostname; do
+  if path=$(type -P "$tool"); then mv -- "$path" "$base/$tool.system-disabled"; fi
+  if type -P "$tool" >/dev/null; then exit 1; fi
+ done
+ chmod 0700 "$src/jq-linux-amd64"
+ jq() { "$src/jq-linux-amd64" "$@"; }
+fi
 install -m 0755 "$src/k3s" "$src/k3s-integrated-bundle-proof" "$src/mwc-runtime-wrapper" "$src/mwc-runsc-wrapper" "$base/"
 tar -xzf "$src/gvisor.tar.gz" -C "$base/gvisor"
 "$base/k3s" ctr version --help >/dev/null
@@ -286,12 +298,12 @@ log_inode=$(stat -c '%d:%i' "$pod_log_root")
 if $installer; then
  package="$base/installation-input"
  install -d -m 0700 "$package"
- for name in k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2; do
+ for name in k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 jq-linux-amd64; do
   cp "$src/$name" "$package/"
  done
- (cd "$package"; sha256sum k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 > SHA256SUMS)
- /bin/bash "$src/haixia-k3s.sh" stage "$package" "$(sha256sum "$package/SHA256SUMS" | cut -d ' ' -f 1)" "$(hostname)" > "$online_out/staged-unit-signature.txt"
- (cd /var/lib/mwc-online-k3s; sha256sum switch k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 SHA256SUMS) > "$online_out/installer-inputs.sha256"
+ (cd "$package"; sha256sum k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 jq-linux-amd64 > SHA256SUMS)
+ /bin/bash "$src/haixia-k3s.sh" stage "$package" "$(sha256sum "$package/SHA256SUMS" | cut -d ' ' -f 1)" "$(< /proc/sys/kernel/hostname)" > "$online_out/staged-unit-signature.txt"
+ (cd /var/lib/mwc-online-k3s; sha256sum switch k3s-integrated-bundle-proof integrated-packaging.json mwc-runtime-wrapper mwc-runsc-wrapper gvisor.tar.bz2 jq-linux-amd64 SHA256SUMS) > "$online_out/installer-inputs.sha256"
  /var/lib/mwc-online-k3s/switch activate
 else
  mount --bind "$pod_log_root" "$pod_log_root"
@@ -359,5 +371,6 @@ jq -es 'length==3 and (map(.boot_id)|unique|length)==1 and (map(.worker_pid)|uni
 kube delete pod ci-stock-native ci-stock-gvisor --wait --timeout=120s
 reclaim_online_pv default ci-stock-native ci-stock-gvisor
 jq -n --argjson installer "$installer" \
- '{integrated_agent:true,same_installer_and_watchdog_executed:$installer,stock_ids_and_volumes_preserved:true,stock_csi_pods_preserved:true,
+ '{integrated_agent:true,same_installer_and_watchdog_executed:$installer,without_system_jq_or_hostname:$installer,
+   stock_ids_and_volumes_preserved:true,stock_csi_pods_preserved:true,
    service_and_cri_rollback:true,stable_package_links_reverted:true,new_stock_after_rollback:true,release_candidate:false}' > "$online_out/receipt.json"
