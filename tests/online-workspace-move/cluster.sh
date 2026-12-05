@@ -20,8 +20,32 @@ fetch calico.yaml https://raw.githubusercontent.com/projectcalico/calico/v3.31.3
   4b2e4053abc87427c214128f0e1b065d2f0dbadeb6be4ca3bdc6754e33af0ca7
 fetch chart.tgz https://github.com/topolvm/topolvm/releases/download/topolvm-chart-v17.2.0/topolvm-17.2.0.tgz \
   4b6c070da0b38f098c9ef6b6a38ef4e2dfff52adecedc280ad92bfab408f90ee
+# Use the same host-lvmd topology as v0.41.1 test/e2e/Makefile's kind
+# target. Its default LVM command enters PID 1 and runs /sbin/lvm: the VGs
+# and LVM userspace here belong to the runner, not the nested kind workers.
+image=ghcr.io/topolvm/topolvm-with-sidecar@sha256:70548dbe0c6addcccf79a557f29e95db2e6dc2cba2102988c91f30086004d0fc
+cid=$(docker create "$image" /lvmd)
+docker cp "$cid:/hypertopolvm" "$dir/lvmd"
+docker rm "$cid" >/dev/null
+storage_diagnostics() {
+  local rc=$?
+  trap - EXIT
+  if ((rc)); then
+    for n in 1 2; do
+      sudo journalctl -u "mwc-ci-lvmd$n" --no-pager -n 80 > "$dir/evidence/lvmd$n.log" || true
+    done
+    if [[ -s $KUBECONFIG ]]; then
+      kubectl -n topolvm-system get ds,deploy,pods -o wide > "$dir/evidence/driver-objects.txt" || true
+      kubectl -n topolvm-system get events > "$dir/evidence/driver-events.txt" || true
+      kubectl -n topolvm-system logs -l app.kubernetes.io/instance=topolvm \
+        --all-containers --prefix --tail=40 > "$dir/evidence/driver.log" 2>&1 || true
+    fi
+  fi
+  exit "$rc"
+}
+trap storage_diagnostics EXIT
 for n in 1 2; do
-  mkdir "$dir/kubelet$n"
+  mkdir "$dir/kubelet$n" "$dir/lvmd$n"
   sudo mount --bind "$dir/kubelet$n" "$dir/kubelet$n"
   sudo mount --make-rshared "$dir/kubelet$n"
   for role in home scratch; do
@@ -31,12 +55,18 @@ for n in 1 2; do
     sudo vgcreate "mwc-ci-$n-$role" "$device"
     sudo lvcreate -L 3G --poolmetadatasize 32M -T "mwc-ci-$n-$role/pool"
   done
+  jq -n --arg n "$n" --arg socket "$dir/lvmd$n/lvmd.sock" '
+    {"socket-name":$socket,"device-classes":(["home","scratch"]|map({name:("mwc-ci-"+.),
+    "volume-group":("mwc-ci-"+$n+"-"+.),type:"thin",default:(.=="scratch"),"spare-gb":0,
+    "thin-pool":{name:"pool","overprovision-ratio":4}}))}' > "$dir/lvmd$n.json"
+  sudo systemd-run --unit="mwc-ci-lvmd$n" "$dir/lvmd" --config="$dir/lvmd$n.json" --metrics-bind-address=
 done
 jq -n --arg dir "$dir" '
   {kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",
    networking:{disableDefaultCNI:true,podSubnet:"192.168.0.0/16"},
    nodes:([{role:"control-plane"}]+[1,2|{role:"worker",extraMounts:[
      {hostPath:"/dev",containerPath:"/dev"},
+     {hostPath:($dir+"/lvmd"+tostring),containerPath:"/tmp/topolvm"},
      {hostPath:($dir+"/kubelet"+tostring),containerPath:"/var/lib/kubelet",propagation:"Bidirectional"}]}])}
 ' > "$dir/kind.json"
 "$dir/kind" create cluster --name move --config "$dir/kind.json" --kubeconfig "$KUBECONFIG" \
@@ -44,18 +74,35 @@ jq -n --arg dir "$dir" '
 kubectl apply --server-side -f "$dir/calico.yaml"
 kubectl wait --for=condition=Ready node --all --timeout=5m
 kubectl label node move-worker move-worker2 mwc-ci-storage=true
-jq -n '
-  def classes($n): ["home","scratch"] | map({name:("mwc-ci-"+.),
-    "volume-group":("mwc-ci-"+$n+"-"+.),type:"thin",default:(.=="scratch"),"spare-gb":0,
-    "thin-pool":{name:"pool","overprovision-ratio":4}});
-  {node:{nodeSelector:{"mwc-ci-storage":"true"}},
-   lvmd:{nodeSelector:{"kubernetes.io/hostname":"move-worker"},deviceClasses:classes("1"),
-     additionalConfigs:[{nodeSelector:{"kubernetes.io/hostname":"move-worker2"},deviceClasses:classes("2")} ]}}
-' > "$dir/topology.json"
+for node in move-worker move-worker2; do
+  docker exec "$node" test -S /tmp/topolvm/lvmd.sock
+done
 helm install topolvm "$dir/chart.tgz" -n topolvm-system --create-namespace \
-  -f tests/runtime-product-vm/topolvm-values.yaml -f "$dir/topology.json" --wait --timeout=6m
+  -f tests/runtime-product-vm/topolvm-values.yaml --set lvmd.managed=false \
+  --set-string node.nodeSelector.mwc-ci-storage=true,node.lvmdSocket=/tmp/topolvm/lvmd.sock --wait --timeout=6m
 kubectl get node -o wide > "$dir/evidence/nodes.txt"
 sudo lvs -o vg_name,vg_uuid,lv_name,lv_uuid > "$dir/evidence/lvm.txt"
+for n in move-worker move-worker2; do
+  kubectl wait --for=jsonpath='{.metadata.labels.topology\.topolvm\.io/node}'="$n" "node/$n" --timeout=3m
+  kubectl get "csinode/$n" -o json | jq -e \
+    'any(.spec.drivers[]?; .name=="topolvm.io" and (.topologyKeys|index("topology.topolvm.io/node")!=null))' >/dev/null
+done
+# Helm readiness does not prove WFFC can schedule a 1Gi claim for each
+# class on each worker. Check the actual scheduler inputs before MWC starts.
+for attempt in {1..60}; do
+  kubectl get csistoragecapacities.storage.k8s.io -n topolvm-system -o json |
+    jq '[.items[]|{storageClassName,nodeTopology,capacity,maximumVolumeSize}]' > "$dir/evidence/advertised-capacity.json"
+  if jq -e '
+    def bytes: capture("^(?<n>[0-9]+)(?<u>Ki|Mi|Gi|Ti)?$") |
+      (.n|tonumber) * ({"Ki":1024,"Mi":1048576,"Gi":1073741824,"Ti":1099511627776}[.u//""]//1);
+    . as $all | all(("move-worker","move-worker2"); . as $n |
+      all(("mwc-ci-home","mwc-ci-scratch"); . as $c | any($all[];
+        .nodeTopology.matchLabels["topology.topolvm.io/node"]==$n and .storageClassName==$c
+        and ((.capacity//"0"|bytes)>=1073741824) and ((.maximumVolumeSize//.capacity//"0"|bytes)>=1073741824))))' \
+      "$dir/evidence/advertised-capacity.json" >/dev/null; then break; fi
+  if ((attempt==60)); then echo 'TopoLVM did not advertise all four 1Gi placements' >&2; exit 1; fi
+  sleep 2
+done
 
 # A single-platform OCI manifest is referenced by digest, not by a mutable CI
 # tag. Import the same blob under its digest on both nodes without a registry.

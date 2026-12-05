@@ -65,7 +65,7 @@ cleanup() {
       capacity:(.metadata.annotations//{}|with_entries(select(.key|startswith("capacity.topolvm.io/")))),
       taints:.spec.taints,allocatable:.status.allocatable}]' > "$dir/evidence/node-scheduling.json" || true
     kubectl get csinodes -o json | jq '[.items[]|{node:.metadata.name,
-      driver:[.spec.drivers[]|select(.name=="topolvm.io")|{name,topologyKeys}]}]' \
+      driver:[.spec.drivers[]?|select(.name=="topolvm.io")|{name,topologyKeys}]}]' \
       > "$dir/evidence/csi-registration.json" || true
     kubectl get csistoragecapacities.storage.k8s.io -A -o json | jq '[.items[] |
       select(.storageClassName=="mwc-ci-home" or .storageClassName=="mwc-ci-scratch") |
