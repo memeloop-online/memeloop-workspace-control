@@ -167,6 +167,56 @@ verify_peer() {
   w exec "$name" -- sh -euc 'for v in home scratch; do test "$(cat "/mnt/$v/check")" = "$v"; printf %s "$v" > "/mnt/$v/recheck"; test "$(cat "/mnt/$v/recheck")" = "$v"; done'
 }
 
+peer_volume_identities() {
+  local role claim pv
+  for role in home scratch; do
+    claim=$(w get pvc "storage-peer-$role" -o json)
+    pv=$(jq -er '.spec.volumeName' <<< "$claim")
+    jq -c '[.metadata.uid,.spec.volumeName] | .[]' <<< "$claim"
+    k get pv "$pv" -o json | jq -c '[.metadata.uid,.spec.csi.volumeHandle] | .[]'
+  done
+}
+
+verify_live_read_only_mounts() {
+  local reader=storage-peer-reader dir="$evidence/live-read-only" before source_node
+  mkdir "$dir"
+  before=$(peer_volume_identities)
+  source_node=$(w get pod storage-peer -o jsonpath='{.spec.nodeName}')
+  jq -n --arg n "$reader" --arg node "$source_node" --arg image "$image" '
+    def roles: ["home","scratch"];
+    {apiVersion:"v1",kind:"Pod",metadata:{name:$n},spec:{serviceAccountName:"fixture",
+      automountServiceAccountToken:false,nodeName:$node,
+      containers:[{name:"fixture",image:$image,imagePullPolicy:"IfNotPresent",command:["sleep","3600"],
+        volumeMounts:(roles | map({name:.,mountPath:("/mnt/"+.),readOnly:true}))}],
+      volumes:(roles | map({name:.,persistentVolumeClaim:{claimName:("storage-peer-"+.),readOnly:true}}))}}' | w create -f -
+  if ! w wait --for=condition=Ready "pod/$reader" --timeout=90s > "$dir/reader-wait.txt" 2>&1; then
+    w get events --field-selector "involvedObject.kind=Pod,involvedObject.name=$reader" -o json > "$dir/reader-events.json"
+    jq -n --arg node "$source_node" --slurpfile events "$dir/reader-events.json" '
+      {outcome:"reader_not_ready", node:$node,
+       events:[$events[0].items[] | {reason,message}]}' > "$dir/result.json"
+    cat "$dir/result.json"
+    return 1
+  fi
+  w exec "$reader" -- sh -euc '
+    for v in home scratch; do
+      test "$(cat "/mnt/$v/check")" = "$v"
+      awk -v target="/mnt/$v" '\''$5 == target && $6 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }'\'' /proc/self/mountinfo
+      if touch "/mnt/$v/reader-write"; then
+        echo "reader unexpectedly wrote to $v" >&2
+        exit 1
+      fi
+    done'
+  w exec storage-peer -- sh -euc 'for v in home scratch; do printf "%s-live" "$v" > "/mnt/$v/live"; done'
+  w exec "$reader" -- sh -euc 'for v in home scratch; do test "$(cat "/mnt/$v/live")" = "$v-live"; done'
+  w delete pod "$reader" --timeout=90s
+  verify_peer
+  test "$(peer_volume_identities)" = "$before"
+  jq -n --arg node "$source_node" '{outcome:"passed",node:$node,volumes:["home","scratch"],
+    reader_mounts_read_only:true,reader_write_rejected:true,source_changes_visible_to_reader:true,
+    same_source_pod_container_and_volumes_after_reader_deletion:true}' > "$dir/result.json"
+  cat "$dir/result.json"
+}
+
 if [[ $measure == queue ]]; then
   # shellcheck source=/dev/null
   source "$suite/measure-queue.sh"
@@ -210,6 +260,9 @@ for variant in stock patched; do
     reclaim_fixture "$name"
   done
 done
+if [[ $measure == node ]]; then
+  verify_live_read_only_mounts
+fi
 k -n topolvm-system set image "$workload" "$driver=$stock_image"
 k -n topolvm-system rollout status "$workload" --timeout=180s
 k -n topolvm-system exec "$workload" -c "$driver" -- "/$driver" --version | grep -Fx "$driver version $baseline_version"
