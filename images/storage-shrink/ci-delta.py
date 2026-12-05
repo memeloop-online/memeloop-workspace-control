@@ -13,6 +13,7 @@ import sys
 import time
 
 from storage_move import canonical_proof
+from delta_links import linked_names, source_ids, split_stale_links
 
 
 TIMESTAMP = 1_700_000_000_123_456_789
@@ -39,6 +40,7 @@ def seed(root):
     (root / "swap").mkdir()
     (root / "swap" / "old-child").touch()
     os.mkfifo(root / "fifo", 0o640)
+    os.link(root / "fifo", root / "fifo-alias")
     opaque = root / "same-size-and-mtime"
     opaque.write_bytes(random.Random(20261205).randbytes(4 << 20))
     os.chown(opaque, 31017, 31018)
@@ -55,6 +57,8 @@ def seed(root):
         data.write(b"first")
         data.seek(16 << 20)
         data.write(b"last")
+    for alias in ("sparse-a", "sparse-b", "sparse-c"):
+        os.link(root / "sparse", root / alias)
     timestamp(opaque)
     timestamp(root / "tree")
     timestamp(root)
@@ -90,9 +94,13 @@ def compare(source, target, role):
     return a == b, (time.monotonic_ns() - started) / 1e6
 
 
-def copy(source, target, *, delta=False):
+def copy(source, target, *, delta=False, prepare_links=True):
     options = ["--checksum", "--delete", "--no-whole-file", "--stats"] if delta else []
     started = time.monotonic_ns()
+    if delta and prepare_links:
+        groups = linked_names(target)
+        ids = source_ids(source, (name for names in groups for name in names))
+        split_stale_links(target, groups, ids)
     output = subprocess.check_output(
         [*RSYNC, *options, "--", f"{source}/", f"{target}/"], text=True,
         env={**os.environ, "LC_ALL": "C"},
@@ -136,13 +144,37 @@ def exercise(base):
     (source / "split-identical-alias").unlink()
     shutil.copy2(source / "tree" / "split-identical", source / "split-identical-alias")
     assert not (source / "tree" / "split-identical").samefile(source / "split-identical-alias")
-    timing = copy(source, target, delta=True)
+    timing = copy(source, target, delta=True, prepare_links=False)
     matched, timing["proof_ms"] = compare(source, target, "home")
     retained_link = (target / "tree" / "split-identical").samefile(target / "split-identical-alias")
     assert matched == (not retained_link), "byte-identical split has an unexpected proof mismatch"
-    print(json.dumps({"phase": "byte-identical-hardlink-split", "volume": "home",
+    print(json.dumps({"phase": "plain-rsync-byte-identical-split", "volume": "home",
                       "canonical_proof_equal": matched,
                       "eligible_for_cutover": matched, **timing}), flush=True)
+
+    for role in ("home", "tmp"):
+        source, target = (base / f"{side}-{role}" for side in ("source", "target"))
+        # One sparse inode becomes two independent pairs. An unrelated inode
+        # and the valid links within each pair must not be broken.
+        for name in ("sparse-b", "sparse-c", "fifo-alias"):
+            (source / name).unlink()
+        subprocess.run(["cp", "-p", "--sparse=always", "--", source / "sparse",
+                        source / "sparse-b"], check=True)
+        os.link(source / "sparse-b", source / "sparse-c")
+        os.mkfifo(source / "fifo-alias", 0o640)
+        untouched = (target / "same-size-and-mtime").stat().st_ino
+        assert (target / "sparse").samefile(target / "sparse-b")
+        timing = copy(source, target, delta=True)
+        matched, timing["proof_ms"] = compare(source, target, role)
+        assert matched, f"{role} split repair differs from complete source proof"
+        assert timing["literal_bytes"] == 0, timing
+        assert (target / "same-size-and-mtime").stat().st_ino == untouched
+        assert not (target / "sparse").samefile(target / "sparse-b")
+        assert (target / "sparse-b").samefile(target / "sparse-c")
+        assert (target / "sparse-b").stat().st_blocks * 512 < (target / "sparse-b").stat().st_size
+        assert not (target / "fifo").samefile(target / "fifo-alias")
+        print(json.dumps({"phase": "reconciled-hardlink-splits", "volume": role,
+                          "canonical_proof_equal": matched, **timing}), flush=True)
 
 
 if __name__ == "__main__":
