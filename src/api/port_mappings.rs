@@ -119,6 +119,11 @@ pub(super) async fn create(
     {
         return Err(ApiError::Forbidden);
     }
+    if workspace.template.restricted_ssh {
+        return Err(ApiError::BadRequest(
+            "port mappings are unavailable for SSH-only workspaces",
+        ));
+    }
     if workspace.state != crate::workspaces::WorkspaceState::Ready {
         return Err(ApiError::WorkspaceNotConnectable);
     }
@@ -302,7 +307,9 @@ pub(super) async fn open(
     {
         return Err(ApiError::Forbidden);
     }
-    if workspace.state != crate::workspaces::WorkspaceState::Ready {
+    if workspace.state != crate::workspaces::WorkspaceState::Ready
+        || workspace.template.restricted_ssh
+    {
         return Err(ApiError::WorkspaceNotConnectable);
     }
     let mapping = state.database.get_port_mapping(mapping_id).await?;

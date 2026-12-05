@@ -140,7 +140,11 @@ impl ResourceBuilder {
         };
 
         let injections = materialization::build(&names, &labels, &[])?;
-        let (web_shell_ingress, web_shell_envoy_filter) = self.web_shell_resources(&names, &labels);
+        let (web_shell_ingress, web_shell_envoy_filter) = if workspace.template.restricted_ssh {
+            (None, None)
+        } else {
+            self.web_shell_resources(&names, &labels)
+        };
         Ok(DesiredResources {
             scratch_claim: (replicas > 0 && workspace.scratch_volume_binding.is_none())
                 .then(|| workload::scratch_claim(self, &names, &stable_labels, workspace)),
@@ -152,7 +156,12 @@ impl ResourceBuilder {
                 },
                 ..Namespace::default()
             },
-            service: service(&names, &labels, &selector_labels),
+            service: service(
+                &names,
+                &labels,
+                &selector_labels,
+                !workspace.template.restricted_ssh,
+            ),
             internal_ssh_service: internal_ssh_service(
                 &names,
                 &labels,
@@ -338,7 +347,11 @@ impl ResourceBuilder {
         workspace: &Workspace,
         mapping: &crate::storage::PortMapping,
     ) -> Result<Option<(Service, Ingress, NetworkPolicy)>, BuildError> {
-        let Some(domain) = self.port_mapping_domain.as_deref() else {
+        let Some(domain) = self
+            .port_mapping_domain
+            .as_deref()
+            .filter(|_| !workspace.template.restricted_ssh)
+        else {
             return Ok(None);
         };
         workspace.runtime.validate_for_workspace(

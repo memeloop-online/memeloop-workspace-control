@@ -60,7 +60,7 @@ pub(super) async fn workspace_response(
         state.config.ssh_public_host.as_deref(),
         connectable,
     );
-    let web_shell_url = connectable
+    let web_shell_url = (connectable && !workspace.template.restricted_ssh)
         .then(|| {
             state
                 .config

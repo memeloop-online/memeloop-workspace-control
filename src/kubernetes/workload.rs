@@ -24,10 +24,13 @@ use crate::{
 };
 
 use super::{
-    ResolvedPlacement, ResourceBuilder, namespaced_metadata, resource_helpers::pod_labels,
+    ResolvedPlacement, ResourceBuilder, namespaced_metadata,
+    resource_helpers::{mount, pod_labels},
     workspace_pod::WorkspacePod,
 };
 
+#[path = "workload_restricted_ssh.rs"]
+pub(super) mod restricted_ssh;
 #[path = "workload_ttyd.rs"]
 mod ttyd;
 
@@ -91,7 +94,9 @@ fn containers(
     if let Some(buildkit) = pod.buildkit_container(&builder.buildkit_image) {
         containers.push(buildkit);
     }
-    containers.push(ttyd::container(builder, pod, route_key));
+    if !workspace.template.restricted_ssh {
+        containers.push(ttyd::container(builder, pod, route_key));
+    }
     containers
 }
 
@@ -109,7 +114,7 @@ fn pod_spec(
         Vec::new()
     };
     let cluster_access = workspace.template.cluster_access;
-    PodSpec {
+    let mut spec = PodSpec {
         automount_service_account_token: Some(cluster_access),
         service_account_name: cluster_access.then(|| names.service_account.clone()),
         runtime_class_name: workspace.template.runtime_class_name.clone(),
@@ -127,10 +132,14 @@ fn pod_spec(
             workspace,
             names,
             builder.ttyd_mtls.as_ref(),
-            builder.http_proxy_enabled(),
+            builder.http_proxy_enabled() && !workspace.template.restricted_ssh,
         )),
         ..PodSpec::default()
+    };
+    if workspace.template.restricted_ssh {
+        restricted_ssh::configure(&mut spec, pod, &workspace.template.image);
     }
+    spec
 }
 
 fn placement_affinity(

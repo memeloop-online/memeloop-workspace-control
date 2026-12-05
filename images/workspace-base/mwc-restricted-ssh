@@ -1,0 +1,78 @@
+#!/bin/sh
+set -eu
+
+platform=/etc/workspace-platform
+runtime=/run/mwc-ssh
+peers=/run/mwc-ssh-peers
+config=/var/run/workspace-injections/config
+secret=/var/run/workspace-injections/secret
+
+case "$1" in
+    init)
+        scratch=/var/lib/mwc/workspace-scratch
+        mkdir -p "$scratch/tmp" "$scratch/workspace-cache" "$scratch/codex-session-scratch"
+
+        # Each server mounts only its own runtime directory. The shared input
+        # to both servers contains public keys and is read-only after this init.
+        gateway=/run/mwc-ssh-gateway
+        rm -f "$runtime/workspace_host" "$runtime/workspace_host.pub" \
+            "$gateway/workspace_client" "$gateway/workspace_client.pub"
+        ssh-keygen -q -t ed25519 -N '' -f "$runtime/workspace_host"
+        ssh-keygen -q -t ed25519 -N '' -f "$gateway/workspace_client"
+        cp "$gateway/workspace_client.pub" "$peers/workspace_client.pub"
+        printf 'mwc-stage-workspace ' > "$peers/known_hosts"
+        cat "$runtime/workspace_host.pub" >> "$peers/known_hosts"
+        ;;
+    workspace)
+        mkdir -p "$MWC_BUILD_SCRATCH/tmp" "$MWC_BUILD_SCRATCH/cache" \
+            "$MWC_BUILD_SCRATCH/cargo-target"
+        exec /usr/sbin/sshd -D -e -f "$platform/restricted_workspace_sshd"
+        ;;
+    gateway)
+        install -m 0600 /etc/ssh/platform/ssh_host_ed25519_key "$runtime/mwc_host"
+        exec /usr/sbin/sshd -D -e -f "$platform/restricted_gateway_sshd"
+        ;;
+    workspace-keys)
+        cat "$peers/workspace_client.pub"
+        ;;
+    gateway-keys)
+        # The same materialization as the regular SSH profile supplies keys.
+        # Stay within one kubelet projection epoch during key lookup.
+        config_epoch=$(readlink "$config/..data")
+        secret_epoch=$(readlink "$secret/..data")
+        config="$config/$config_epoch"
+        secret="$secret/$secret_epoch"
+        cmp -s "$config/injection-layout" "$secret/injection-layout"
+        jq -r '.files[] | select(.kind == "ssh_public_key") | [.object, .data_key] | @tsv' \
+            "$config/workspace-files.json" |
+        while IFS="$(printf '\t')" read -r object key; do
+            case "$object" in
+                config_map) cat "$config/$key" ;;
+                secret) cat "$secret/$key" ;;
+            esac
+            printf '\n'
+        done
+        ;;
+    relay)
+        tty=-T
+        if [ -n "${SSH_TTY:-}" ]; then tty=-tt; fi
+        set -- -F /dev/null "$tty" -p 2223 -o BatchMode=yes \
+            -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$peers/known_hosts" \
+            -o HostKeyAlias=mwc-stage-workspace -o IdentitiesOnly=yes \
+            -i "$runtime/workspace_client" -- workspace@127.0.0.1
+        if [ -n "${SSH_ORIGINAL_COMMAND:-}" ]; then
+            # Keep the remote command out of the trusted relay's option and
+            # shell parsing. Its first character cannot begin a client option.
+            set -- "$@" "mwc-command $SSH_ORIGINAL_COMMAND"
+        fi
+        exec ssh "$@"
+        ;;
+    shell)
+        cd /workspace
+        case "${SSH_ORIGINAL_COMMAND:-}" in
+            'mwc-command '*) exec /bin/bash -c -- "${SSH_ORIGINAL_COMMAND#mwc-command }" ;;
+            '') exec /bin/bash -i ;;
+            *) exit 64 ;;
+        esac
+        ;;
+esac

@@ -59,7 +59,7 @@ impl ResourceBuilder {
         workspace: &Workspace,
         mappings: &[PortMapping],
     ) -> Result<Option<ConfigMap>, BuildError> {
-        if !self.http_proxy_enabled() {
+        if !self.http_proxy_enabled() || workspace.template.restricted_ssh {
             return Ok(None);
         }
         let runtime = self.runtime_names(workspace)?;

@@ -8,6 +8,11 @@ on:
       - 'v*'
   pull_request:
   workflow_dispatch:
+    inputs:
+      restricted_ssh_runtime:
+        description: Verify the Restricted Rust SSH runtime on disposable K3s
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -168,6 +173,12 @@ jobs:
         env:
           MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
           MWC_COLD_START_FIXTURE_DIR: ${{ runner.temp }}/mwc-cold-start-fixtures
+      - name: Verify Restricted Rust SSH admission and login
+        if: github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime
+        timeout-minutes: 15
+        run: |
+          shellcheck images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
+          bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh"
       - name: Measure reconcile worker service time at 32 and 64 slots
         id: worker-sweep
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
@@ -554,6 +565,7 @@ jobs:
     if: >-
       (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      !(github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime) &&
       needs.verify.outputs.image-inputs-changed == 'true'
     runs-on: ubuntu-latest
     permissions:
