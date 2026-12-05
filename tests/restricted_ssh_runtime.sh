@@ -47,6 +47,8 @@ k wait --for=condition=Ready "node/$unit" --timeout=120s
 k create namespace "$ns"
 k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted \
   pod-security.kubernetes.io/enforce-version=v1.36
+# Pod admission requires the default ServiceAccount even with token mounting disabled.
+k wait --for=create serviceaccount/default --timeout=30s
 
 # A StatefulSet dry-run alone does not exercise Pod Security enforcement.
 # Complete a direct Pod render with the Home reference the StatefulSet
@@ -61,7 +63,11 @@ if k create --dry-run=server -f "$dir/root.json" > "$dir/root.log" 2>&1; then
   echo "ordinary root Pod was unexpectedly admitted" >&2
   exit 1
 fi
-grep -q 'violates PodSecurity.*restricted:v1.36' "$dir/root.log"
+if ! grep -E 'is forbidden: violates PodSecurity "restricted:v1\.36": .*runAsUser=0' "$dir/root.log"; then
+  echo "Restricted Pod Security did not reject the ordinary Pod for running as root:" >&2
+  cat "$dir/root.log" >&2
+  exit 1
+fi
 
 host_secret=$(jq -er '.hostSecretName' "$fixture")
 k create secret generic "$host_secret" \
