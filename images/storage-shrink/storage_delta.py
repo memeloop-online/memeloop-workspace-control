@@ -1,0 +1,205 @@
+"""One fenced source and one exclusive, seeded destination. Not a cutover API."""
+import asyncio
+import ipaddress
+import json
+import os
+from pathlib import Path
+import shlex
+import signal
+import stat
+import struct
+import subprocess
+import sys
+import uuid
+
+# Executed with python -I. Only import sibling modules from the immutable image.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from delta_links import linked_names, split_stale_links
+from storage_move import (BLOCK, PORT, READY, ROOTS, TERMINATION, authenticate,
+                          canonical_proof, encoded, entries, role_name, tls_context)
+
+OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
+           "--checksum", "--delete", "--no-whole-file", "--compress"]
+INODE = struct.Struct("!IQ")
+
+
+async def send(writer, data):
+    if len(data) > BLOCK:
+        raise ValueError("oversize frame")
+    writer.write(struct.pack("!I", len(data)) + data)
+    await writer.drain()
+
+
+async def receive(reader):
+    size, = struct.unpack("!I", await reader.readexactly(4))
+    if size > BLOCK:
+        raise ValueError("oversize frame")
+    return await reader.readexactly(size)
+
+
+async def prepare_target(reader, writer, root):
+    groups = linked_names(root)
+    names = sorted((name for group in groups for name in group), key=lambda n: n.split("/"))
+    source = {}
+    # Even 32 maximally JSON-escaped Linux paths fit within one transfer frame.
+    for i in range(0, len(names), 32):
+        batch = names[i:i + 32]
+        await send(writer, encoded(batch))
+        identities = INODE.iter_unpack(await receive(reader))
+        for name, identity in zip(batch, identities, strict=True):
+            if identity[0]:
+                source[name] = identity
+    await send(writer, b"")
+    split_stale_links(root, groups, source)
+
+
+async def describe_source(reader, writer, root):
+    # A merge of two component-sorted streams: no peer-supplied path is opened
+    # and the source does not retain a volume-sized table of inode identities.
+    walk = entries(root)
+    item = next(walk)
+    while batch := await receive(reader):
+        names = json.loads(batch)
+        if not isinstance(names, list) or not 1 <= len(names) <= 32:
+            raise ValueError("invalid link batch")
+        ids = bytearray()
+        for name in names:
+            key = name.split("/")
+            while item and item[0].split("/") < key:
+                item = next(walk, None)
+            identity = ((stat.S_IFMT(item[2].st_mode), item[2].st_ino)
+                        if item and item[0] == name else (0, 0))
+            ids.extend(INODE.pack(*identity))
+        await send(writer, ids)
+
+
+async def bridge(reader, writer, local_in, local_out, receiver=None):
+    received = 0
+
+    async def outgoing():
+        while data := await local_in.read(BLOCK):
+            await send(writer, data)
+        if receiver is not None and await receiver.wait() != 0:
+            raise ValueError("receiver failed")
+        await send(writer, b"")
+
+    async def incoming():
+        nonlocal received
+        while data := await receive(reader):
+            local_out.write(data)
+            await local_out.drain()
+            received += len(data)
+        local_out.close()
+
+    # TLS cannot half-close. The receiver's zero frame is sent only after its
+    # rsync exits successfully. Do not wait for the sender's remote-shell stdin
+    # to close: rsync can wait for that shell to exit first.
+    async with asyncio.TaskGroup() as tasks:
+        if receiver is None:
+            sending = tasks.create_task(outgoing())
+            await incoming()
+            sending.cancel()
+        else:
+            reading = tasks.create_task(incoming())
+            await outgoing()
+            reading.cancel()
+    return received
+
+
+async def wire(peer, identity, root):
+    reader, writer = await asyncio.open_connection(
+        str(ipaddress.ip_address(peer)), PORT, ssl=tls_context("export"),
+        server_hostname=role_name("import"), ssl_handshake_timeout=30)
+    try:
+        authenticate(writer.get_extra_info("ssl_object"), "import")
+        await send(writer, identity)
+        await describe_source(reader, writer, root)
+        loop = asyncio.get_running_loop()
+        local_in = asyncio.StreamReader()
+        await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(local_in), sys.stdin.buffer)
+        transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin,
+                                                            sys.stdout.buffer)
+        local_out = asyncio.StreamWriter(transport, protocol, None, loop)
+        await bridge(reader, writer, local_in, local_out)
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def import_volume(identity, root):
+    accepted = asyncio.get_running_loop().create_future()
+
+    def accept(reader, writer):
+        try:
+            authenticate(writer.get_extra_info("ssl_object"), "export")
+            if not accepted.done():
+                accepted.set_result((reader, writer))
+                return
+        except ValueError:
+            pass
+        writer.close()
+
+    address = str(ipaddress.ip_address(os.environ.get("POD_IP", "0.0.0.0")))
+    server = await asyncio.start_server(accept, address, PORT, ssl=tls_context("import"),
+                                        ssl_handshake_timeout=30)
+    try:
+        READY.touch()
+        reader, writer = await accepted
+    finally:
+        server.close()
+    try:
+        if await receive(reader) != identity:
+            raise ValueError("unexpected transfer identity")
+        await prepare_target(reader, writer, root)
+        # No module, shell, remotely provided argv, or remotely chosen root.
+        receiver = await asyncio.create_subprocess_exec(
+            "rsync", "--server", *OPTIONS, ".", root + "/", stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            return await bridge(reader, writer, receiver.stdout, receiver.stdin, receiver)
+        except BaseException:
+            try:
+                os.killpg(receiver.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await receiver.communicate()
+            raise
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+def main():
+    role, operation, volume, source_uid, target_uid, *extra = sys.argv[1:]
+    ids = [str(uuid.UUID(value)) for value in (operation, source_uid, target_uid)]
+    identity = encoded(["MWC-DELTA-1", volume, *ids])
+    root = ROOTS[volume]
+    if role == "wire":
+        # rsync appends its suggested remote command/arguments. Nothing from
+        # those arguments is executed or sent to the peer.
+        asyncio.run(wire(extra[0], identity, root))
+        return
+    evidence = {}
+    if role == "import" and not extra:
+        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root))
+        subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
+    elif role == "export" and len(extra) == 1:
+        peer = str(ipaddress.ip_address(extra[0]))
+        shell = shlex.join([sys.executable, "-I", __file__, "wire", ids[0], volume, *ids[1:], peer])
+        subprocess.run(["rsync", *OPTIONS, "-e", shell, "--", root + "/", "paired:."],
+                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    else:
+        raise ValueError("unexpected helper arguments")
+    # Intentionally not the offline controller's cutover evidence schema.
+    TERMINATION.write_bytes(encoded({**evidence, "kind": "delta-volume", "operation_id": ids[0],
+                                     "role": role, "volume": volume,
+                                     "proof": canonical_proof(root, ids[1 if role == "export" else 2])}))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception:
+        # The isolated transport child's stdout is the rsync protocol; no paths
+        # or raw file-list/subprocess errors belong in logs or status.
+        sys.exit("storage delta failed")

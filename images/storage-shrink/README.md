@@ -53,6 +53,15 @@ No archive is staged on disk. Each Pod independently computes a canonical filesy
 SHA-256 and entry count; the controller compares both proofs before switching
 bindings. No paths or raw subprocess errors appear in status or helper logs.
 
+`storage_delta.py` is an internal, single-volume incremental transport; no
+controller currently selects it. Both sides bind their mTLS session to the
+operation, Home or TMP, and the expected source and destination claim UIDs. The
+receiver can only run rsync against that fixed local root. The source must be
+immutable or fenced and mounted read-only, and the seeded destination must be
+exclusive. The helper reconciles stale hard links, applies a checksum delta,
+and reports each side's full canonical proof. These per-volume receipts do not
+authorize cutover or replace the offline move's paired evidence.
+
 The existing GitHub Actions helper verification steps also exercise the direct
 transport on an isolated Docker network. They reject a client certificate with
 the wrong role, verify both volume proofs and filesystem metadata, and confirm
