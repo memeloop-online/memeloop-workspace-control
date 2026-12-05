@@ -310,13 +310,31 @@ action() {
   test "$status" = 202
 }
 
+observe_stop() {
+  local phase=$1 elapsed=null
+  shift
+  if k wait "$@" --timeout=180s > "$dir/$phase.log" 2>&1; then
+    elapsed=$(($(now_ms) - stop_ms))
+  fi
+  jq -nc --arg phase "$phase" --argjson elapsed "$elapsed" '{($phase):$elapsed}'
+}
+
 close_forward
 stop_ms=$(now_ms)
+observe_stop desired_zero --for=jsonpath='{.spec.replicas}'=0 "statefulset/$prefix" > "$dir/stop-scale.json" &
+scale_observer=$!
+observe_stop pod_removed --for=delete "pod/$pod" > "$dir/stop-pod.json" &
+pod_observer=$!
+observe_stop tmp_claim_removed --for=delete "pvc/$tmp_claim" > "$dir/stop-tmp.json" &
+tmp_observer=$!
 action stop
 stop_ack_ms=$(now_ms)
 await_state stopped
-jq -nc --argjson request "$stop_ms" --argjson ack "$stop_ack_ms" --argjson stopped "$(now_ms)" \
-  '{phase:"stop",elapsed_ms:{api_ack:($ack-$request),api_stopped_observed:($stopped-$request)}}'
+stopped_ms=$(now_ms)
+wait "$scale_observer" "$pod_observer" "$tmp_observer"
+jq -sc --argjson ack "$((stop_ack_ms - stop_ms))" --argjson stopped "$((stopped_ms - stop_ms))" \
+  '{phase:"stop",elapsed_ms:({api_ack:$ack,api_stopped_observed:$stopped} + add)}' \
+  "$dir/stop-scale.json" "$dir/stop-pod.json" "$dir/stop-tmp.json"
 remaining=$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)
 test -z "$remaining"
 test "$(claim_identity "$home_claim")" = "$home_before"
