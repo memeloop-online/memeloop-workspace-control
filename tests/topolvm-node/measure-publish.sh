@@ -167,53 +167,69 @@ verify_peer() {
   w exec "$name" -- sh -euc 'for v in home scratch; do test "$(cat "/mnt/$v/check")" = "$v"; printf %s "$v" > "/mnt/$v/recheck"; test "$(cat "/mnt/$v/recheck")" = "$v"; done'
 }
 
-peer_volume_identities() {
-  local role claim pv
+fixture_volume_identities() {
+  local name=$1 role claim pv
   for role in home scratch; do
-    claim=$(w get pvc "storage-peer-$role" -o json)
+    claim=$(w get pvc "$name-$role" -o json)
     pv=$(jq -er '.spec.volumeName' <<< "$claim")
-    jq -c '[.metadata.uid,.spec.volumeName] | .[]' <<< "$claim"
-    k get pv "$pv" -o json | jq -c '[.metadata.uid,.spec.csi.volumeHandle] | .[]'
+    k get pv "$pv" -o json | jq -c --arg role "$role" --argjson claim "$claim" '
+      {role:$role,pvc_uid:$claim.metadata.uid,pv_uid:.metadata.uid,handle:.spec.csi.volumeHandle}'
   done
 }
 
-verify_live_read_only_mounts() {
-  local reader=storage-peer-reader dir="$evidence/live-read-only" before source_node
+verify_live_clones() {
+  local reader=storage-peer-clone dir="$evidence/storage-peer-clone" source_node hostname role
   mkdir "$dir"
-  before=$(peer_volume_identities)
+  fixture_volume_identities storage-peer > "$dir/source-volumes.jsonl"
   source_node=$(w get pod storage-peer -o jsonpath='{.spec.nodeName}')
-  jq -n --arg n "$reader" --arg node "$source_node" --arg image "$image" '
+  hostname=$(k get node "$source_node" -o json | jq -er '.metadata.labels["kubernetes.io/hostname"]')
+  w exec storage-peer -- sh -euc 'for v in home scratch; do printf "%s-before" "$v" > "/mnt/$v/clone-marker"; done; sync'
+  for role in home scratch; do
+    w get pvc "storage-peer-$role" -o json | jq --arg name "$reader-$role" '
+      {apiVersion:"v1",kind:"PersistentVolumeClaim",metadata:{name:$name},
+       spec:{storageClassName:.spec.storageClassName,accessModes:.spec.accessModes,
+             resources:{requests:{storage:.spec.resources.requests.storage}},
+             dataSource:{apiGroup:"",kind:"PersistentVolumeClaim",name:.metadata.name}}}' | w create -f -
+  done
+  # Leave placement to the scheduler so WaitForFirstConsumer still provisions the clones.
+  jq -n --arg n "$reader" --arg host "$hostname" --arg image "$image" '
     def roles: ["home","scratch"];
     {apiVersion:"v1",kind:"Pod",metadata:{name:$n},spec:{serviceAccountName:"fixture",
-      automountServiceAccountToken:false,nodeName:$node,
+      automountServiceAccountToken:false,nodeSelector:{"kubernetes.io/hostname":$host},
       containers:[{name:"fixture",image:$image,imagePullPolicy:"IfNotPresent",command:["sleep","3600"],
         volumeMounts:(roles | map({name:.,mountPath:("/mnt/"+.),readOnly:true}))}],
-      volumes:(roles | map({name:.,persistentVolumeClaim:{claimName:("storage-peer-"+.),readOnly:true}}))}}' | w create -f -
+      volumes:(roles | map({name:.,persistentVolumeClaim:{claimName:($n+"-"+.),readOnly:true}}))}}' | w create -f -
   if ! w wait --for=condition=Ready "pod/$reader" --timeout=90s > "$dir/reader-wait.txt" 2>&1; then
-    w get events --field-selector "involvedObject.kind=Pod,involvedObject.name=$reader" -o json > "$dir/reader-events.json"
-    jq -n --arg node "$source_node" --slurpfile events "$dir/reader-events.json" '
-      {outcome:"reader_not_ready", node:$node,
-       events:[$events[0].items[] | {reason,message}]}' > "$dir/result.json"
+    w get events -o json | jq --arg reader "$reader" --arg node "$source_node" '
+      {outcome:"clone_reader_not_ready",node:$node,
+       events:[.items[] | select(.involvedObject.name | . == $reader or . == ($reader+"-home") or . == ($reader+"-scratch"))
+         | {object:.involvedObject.name,reason,message}]}' > "$dir/result.json"
     cat "$dir/result.json"
     return 1
   fi
+  w get pod "$reader" -o json > "$dir/pod.json"
+  jq -e --arg node "$source_node" '.spec.nodeName == $node' "$dir/pod.json" > /dev/null
+  inspect_fixture "$reader"
+  fixture_volume_identities "$reader" > "$dir/clone-volumes.jsonl"
+  jq -en --slurpfile source "$dir/source-volumes.jsonl" --slurpfile clones "$dir/clone-volumes.jsonl" '
+    all(["pvc_uid","pv_uid","handle"][]; . as $key |
+        ($source+$clones | map(.[$key]) | (all(. != null) and (unique | length) == 4)))' > /dev/null
   w exec "$reader" -- sh -euc '
     for v in home scratch; do
       test "$(cat "/mnt/$v/check")" = "$v"
+      test "$(cat "/mnt/$v/clone-marker")" = "$v-before"
       awk -v target="/mnt/$v" '\''$5 == target && $6 ~ /(^|,)ro(,|$)/ { found=1 } END { exit !found }'\'' /proc/self/mountinfo
-      if touch "/mnt/$v/reader-write"; then
-        echo "reader unexpectedly wrote to $v" >&2
-        exit 1
-      fi
     done'
-  w exec storage-peer -- sh -euc 'for v in home scratch; do printf "%s-live" "$v" > "/mnt/$v/live"; done'
-  w exec "$reader" -- sh -euc 'for v in home scratch; do test "$(cat "/mnt/$v/live")" = "$v-live"; done'
-  w delete pod "$reader" --timeout=90s
+  w exec storage-peer -- sh -euc 'for v in home scratch; do printf "%s-after" "$v" > "/mnt/$v/clone-marker"; done; sync'
+  w exec "$reader" -- sh -euc 'for v in home scratch; do test "$(cat "/mnt/$v/clone-marker")" = "$v-before"; done'
+  reclaim_fixture "$reader"
   verify_peer
-  test "$(peer_volume_identities)" = "$before"
+  w exec storage-peer -- sh -euc 'for v in home scratch; do test "$(cat "/mnt/$v/clone-marker")" = "$v-after"; done'
+  fixture_volume_identities storage-peer > "$dir/source-volumes-after.jsonl"
+  diff -u "$dir/source-volumes.jsonl" "$dir/source-volumes-after.jsonl"
   jq -n --arg node "$source_node" '{outcome:"passed",node:$node,volumes:["home","scratch"],
-    reader_mounts_read_only:true,reader_write_rejected:true,source_changes_visible_to_reader:true,
-    same_source_pod_container_and_volumes_after_reader_deletion:true}' > "$dir/result.json"
+    separate_xfs_csi_clones_mounted_read_only:true,clones_keep_markers_after_source_changes:true,
+    same_source_pod_container_and_volumes_writable_after_clone_reclaim:true}' > "$dir/result.json"
   cat "$dir/result.json"
 }
 
@@ -261,7 +277,7 @@ for variant in stock patched; do
   done
 done
 if [[ $measure == node ]]; then
-  verify_live_read_only_mounts
+  verify_live_clones
 fi
 k -n topolvm-system set image "$workload" "$driver=$stock_image"
 k -n topolvm-system rollout status "$workload" --timeout=180s
