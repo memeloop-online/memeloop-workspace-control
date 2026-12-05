@@ -197,6 +197,11 @@ for role, logs in zip(("import", "export"), sys.argv[2:]):
     assert 0 < home == groups["temporary-archive"] < both == counts[-1]
     milestones.append((home, both))
 assert milestones[0] == milestones[1], milestones
+home, both = milestones[0]
+# More than 10 MiB of regular file data in Home; compression must change the
+# real transferred bytes even with 2 MiB of seeded incompressible data.
+assert home < 4 * 1024**2, home
+print(f"Compressed archive bytes over mTLS: Home {home}, Home+TMP {both}.")
 PY
 
 docker run --rm --network none "${caps[@]}" --entrypoint python3 \

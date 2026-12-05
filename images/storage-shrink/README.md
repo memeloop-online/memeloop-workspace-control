@@ -29,8 +29,8 @@ ACLs, numeric ownership, nanosecond mtime, sparse files, hardlinks and symlinks.
 This validates the scripts and toolchain, not isolated CSI mounts or the complete
 workspace stop/recovery flow; live disposable-volume acceptance is still required.
 
-The helper includes Bash, GNU tar, Python 3 and coreutils. It receives no injected
-workspace credentials and no service-account token. It copies a read-only source
+The helper includes Bash, GNU tar, Zstandard, Python 3 and coreutils. It receives
+no injected workspace credentials and no service-account token. It copies a read-only source
 claim to an exclusive destination claim, then verifies file SHA-256, POSIX metadata,
 symlinks, visible supported xattrs and hardlink equivalence.
 
@@ -46,9 +46,10 @@ Cross-node moves use the same pinned image with the `storage_move.py` helper.
 The two Pods exchange Home and, if present, temporary storage over a direct
 mutual TLS connection on port 7443. Each receives only its role's certificate
 and the operation CA. The exporter mounts the original claims read-only; the
-importer writes fresh destination claims. The TLS stream carries bounded archive
-frames and metadata for offline UNIX socket nodes that GNU tar skips. No archive
-is staged on disk. Each Pod independently computes a canonical filesystem
+importer writes fresh destination claims. The TLS stream carries bounded frames of
+Zstandard-compressed tar and metadata for offline UNIX socket nodes that GNU tar
+skips. Transfer progress counts compressed archive bytes before TLS overhead.
+No archive is staged on disk. Each Pod independently computes a canonical filesystem
 SHA-256 and entry count; the controller compares both proofs before switching
 bindings. No paths or raw subprocess errors appear in status or helper logs.
 

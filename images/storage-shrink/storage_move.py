@@ -18,7 +18,7 @@ from contextlib import ExitStack
 PORT = 7443
 BLOCK = 1024 * 1024
 PROGRESS_INTERVAL = 60
-MAGIC = b"MWCMOVE\x01"
+MAGIC = b"MWCMOVE\x02"
 READY = Path("/tmp/mwc-move-ready")
 TERMINATION = Path("/dev/termination-log")
 ROOTS = {"home": "/home-volume", "temporary": "/temporary-volume"}
@@ -146,7 +146,7 @@ def tar_process(arguments, **streams):
 
 def send_archive(stream, root, progress):
     with tar_process(
-        ["--create", "--file=-", "--format=pax", f"--directory={root}",
+        ["--create", "--zstd", "--file=-", "--format=pax", f"--directory={root}",
          "--one-file-system", *TAR_METADATA, "."], stdout=subprocess.PIPE,
     ) as archiver:
         try:
@@ -168,14 +168,14 @@ def receive_archive(stream, root, progress):
     except FileNotFoundError:
         pass
     with tar_process(
-        ["--extract", "--file=-", f"--directory={root}", *TAR_METADATA, "--same-owner",
+        ["--extract", "--zstd", "--file=-", f"--directory={root}", *TAR_METADATA, "--same-owner",
          "--same-permissions", "--delay-directory-restore"], stdin=subprocess.PIPE,
     ) as archiver:
         try:
             for block in frames(stream):
                 progress(len(block))
                 # GNU tar may exit at the zero end-of-archive records before the
-                # sender emits the rest of the padding in its last frame.
+                # decoder passes through the remaining end-of-archive padding.
                 try:
                     archiver.stdin.write(block)
                 except BrokenPipeError:
@@ -298,7 +298,7 @@ class Move:
         self.report_progress(stage)
 
     def archive_progress(self, size):
-        # Count authenticated TAR payload only, including padding and both volumes.
+        # Count compressed archive payload on the wire, excluding TLS and frame headers.
         self.archive_bytes += size
         if time.monotonic() >= self.next_report:
             self.report_progress(self.stage)
