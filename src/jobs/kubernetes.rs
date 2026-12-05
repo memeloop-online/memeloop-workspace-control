@@ -666,7 +666,8 @@ impl JobHandler for WorkspaceReconcileHandler {
             return self.handle_storage_growth(job).await;
         }
         if job.kind == "workspace_storage_shrink" {
-            return self.handle_storage_shrink(job).await;
+            // Keep the migration phases out of the shared job future.
+            return Box::pin(self.handle_storage_shrink(job)).await;
         }
         if job.kind != "reconcile_workspace" {
             return Err(JobHandlerError::Failed(format!(
