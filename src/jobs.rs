@@ -109,8 +109,13 @@ impl<H: JobHandler> JobWorker<H> {
         // Anchor elapsed monotonic time to the caller's clock, including synthetic
         // clocks used by deterministic queue callers.
         let finished_at = execution_finished_at(now, started.elapsed());
-        let checkpoint_deferred =
-            matches!(&result, Err(JobHandlerError::PendingWithCheckpoint { .. }));
+        let watch_checkpoint = matches!(
+            &result,
+            Err(JobHandlerError::PendingWithCheckpoint {
+                short_retry: false,
+                ..
+            })
+        );
         let persistence_result = self.persist_job_result(&job, result, finished_at).await;
         if let Some(workspace_id) = job.workspace_id {
             self.database
@@ -118,7 +123,7 @@ impl<H: JobHandler> JobWorker<H> {
                 .await?;
         }
         persistence_result?;
-        if checkpoint_deferred {
+        if watch_checkpoint {
             self.register_deferred_observation(job.id, finished_at)
                 .await;
         }
@@ -155,9 +160,14 @@ impl<H: JobHandler> JobWorker<H> {
                     .complete_job(job.id, &self.lease_owner, now)
                     .await
             }
-            Err(JobHandlerError::PendingWithCheckpoint { message, payload }) => {
+            Err(JobHandlerError::PendingWithCheckpoint {
+                message,
+                payload,
+                short_retry,
+            }) => {
                 tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
-                self.park_workspace_for_readiness(job, &payload, now).await
+                self.park_workspace_for_readiness(job, &payload, short_retry, now)
+                    .await
             }
             Err(JobHandlerError::Pending(error)) => {
                 tracing::debug!(
@@ -183,20 +193,26 @@ impl<H: JobHandler> JobWorker<H> {
         &self,
         job: &ClaimedJob,
         payload: &serde_json::Value,
+        short_retry: bool,
         now: i64,
     ) -> Result<(), StorageError> {
         // Repeated readiness checks share the original apply deadline.
         // An expired cycle must be claimable immediately for a fresh apply.
-        let until = payload
+        let repair_at = payload
             .get("reconciled_at")
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(now)
             .saturating_add(CHECKPOINT_REPAIR_SECONDS);
+        let until = if short_retry {
+            repair_at.min(now.saturating_add(PENDING_JOB_DELAY_SECONDS))
+        } else {
+            repair_at
+        };
         self.database
             .park_workspace_job(job.id, &self.lease_owner, payload, until, now)
             .await?;
         tracing::info!(job_id = %job.id, workspace_id = ?job.workspace_id,
-            repair_at = until, "workspace readiness job parked");
+            repair_at, wake_at = until, "workspace readiness job parked");
         Ok(())
     }
 
@@ -405,10 +421,13 @@ pub enum JobHandlerError {
     Rejected(String),
     #[error("{0}")]
     Pending(String),
+    #[error("waiting for temporary scratch PVC removal")]
+    PendingScratchRemoval,
     #[error("{message}")]
     PendingWithCheckpoint {
         message: String,
         payload: serde_json::Value,
+        short_retry: bool,
     },
 }
 
