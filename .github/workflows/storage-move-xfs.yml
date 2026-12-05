@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - 'test/storage-move-home-proof-*'
+      - 'test/mwc-move-delta-xfs-*'
       - main
     paths:
       - '.github/workflows/storage-move-xfs.yml'
@@ -26,10 +27,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install XFS formatting tools
+      - name: Install XFS and rsync tools
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends xfsprogs
+          sudo apt-get install -y --no-install-recommends rsync xfsprogs
       - name: Build the checked out storage helper
         id: helper
         run: |
@@ -43,3 +44,6 @@ jobs:
       - name: Verify that the 32-bit XFS timestamp limit changes only TMP metadata proof
         if: ${{ !cancelled() && steps.helper.outcome == 'success' }}
         run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs-time32-tmp
+      - name: Measure checksum-based delta and exact proof after XFS precopy
+        if: ${{ !cancelled() && steps.helper.outcome == 'success' }}
+        run: bash images/storage-shrink/ci-move.sh mwc-storage-move-xfs-ci --xfs-delta

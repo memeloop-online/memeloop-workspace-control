@@ -1,0 +1,149 @@
+"""Exercise a seeded destination locally; the production transport is not involved."""
+import json
+import os
+from pathlib import Path
+import random
+import re
+import shutil
+import socket
+import stat
+import struct
+import subprocess
+import sys
+import time
+
+from storage_move import canonical_proof
+
+
+TIMESTAMP = 1_700_000_000_123_456_789
+RSYNC = ["rsync", "-aHAXS", "--numeric-ids", "--protocol=31", "--modify-window=-1"]
+
+
+def timestamp(path, value=TIMESTAMP):
+    os.utime(path, ns=(value, value), follow_symlinks=False)
+
+
+def seed(root):
+    (root / "tree").mkdir()
+    for name in ("remove", "rename", "rename-socket", "split", "split-identical"):
+        path = root / "tree" / name
+        if name == "rename-socket":
+            with socket.socket(socket.AF_UNIX) as endpoint:
+                endpoint.bind(str(path))
+            os.link(path, root / "socket-alias")
+        else:
+            path.write_bytes(b"before")
+            if name.startswith("split"):
+                os.link(path, root / (name + "-alias"))
+        timestamp(path)
+    (root / "swap").mkdir()
+    (root / "swap" / "old-child").touch()
+    os.mkfifo(root / "fifo", 0o640)
+    opaque = root / "same-size-and-mtime"
+    opaque.write_bytes(random.Random(20261205).randbytes(4 << 20))
+    os.chown(opaque, 31017, 31018)
+    acl = struct.pack("<I", 2) + b"".join(
+        struct.pack("<HHI", tag, permissions, identity)
+        for tag, permissions, identity in (
+            (1, 6, 0xFFFFFFFF), (2, 4, 31019), (4, 0, 0xFFFFFFFF),
+            (16, 4, 0xFFFFFFFF), (32, 0, 0xFFFFFFFF),
+        )
+    )
+    os.setxattr(opaque, "system.posix_acl_access", acl)
+    os.setxattr(opaque, "user.mwc-ci", b"before")
+    with (root / "sparse").open("wb") as data:
+        data.write(b"first")
+        data.seek(16 << 20)
+        data.write(b"last")
+    timestamp(opaque)
+    timestamp(root / "tree")
+    timestamp(root)
+
+
+def mutate(root):
+    tree = root / "tree"
+    (tree / "remove").unlink()
+    (tree / "rename").rename(tree / "renamed")
+    (tree / "rename-socket").rename(tree / "renamed-socket")
+    (tree / "split").unlink()
+    (tree / "split").write_bytes(b"AFTER!")
+    timestamp(tree / "split")
+    shutil.rmtree(root / "swap")
+    (root / "swap").symlink_to("tree/renamed")
+    with (root / "same-size-and-mtime").open("r+b") as data:
+        data.seek(1 << 20)
+        data.write(b"changed without a size or timestamp change")
+    opaque = root / "same-size-and-mtime"
+    os.setxattr(opaque, "user.mwc-ci", b"after")
+    timestamp(opaque)
+    with (root / "sparse").open("r+b") as data:
+        data.seek(8 << 20)
+        data.write(b"new middle block")
+    # Change only the fractional part of directory timestamps.
+    timestamp(tree, TIMESTAMP + 83)
+    timestamp(root, TIMESTAMP + 59)
+
+
+def compare(source, target, role):
+    started = time.monotonic_ns()
+    a, b = (canonical_proof(str(root), role) for root in (source, target))
+    return a == b, (time.monotonic_ns() - started) / 1e6
+
+
+def copy(source, target, *, delta=False):
+    options = ["--checksum", "--delete", "--no-whole-file", "--stats"] if delta else []
+    started = time.monotonic_ns()
+    output = subprocess.check_output(
+        [*RSYNC, *options, "--", f"{source}/", f"{target}/"], text=True,
+        env={**os.environ, "LC_ALL": "C"},
+    )
+    timings = {"copy_ms": (time.monotonic_ns() - started) / 1e6}
+    if delta:
+        for label, key in (("Literal data", "literal_bytes"), ("Matched data", "matched_bytes")):
+            match = re.search(rf"^{label}: ([0-9,]+) bytes$", output, re.MULTILINE)
+            assert match, output
+            timings[key] = int(match[1].replace(",", ""))
+    return timings
+
+
+def exercise(base):
+    print(subprocess.check_output(["dpkg-query", "-W", "rsync"], text=True).strip(), flush=True)
+    for role in ("home", "tmp"):
+        source, target = (base / f"{side}-{role}" for side in ("source", "target"))
+        seed(source)
+        seeded = copy(source, target)
+        seed_matches, seeded["proof_ms"] = compare(source, target, role)
+        assert seed_matches, f"{role} seed proof mismatch"
+        print(json.dumps({"phase": "seed", "volume": role, **seeded}), flush=True)
+        mutate(source)
+        s, t = (root / "same-size-and-mtime" for root in (source, target))
+        assert (s.stat().st_size, s.stat().st_mtime_ns) == (t.stat().st_size, t.stat().st_mtime_ns)
+        assert s.read_bytes() != t.read_bytes()
+        assert (target / "split-alias").samefile(target / "tree" / "split")
+        assert not (source / "split-alias").samefile(source / "tree" / "split")
+        synced = copy(source, target, delta=True)
+        matched, synced["proof_ms"] = compare(source, target, role)
+        assert matched, f"{role} final independent canonical proofs differ"
+        assert 0 < synced["literal_bytes"] < synced["matched_bytes"], synced
+        assert (target / "sparse").stat().st_blocks * 512 < (target / "sparse").stat().st_size
+        endpoint = target / "tree" / "renamed-socket"
+        assert stat.S_ISSOCK(endpoint.lstat().st_mode) and endpoint.samefile(target / "socket-alias")
+        print(json.dumps({"phase": "delta", "volume": role, "canonical_proof_equal": True,
+                          "socket_inode_and_alias_preserved": True, **synced}), flush=True)
+
+    # A byte-identical split is distinct from the replaced-file split above.
+    source, target = base / "source-home", base / "target-home"
+    (source / "split-identical-alias").unlink()
+    shutil.copy2(source / "tree" / "split-identical", source / "split-identical-alias")
+    assert not (source / "tree" / "split-identical").samefile(source / "split-identical-alias")
+    timing = copy(source, target, delta=True)
+    matched, timing["proof_ms"] = compare(source, target, "home")
+    retained_link = (target / "tree" / "split-identical").samefile(target / "split-identical-alias")
+    assert matched == (not retained_link), "byte-identical split has an unexpected proof mismatch"
+    print(json.dumps({"phase": "byte-identical-hardlink-split", "volume": "home",
+                      "canonical_proof_equal": matched,
+                      "eligible_for_cutover": matched, **timing}), flush=True)
+
+
+if __name__ == "__main__":
+    exercise(Path(sys.argv[1]))

@@ -5,10 +5,10 @@ image=${1:?provide the built helper image}
 mode=${2:-}
 case $mode in
   "") ;;
-  --xfs|--xfs-time32-tmp)
+  --xfs|--xfs-time32-tmp|--xfs-delta)
     test "${RUNNER_ENVIRONMENT:-}" = github-hosted
     ;;
-  *) echo 'usage: ci-move.sh IMAGE [--xfs|--xfs-time32-tmp]' >&2; exit 2 ;;
+  *) echo 'usage: ci-move.sh IMAGE [--xfs|--xfs-time32-tmp|--xfs-delta]' >&2; exit 2 ;;
 esac
 fixture="$(cd "$(dirname "$0")" && pwd)/ci-move.py"
 temp="$(mktemp -d)"
@@ -53,21 +53,6 @@ cleanup() {
 trap cleanup EXIT
 
 umask 077
-openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=mwc-ci-move-ca \
-  -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign' \
-  -out "$temp/ca.crt" -keyout "$temp/ca.key" 2>/dev/null
-for role in import export wrong-role; do
-  mkdir "$temp/$role"
-  cp "$temp/ca.crt" "$temp/$role/ca.crt"
-  usage=clientAuth
-  if [[ $role == import ]]; then usage=serverAuth; fi
-  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj "/CN=mwc-storage-move-$role" \
-    -out "$temp/$role.csr" -keyout "$temp/$role/tls.key" 2>/dev/null
-  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=DNS:mwc-storage-move-%s\n' \
-    "$usage" "$role" > "$temp/$role.extensions"
-  openssl x509 -req -in "$temp/$role.csr" -CA "$temp/ca.crt" -CAkey "$temp/ca.key" \
-    -CAcreateserial -days 1 -extfile "$temp/$role.extensions" -out "$temp/$role/tls.crt" 2>/dev/null
-done
 mkdir "$temp"/{source,target}-{home,tmp}
 if [[ -n $mode ]]; then
   for volume in source-home source-tmp target-home target-tmp; do
@@ -86,6 +71,26 @@ if [[ -n $mode ]]; then
   test "$(stat -c %d "$temp"/{source,target}-{home,tmp} | sort -u | wc -l)" -eq 4
   echo 'Source and replacement Home and TMP use four distinct XFS devices.'
 fi
+if [[ $mode == --xfs-delta ]]; then
+  sudo python3 -B "${fixture%/*}/ci-delta.py" "$temp"
+  exit
+fi
+
+openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=mwc-ci-move-ca \
+  -addext 'basicConstraints=critical,CA:TRUE,pathlen:0' -addext 'keyUsage=critical,keyCertSign' \
+  -out "$temp/ca.crt" -keyout "$temp/ca.key" 2>/dev/null
+for role in import export wrong-role; do
+  mkdir "$temp/$role"
+  cp "$temp/ca.crt" "$temp/$role/ca.crt"
+  usage=clientAuth
+  if [[ $role == import ]]; then usage=serverAuth; fi
+  openssl req -new -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -subj "/CN=mwc-storage-move-$role" \
+    -out "$temp/$role.csr" -keyout "$temp/$role/tls.key" 2>/dev/null
+  printf 'basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=%s\nsubjectAltName=DNS:mwc-storage-move-%s\n' \
+    "$usage" "$role" > "$temp/$role.extensions"
+  openssl x509 -req -in "$temp/$role.csr" -CA "$temp/ca.crt" -CAkey "$temp/ca.key" \
+    -CAcreateserial -days 1 -extfile "$temp/$role.extensions" -out "$temp/$role/tls.crt" 2>/dev/null
+done
 touch "$temp"/{import,export}.json
 docker network create --internal "$run" >/dev/null
 docker run --rm --network none "${caps[@]}" --entrypoint python3 \
