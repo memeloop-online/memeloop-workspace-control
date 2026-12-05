@@ -363,9 +363,7 @@ impl WorkspaceReconcileHandler {
                     .await
                     .map_err(job_error)?
                 {
-                    return Err(JobHandlerError::Pending(
-                        "waiting for temporary scratch PVC removal".to_owned(),
-                    ));
+                    return Err(JobHandlerError::PendingScratchRemoval);
                 }
                 self.record_observation(workspace, WorkspaceObservation::Stopped)
                     .await?;
@@ -641,8 +639,11 @@ fn checkpoint_error(
     workspace: &Workspace,
     reconciled_at: Option<i64>,
 ) -> JobHandlerError {
-    let JobHandlerError::Pending(message) = error else {
-        return error;
+    let (message, short_retry) = match error {
+        JobHandlerError::Pending(message) => (message, false),
+        // Once scaled down, Pod/StatefulSet watches cannot report deletion of the claim.
+        JobHandlerError::PendingScratchRemoval => (error.to_string(), true),
+        error => return error,
     };
     let mut payload = job.payload.clone();
     if let Some(object) = payload.as_object_mut() {
@@ -652,7 +653,11 @@ fn checkpoint_error(
         payload["reconciled_generation"] = workspace.generation.into();
         payload["reconciled_at"] = at.into();
     }
-    JobHandlerError::PendingWithCheckpoint { message, payload }
+    JobHandlerError::PendingWithCheckpoint {
+        message,
+        payload,
+        short_retry,
+    }
 }
 
 impl JobHandler for WorkspaceReconcileHandler {

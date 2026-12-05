@@ -428,6 +428,7 @@ impl JobHandler for CheckpointHandler {
         payload["reconciled_generation"] = 17.into();
         payload["reconciled_at"] = 100.into();
         Err(JobHandlerError::PendingWithCheckpoint {
+            short_retry: false,
             message: "waiting for readiness".to_owned(),
             payload,
         })
@@ -439,6 +440,7 @@ struct UnchangedCheckpointHandler;
 impl JobHandler for UnchangedCheckpointHandler {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         Err(JobHandlerError::PendingWithCheckpoint {
+            short_retry: false,
             message: "waiting for readiness".to_owned(),
             payload: job.payload.clone(),
         })
@@ -656,6 +658,7 @@ impl JobHandler for PostParkHandler {
         // Keep this synthetic job parked during the real-clock pool test.
         payload["reconciled_at"] = 4_000_000_000_i64.into();
         Err(JobHandlerError::PendingWithCheckpoint {
+            short_retry: false,
             message: "waiting".to_owned(),
             payload,
         })
@@ -759,6 +762,7 @@ impl JobHandler for HangingCheckpointHook {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         if job.kind == "park" {
             Err(JobHandlerError::PendingWithCheckpoint {
+                short_retry: false,
                 message: "waiting".to_owned(),
                 payload: json!({"reconciled_at": 100}),
             })
@@ -896,6 +900,7 @@ impl JobHandler for CheckpointRecoveryHandler {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         match self.0.fetch_add(1, Ordering::SeqCst) {
             0 => Err(JobHandlerError::PendingWithCheckpoint {
+                short_retry: false,
                 message: "waiting".to_owned(),
                 payload: json!({"generation": 17, "reconciled_at": 100}),
             }),
@@ -1161,6 +1166,7 @@ impl JobHandler for SlowHandler {
             SlowOutcome::Retry => Err(JobHandlerError::Failed("transient".to_owned())),
             SlowOutcome::Pending => Err(JobHandlerError::Pending("waiting".to_owned())),
             SlowOutcome::Checkpoint => Err(JobHandlerError::PendingWithCheckpoint {
+                short_retry: false,
                 message: "applied".to_owned(),
                 payload: json!({"stage":"applied"}),
             }),
