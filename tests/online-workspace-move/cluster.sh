@@ -65,7 +65,20 @@ docker buildx build --provenance=false --platform linux/amd64 -t "$repo:ci" \
   --output "type=oci,dest=$dir/helper.tar" images/storage-shrink
 digest=$(tar -xOf "$dir/helper.tar" index.json | jq -er '.manifests|select(length==1)|.[0].digest')
 for node in move-worker move-worker2; do
-  docker exec -i "$node" ctr -n k8s.io images import --digests --base-name "$repo" - < "$dir/helper.tar"
-  docker exec "$node" crictl inspecti "$repo@$digest" >/dev/null
+  docker exec -i "$node" ctr -n k8s.io images import - < "$dir/helper.tar"
+  # The OCI import creates the named :ci record. Check its actual target
+  # before registering a second name for that same descriptor in k8s.io.
+  target=$(docker exec "$node" ctr -n k8s.io images ls | awk -v name="$repo:ci" '$1==name {print $3}')
+  test "$target" = "$digest"
+  docker exec "$node" ctr -n k8s.io images tag --local "$repo:ci" "$repo@$digest"
+  # CRI updates its image cache asynchronously after containerd creates a name.
+  for attempt in {1..15}; do
+    if docker exec "$node" crictl inspecti "$repo@$digest" 2>/dev/null |
+      jq -e --arg ref "$repo@$digest" '.status.repoDigests | index($ref) != null' >/dev/null; then
+      break
+    fi
+    if ((attempt == 15)); then echo "CRI did not resolve $repo@$digest on $node" >&2; exit 1; fi
+    sleep 1
+  done
 done
 printf '%s@%s\n' "$repo" "$digest" > "$dir/helper-image"
