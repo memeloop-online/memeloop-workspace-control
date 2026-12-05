@@ -2,6 +2,7 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import random
 import socket
 import stat
 import struct
@@ -31,6 +32,10 @@ def fixture_times():
 def seed(time32_tmp):
     data = HOME / "data"
     data.write_bytes(b"home-data")
+    # A compressible file and a deterministic high-entropy file exercise the
+    # real encoder/decoder beyond the helper's frame size.
+    (HOME / "build-log").write_bytes(b"compiled workspace dependency\n" * 300_000)
+    (HOME / "compiled-data").write_bytes(random.Random(20261205).randbytes(2 << 20))
     os.chown(data, 31017, 31018)
     os.link(data, HOME / "hardlink")
     (HOME / "symlink").symlink_to("data")
