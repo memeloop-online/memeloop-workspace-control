@@ -75,7 +75,6 @@ if [[ $mode == --xfs-delta ]]; then
   # Like the production helper, don't give the proof reader access to XFS's
   # trusted aliases for the same POSIX ACLs it reads through system.*.
   sudo setpriv --bounding-set=-sys_admin python3 -B "${fixture%/*}/ci-delta.py" "$temp"
-  exit
 fi
 
 openssl req -new -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -noenc -days 1 -subj /CN=mwc-ci-move-ca \
@@ -95,18 +94,24 @@ for role in import export wrong-role; do
 done
 touch "$temp"/{import,export}.json
 docker network create --internal "$run" >/dev/null
-docker run --rm --network none "${caps[@]}" --entrypoint python3 \
-  -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
-  -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed "$mode"
-# A new ext4 target may already contain this filesystem-created empty directory.
-sudo mkdir -m 0700 -- "$temp/target-home/lost+found"
+if [[ $mode != --xfs-delta ]]; then
+  docker run --rm --network none "${caps[@]}" --entrypoint python3 \
+    -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
+    -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed "$mode"
+  # A new ext4 target may already contain this filesystem-created empty directory.
+  sudo mkdir -m 0700 -- "$temp/target-home/lost+found"
+fi
 
 start_import() {
+  if [[ $# == 0 ]]; then set -- "$helper" import "$operation" "$target_home" "$target_tmp"; fi
+  local mounts=()
+  if [[ $mode != --xfs-delta || $4 == home ]]; then mounts+=(-v "$temp/target-home:/home-volume"); fi
+  if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/target-tmp:/temporary-volume"); fi
   docker run -d --name "$run-import" --network "$run" --read-only "${caps[@]}" \
     --tmpfs /tmp:rw,noexec,nosuid,mode=1777 \
     -v "$temp/import:/tls:ro" -v "$temp/import.json:/dev/termination-log" \
-    -v "$temp/target-home:/home-volume" -v "$temp/target-tmp:/temporary-volume" \
-    --entrypoint python3 "$image" -I "$helper" import "$operation" "$target_home" "$target_tmp" >/dev/null
+    "${mounts[@]}" \
+    --entrypoint python3 "$image" -I "$@" >/dev/null
   for attempt in {1..100}; do
     if docker exec "$run-import" /usr/bin/test -f /tmp/mwc-move-ready; then
       docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$run-import"
@@ -121,10 +126,15 @@ start_import() {
 start_export() {
   local role=$1
   local importer_ip=$2
+  shift 2
+  if [[ $# == 0 ]]; then set -- "$helper" export "$operation" "$importer_ip" "$source_home" "$source_tmp"; fi
+  local mounts=()
+  if [[ $mode != --xfs-delta || $4 == home ]]; then mounts+=(-v "$temp/source-home:/home-volume:ro"); fi
+  if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/source-tmp:/temporary-volume:ro"); fi
   docker run -d --name "$run-export" --network "$run" --read-only "${caps[@]}" \
     -v "$temp/$role:/tls:ro" -v "$temp/export.json:/dev/termination-log" \
-    -v "$temp/source-home:/home-volume:ro" -v "$temp/source-tmp:/temporary-volume:ro" \
-    --entrypoint python3 "$image" -I "$helper" export "$operation" "$importer_ip" "$source_home" "$source_tmp" >/dev/null
+    "${mounts[@]}" \
+    --entrypoint python3 "$image" -I "$@" >/dev/null
 }
 
 wait_role() {
@@ -138,6 +148,71 @@ wait_role() {
     return 1
   fi
 }
+
+if [[ $mode == --xfs-delta ]]; then
+  delta=/usr/local/lib/mwc/storage_delta.py
+  for volume in home temporary; do
+    source=$source_home target=$target_home directory=$temp/source-home
+    if [[ $volume == temporary ]]; then source=$source_tmp target=$target_tmp directory=$temp/source-tmp; fi
+    # Split a byte-identical sparse link and change bytes without changing the
+    # file size or mtime. The importer never has the source mounted.
+    sudo python3 - "$directory" <<'PY'
+import os, subprocess, sys
+from pathlib import Path
+root = Path(sys.argv[1])
+(root / "sparse-a").unlink()
+subprocess.run(["cp", "-p", "--reflink=auto", "--", root / "sparse", root / "sparse-a"], check=True)
+path = root / "same-size-and-mtime"
+meta = path.stat()
+with path.open("r+b") as file:
+    file.seek(2 << 20)
+    file.write(b"paired transfer")
+os.utime(path, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+(root / "tree" / "renamed").unlink()
+PY
+    for attempt in 1 2; do
+      args=("$operation" "$volume" "$source" "$target")
+      ip="$(start_import "$delta" import "${args[@]}")"
+      if [[ $volume:$attempt == home:1 ]]; then
+        start_export wrong-role "$ip" "$delta" export "${args[@]}" "$ip"
+        wait_role export 1
+        test ! -s "$temp/import.json"
+        docker rm "$run-export" >/dev/null
+        # Even a genuine exporter cannot apply a delta for a different target.
+        start_export export "$ip" "$delta" export "$operation" "$volume" "$source" "$target_tmp" "$ip"
+        wait_role export 1
+        wait_role import 1
+        test ! -s "$temp/import.json"
+        sudo test -e "$temp/target-home/tree/renamed"
+        docker rm "$run-import" "$run-export" >/dev/null
+        ip="$(start_import "$delta" import "${args[@]}")"
+      fi
+      start_export export "$ip" "$delta" export "${args[@]}" "$ip"
+      wait_role export 0
+      wait_role import 0
+      python3 - "$temp" "${args[@]}" "$attempt" <<'PY'
+import json, sys
+from pathlib import Path
+directory, op, volume, source, target, attempt = sys.argv[1:]
+proofs = []
+for role, uid in (("import", target), ("export", source)):
+    receipt = json.loads((Path(directory) / f"{role}.json").read_bytes())
+    assert (receipt["kind"], receipt["operation_id"], receipt["role"], receipt["volume"]) == (
+        "delta-volume", op, role, volume)
+    proof = receipt["proof"]
+    assert proof.pop("claim_uid") == uid
+    proofs.append(proof)
+    if role == "import":
+        wire_bytes = receipt["rsync_received_bytes"]
+        assert 0 < wire_bytes < 1 << 20, wire_bytes  # 4 MiB of existing incompressible data
+assert proofs[0] == proofs[1]
+print(f"Authenticated {volume} delta {attempt}: equal complete proofs, {wire_bytes} rsync bytes.")
+PY
+      docker rm "$run-import" "$run-export" >/dev/null
+    done
+  done
+  exit
+fi
 
 docker run -d --name "$run-import" --network "$run" --read-only --cap-drop ALL \
   --entrypoint /usr/bin/sleep "$image" 90 >/dev/null

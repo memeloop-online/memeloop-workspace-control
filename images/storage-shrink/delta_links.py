@@ -44,7 +44,8 @@ def split_stale_links(root, groups, source):
                 # can reflink it; the fallback copies only this split inode.
                 with tempfile.TemporaryDirectory(dir=first.parent) as staging:
                     basis = Path(staging) / "basis"
-                    subprocess.run(["cp", "--reflink=auto", "--", first, basis], check=True)
+                    subprocess.run(["cp", "--reflink=auto", "--", first, basis],
+                                   check=True, stderr=subprocess.DEVNULL)
                     os.replace(basis, first)
                 for alias in rest:
                     alias.unlink()
