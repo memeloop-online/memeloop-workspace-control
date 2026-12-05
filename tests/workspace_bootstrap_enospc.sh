@@ -76,8 +76,8 @@ su -s /bin/sh workspace -c 'mkdir /workspace/.codex/skills/.system; printf insta
 test "$(cat /workspace/.codex/skills/user-skill/SKILL.md)" = keep
 test "$(stat -c %U:%G /workspace/.codex/skills/user-skill/SKILL.md)" = root:root
 
-# A failed injection must keep SSH keys available and recover on the next complete sync,
-# without requiring a workspace restart. All data below belongs to this isolated fixture.
+# SSH keys remain available through file injection failures, and failed files retry in place.
+# All data below belongs to this isolated fixture.
 rm -f /workspace/fill
 injection_config=/var/run/workspace-injections/config
 injection_secret=/var/run/workspace-injections/secret
@@ -144,10 +144,40 @@ test "$(cat /workspace/blocked-parent/config)" = new
 ! grep -q '文件注入未能完全更新' /run/mwc-ssh/storage-banner
 cmp /tmp/expected-authorized-keys /run/mwc-ssh/authorized_keys
 
+# Rotate the authorized key while an unrelated file cannot be written to a full Home.
+ssh-keygen -q -t ed25519 -N '' -f /tmp/enospc-client
+cp /tmp/enospc-client.pub "$injection_config/recovery-key"
+rm /workspace/blocked-parent/config
+if LC_ALL=C dd if=/dev/zero of=/workspace/fill bs=1M count=64 2>/tmp/injection-fill.stderr; then
+    echo 'fixture Home unexpectedly accepted the capacity filler' >&2
+    exit 1
+fi
+grep -q 'No space left on device' /tmp/injection-fill.stderr
+LC_ALL=C prepare_recovery_fixture 2>/tmp/injection-prepare.stderr
+grep -q 'No space left on device' /tmp/injection-prepare.stderr
+{
+    cat /run/mwc-ssh/ttyd_client_key.pub /tmp/enospc-client.pub
+    printf '\n'
+} > /tmp/expected-authorized-keys
+cmp /tmp/expected-authorized-keys /run/mwc-ssh/authorized_keys
+
+# A newly created Pod has no previous authorized_keys file to fall back to.
+rm /run/mwc-ssh/authorized_keys
+prepare_recovery_fixture
+cmp /tmp/expected-authorized-keys /run/mwc-ssh/authorized_keys
+test -e /run/mwc-ssh/injection-failed
+grep -q '文件注入未能完全更新' /run/mwc-ssh/storage-banner
+test ! -e /workspace/blocked-parent/config
+rm /workspace/fill
+prepare_recovery_fixture
+test ! -e /run/mwc-ssh/injection-failed
+test "$(cat /workspace/blocked-parent/config)" = new
+
 # Parse failures, invalid modes and missing SSH sources must never clear the warning or
 # replace working authorized keys with a partial key set. Every case must recover in place.
 cp "$injection_config/workspace-files.json" /tmp/good-injection-manifest
 for failure in malformed non_array invalid_metadata invalid_mode missing_key; do
+    cp /etc/ssh/platform/ssh_host_ed25519_key.pub "$injection_config/recovery-key"
     case "$failure" in
         malformed) printf '{' > "$injection_config/workspace-files.json" ;;
         non_array) printf '{"files":null}' > "$injection_config/workspace-files.json" ;;
@@ -159,6 +189,7 @@ for failure in malformed non_array invalid_metadata invalid_mode missing_key; do
     test -e /run/mwc-ssh/injection-failed
     cmp /tmp/expected-authorized-keys /run/mwc-ssh/authorized_keys
     test "$(cat /workspace/recovery-file)" = new
+    cp /tmp/enospc-client.pub "$injection_config/recovery-key"
     cp /tmp/good-injection-manifest "$injection_config/workspace-files.json"
     prepare_recovery_fixture
     test ! -e /run/mwc-ssh/injection-failed

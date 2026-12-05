@@ -193,18 +193,12 @@ sync_injected_file() {
         return 0
     fi
     target_dir=$(dirname "$target")
-    if ! install -d -m 0750 -o "$owner" -g "$group" "$target_dir"; then
-        : > "$injection_attempt_failed"
-        return 0
-    fi
-    temporary=$(mktemp "$target_dir/.mwc-injection.XXXXXX") || {
-        : > "$injection_attempt_failed"
-        return 0
-    }
+    install -d -m 0750 -o "$owner" -g "$group" "$target_dir" || return 1
+    temporary=$(mktemp "$target_dir/.mwc-injection.XXXXXX") || return 1
     if ! install -m "$numeric_mode" -o "$owner" -g "$group" "$source" "$temporary" \
         || ! mv -f "$temporary" "$target"; then
         rm -f "$temporary"
-        : > "$injection_attempt_failed"
+        return 1
     fi
 }
 
@@ -235,7 +229,7 @@ decode_injected_dictionary() {
 # shellcheck disable=SC2154
 sync_injected_files() (
     manifest="$injection_config/workspace-files.json"
-    # Keep the previous warning and authorized keys until this complete attempt succeeds.
+    # A manifest or key error keeps the previous key set. A file write failure only warns.
     # A subshell isolates the temporary paths from the serve process and its other monitors.
     attempt_dir=$(mktemp -d "$runtime_dir/.injection-sync.XXXXXX") || {
         : > "$runtime_dir/injection-failed"
@@ -243,6 +237,7 @@ sync_injected_files() (
     }
     trap 'if [ "$?" -ne 0 ]; then : > "$runtime_dir/injection-failed"; fi; rm -rf "$attempt_dir"; exit 0' EXIT
     injection_attempt_failed="$attempt_dir/failed"
+    file_write_failed=false
     temporary_authorized="$attempt_dir/authorized_keys"
     if ! cat "$runtime_dir/ttyd_client_key.pub" > "$temporary_authorized"; then
         : > "$runtime_dir/injection-failed"
@@ -257,9 +252,9 @@ sync_injected_files() (
             exit 0
         fi
         while IFS= read -r entry; do
-            if ! fields=$(printf '%s' "$entry" | jq -r '
-                {object, data_key, target, mode:(.mode // ""), owner:(.owner // ""),
-                 group:(.group // ""), kind, encoding:(.encoding // "")} |
+            if ! fields=$(printf '%s' "$entry" | jq -er '
+                {object, data_key, target, mode:(.mode // ""), owner:(.owner // "" | strings),
+                 group:(.group // "" | strings), kind, encoding:(.encoding // "")} |
                 to_entries | map(.key + "=" + (.value | tostring | @sh)) | join(" ")'); then
                 : > "$injection_attempt_failed"
                 continue
@@ -299,7 +294,8 @@ sync_injected_files() (
                     : > "$injection_attempt_failed"
                 fi
             else
-                sync_injected_file "$source" "$target" "$numeric_mode" "$owner" "$group"
+                sync_injected_file "$source" "$target" "$numeric_mode" "$owner" "$group" \
+                    || file_write_failed=true
             fi
         done < "$attempt_dir/files"
     elif [ -n "$injection_config" ] && [ -e "$manifest" ]; then
@@ -309,6 +305,9 @@ sync_injected_files() (
         || ! chown "$workspace_user:$workspace_group" "$temporary_authorized" \
         || ! chmod 0600 "$temporary_authorized" \
         || ! mv -f "$temporary_authorized" "$authorized_keys"; then
+        : > "$injection_attempt_failed"
+    fi
+    if [ -e "$injection_attempt_failed" ] || [ "$file_write_failed" = true ]; then
         : > "$runtime_dir/injection-failed"
     else
         rm -f "$runtime_dir/injection-failed"
