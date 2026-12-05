@@ -725,7 +725,7 @@ impl Database {
                             .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
                     }
                     if target.is_some()
-                        && recorded.move_cutover_expired(super::migration::unix_timestamp()?)
+                        && operation.move_cutover_expired(super::migration::unix_timestamp()?)
                     {
                         return Err(StorageError::WorkspaceStorageShrinkConflict);
                     }
