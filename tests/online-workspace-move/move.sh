@@ -49,6 +49,27 @@ cleanup() {
     w get pods,pvc -o wide > "$dir/evidence/objects.txt" || true
     w get events -o custom-columns=OBJECT:.involvedObject.name,REASON:.reason \
       > "$dir/evidence/event-reasons.txt" || true
+    # Only the scheduler's predicate messages, not arbitrary container events,
+    # Pod environments, API headers, or termination messages.
+    w get events --field-selector reason=FailedScheduling -o json |
+      jq '[.items[] | {pod:.involvedObject.name,uid:.involvedObject.uid,message}]' \
+      > "$dir/evidence/failed-scheduling.json" || true
+    w get pods,pvc -o json | jq '[.items[] |
+      if .kind=="Pod" then {pod:.metadata.name,node:.spec.nodeName,selector:.spec.nodeSelector,
+        affinity:.spec.affinity.nodeAffinity,requests:[((.spec.initContainers//[])+.spec.containers)[]|{name,requests:.resources.requests}]}
+      else {pvc:.metadata.name,class:.spec.storageClassName,size:.spec.resources.requests.storage,
+        selectedNode:.metadata.annotations["volume.kubernetes.io/selected-node"],phase:.status.phase} end]' \
+      > "$dir/evidence/scheduling-inputs.json" || true
+    kubectl get nodes -o json | jq '[.items[] | {node:.metadata.name,hostname:.metadata.labels["kubernetes.io/hostname"],
+      topology:(.metadata.labels|with_entries(select(.key|startswith("topology.topolvm.io/")))),
+      capacity:(.metadata.annotations//{}|with_entries(select(.key|startswith("capacity.topolvm.io/")))),
+      taints:.spec.taints,allocatable:.status.allocatable}]' > "$dir/evidence/node-scheduling.json" || true
+    kubectl get csinodes -o json | jq '[.items[]|{node:.metadata.name,
+      driver:[.spec.drivers[]|select(.name=="topolvm.io")|{name,topologyKeys}]}]' \
+      > "$dir/evidence/csi-registration.json" || true
+    kubectl get csistoragecapacities.storage.k8s.io -A -o json | jq '[.items[] |
+      select(.storageClassName=="mwc-ci-home" or .storageClassName=="mwc-ci-scratch") |
+      {storageClassName,nodeTopology,capacity,maximumVolumeSize}]' > "$dir/evidence/csi-capacity.json" || true
   fi
   exit "$result"
 }
