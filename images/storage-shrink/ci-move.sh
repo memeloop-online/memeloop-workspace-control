@@ -72,7 +72,9 @@ if [[ -n $mode ]]; then
   echo 'Source and replacement Home and TMP use four distinct XFS devices.'
 fi
 if [[ $mode == --xfs-delta ]]; then
-  sudo python3 -B "${fixture%/*}/ci-delta.py" "$temp"
+  # Like the production helper, don't give the proof reader access to XFS's
+  # trusted aliases for the same POSIX ACLs it reads through system.*.
+  sudo setpriv --bounding-set=-sys_admin python3 -B "${fixture%/*}/ci-delta.py" "$temp"
   exit
 fi
 
