@@ -11,7 +11,7 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 COPY wit ./wit
 COPY --from=web-builder /build/web/dist ./web/dist
-COPY images/workspace-base/mwc-workspace-bootstrap ./images/workspace-base/mwc-workspace-bootstrap
+COPY images/workspace-base/mwc-workspace-bootstrap images/workspace-base/mwc-restricted-ssh ./images/workspace-base/
 RUN cargo build --locked --release
 
 FROM debian:bookworm-slim
