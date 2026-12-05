@@ -1,8 +1,5 @@
 use memeloop_workspace_control::{
-    injections::{
-        InjectionItem, InjectionKind, InjectionScope, InjectionValue, ResolvedInjection,
-        resolve_injections,
-    },
+    injections::{InjectionItem, InjectionKind, InjectionValue, resolve_injections},
     kubernetes::{
         BuildError, InternetEgressConfig, ORGANIZATION_ID_LABEL, OWNER_INSTALLATION_LABEL,
         OWNER_USER_ID_LABEL, OwnershipError, ResolvedPlacement, ResourceBuilder,
@@ -133,67 +130,14 @@ fn restricted_ssh_keeps_the_platform_host_key_outside_the_login_container() {
 }
 
 #[test]
-fn export_restricted_ssh_runtime_fixture() {
-    let Some(dir) = std::env::var_os("MWC_RESTRICTED_SSH_FIXTURE_DIR") else {
+fn export_regular_root_fixture() {
+    let Some(path) = std::env::var_os("MWC_RESTRICTED_SSH_ROOT_FIXTURE") else {
         return;
     };
-    let dir = std::path::Path::new(&dir);
     let mut workspace = workspace(WorkspaceState::Ready);
     workspace.template.image = std::env::var("MWC_RESTRICTED_SSH_IMAGE").unwrap();
-    workspace.template.resources.disk_gib = 20;
-    workspace.template.storage_policy.temporary_storage_gib = 10;
-    let mut builder = builder();
-    // The disposable runner uses local-path PVCs. Do not treat the resulting
-    // Pod/SSH proof as acceptance of Longhorn or production performance.
-    builder.storage_class_name = Some("local-path".into());
-    builder.scratch_storage_class_name = "local-path".into();
-    let regular = builder.build(&workspace).unwrap();
-
-    workspace.template.restricted_ssh = true;
-    let restricted = builder.build(&workspace).unwrap();
-    let injections = builder
-        .materialize_injections(
-            workspace.id,
-            &workspace.short_id,
-            &workspace.runtime,
-            &[ResolvedInjection {
-                source: InjectionScope::User,
-                item: InjectionItem {
-                    key: "CI user SSH key".into(),
-                    kind: InjectionKind::SshPublicKey,
-                    target: "/workspace/.ssh/authorized_keys".into(),
-                    value: InjectionValue::Utf8(
-                        std::fs::read_to_string(dir.join("client.pub")).unwrap(),
-                    ),
-                    sensitive: false,
-                    locked: false,
-                    version: 1,
-                    file_mode: None,
-                    owner: None,
-                    group: None,
-                    template_selector: None,
-                    labels: BTreeMap::new(),
-                },
-            }],
-        )
-        .unwrap();
-    let payload = serde_json::json!({
-        "statefulSet": restricted.stateful_set,
-        "regularStatefulSet": regular.stateful_set,
-        "scratchClaim": restricted.scratch_claim,
-        "service": restricted.service,
-        "workspaceConfig": restricted.workspace_config,
-        "environmentSecret": injections.environment_secret,
-        "environmentConfig": injections.environment_config_map,
-        "fileSecret": injections.file_secret,
-        "fileConfig": injections.file_config_map,
-        "hostSecretName": restricted.ssh_identity.metadata.name,
-    });
-    std::fs::write(
-        dir.join("fixture.json"),
-        serde_json::to_vec(&payload).unwrap(),
-    )
-    .unwrap();
+    let regular = builder().build(&workspace).unwrap();
+    std::fs::write(path, serde_json::to_vec(&regular.stateful_set).unwrap()).unwrap();
 }
 
 fn second_workspace(short_id: &str, id: Uuid) -> Workspace {

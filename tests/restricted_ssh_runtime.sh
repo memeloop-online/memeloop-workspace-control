@@ -7,31 +7,40 @@ umask 077
 dir=${1:?a dedicated runner directory is required}
 image=ghcr.io/memeloop-online/memeloop-workspace-control-workspace-rust@sha256:bf8fe7a669283da38740f9e39b991aa95becafc5af72183b0d31c1a84c6091d6
 unit=mwc-restricted-ssh-ci
+installation=restricted-ci
 k3s=$dir/k3s
 kubeconfig=$dir/kubeconfig.yaml
-fixture=$dir/fixture.json
+fixture=$dir/regular-statefulset.json
+helm=${2:?the verified Helm binary is required}
 mkdir -p "$dir"
-for key in client host wrong; do
-  ssh-keygen -q -t ed25519 -N '' -f "$dir/$key"
-done
-MWC_RESTRICTED_SSH_FIXTURE_DIR="$dir" MWC_RESTRICTED_SSH_IMAGE="$image" \
-  cargo test --locked --all-features --test kubernetes_resources export_restricted_ssh_runtime_fixture -- --exact
+MWC_RESTRICTED_SSH_ROOT_FIXTURE="$fixture" MWC_RESTRICTED_SSH_IMAGE="$image" \
+  cargo test --locked --all-features --test kubernetes_resources export_regular_root_fixture -- --exact
 
 # Same verified public K3s release as the existing flannel acceptance.
 curl -fsSL --retry 2 -o "$k3s" https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s
 printf '%s  %s\n' 65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de "$k3s" | sha256sum -c
 chmod +x "$k3s"
-ns=$(jq -er '.statefulSet.metadata.namespace' "$fixture")
-pod=$(jq -er '.statefulSet.metadata.name + "-0"' "$fixture")
+ns=$(jq -er '.metadata.namespace' "$fixture")
+pod=
 forward_pid=
+server_pid=
 k() { sudo "$k3s" kubectl --kubeconfig "$kubeconfig" --namespace "$ns" "$@"; }
+close_forward() {
+  if [[ -n $forward_pid ]]; then
+    kill "$forward_pid" 2>/dev/null || true
+    wait "$forward_pid" 2>/dev/null || true
+    forward_pid=
+  fi
+}
 cleanup() {
   local code=$?
-  if [[ -n $forward_pid ]]; then kill "$forward_pid" 2>/dev/null || true; fi
+  close_forward
+  if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; fi
   if ((code != 0)); then
     sudo journalctl -q -u "$unit" -n 45 --no-pager || true
     k get pods,pvc,events --request-timeout=5s || true
-    k logs "$pod" --all-containers --request-timeout=5s || true
+    if [[ -n $pod ]]; then k logs "$pod" --all-containers --request-timeout=5s || true; fi
+    if [[ -f $dir/mwc.log ]]; then tail -n 60 "$dir/mwc.log"; fi
   fi
   sudo systemctl stop "$unit" || true
 }
@@ -46,14 +55,16 @@ done
 k wait --for=condition=Ready "node/$unit" --timeout=120s
 k create namespace "$ns"
 k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted \
-  pod-security.kubernetes.io/enforce-version=v1.36
+  pod-security.kubernetes.io/enforce-version=v1.36 \
+  "workspace.memeloop.dev/owner-installation=$installation" \
+  app.kubernetes.io/managed-by=memeloop-workspace-control
 # Pod admission requires the default ServiceAccount even with token mounting disabled.
 k wait --for=create serviceaccount/default --timeout=30s
 
 # A StatefulSet dry-run alone does not exercise Pod Security enforcement.
 # Complete a direct Pod render with the Home reference the StatefulSet
 # controller normally adds, then check that the regular root profile is refused.
-jq '.regularStatefulSet as $set | $set.spec.volumeClaimTemplates[0].metadata.name as $home | {
+jq '. as $set | $set.spec.volumeClaimTemplates[0].metadata.name as $home | {
     apiVersion:"v1", kind:"Pod",
     metadata:($set.spec.template.metadata + {name:"regular-root-rejected",namespace:$set.metadata.namespace}),
     spec:($set.spec.template.spec |
@@ -69,36 +80,198 @@ if ! grep -E 'is forbidden: violates PodSecurity "restricted:v1\.36": .*runAsUse
   exit 1
 fi
 
-host_secret=$(jq -er '.hostSecretName' "$fixture")
-k create secret generic "$host_secret" \
-  --from-file="ssh_host_ed25519_key=$dir/host" --from-file="ssh_host_ed25519_key.pub=$dir/host.pub"
-jq -c '{apiVersion:"v1",kind:"List",items:[
-  .scratchClaim,.workspaceConfig,.environmentSecret,.environmentConfig,.fileSecret,.fileConfig,.service,.statefulSet
-]}' "$fixture" | k create -f -
-k rollout status "statefulset/${pod%-0}" --timeout=240s
-k wait --for=condition=Ready "pod/$pod" --timeout=30s
-k get pvc -o json | jq -e '[.items[] | select(.status.phase=="Bound") | .spec.volumeName] | unique | length==2' >/dev/null
-k port-forward --address=127.0.0.1 "pod/$pod" :2222 > "$dir/forward.log" 2>&1 &
-forward_pid=$!
-port=
-for _ in {1..40}; do
-  port=$(sed -n 's/^Forwarding from 127.0.0.1:\([0-9]*\) -> 2222$/\1/p' "$dir/forward.log")
-  if [[ -n $port ]]; then break; fi
-  sleep 0.25
+# Reuse the chart's workspace rules within this namespace only. The one cluster
+# permission is GET on the preowned namespace; no cluster identity management.
+controller=mwc-restricted-controller
+k create serviceaccount "$controller"
+"$helm" template "$installation" deploy/helm/memeloop-workspace-control \
+  --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
+  --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
+  --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' |
+  k create --dry-run=client --validate=false -f - -o json |
+  jq -se --arg name "$controller" --arg ns "$ns" --arg install "$installation" '
+    .[] | if .kind == "List" then .items[] else . end |
+    select(.kind == "ClusterRole" and .metadata.name == ("mwc-" + $install)) |
+    {apiVersion:"rbac.authorization.k8s.io/v1",kind:"Role",metadata:{name:$name,namespace:$ns},
+     rules:[.rules[] | select(.resources |
+       all(IN("services","secrets","configmaps","persistentvolumeclaims","pods","events",
+              "statefulsets","networkpolicies","ingresses")))]}
+  ' | k create -f -
+k create rolebinding "$controller" --role="$controller" --serviceaccount="$ns:$controller"
+k create clusterrole "$controller" --verb=get --resource=namespaces --resource-name="$ns"
+k create clusterrolebinding "$controller" --clusterrole="$controller" --serviceaccount="$ns:$controller"
+k create token "$controller" --duration=20m > "$dir/controller.token"
+k config view --raw --minify --flatten -o json |
+  jq --arg ns "$ns" --rawfile token "$dir/controller.token" '
+    .contexts[0].context |= (.user = "controller" | .namespace = $ns) |
+    .users = [{name:"controller",user:{token:($token | rtrimstr("\n"))}}]
+  ' > "$dir/controller.kubeconfig"
+rm "$dir/controller.token"
+
+as_controller() { sudo "$k3s" kubectl --kubeconfig "$dir/controller.kubeconfig" "$@"; }
+as_controller get "namespace/$ns" -o name
+for check in 'get clusterrolebindings' "patch namespace/$ns" 'get secret/unrelated -n default'; do
+  read -r -a access <<< "$check"
+  if as_controller auth can-i "${access[@]}" > "$dir/auth.result"; then
+    echo "unexpected controller permission: $check" >&2
+    exit 1
+  fi
+  grep -Eq '^no( - .+)?$' "$dir/auth.result"
 done
-test -n "$port"
-printf 'restricted-ci %s\n' "$(cat "$dir/host.pub")" > "$dir/known_hosts"
-printf 'restricted-ci %s\n' "$(cat "$dir/wrong.pub")" > "$dir/wrong_hosts"
+
+base=http://127.0.0.1:18080
+export MWC_INSTALLATION_ID=$installation MWC_INSTANCE_ID=$installation
+export MWC_DATABASE_URL="sqlite://$dir/control-plane.sqlite?mode=rwc"
+export MWC_LISTEN_ADDRESS=127.0.0.1:18080 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:18081
+export KUBECONFIG="$dir/controller.kubeconfig"
+export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false
+export MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
+export MWC_STORAGE_CLASS_NAME=local-path MWC_SCRATCH_STORAGE_CLASS_NAME=local-path
+MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
+MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
+export MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
+api_token=$(openssl rand -hex 32)
+printf 'Authorization: Bearer %s\n' "$api_token" > "$dir/api.header"
+binary=target/debug/memeloop-workspace-control
+MWC_ADMIN_TOKEN="$api_token" "$binary" admin create-user \
+  --display-name 'Restricted CI setup' --system-admin > "$dir/mwc.log" 2>&1
+unset api_token
+"$binary" > "$dir/mwc.log" 2>&1 &
+server_pid=$!
+for _ in {1..60}; do
+  if curl --fail --silent --max-time 2 "$base/readyz" >/dev/null; then break; fi
+  kill -0 "$server_pid"
+  sleep 0.5
+done
+curl --fail --silent --show-error --max-time 2 "$base/readyz" >/dev/null
+
+api() {
+  local path=$1
+  shift
+  curl --fail-with-body --silent --show-error --max-time 10 -H "@$dir/api.header" \
+    -H 'Content-Type: application/json' "$base/api/v1/$path" "$@"
+}
+owner=$(api me | jq -er '.user_id')
+org=$(api organizations -H 'Idempotency-Key: restricted-ci-org' --data \
+  "$(jq -nc --arg owner "$owner" '{name:"Restricted CI",owner_user_id:$owner}')" | jq -er '.id')
+api admin/images -X PUT -H 'Idempotency-Key: restricted-ci-image' --data \
+  "$(jq -nc --arg image "$image" '{image:$image}')" >/dev/null
+template=$(api templates -H 'Idempotency-Key: restricted-ci-template' --data \
+  "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
+    metadata:{name:"Restricted Rust CI"},spec:{image:$image,access_mode:"internal",
+      restricted_ssh:true,workspace_user:"workspace",workspace_home:"/workspace",
+      resources:{cpu_millis:2000,memory_mib:4096,gpu_count:0,disk_gib:20},
+      pod_requests:{cpu_millis:1000,memory_mib:1024},
+      storage_policy:{temporary_storage_gib:10}}} | tojson)}')" | jq -er '.id')
+for key in client wrong; do
+  ssh-keygen -q -t ed25519 -N '' -f "$dir/$key"
+done
+jq -n --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile key "$dir/client.pub" '
+  {organization_id:$org,owner_id:$owner,template_id:$template,name:"restricted-ssh-ci",
+   inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",
+     target:"/workspace/.ssh/authorized_keys",value:{encoding:"utf8",value:$key},
+     sensitive:false,locked:false,version:1}]}
+' > "$dir/create.json"
+
+now_ms() { date +%s%3N; }
+intent_ms=$(now_ms)
+status=$(api workspaces -H 'Idempotency-Key: restricted-ci-create' --data-binary "@$dir/create.json" \
+  -o "$dir/accepted.json" -w '%{http_code}')
+ack_ms=$(now_ms)
+test "$status" = 201
+id=$(jq -er '.workspace.id' "$dir/accepted.json")
+prefix="w-$(jq -er '.workspace.short_id' "$dir/accepted.json")"
+pod=$prefix-0
+home_claim=workspace-data-$pod
+tmp_claim=$prefix-scratch
+
+await_state() {
+  local state=$1 deadline=$((SECONDS + 180))
+  while ((SECONDS < deadline)); do
+    api "workspaces/$id" > "$dir/state.json"
+    if jq -e --arg state "$state" '.workspace.state == $state' "$dir/state.json" >/dev/null; then return; fi
+    if jq -e '.workspace.state == "failed"' "$dir/state.json" >/dev/null; then break; fi
+    sleep 0.5
+  done
+  jq -c '.workspace | {id,state,generation}' "$dir/state.json" >&2
+  return 1
+}
+
+open_forward() {
+  k port-forward --address=127.0.0.1 "pod/$pod" ":$remote_port" > "$dir/forward.log" 2>&1 &
+  forward_pid=$!
+  for _ in {1..40}; do
+    port=$(sed -En "s/^Forwarding from 127\.0\.0\.1:([0-9]+) -> $remote_port$/\1/p" "$dir/forward.log")
+    if [[ -n $port ]]; then return; fi
+    sleep 0.25
+  done
+  cat "$dir/forward.log" >&2
+  return 1
+}
+
+await_state ready
+api_ready_ms=$(now_ms)
+jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" > "$dir/known_hosts"
+alias=$(jq -er '.ssh_connection.host_key_alias' "$dir/state.json")
+login="$(jq -er '.ssh_connection.user' "$dir/state.json")@127.0.0.1"
+remote_port=$(jq -er '.ssh_connection.port | numbers' "$dir/state.json")
+printf '%s %s\n' "$alias" "$(cat "$dir/wrong.pub")" > "$dir/wrong_hosts"
 strict() {
   local key=$1 known=$2
   shift 2
   timeout 15 ssh -F /dev/null -o BatchMode=yes -o ConnectTimeout=3 -o IdentitiesOnly=yes \
     -o StrictHostKeyChecking=yes -o "UserKnownHostsFile=$dir/$known" -o GlobalKnownHostsFile=/dev/null \
-    -o HostKeyAlias=restricted-ci -i "$dir/$key" -p "$port" "$@"
+    -o "HostKeyAlias=$alias" -i "$dir/$key" -p "$port" "$@"
 }
+
+observe_connection() {
+  local phase=$1 forward_ready_ms ssh_ms deadline=$((SECONDS + 25))
+  open_forward
+  forward_ready_ms=$(now_ms)
+  until strict client known_hosts "$login" true > "$dir/probe.log" 2>&1; do
+    if ((SECONDS >= deadline)); then cat "$dir/probe.log" >&2; return 1; fi
+    sleep 0.5
+  done
+  ssh_ms=$(now_ms)
+  k get "pod/$pod" -o json | jq -ce \
+    --arg phase "$phase" --argjson intent "$intent_ms" --argjson ack "$ack_ms" \
+    --argjson ready "$api_ready_ms" --argjson forward "$forward_ready_ms" --argjson ssh "$ssh_ms" '
+      {phase:$phase,storage_class:"local-path",request_ms:$intent,ack_ms:$ack,
+       api_ready_observed_ms:$ready,forward_ready_observed_ms:$forward,strict_ssh_observed_ms:$ssh,
+       pod_created_at:.metadata.creationTimestamp,
+       pod_conditions:[.status.conditions[] | select(.status == "True") | {type,lastTransitionTime}],
+       init_finished_at:[.status.initContainerStatuses[]? | {name,finishedAt:.state.terminated.finishedAt}],
+       container_started_at:[.status.containerStatuses[] | {name,startedAt:.state.running.startedAt}]}
+    '
+}
+
+claim_identity() {
+  k get "pvc/$1" -o json | jq -ce '
+    select(.status.phase == "Bound" and .spec.storageClassName == "local-path") |
+    [.metadata.uid, .spec.volumeName] | select(all(type == "string" and length > 0))
+  '
+}
+
+record_storage() {
+  local phase=$1 claim=$2 pv=$3 created_at bound_at
+  created_at=$(k get "pvc/$claim" -o jsonpath='{.metadata.creationTimestamp}')
+  bound_at=$(k get "pv/$pv" -o jsonpath='{.status.lastPhaseTransitionTime}')
+  jq -nc --arg phase "$phase" --arg claim "$claim" --arg created "$created_at" --arg bound "$bound_at" \
+    '{phase:$phase,claim:$claim,pvc_created_at:$created,pv_bound_at:($bound | select(length > 0) // null)}'
+}
+
+observe_connection create
+home_before=$(claim_identity "$home_claim")
+tmp_before=$(claim_identity "$tmp_claim")
+home_pv=$(jq -r '.[1]' <<< "$home_before")
+tmp_pv=$(jq -r '.[1]' <<< "$tmp_before")
+test "$home_pv" != "$tmp_pv"
+record_storage create "$home_claim" "$home_pv"
+record_storage create "$tmp_claim" "$tmp_pv"
+pod_before=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
 # The variables in this command belong to the remote workspace.
 # shellcheck disable=SC2016
-strict client known_hosts -T -- workspace@127.0.0.1 '
+strict client known_hosts -T -- "$login" '
   set -eu
   test "$(id -u)" = 1000
   test "$PWD" = /workspace
@@ -108,13 +281,52 @@ strict client known_hosts -T -- workspace@127.0.0.1 '
   test ! -e /run/mwc-ssh/workspace_client
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
   touch "$TMPDIR/tmp-write"
+  printf persistent-home > "$HOME/home-write"
   mkdir -p "$HOME/.local/bin"
   printf "#!/bin/sh\nprintf leading-dash-ok\n" > "$HOME/.local/bin/-mwc-leading"
   chmod +x "$HOME/.local/bin/-mwc-leading"
 '
-test "$(strict client known_hosts -T -- workspace@127.0.0.1 -mwc-leading)" = leading-dash-ok
-strict client known_hosts -tt workspace@127.0.0.1 'test -t 0 && test -t 1'
-if strict wrong known_hosts workspace@127.0.0.1 true > "$dir/wrong-user.log" 2>&1; then exit 1; fi
+test "$(strict client known_hosts -T -- "$login" -mwc-leading)" = leading-dash-ok
+strict client known_hosts -tt "$login" 'test -t 0 && test -t 1'
+if strict wrong known_hosts "$login" true > "$dir/wrong-user.log" 2>&1; then exit 1; fi
 grep -q 'Permission denied' "$dir/wrong-user.log"
-if strict client wrong_hosts workspace@127.0.0.1 true > "$dir/wrong-host.log" 2>&1; then exit 1; fi
+if strict client wrong_hosts "$login" true > "$dir/wrong-host.log" 2>&1; then exit 1; fi
 grep -q 'Host key verification failed' "$dir/wrong-host.log"
+
+action() {
+  local status
+  status=$(api "workspaces/$id/actions/$1" -X POST -H "Idempotency-Key: restricted-ci-$1" \
+    -o "$dir/action.json" -w '%{http_code}')
+  test "$status" = 202
+}
+
+close_forward
+stop_ms=$(now_ms)
+action stop
+stop_ack_ms=$(now_ms)
+await_state stopped
+jq -nc --argjson request "$stop_ms" --argjson ack "$stop_ack_ms" --argjson stopped "$(now_ms)" \
+  '{phase:"stop",request_ms:$request,ack_ms:$ack,api_stopped_observed_ms:$stopped}'
+remaining=$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)
+test -z "$remaining"
+test "$(claim_identity "$home_claim")" = "$home_before"
+
+intent_ms=$(now_ms)
+action start
+ack_ms=$(now_ms)
+await_state ready
+api_ready_ms=$(now_ms)
+jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" | cmp "$dir/known_hosts" -
+observe_connection start
+pod_after=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
+test "$pod_after" != "$pod_before"
+test "$(claim_identity "$home_claim")" = "$home_before"
+tmp_after=$(claim_identity "$tmp_claim")
+jq -e --argjson before "$tmp_before" \
+  '.[0] != $before[0] and .[1] != $before[1]' <<< "$tmp_after" >/dev/null
+record_storage start "$tmp_claim" "$(jq -r '.[1]' <<< "$tmp_after")"
+# shellcheck disable=SC2016
+strict client known_hosts -T -- "$login" '
+  test "$(cat "$HOME/home-write")" = persistent-home && test ! -e "$TMPDIR/tmp-write"
+'
+echo 'Restricted API lifecycle retained Home and its SSH pin, and recreated temporary storage.'

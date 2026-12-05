@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
     inputs:
       restricted_ssh_runtime:
-        description: Verify the Restricted Rust SSH runtime on disposable K3s
+        description: Verify the Restricted Rust workspace API lifecycle and SSH on disposable K3s
         type: boolean
         default: false
 
@@ -173,12 +173,6 @@ jobs:
         env:
           MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
           MWC_COLD_START_FIXTURE_DIR: ${{ runner.temp }}/mwc-cold-start-fixtures
-      - name: Verify Restricted Rust SSH admission and login
-        if: github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime
-        timeout-minutes: 15
-        run: |
-          shellcheck images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
-          bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh"
       - name: Measure reconcile worker service time at 32 and 64 slots
         id: worker-sweep
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
@@ -220,6 +214,8 @@ jobs:
         run: |
           shellcheck tests/workspace_cold_start.sh
           # Permit RootlessKit's nested user namespace on this disposable Ubuntu runner.
+          apparmor_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
+          trap 'sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$apparmor_userns"' EXIT
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
           buildkit_image="$(awk '$1 == "buildkitImage:" {gsub(/"/, "", $2); print $2; exit}' deploy/helm/memeloop-workspace-control/values.yaml)"
           bash tests/workspace_cold_start.sh mwc-workspace-enospc \
@@ -559,6 +555,13 @@ jobs:
             echo "public Web Shell rendered without a Higress Pod selector" >&2
             exit 1
           fi
+      - name: Verify Restricted Rust workspace API lifecycle and SSH
+        if: github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime
+        timeout-minutes: 15
+        run: |
+          shellcheck images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
+          cargo build --locked --all-features --bin memeloop-workspace-control
+          bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh" linux-amd64/helm
 
   publish-images:
     needs: verify
