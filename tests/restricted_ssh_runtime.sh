@@ -180,7 +180,9 @@ jq -n --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile
      sensitive:false,locked:false,version:1}]}
 ' > "$dir/create.json"
 
-now_ms() { date +%s%3N; }
+# Durations use a monotonic clock; Kubernetes timestamps are separate UTC observations.
+now_ms() { python3 -c 'from time import monotonic_ns; print(monotonic_ns() // 1000000)'; }
+request_at=$(date -u +%FT%T.%3NZ)
 intent_ms=$(now_ms)
 status=$(api workspaces -H 'Idempotency-Key: restricted-ci-create' --data-binary "@$dir/create.json" \
   -o "$dir/accepted.json" -w '%{http_code}')
@@ -241,10 +243,11 @@ observe_connection() {
   done
   ssh_ms=$(now_ms)
   k get "pod/$pod" -o json | jq -ce \
-    --arg phase "$phase" --argjson intent "$intent_ms" --argjson ack "$ack_ms" \
+    --arg phase "$phase" --arg request_at "$request_at" --argjson intent "$intent_ms" --argjson ack "$ack_ms" \
     --argjson ready "$api_ready_ms" --argjson forward "$forward_ready_ms" --argjson ssh "$ssh_ms" '
-      {phase:$phase,storage_class:"local-path",request_ms:$intent,ack_ms:$ack,
-       api_ready_observed_ms:$ready,forward_ready_observed_ms:$forward,strict_ssh_observed_ms:$ssh,
+      {phase:$phase,storage_class:"local-path",request_at:$request_at,
+       elapsed_ms:{api_ack:($ack-$intent),api_ready_observed:($ready-$intent),
+                   forward_ready_observed:($forward-$intent),strict_ssh_observed:($ssh-$intent)},
        pod_created_at:.metadata.creationTimestamp,
        pod_conditions:[.status.conditions[] | select(.status == "True") | {type,lastTransitionTime}],
        init_finished_at:[.status.initContainerStatuses[]? | {name,finishedAt:.state.terminated.finishedAt}],
@@ -313,11 +316,12 @@ action stop
 stop_ack_ms=$(now_ms)
 await_state stopped
 jq -nc --argjson request "$stop_ms" --argjson ack "$stop_ack_ms" --argjson stopped "$(now_ms)" \
-  '{phase:"stop",request_ms:$request,ack_ms:$ack,api_stopped_observed_ms:$stopped}'
+  '{phase:"stop",elapsed_ms:{api_ack:($ack-$request),api_stopped_observed:($stopped-$request)}}'
 remaining=$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)
 test -z "$remaining"
 test "$(claim_identity "$home_claim")" = "$home_before"
 
+request_at=$(date -u +%FT%T.%3NZ)
 intent_ms=$(now_ms)
 action start
 ack_ms=$(now_ms)
