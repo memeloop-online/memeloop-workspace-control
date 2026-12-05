@@ -53,7 +53,17 @@ impl WorkspaceReconcileHandler {
             || operation.request.upgrade_scratch_runtime)
             && operation.phase == StorageShrinkPhase::Resuming
             && (!operation.resume || workspace.state == WorkspaceState::Ready);
-        let result = if now.saturating_sub(operation.updated_at) > 86_400
+        let result = if matches!(
+            operation.phase,
+            StorageShrinkPhase::Stopping
+                | StorageShrinkPhase::Copying
+                | StorageShrinkPhase::Switching
+        ) && operation.move_cutover_expired(now)
+        {
+            Err(job_error(
+                "online migration exceeded its cutover window; restoring the original volumes",
+            ))
+        } else if now.saturating_sub(operation.updated_at) > 86_400
             && operation.phase != StorageShrinkPhase::RollingBack
             && !runtime_restored
         {
@@ -135,7 +145,10 @@ impl WorkspaceReconcileHandler {
             }
             Phase::Switching => self.advance_switching(workspace, operation, now).await,
             Phase::Resuming => self.advance_resuming(workspace, operation, job, now).await,
-            Phase::RollingBack => self.advance_rolling_back(workspace, operation, now).await,
+            Phase::RollingBack => {
+                self.advance_rolling_back(workspace, operation, job, now)
+                    .await
+            }
             Phase::Reclaiming => self.advance_reclaiming(workspace, operation, now).await,
             Phase::Completed | Phase::Failed | Phase::Reclaimed => Ok(()),
         }
@@ -431,6 +444,11 @@ impl WorkspaceReconcileHandler {
                 .verify_move_destination_bindings(workspace, operation)
                 .await
                 .map_err(job_error)?;
+            if operation.move_cutover_expired(unix_timestamp()?) {
+                return Err(job_error(
+                    "online migration exceeded its cutover window; restoring the original volumes",
+                ));
+            }
         }
         let mut replacement = operation.clone();
         replacement.switched = true;
@@ -510,8 +528,33 @@ impl WorkspaceReconcileHandler {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
+        job: &ClaimedJob,
         now: i64,
     ) -> Result<(), JobHandlerError> {
+        let online_move = operation.move_cutover_deadline.is_some() && !operation.switched;
+        if online_move && workspace.state == WorkspaceState::Starting {
+            // This job owns the active migration. A separate reconcile would
+            // be skipped until the storage guard is released.
+            self.reconcile_workspace(workspace, job).await?;
+            return pending("waiting for the original workspace to recover");
+        }
+        if online_move && workspace.state == WorkspaceState::Ready {
+            if !self
+                .clean_failed_move_destinations(workspace, operation)
+                .await?
+            {
+                return pending(
+                    "removing unused replacement volumes after restarting the original workspace",
+                );
+            }
+            operation.phase = StorageShrinkPhase::Failed;
+            operation.updated_at = now;
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error)?;
+            return Ok(());
+        }
         if !self
             .coordinator
             .remove_shrink_helpers(workspace, operation)
@@ -519,6 +562,14 @@ impl WorkspaceReconcileHandler {
             .map_err(job_error)?
         {
             return pending("removing migration Pods before recovery");
+        }
+        if online_move {
+            operation.updated_at = now;
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::Rollback)
+                .await
+                .map_err(job_error)?;
+            return pending("restarting the workspace on its original volumes");
         }
         let upgrade = operation.request.upgrade_scratch_runtime;
         if (!upgrade || operation.resume)
@@ -605,9 +656,10 @@ impl WorkspaceReconcileHandler {
             );
         }
         if operation.request.move_to.is_some()
-            && !self
-                .clean_failed_move_destinations(workspace, operation)
-                .await?
+            && (!self.remove_move_seeds(workspace, operation).await?
+                || !self
+                    .clean_failed_move_destinations(workspace, operation)
+                    .await?)
         {
             return pending(
                 "removing unreferenced replacement volumes; the workspace remains in its original state",
@@ -666,7 +718,11 @@ impl WorkspaceReconcileHandler {
             "background migration exhausted retries; recovery is preserving all volumes".to_owned()
         });
         operation.updated_at = now;
-        if operation.phase == StorageShrinkPhase::Queued {
+        if operation.phase == StorageShrinkPhase::Queued
+            || (operation.phase == StorageShrinkPhase::RollingBack
+                && operation.move_cutover_deadline.is_some()
+                && !operation.switched)
+        {
             self.database
                 .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
                 .await?;

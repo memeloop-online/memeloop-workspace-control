@@ -30,8 +30,12 @@ const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
+#[path = "storage_shrink/move_delta.rs"]
+mod move_delta;
 #[path = "storage_shrink/move_manifests.rs"]
 mod move_manifests;
+#[path = "storage_shrink/move_seed_claims.rs"]
+mod move_seed_claims;
 #[path = "storage_shrink/move_tls.rs"]
 mod move_tls;
 #[path = "storage_shrink/workload_apply.rs"]
@@ -1643,6 +1647,13 @@ impl KubernetesCoordinator {
             return Ok(false);
         }
         if operation.request.move_to.is_some() {
+            if operation.move_cutover_deadline.is_some()
+                && !self
+                    .remove_move_delta_policies(workspace, operation)
+                    .await?
+            {
+                return Ok(false);
+            }
             return self.remove_move_support(workspace, operation).await;
         }
         Ok(true)

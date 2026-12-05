@@ -29,9 +29,46 @@ impl Side {
             Self::Export => Self::Import,
         }
     }
+}
 
-    fn selector(self, operation: &StorageShrinkOperation) -> serde_json::Value {
-        json!({"matchLabels": {OPERATION_LABEL: operation.id.to_string(), MOVE_ROLE_LABEL: self.name()}})
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum DeltaVolume {
+    Home,
+    Temporary,
+}
+
+impl DeltaVolume {
+    pub(super) const ALL: [Self; 2] = [Self::Home, Self::Temporary];
+
+    pub(super) fn name(self) -> &'static str {
+        match self {
+            Self::Home => "home",
+            Self::Temporary => "temporary",
+        }
+    }
+
+    pub(super) fn binding(self, operation: &StorageShrinkOperation) -> &StorageShrinkVolume {
+        match self {
+            Self::Home => &operation.home,
+            Self::Temporary => &operation.temporary,
+        }
+    }
+
+    pub(super) fn resource_role(self, side: Side) -> &'static str {
+        match (self, side) {
+            (Self::Home, Side::Import) => "delta-home-import",
+            (Self::Home, Side::Export) => "delta-home-export",
+            (Self::Temporary, Side::Import) => "delta-temporary-import",
+            (Self::Temporary, Side::Export) => "delta-temporary-export",
+        }
+    }
+
+    pub(super) fn resource_name(self, operation: &StorageShrinkOperation, side: Side) -> String {
+        format!(
+            "move-{}-{}",
+            operation.id.simple(),
+            self.resource_role(side)
+        )
     }
 }
 
@@ -62,7 +99,45 @@ pub(super) fn move_policy(
     side: Side,
     metadata: ObjectMeta,
 ) -> Result<NetworkPolicy, String> {
-    let peer = json!({"podSelector": side.peer().selector(operation)});
+    render_policy(operation, side, metadata, Side::name)
+}
+
+pub(super) fn delta_move_metadata(
+    operation: &StorageShrinkOperation,
+    volume: DeltaVolume,
+    side: Side,
+    mut metadata: ObjectMeta,
+) -> ObjectMeta {
+    metadata.name = Some(volume.resource_name(operation, side));
+    let labels = metadata.labels.get_or_insert_default();
+    labels.insert(OPERATION_LABEL.to_owned(), operation.id.to_string());
+    labels.insert(
+        MOVE_ROLE_LABEL.to_owned(),
+        volume.resource_role(side).to_owned(),
+    );
+    metadata
+}
+
+pub(super) fn delta_move_policy(
+    operation: &StorageShrinkOperation,
+    side: Side,
+    metadata: ObjectMeta,
+    volume: DeltaVolume,
+) -> Result<NetworkPolicy, String> {
+    let metadata = delta_move_metadata(operation, volume, side, metadata);
+    // Use a distinct role in both selectors so offline and other volume policies
+    // cannot add permissions to this pair. The node SNAT exception still requires mTLS.
+    render_policy(operation, side, metadata, |side| volume.resource_role(side))
+}
+
+fn render_policy(
+    operation: &StorageShrinkOperation,
+    side: Side,
+    metadata: ObjectMeta,
+    role: impl Fn(Side) -> &'static str,
+) -> Result<NetworkPolicy, String> {
+    let selector = |side| json!({"matchLabels": {OPERATION_LABEL: operation.id.to_string(), MOVE_ROLE_LABEL: role(side)}});
+    let peer = json!({"podSelector": selector(side.peer())});
     let ports = json!([{"port": DATA_PORT, "protocol": "TCP"}]);
     let (ingress, egress) = match side {
         Side::Import => {
@@ -77,7 +152,7 @@ pub(super) fn move_policy(
     };
     serde_json::from_value(json!({
         "apiVersion": "networking.k8s.io/v1", "kind": "NetworkPolicy", "metadata": metadata,
-        "spec": {"podSelector": side.selector(operation), "policyTypes": ["Ingress", "Egress"], "ingress": ingress, "egress": egress}
+        "spec": {"podSelector": selector(side), "policyTypes": ["Ingress", "Egress"], "ingress": ingress, "egress": egress}
     })).map_err(safe_error)
 }
 
@@ -110,6 +185,65 @@ pub(super) fn move_pod(
     metadata: ObjectMeta,
     plan: &MovePod<'_>,
 ) -> Result<Pod, String> {
+    let mut args = vec![plan.side.name().to_owned(), operation.id.to_string()];
+    if let Some(peer_ip) = plan.peer_ip {
+        args.push(peer_ip.to_string());
+    }
+    let claims = selected_volumes(operation)
+        .map(|(role, volume)| {
+            let binding = side_binding(plan.side, volume)?;
+            args.push(binding.claim_uid.clone());
+            Ok((role, binding))
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    render_pod(operation, metadata, plan, "storage_move.py", args, claims)
+}
+
+pub(super) fn delta_move_pod(
+    operation: &StorageShrinkOperation,
+    metadata: ObjectMeta,
+    plan: &MovePod<'_>,
+    volume: DeltaVolume,
+) -> Result<Pod, String> {
+    let role = volume.name();
+    let source = side_binding(Side::Export, volume.binding(operation))?;
+    let target = side_binding(Side::Import, volume.binding(operation))?;
+    let mut args = vec![
+        plan.side.name().to_owned(),
+        operation.id.to_string(),
+        role.to_owned(),
+        source.claim_uid.clone(),
+        target.claim_uid.clone(),
+    ];
+    let claim = match plan.side {
+        Side::Import => target,
+        Side::Export => {
+            args.push(
+                plan.peer_ip
+                    .ok_or("delta importer Pod IP is missing")?
+                    .to_string(),
+            );
+            source
+        }
+    };
+    render_pod(
+        operation,
+        delta_move_metadata(operation, volume, plan.side, metadata),
+        plan,
+        "storage_delta.py",
+        args,
+        [(role, claim)],
+    )
+}
+
+fn render_pod<'a>(
+    operation: &StorageShrinkOperation,
+    metadata: ObjectMeta,
+    plan: &MovePod<'_>,
+    script: &str,
+    args: Vec<String>,
+    claims: impl IntoIterator<Item = (&'a str, &'a WorkspaceHomeVolumeBinding)>,
+) -> Result<Pod, String> {
     let importing = plan.side == Side::Import;
     let mut selector = if importing {
         operation.move_node_selector.clone()
@@ -126,12 +260,7 @@ pub(super) fn move_pod(
         json!({"name":"tls", "mountPath":"/tls", "readOnly":true}),
         json!({"name":"tmp", "mountPath":"/tmp"}),
     ];
-    let mut args = vec![plan.side.name().to_owned(), operation.id.to_string()];
-    if let Some(peer_ip) = plan.peer_ip {
-        args.push(peer_ip.to_string());
-    }
-    for (role, volume) in selected_volumes(operation) {
-        let binding = side_binding(plan.side, volume)?;
+    for (role, binding) in claims {
         if importing {
             volumes.push(
                 json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name}}),
@@ -141,10 +270,9 @@ pub(super) fn move_pod(
             volumes.push(json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name,"readOnly":true}}));
             mounts.push(json!({"name":role,"mountPath":format!("/{role}-volume"),"readOnly":true}));
         }
-        args.push(binding.claim_uid.clone());
     }
     let mut container = json!({
-        "name":"migrate", "image":plan.image, "command":["/usr/bin/python3","-I","/usr/local/lib/mwc/storage_move.py"], "args":args,
+        "name":"migrate", "image":plan.image, "command":["/usr/bin/python3","-I",format!("/usr/local/lib/mwc/{script}")], "args":args,
         "securityContext":{"allowPrivilegeEscalation":false,"privileged":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},
         "resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},
         "terminationMessagePolicy":"File", "volumeMounts":mounts
