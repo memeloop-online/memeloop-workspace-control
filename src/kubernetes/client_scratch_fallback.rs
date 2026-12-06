@@ -470,7 +470,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         step: ScratchFallbackStep,
-    ) -> Result<(), ReconcileError> {
+    ) -> Result<bool, ReconcileError> {
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
             workspace.runtime.namespace(),
@@ -491,21 +491,21 @@ impl KubernetesCoordinator {
                         }),
                     )
                     .await
-                    .map(|_| ())
+                    .map(|_| false)
             }
             ScratchFallbackStep::Create(claim) => claims
                 .create(&PostParams::default(), &claim)
                 .await
-                .map(|_| ()),
-            _ => return Ok(()),
+                .map(|_| true),
+            _ => return Ok(false),
         };
         match result {
-            Ok(()) => {
+            Ok(created) => {
                 tracing::info!(workspace_id = %workspace.id, generation = workspace.generation,
                     "advanced temporary storage fallback for an explicitly started workspace");
-                Ok(())
+                Ok(created)
             }
-            Err(kube::Error::Api(error)) if matches!(error.code, 404 | 409) => Ok(()),
+            Err(kube::Error::Api(error)) if matches!(error.code, 404 | 409) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
