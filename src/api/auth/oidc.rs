@@ -206,35 +206,7 @@ pub(in crate::api) async fn callback(
         }
     };
     match action {
-        Action::Login => {
-            let secret = random_secret()?;
-            let session_hash = hash_secret(&secret);
-            let expires_at = now + SESSION_TTL;
-            let active = state
-                .database
-                .oidc_create_session(provider.issuer(), &subject, &session_hash, expires_at)
-                .await?
-                || state
-                    .database
-                    .oidc_claim_migration(
-                        provider.issuer(),
-                        &subject,
-                        &session_hash,
-                        expires_at,
-                        now,
-                    )
-                    .await?;
-            if active {
-                Ok(with_cookie(
-                    finish("/"),
-                    SESSION_COOKIE,
-                    &secret,
-                    SESSION_TTL,
-                ))
-            } else {
-                Ok(finish("/?oidc=unbound"))
-            }
-        }
+        Action::Login => complete_login(&state, &issuer, &subject, now).await,
         Action::Bind | Action::Unbind => {
             let secret = random_secret()?;
             save_flow(
@@ -261,6 +233,30 @@ pub(in crate::api) async fn callback(
             ))
         }
     }
+}
+
+async fn complete_login(
+    state: &AppState,
+    issuer: &str,
+    subject: &str,
+    now: i64,
+) -> Result<Response, ApiError> {
+    let secret = random_secret()?;
+    let session_hash = hash_secret(&secret);
+    let expires_at = now + SESSION_TTL;
+    let active = state
+        .database
+        .oidc_create_session(issuer, subject, &session_hash, expires_at)
+        .await?
+        || state
+            .database
+            .oidc_claim_migration(issuer, subject, &session_hash, expires_at, now)
+            .await?;
+    Ok(if active {
+        with_cookie(finish("/"), SESSION_COOKIE, &secret, SESSION_TTL)
+    } else {
+        finish("/?oidc=unbound")
+    })
 }
 
 pub(in crate::api) async fn confirm(
