@@ -11,10 +11,15 @@ use kube::{
 };
 use serde::{Deserialize, Serialize};
 
-use super::{KubernetesCoordinator, ReconcileError, home_volume_capacity_bytes};
+use super::{
+    KubernetesCoordinator,
+    ReconcileError::{self, ScratchFallbackBlocked},
+    home_volume_capacity_bytes,
+};
 use crate::kubernetes::{ResolvedPlacement, STORAGE_ROLE_LABEL, workload};
 use crate::{
     storage::{Database, StorageError},
+    workspace_runtime::WorkspaceResourceNames,
     workspaces::{Workspace, WorkspaceState},
 };
 
@@ -64,7 +69,7 @@ impl ScratchFallbackStart<'_> {
         }) {
             Ok(())
         } else {
-            Err(ReconcileError::ScratchFallbackBlocked(
+            Err(ScratchFallbackBlocked(
                 "the recorded StatefulSet has changed",
             ))
         }
@@ -94,90 +99,162 @@ impl KubernetesCoordinator {
         placement: &ResolvedPlacement,
         plan: Option<&ScratchFallbackPlan>,
     ) -> Result<ScratchFallbackStep, ReconcileError> {
-        use ScratchFallbackStep::*;
-        // Once a choice is durable, only its exact replacement may unblock Start.
-        // A missing claim or changing evidence cannot fall through to default creation.
-        let unavailable = |reason| match plan {
-            Some(_) => Err(ReconcileError::ScratchFallbackBlocked(reason)),
-            None => Ok(Proceed),
-        };
-        let Some(config) = self.scratch_fallback.as_ref() else {
-            return unavailable("the fallback is no longer configured");
-        };
-        let primary = &self.builder.scratch_storage_class_name;
-        if workspace.scratch_volume_binding.is_some()
-            || primary == &config.storage_class
-            || plan.is_some_and(|plan| {
-                plan.primary_class != *primary || plan.storage_class != config.storage_class
-            })
+        // Once a choice is durable, changing evidence cannot fall through to
+        // ordinary creation of a default claim.
+        match self
+            .inspect_scratch_fallback(workspace, placement, plan)
+            .await
         {
-            return unavailable("the storage choice or configuration changed");
+            Err(ScratchFallbackBlocked(_)) if plan.is_none() => Ok(ScratchFallbackStep::Proceed),
+            result => result,
         }
+    }
 
+    async fn inspect_scratch_fallback(
+        &self,
+        workspace: &Workspace,
+        placement: &ResolvedPlacement,
+        plan: Option<&ScratchFallbackPlan>,
+    ) -> Result<ScratchFallbackStep, ReconcileError> {
+        use ScratchFallbackStep::*;
+        let (config, request) = self.fallback_request(workspace, plan)?;
         let runtime = self.builder.runtime_names(workspace)?;
         let names = &runtime.resources;
-        let namespace = workspace.runtime.namespace();
-        let claims = Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace);
-        let scratch_name = names.scratch_pvc();
-        let Some(request) = workspace
+        let claims = Api::<PersistentVolumeClaim>::namespaced(
+            self.client.clone(),
+            workspace.runtime.namespace(),
+        );
+        let scratch = claims.get_opt(&names.scratch_pvc()).await?;
+        if let Some(claim) = &scratch {
+            self.builder
+                .verify_delete_ownership(&claim.metadata, workspace.id)?;
+            if claim.metadata.deletion_timestamp.is_some() {
+                return Ok(if plan.is_some() { Wait } else { Proceed });
+            }
+        }
+        let primary = &self.builder.scratch_storage_class_name;
+        let replacement =
+            validate_scratch_fallback_claim(scratch.as_ref(), plan, primary, request)?;
+        let home_name = scratch_fallback_home_name(workspace, names);
+        let (set_uid, same_start_applied) = self
+            .verify_scratch_fallback_workload(workspace, names, &home_name, plan, replacement)
+            .await?;
+        let home = self
+            .verify_scratch_fallback_home(workspace, &home_name, plan)
+            .await?;
+        if same_start_applied {
+            return Ok(Complete(
+                scratch
+                    .and_then(|claim| claim.metadata.uid)
+                    .expect("same Start was verified with its replacement"),
+            ));
+        }
+
+        let (primary_capacity, alternate_capacity) = self
+            .scratch_capacity_on_node(workspace, placement, &home.node, config)
+            .await?;
+        let primary_insufficient = primary_capacity.is_some_and(|available| available < request);
+        let alternate_fits = alternate_capacity.is_some_and(|available| available >= request);
+        if let Some(plan) = plan {
+            return self.resume_scratch_fallback(
+                workspace,
+                plan,
+                scratch,
+                replacement,
+                (primary_insufficient, alternate_fits),
+            );
+        }
+        if !primary_insufficient || !alternate_fits {
+            return Ok(Proceed);
+        }
+        let old_uid = scratch
+            .and_then(|claim| claim.metadata.uid)
+            .expect("validated scratch UID");
+        tracing::info!(workspace_id = %workspace.id, node = %home.node, preferred = %primary,
+            fallback = %config.storage_class, request_bytes = request,
+            "selected same-node temporary storage fallback from CSI capacity");
+        Ok(Checkpoint(ScratchFallbackPlan {
+            set_uid,
+            home_uid: home.claim_uid,
+            home_volume_name: home.volume_name,
+            home_volume_uid: home.volume_uid,
+            old_uid,
+            requested_bytes: request,
+            node: home.node,
+            primary_class: primary.clone(),
+            storage_class: config.storage_class.clone(),
+        }))
+    }
+
+    fn fallback_request(
+        &self,
+        workspace: &Workspace,
+        plan: Option<&ScratchFallbackPlan>,
+    ) -> Result<(&ScratchFallback, u64), ReconcileError> {
+        let config = self
+            .scratch_fallback
+            .as_ref()
+            .ok_or(ScratchFallbackBlocked(
+                "the fallback is no longer configured",
+            ))?;
+        if workspace.scratch_volume_binding.is_some()
+            || self.builder.scratch_storage_class_name == config.storage_class
+            || plan.is_some_and(|plan| {
+                plan.primary_class != self.builder.scratch_storage_class_name
+                    || plan.storage_class != config.storage_class
+            })
+        {
+            return Err(ScratchFallbackBlocked(
+                "the storage choice or configuration changed",
+            ));
+        }
+        let request = workspace
             .template
             .storage_policy
             .temporary_storage_gib
             .checked_mul(1 << 30)
-        else {
-            return unavailable("the temporary storage size is invalid");
-        };
+            .ok_or(ScratchFallbackBlocked(
+                "the temporary storage size is invalid",
+            ))?;
         if plan.is_some_and(|plan| plan.requested_bytes != request) {
-            return unavailable("the requested temporary storage size changed");
+            return Err(ScratchFallbackBlocked(
+                "the requested temporary storage size changed",
+            ));
         }
-        let scratch = claims.get_opt(&scratch_name).await?;
-        let replacement = match &scratch {
-            Some(claim) => {
-                self.builder
-                    .verify_delete_ownership(&claim.metadata, workspace.id)?;
-                if claim.metadata.deletion_timestamp.is_some() {
-                    return Ok(if plan.is_some() { Wait } else { Proceed });
-                }
-                let replacement = plan.is_some_and(|plan| {
-                    claim.metadata.uid.as_deref() != Some(plan.old_uid.as_str())
-                });
-                if replacement {
-                    if !plan.is_some_and(|plan| recorded_replacement(claim, plan)) {
-                        return unavailable(
-                            "the replacement claim identity or specification changed",
-                        );
-                    }
-                } else if !never_bound_scratch(claim, primary, request)
-                    || claim.metadata.uid.is_none()
-                    || claim.metadata.resource_version.is_none()
-                {
-                    return unavailable("the original claim no longer qualifies as unused");
-                }
-                replacement
-            }
-            None if plan.is_some() => false,
-            None => return Ok(Proceed),
-        };
+        Ok((config, request))
+    }
 
+    async fn verify_scratch_fallback_workload(
+        &self,
+        workspace: &Workspace,
+        names: &WorkspaceResourceNames,
+        home_name: &str,
+        plan: Option<&ScratchFallbackPlan>,
+        replacement: bool,
+    ) -> Result<(String, bool), ReconcileError> {
+        let namespace = workspace.runtime.namespace();
         let sets = Api::<StatefulSet>::namespaced(self.client.clone(), namespace);
-        let Some(set) = sets.get_opt(&names.stateful_set).await? else {
-            return unavailable("the stopped StatefulSet is missing");
-        };
+        let set = sets
+            .get_opt(&names.stateful_set)
+            .await?
+            .ok_or(ScratchFallbackBlocked("the stopped StatefulSet is missing"))?;
         self.builder
             .verify_delete_ownership(&set.metadata, workspace.id)?;
-        let Some(set_uid) = set
+        let set_uid = set
             .metadata
             .uid
             .as_ref()
             .filter(|_| set.metadata.deletion_timestamp.is_none())
-        else {
-            return unavailable("the stopped StatefulSet is terminating or has no identity");
-        };
+            .ok_or(ScratchFallbackBlocked(
+                "the stopped StatefulSet is terminating or has no identity",
+            ))?;
         if plan.is_some_and(|plan| set_uid != &plan.set_uid) {
-            return unavailable("the stopped StatefulSet has changed");
+            return Err(ScratchFallbackBlocked(
+                "the stopped StatefulSet has changed",
+            ));
         }
-        // The Kubernetes apply can succeed even when the response or a later job
-        // step fails. Replaying a completed write must not require its Pods to stop.
+        // Replaying a same-generation apply after losing its response must not
+        // require its correctly started Pods to stop.
         let same_start_applied = replacement
             && super::observed_workspace_generation(&set, 1, true) == Some(workspace.generation);
         if !same_start_applied
@@ -187,213 +264,186 @@ impl KubernetesCoordinator {
                     .as_ref()
                     .is_some_and(|status| status.replicas == 0))
         {
-            return unavailable("the previous workload has not stopped");
+            return Err(ScratchFallbackBlocked(
+                "the previous workload has not stopped",
+            ));
         }
-
-        let home_name = workspace.home_volume_binding.as_ref().map_or_else(
-            || names.data_pvc_ordinal_zero(),
-            |binding| binding.claim_name.clone(),
-        );
-        let mounted_claim = |volume_name: &str| {
-            set.spec
-                .as_ref()?
-                .template
-                .spec
-                .as_ref()?
-                .volumes
-                .as_ref()?
-                .iter()
-                .find(|volume| volume.name == volume_name)?
-                .persistent_volume_claim
-                .as_ref()
-                .map(|claim| claim.claim_name.as_str())
-        };
-        if mounted_claim("workspace-scratch") != Some(scratch_name.as_str())
-            || match &workspace.home_volume_binding {
-                Some(_) => mounted_claim(&names.data_claim_template) != Some(home_name.as_str()),
-                None => {
-                    mounted_claim(&names.data_claim_template).is_some()
-                        || !set
-                            .spec
-                            .as_ref()
-                            .and_then(|spec| spec.volume_claim_templates.as_ref())
-                            .is_some_and(|templates| {
-                                templates.iter().any(|claim| {
-                                    claim.metadata.name.as_deref()
-                                        == Some(names.data_claim_template.as_str())
-                                })
-                            })
-                }
-            }
-        {
-            return unavailable("the StatefulSet no longer references the original claims");
+        if !workload_uses_fallback_claims(
+            &set,
+            names,
+            home_name,
+            workspace.home_volume_binding.is_some(),
+        ) {
+            return Err(ScratchFallbackBlocked(
+                "the StatefulSet no longer references the original claims",
+            ));
         }
-        let ordinal = names.pod_ordinal_zero();
-        let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
-        // A terminating or out-of-band Pod can still consume the claim.
-        if !same_start_applied
-            && pods
+        if !same_start_applied {
+            let pods = Api::<Pod>::namespaced(self.client.clone(), namespace);
+            let ordinal = names.pod_ordinal_zero();
+            let scratch_name = names.scratch_pvc();
+            // Terminating or out-of-band Pods can still consume a claim.
+            if pods
                 .list(&ListParams::default())
                 .await?
                 .items
                 .iter()
-                .any(|pod| {
-                    pod.metadata.name.as_deref() == Some(ordinal.as_str())
-                        || pod
-                            .spec
-                            .as_ref()
-                            .and_then(|spec| spec.volumes.as_ref())
-                            .into_iter()
-                            .flatten()
-                            .any(|volume| {
-                                volume
-                                    .persistent_volume_claim
-                                    .as_ref()
-                                    .is_some_and(|claim| {
-                                        claim.claim_name == scratch_name
-                                            || claim.claim_name == home_name
-                                    })
-                            })
-                })
-        {
-            return unavailable("a Pod can still consume either claim");
+                .any(|pod| pod_uses_fallback_claims(pod, &ordinal, home_name, &scratch_name))
+            {
+                return Err(ScratchFallbackBlocked(
+                    "a Pod can still consume either claim",
+                ));
+            }
         }
+        Ok((set_uid.clone(), same_start_applied))
+    }
 
-        let Some(home) = claims.get_opt(&home_name).await? else {
-            return unavailable("the original Home claim is missing");
-        };
+    async fn verify_scratch_fallback_home(
+        &self,
+        workspace: &Workspace,
+        home_name: &str,
+        plan: Option<&ScratchFallbackPlan>,
+    ) -> Result<ScratchFallbackHome, ReconcileError> {
+        let namespace = workspace.runtime.namespace();
+        let claims = Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace);
+        let home = claims
+            .get_opt(home_name)
+            .await?
+            .ok_or(ScratchFallbackBlocked("the original Home claim is missing"))?;
         self.builder
             .verify_delete_ownership(&home.metadata, workspace.id)?;
-        let Some(home_uid) = home.metadata.uid.filter(|uid| {
-            home.metadata.deletion_timestamp.is_none()
-                && home
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.phase.as_deref())
-                    == Some("Bound")
-                && workspace
-                    .home_volume_binding
-                    .as_ref()
-                    .is_none_or(|bound| bound.claim_uid == *uid)
-        }) else {
-            return unavailable("the original Home claim is not bound or its identity changed");
-        };
-        let Some(home_volume) = home.spec.and_then(|spec| spec.volume_name) else {
-            return unavailable("the original Home claim has no backing volume");
-        };
-        let volumes = Api::<PersistentVolume>::all(self.client.clone());
-        let Some(volume) = volumes.get_opt(&home_volume).await? else {
-            return unavailable("the original Home volume is missing");
-        };
-        let Some(volume_uid) = volume.metadata.uid.as_ref().filter(|_| {
-            volume.metadata.deletion_timestamp.is_none()
-                && volume
-                    .status
-                    .as_ref()
-                    .and_then(|status| status.phase.as_deref())
-                    == Some("Bound")
-                && volume.spec.as_ref().is_some_and(|spec| {
-                    spec.csi
+        let claim_uid = home
+            .metadata
+            .uid
+            .filter(|uid| {
+                home.metadata.deletion_timestamp.is_none()
+                    && home
+                        .status
                         .as_ref()
-                        .is_some_and(|csi| csi.driver == "topolvm.io")
-                        && spec.claim_ref.as_ref().is_some_and(|claim| {
-                            claim.namespace.as_deref() == Some(namespace)
-                                && claim.name.as_deref() == Some(home_name.as_str())
-                                && claim.uid.as_deref() == Some(home_uid.as_str())
-                        })
-                })
-        }) else {
-            return unavailable("the Home volume no longer matches its bound TopoLVM claim");
-        };
-        let Some(node) = super::storage_shrink::topolvm_node(&volume) else {
-            return unavailable("the original Home volume has no single TopoLVM node");
-        };
+                        .and_then(|status| status.phase.as_deref())
+                        == Some("Bound")
+                    && workspace
+                        .home_volume_binding
+                        .as_ref()
+                        .is_none_or(|bound| bound.claim_uid == *uid)
+            })
+            .ok_or(ScratchFallbackBlocked(
+                "the original Home claim is not bound or its identity changed",
+            ))?;
+        let volume_name =
+            home.spec
+                .and_then(|spec| spec.volume_name)
+                .ok_or(ScratchFallbackBlocked(
+                    "the original Home claim has no backing volume",
+                ))?;
+        let volumes = Api::<PersistentVolume>::all(self.client.clone());
+        let volume = volumes
+            .get_opt(&volume_name)
+            .await?
+            .ok_or(ScratchFallbackBlocked(
+                "the original Home volume is missing",
+            ))?;
+        let volume_uid = volume
+            .metadata
+            .uid
+            .as_ref()
+            .filter(|_| bound_scratch_fallback_home(&volume, namespace, home_name, &claim_uid))
+            .ok_or(ScratchFallbackBlocked(
+                "the Home volume no longer matches its bound TopoLVM claim",
+            ))?;
+        let node = super::storage_shrink::topolvm_node(&volume).ok_or(ScratchFallbackBlocked(
+            "the original Home volume has no single TopoLVM node",
+        ))?;
         if plan.is_some_and(|plan| {
-            home_uid != plan.home_uid
-                || home_volume != plan.home_volume_name
+            claim_uid != plan.home_uid
+                || volume_name != plan.home_volume_name
                 || *volume_uid != plan.home_volume_uid
                 || node != plan.node
         }) {
-            return unavailable("the original Home claim, volume, or node changed");
-        }
-        if same_start_applied {
-            return Ok(Complete(
-                scratch
-                    .and_then(|claim| claim.metadata.uid)
-                    .expect("same Start was verified with its replacement"),
+            return Err(ScratchFallbackBlocked(
+                "the original Home claim, volume, or node changed",
             ));
         }
+        Ok(ScratchFallbackHome {
+            claim_uid,
+            volume_name,
+            volume_uid: volume_uid.clone(),
+            node,
+        })
+    }
 
+    async fn scratch_capacity_on_node(
+        &self,
+        workspace: &Workspace,
+        placement: &ResolvedPlacement,
+        node: &str,
+        config: &ScratchFallback,
+    ) -> Result<(Option<u64>, Option<u64>), ReconcileError> {
         let nodes = Api::<Node>::all(self.client.clone());
         let classes = Api::<StorageClass>::all(self.client.clone());
+        let primary = &self.builder.scratch_storage_class_name;
         let (worker, preferred, fallback) = tokio::try_join!(
-            nodes.get_opt(&node),
+            nodes.get_opt(node),
             classes.get_opt(primary),
             classes.get_opt(&config.storage_class)
         )?;
-        let Some(labels) = worker
+        let labels = worker
             .as_ref()
             .and_then(|worker| eligible_node_labels(worker, workspace, placement))
-        else {
-            return unavailable("the original Home node is no longer eligible");
-        };
+            .ok_or(ScratchFallbackBlocked(
+                "the original Home node is no longer eligible",
+            ))?;
         if !local_class_on_node(preferred.as_ref(), labels)
             || !local_class_on_node(fallback.as_ref(), labels)
         {
-            return unavailable(
+            return Err(ScratchFallbackBlocked(
                 "the configured TopoLVM classes are not available on the original node",
-            );
+            ));
         }
         let capacities =
             Api::<CSIStorageCapacity>::namespaced(self.client.clone(), &config.capacity_namespace)
                 .list(&ListParams::default())
                 .await?;
-        let source_capacity = class_capacity(&capacities.items, primary, labels);
-        let alternate_capacity = class_capacity(&capacities.items, &config.storage_class, labels);
-        let alternate_fits = alternate_capacity.is_some_and(|available| available >= request);
-        let primary_insufficient = source_capacity.is_some_and(|available| available < request);
+        Ok((
+            class_capacity(&capacities.items, primary, labels),
+            class_capacity(&capacities.items, &config.storage_class, labels),
+        ))
+    }
 
-        if replacement {
-            let plan = plan.expect("replacement is correlated to a durable plan");
-            return if alternate_fits
-                && scratch.as_ref().is_some_and(|claim| {
-                    never_bound_scratch(claim, &plan.storage_class, plan.requested_bytes)
-                }) {
+    fn resume_scratch_fallback(
+        &self,
+        workspace: &Workspace,
+        plan: &ScratchFallbackPlan,
+        scratch: Option<PersistentVolumeClaim>,
+        replacement: bool,
+        (primary_insufficient, alternate_fits): (bool, bool),
+    ) -> Result<ScratchFallbackStep, ReconcileError> {
+        use ScratchFallbackStep::*;
+        match scratch {
+            Some(claim) if replacement => {
+                if !alternate_fits
+                    || !never_bound_scratch(&claim, &plan.storage_class, plan.requested_bytes)
+                {
+                    return Err(ScratchFallbackBlocked(
+                        "the replacement cannot be admitted on the original Home node",
+                    ));
+                }
                 Ok(Complete(
-                    scratch
-                        .and_then(|claim| claim.metadata.uid)
+                    claim
+                        .metadata
+                        .uid
                         .expect("replacement checked for a valid UID"),
                 ))
-            } else {
-                unavailable("the replacement cannot be admitted on the original Home node")
-            };
-        }
-
-        match (plan, scratch) {
-            (None, Some(claim)) if primary_insufficient && alternate_fits => {
-                tracing::info!(workspace_id = %workspace.id, %node, preferred = %primary,
-                    fallback = %config.storage_class, request_bytes = request,
-                    "selected same-node temporary storage fallback from CSI capacity");
-                Ok(Checkpoint(ScratchFallbackPlan {
-                    set_uid: set_uid.clone(),
-                    home_uid,
-                    home_volume_name: home_volume,
-                    home_volume_uid: volume_uid.clone(),
-                    old_uid: claim.metadata.uid.expect("validated scratch UID"),
-                    requested_bytes: request,
-                    node,
-                    primary_class: primary.clone(),
-                    storage_class: config.storage_class.clone(),
-                }))
             }
-            (Some(_), Some(claim)) if primary_insufficient && alternate_fits => Ok(Delete {
+            Some(claim) if primary_insufficient && alternate_fits => Ok(Delete {
                 uid: claim.metadata.uid.expect("validated scratch UID"),
                 version: claim
                     .metadata
                     .resource_version
                     .expect("validated claim resourceVersion"),
             }),
-            (Some(plan), None) if alternate_fits => {
+            None if alternate_fits => {
+                let runtime = self.builder.runtime_names(workspace)?;
                 let mut replacement = workload::scratch_claim(
                     &self.builder,
                     &runtime,
@@ -410,7 +460,9 @@ impl KubernetesCoordinator {
                 }
                 Ok(Create(Box::new(replacement)))
             }
-            _ => unavailable("current same-node CSI capacity does not confirm the recorded choice"),
+            _ => Err(ScratchFallbackBlocked(
+                "current same-node CSI capacity does not confirm the recorded choice",
+            )),
         }
     }
 
@@ -468,10 +520,7 @@ impl KubernetesCoordinator {
         let Some(intent) = intent else { return Ok(()) };
         let plan = intent.plan;
         let names = self.builder.runtime_names(workspace)?.resources;
-        let home_name = workspace.home_volume_binding.as_ref().map_or_else(
-            || names.data_pvc_ordinal_zero(),
-            |binding| binding.claim_name.clone(),
-        );
+        let home_name = scratch_fallback_home_name(workspace, &names);
         let scratch_name = names.scratch_pvc();
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
@@ -500,7 +549,7 @@ impl KubernetesCoordinator {
                     .is_ok()
                 && recorded_replacement(scratch, plan)
         }) {
-            return Err(ReconcileError::ScratchFallbackBlocked(
+            return Err(ScratchFallbackBlocked(
                 "the recorded Home or scratch claim changed before StatefulSet apply",
             ));
         }
@@ -520,6 +569,134 @@ impl KubernetesCoordinator {
             Err(error) => Err(ReconcileError::ScratchFallbackIntent(error)),
         }
     }
+}
+
+struct ScratchFallbackHome {
+    claim_uid: String,
+    volume_name: String,
+    volume_uid: String,
+    node: String,
+}
+
+fn scratch_fallback_home_name(workspace: &Workspace, names: &WorkspaceResourceNames) -> String {
+    workspace.home_volume_binding.as_ref().map_or_else(
+        || names.data_pvc_ordinal_zero(),
+        |binding| binding.claim_name.clone(),
+    )
+}
+
+fn validate_scratch_fallback_claim(
+    claim: Option<&PersistentVolumeClaim>,
+    plan: Option<&ScratchFallbackPlan>,
+    primary: &str,
+    request: u64,
+) -> Result<bool, ReconcileError> {
+    let Some(claim) = claim else {
+        return if plan.is_some() {
+            Ok(false)
+        } else {
+            Err(ScratchFallbackBlocked(
+                "the original scratch claim is absent",
+            ))
+        };
+    };
+    if let Some(plan) =
+        plan.filter(|plan| claim.metadata.uid.as_deref() != Some(plan.old_uid.as_str()))
+    {
+        if !recorded_replacement(claim, plan) {
+            return Err(ScratchFallbackBlocked(
+                "the replacement claim identity or specification changed",
+            ));
+        }
+        return Ok(true);
+    }
+    if !never_bound_scratch(claim, primary, request)
+        || claim.metadata.uid.is_none()
+        || claim.metadata.resource_version.is_none()
+    {
+        return Err(ScratchFallbackBlocked(
+            "the original claim no longer qualifies as unused",
+        ));
+    }
+    Ok(false)
+}
+
+fn workload_uses_fallback_claims(
+    set: &StatefulSet,
+    names: &WorkspaceResourceNames,
+    home_name: &str,
+    explicit_home: bool,
+) -> bool {
+    let mounted_claim = |volume_name: &str| {
+        set.spec
+            .as_ref()?
+            .template
+            .spec
+            .as_ref()?
+            .volumes
+            .as_ref()?
+            .iter()
+            .find(|volume| volume.name == volume_name)?
+            .persistent_volume_claim
+            .as_ref()
+            .map(|claim| claim.claim_name.as_str())
+    };
+    mounted_claim("workspace-scratch") == Some(names.scratch_pvc().as_str())
+        && if explicit_home {
+            mounted_claim(&names.data_claim_template) == Some(home_name)
+        } else {
+            mounted_claim(&names.data_claim_template).is_none()
+                && set
+                    .spec
+                    .as_ref()
+                    .and_then(|spec| spec.volume_claim_templates.as_ref())
+                    .is_some_and(|templates| {
+                        templates.iter().any(|claim| {
+                            claim.metadata.name.as_deref()
+                                == Some(names.data_claim_template.as_str())
+                        })
+                    })
+        }
+}
+
+fn pod_uses_fallback_claims(pod: &Pod, ordinal: &str, home: &str, scratch: &str) -> bool {
+    pod.metadata.name.as_deref() == Some(ordinal)
+        || pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.volumes.as_ref())
+            .into_iter()
+            .flatten()
+            .any(|volume| {
+                volume
+                    .persistent_volume_claim
+                    .as_ref()
+                    .is_some_and(|claim| claim.claim_name == scratch || claim.claim_name == home)
+            })
+}
+
+fn bound_scratch_fallback_home(
+    volume: &PersistentVolume,
+    namespace: &str,
+    home_name: &str,
+    home_uid: &str,
+) -> bool {
+    volume.metadata.deletion_timestamp.is_none()
+        && volume
+            .status
+            .as_ref()
+            .and_then(|status| status.phase.as_deref())
+            == Some("Bound")
+        && volume.spec.as_ref().is_some_and(|spec| {
+            spec.csi
+                .as_ref()
+                .is_some_and(|csi| csi.driver == "topolvm.io")
+                && spec.claim_ref.as_ref().is_some_and(|claim| {
+                    claim.namespace.as_deref() == Some(namespace)
+                        && claim.name.as_deref() == Some(home_name)
+                        && claim.uid.as_deref() == Some(home_uid)
+                })
+        })
 }
 
 fn requested_scratch(claim: &PersistentVolumeClaim, class: &str, request: u64) -> bool {

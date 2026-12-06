@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use uuid::Uuid;
 
 use crate::{
@@ -107,6 +109,49 @@ impl WorkspaceReconcileHandler {
                 .map_err(|error| checkpoint_error(error, job, workspace, None));
         }
 
+        if !Box::pin(self.apply_workspace_for_job(workspace, job)).await? {
+            return Ok(());
+        }
+        Box::pin(
+            self.database
+                .ensure_desktop_port_mapping(workspace, unix_timestamp()?),
+        )
+        .await
+        .map_err(job_error)?;
+        let port_mappings = self.desired_port_mappings(workspace).await?;
+        // A new workspace with no mappings has no routes to restore. Mapping
+        // edits, including deletion during provisioning, enqueue their own cleanup.
+        if workspace.state != WorkspaceState::Provisioning
+            || workspace.generation != 1
+            || !port_mappings.is_empty()
+        {
+            self.coordinator
+                .reconcile_port_mappings(workspace, &port_mappings)
+                .await
+                .map_err(job_error)?;
+        }
+
+        let reconciled_at = unix_timestamp()?;
+        // Public mapping discovery is refreshed alongside observation, so a slow
+        // ConfigMap write cannot postpone recording an already-ready workspace.
+        let (observation, metadata) = tokio::join!(
+            Box::pin(self.observe_workspace(workspace, workspace.state == WorkspaceState::Ready)),
+            Box::pin(
+                self.coordinator
+                    .apply_port_mapping_metadata(workspace, &port_mappings)
+            ),
+        );
+        // Discovery metadata uses the existing deferred-job retry; its failure
+        // must never mark a healthy workspace failed.
+        metadata.map_err(|error| JobHandlerError::Pending(error.to_string()))?;
+        observation.map_err(|error| checkpoint_error(error, job, workspace, Some(reconciled_at)))
+    }
+
+    async fn apply_workspace_for_job(
+        &self,
+        workspace: &Workspace,
+        job: &ClaimedJob,
+    ) -> Result<bool, JobHandlerError> {
         let fallback_enabled = self.coordinator.scratch_fallback_enabled();
         if fallback_enabled
             && workspace.state == WorkspaceState::Starting
@@ -114,7 +159,7 @@ impl WorkspaceReconcileHandler {
         {
             // The worker releases the workspace lease while parking an unused claim
             // replacement. An older reconcile must not consume the claim in that gap.
-            return Ok(());
+            return Ok(false);
         }
         let fallback_plan = job
             .payload
@@ -125,70 +170,36 @@ impl WorkspaceReconcileHandler {
             .map_err(job_error)?;
         let fallback_start = job.payload["action"].as_str() == Some("start")
             && (fallback_enabled || fallback_plan.is_some());
-        let mut scratch_start = None;
-        let fallback_placement = if fallback_start {
+        let (fallback_placement, replacement) = if fallback_start {
             if !scratch_fallback_is_current(workspace, job) {
-                return Ok(());
+                return Ok(false);
             }
             let placement = self
                 .database
                 .resolve_workspace_placement(&workspace.node_pool)
                 .await
                 .map_err(job_error)?;
-            let step = match Box::pin(self.coordinator.scratch_fallback_step(
+            let ControlFlow::Continue(replacement) = Box::pin(self.step_scratch_start(
                 workspace,
+                job,
                 &placement,
                 fallback_plan.as_ref(),
             ))
-            .await
-            {
-                Ok(step) => step,
-                Err(error) if fallback_plan.is_none() => {
-                    tracing::warn!(workspace_id = %workspace.id, %error,
-                        "temporary storage fallback preflight unavailable");
-                    ScratchFallbackStep::Proceed
-                }
-                Err(error) => return Err(reconcile_error(error)),
+            .await?
+            else {
+                return Ok(false);
             };
-            match step {
-                ScratchFallbackStep::Proceed => {}
-                ScratchFallbackStep::Complete(replacement_uid) => {
-                    scratch_start = Some(ScratchFallbackStart {
-                        database: &self.database,
-                        plan: fallback_plan
-                            .as_ref()
-                            .expect("verified durable fallback plan"),
-                        replacement_uid,
-                    });
-                }
-                ScratchFallbackStep::Checkpoint(plan) => {
-                    let mut payload = job.payload.clone();
-                    payload["scratch_fallback"] = serde_json::to_value(plan).map_err(job_error)?;
-                    return Err(JobHandlerError::PendingWithCheckpoint {
-                        message: "temporary storage fallback selected".to_owned(),
-                        payload,
-                        short_retry: true,
-                    });
-                }
-                ScratchFallbackStep::Wait => return Err(scratch_fallback_pending()),
-                step => {
-                    if self
-                        .scratch_fallback_is_current_in_db(workspace, job)
-                        .await?
-                    {
-                        self.coordinator
-                            .apply_scratch_fallback_step(workspace, step)
-                            .await
-                            .map_err(reconcile_error)?;
-                        return Err(scratch_fallback_pending());
-                    }
-                    return Ok(());
-                }
-            }
-            Some(placement)
+            (Some(placement), replacement)
         } else {
-            None
+            (None, None)
         };
+        let scratch_start = replacement.map(|replacement_uid| ScratchFallbackStart {
+            database: &self.database,
+            plan: fallback_plan
+                .as_ref()
+                .expect("verified durable fallback plan"),
+            replacement_uid,
+        });
 
         let materialization = self.materialize_workspace_injections(workspace).await?;
         let identity = self
@@ -224,43 +235,59 @@ impl WorkspaceReconcileHandler {
             )
             .await
         {
-            Ok(()) => {}
-            Err(ReconcileError::ScratchFallbackSuperseded) => return Ok(()),
-            Err(error) => return Err(reconcile_error(error)),
+            Ok(()) => Ok(true),
+            Err(ReconcileError::ScratchFallbackSuperseded) => Ok(false),
+            Err(error) => Err(reconcile_error(error)),
         }
-        Box::pin(
-            self.database
-                .ensure_desktop_port_mapping(workspace, unix_timestamp()?),
-        )
-        .await
-        .map_err(job_error)?;
-        let port_mappings = self.desired_port_mappings(workspace).await?;
-        // A new workspace with no mappings has no routes to restore. Mapping
-        // edits, including deletion during provisioning, enqueue their own cleanup.
-        if workspace.state != WorkspaceState::Provisioning
-            || workspace.generation != 1
-            || !port_mappings.is_empty()
-        {
-            self.coordinator
-                .reconcile_port_mappings(workspace, &port_mappings)
-                .await
-                .map_err(job_error)?;
-        }
+    }
 
-        let reconciled_at = unix_timestamp()?;
-        // Public mapping discovery is refreshed alongside observation, so a slow
-        // ConfigMap write cannot postpone recording an already-ready workspace.
-        let (observation, metadata) = tokio::join!(
-            Box::pin(self.observe_workspace(workspace, workspace.state == WorkspaceState::Ready)),
-            Box::pin(
+    async fn step_scratch_start(
+        &self,
+        workspace: &Workspace,
+        job: &ClaimedJob,
+        placement: &crate::workspaces::ResolvedPlacement,
+        plan: Option<&ScratchFallbackPlan>,
+    ) -> Result<ControlFlow<(), Option<String>>, JobHandlerError> {
+        let step = match self
+            .coordinator
+            .scratch_fallback_step(workspace, placement, plan)
+            .await
+        {
+            Ok(step) => step,
+            Err(error) if plan.is_none() => {
+                tracing::warn!(workspace_id = %workspace.id, %error,
+                    "temporary storage fallback preflight unavailable");
+                return Ok(ControlFlow::Continue(None));
+            }
+            Err(error) => return Err(reconcile_error(error)),
+        };
+        match step {
+            ScratchFallbackStep::Proceed => Ok(ControlFlow::Continue(None)),
+            ScratchFallbackStep::Complete(uid) => Ok(ControlFlow::Continue(Some(uid))),
+            ScratchFallbackStep::Checkpoint(plan) => {
+                let mut payload = job.payload.clone();
+                payload["scratch_fallback"] = serde_json::to_value(plan).map_err(job_error)?;
+                Err(JobHandlerError::PendingWithCheckpoint {
+                    message: "temporary storage fallback selected".to_owned(),
+                    payload,
+                    short_retry: true,
+                })
+            }
+            ScratchFallbackStep::Wait => Err(scratch_fallback_pending()),
+            step => {
+                if !self
+                    .scratch_fallback_is_current_in_db(workspace, job)
+                    .await?
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
                 self.coordinator
-                    .apply_port_mapping_metadata(workspace, &port_mappings)
-            ),
-        );
-        // Discovery metadata uses the existing deferred-job retry; its failure
-        // must never mark a healthy workspace failed.
-        metadata.map_err(|error| JobHandlerError::Pending(error.to_string()))?;
-        observation.map_err(|error| checkpoint_error(error, job, workspace, Some(reconciled_at)))
+                    .apply_scratch_fallback_step(workspace, step)
+                    .await
+                    .map_err(reconcile_error)?;
+                Err(scratch_fallback_pending())
+            }
+        }
     }
 
     async fn scratch_fallback_is_current_in_db(
