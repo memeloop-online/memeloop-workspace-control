@@ -85,6 +85,21 @@ with `oidc.clientSecretKey` if needed. Register
 `<origin>/api/v1/auth/oidc/callback` on the identity provider's confidential
 client.
 
+When OIDC is enabled, the web console signs in through the identity provider.
+Existing CLI API keys are still accepted by the API.
+
+For an authorized migration of an existing account, verify the opaque `sub`
+against the same provider configured for MWC and verify the original MWC user
+UUID independently. An operator with control-plane access and an authenticated
+system-administrator key can run `memeloop-workspace-control admin
+authorize-oidc-migration` against that installation. It reads a JSON object on
+standard input with `operator_key`, `user_id`, `subject`, and `reason`. Feed the
+key from the operator's credential store; keep it out of arguments, logs and
+GitOps. The configured issuer is used. The approval expires in 24 hours. No
+binding is created until a normal OIDC login proves that exact subject; the
+original user, roles and CLI keys are unchanged. Both authorization and claim
+are audited.
+
 ### Health checks and Kubernetes access
 
 Health endpoints:

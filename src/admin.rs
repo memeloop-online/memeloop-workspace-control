@@ -10,7 +10,11 @@ use std::os::unix::fs::OpenOptionsExt;
 
 use clap::{Parser, Subcommand};
 
-use crate::{auth::ApiKeyScope, config::AppConfig, storage::Database};
+use crate::{
+    auth::ApiKeyScope,
+    config::AppConfig,
+    storage::{Database, Principal},
+};
 
 const SECONDS_PER_DAY: i64 = 24 * 60 * 60;
 
@@ -54,6 +58,9 @@ pub enum AdminCommand {
         #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u16).range(1..=365))]
         expires_in_days: u16,
     },
+    /// Authorize one migration from a verified OIDC subject to an existing account.
+    /// Run from the control plane; read the verified subject, user ID, reason and operator key as JSON on stdin.
+    AuthorizeOidcMigration,
     /// Generate a new random Base64 installation encryption key.
     GenerateEncryptionKey,
 }
@@ -165,6 +172,39 @@ pub async fn execute_admin(
                 principal.user_id, principal.display_name, expires_at
             );
         }
+        AdminCommand::AuthorizeOidcMigration => {
+            let input: OidcMigrationInput = serde_json::from_reader(std::io::stdin().lock())?;
+            let actor = database
+                .authenticate(&input.operator_key)
+                .await?
+                .filter(oidc_migration_operator)
+                .ok_or("OIDC migration requires an authenticated control-plane administrator")?;
+            if input.subject.trim().is_empty() || input.reason.trim().is_empty() {
+                return Err("OIDC subject and authorization reason are required".into());
+            }
+            if std::env::var("MWC_OIDC_ORIGIN")?.is_empty() {
+                return Err("OIDC is not configured for this installation".into());
+            }
+            let issuer = std::env::var("MWC_OIDC_ISSUER")?;
+            let now = unix_timestamp()?;
+            if !database
+                .oidc_authorize_migration(
+                    &issuer,
+                    &input.subject,
+                    actor.user_id,
+                    input.user_id,
+                    &input.reason,
+                    now,
+                )
+                .await?
+            {
+                return Err("OIDC subject or target already linked or pending, or target disabled or missing".into());
+            }
+            println!(
+                "Authorized one OIDC migration for {} (expires in 24 hours)",
+                input.user_id
+            );
+        }
         AdminCommand::GenerateEncryptionKey => {
             println!("{}", crate::crypto::EnvelopeCipher::generate_base64_key()?);
         }
@@ -172,7 +212,40 @@ pub async fn execute_admin(
     Ok(())
 }
 
+#[derive(serde::Deserialize)]
+struct OidcMigrationInput {
+    operator_key: String,
+    user_id: uuid::Uuid,
+    subject: String,
+    reason: String,
+}
+
+fn oidc_migration_operator(actor: &Principal) -> bool {
+    actor.may_manage_system() && actor.may_manage_api_keys() && !actor.has_template_restriction()
+}
+
 fn unix_timestamp() -> Result<i64, std::time::SystemTimeError> {
     let seconds = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     Ok(i64::try_from(seconds).unwrap_or(i64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn template_limited_key_cannot_authorize_a_global_migration() {
+        let mut actor = Principal {
+            user_id: uuid::Uuid::now_v7(),
+            display_name: "operator".to_owned(),
+            system_admin: true,
+            memberships: vec![],
+            api_key_scopes: ApiKeyScope::initial_key_defaults(true),
+            api_key_expires_at: None,
+            allowed_template_ids: Some(vec![uuid::Uuid::now_v7()]),
+        };
+        assert!(!oidc_migration_operator(&actor));
+        actor.allowed_template_ids = None;
+        assert!(oidc_migration_operator(&actor));
+    }
 }

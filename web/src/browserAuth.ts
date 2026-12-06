@@ -21,9 +21,13 @@ export function clearOidcResult(): void {
 
 export async function readOidcStatus(signal?: AbortSignal): Promise<OidcStatus> {
   const response = await fetch(`${oidcPath}/status`, { signal, credentials: "same-origin", cache: "no-store" });
-  if (!response.ok) return { enabled: false, signed_in: false };
-  const value = await response.json() as Partial<OidcStatus>;
-  return { enabled: value.enabled === true, signed_in: value.enabled === true && value.signed_in === true };
+  if (!response.ok) throw new Error("oidc_status_unavailable");
+  const value = await response.json() as Partial<OidcStatus> | null;
+  if (value?.enabled === false) return { enabled: false, signed_in: false };
+  if (value?.enabled === true && typeof value.signed_in === "boolean") {
+    return { enabled: true, signed_in: value.signed_in };
+  }
+  throw new Error("oidc_status_unavailable");
 }
 
 function oidcPost(operation: "start" | "confirm" | "logout", data: Record<string, string>, headers: Record<string, string> = {}) {

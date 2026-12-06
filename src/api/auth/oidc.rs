@@ -208,15 +208,22 @@ pub(in crate::api) async fn callback(
     match action {
         Action::Login => {
             let secret = random_secret()?;
+            let session_hash = hash_secret(&secret);
+            let expires_at = now + SESSION_TTL;
             let active = state
                 .database
-                .oidc_create_session(
-                    provider.issuer(),
-                    &subject,
-                    &hash_secret(&secret),
-                    now + SESSION_TTL,
-                )
-                .await?;
+                .oidc_create_session(provider.issuer(), &subject, &session_hash, expires_at)
+                .await?
+                || state
+                    .database
+                    .oidc_claim_migration(
+                        provider.issuer(),
+                        &subject,
+                        &session_hash,
+                        expires_at,
+                        now,
+                    )
+                    .await?;
             if active {
                 Ok(with_cookie(
                     finish("/"),
@@ -395,12 +402,166 @@ mod tests {
     use super::*;
     use crate::{
         api::{router, tests::test_state},
-        auth::ApiKeyScope,
+        auth::{ApiKeyScope, Role},
+        storage::CreateOrganization,
     };
 
     const ORIGIN: &str = "https://mwc.example";
     const ISSUER: &str = "https://idp.example/application/o/mwc/";
     const KEY: &str = "oidc-test-key-valid-12345678901234567890";
+
+    #[tokio::test]
+    async fn operator_migration_requires_the_approved_provider_identity_and_preserves_the_account()
+    {
+        let mut state = test_state().await;
+        state
+            .configure_oidc(ISSUER, "mwc", "test-secret", ORIGIN)
+            .unwrap();
+        let db = &state.database;
+        let now = unix_timestamp().unwrap();
+        let owner = db
+            .create_user_with_initial_key(
+                "original",
+                KEY,
+                false,
+                ApiKeyScope::initial_key_defaults(false),
+                now + 3600,
+                now,
+            )
+            .await
+            .unwrap();
+        let operator_key = "operator-test-key-valid-12345678901234567890";
+        let organization = db
+            .create_organization(
+                CreateOrganization {
+                    name: "original organization".to_owned(),
+                    owner_user_id: owner.user_id,
+                },
+                now,
+            )
+            .await
+            .unwrap();
+        let operator = db
+            .create_user_with_initial_key(
+                "operator",
+                operator_key,
+                true,
+                ApiKeyScope::initial_key_defaults(true),
+                now + 3600,
+                now,
+            )
+            .await
+            .unwrap();
+        let subject = "approved-subject";
+        assert!(
+            db.oidc_authorize_migration(
+                ISSUER,
+                subject,
+                operator.user_id,
+                owner.user_id,
+                "verified migration",
+                now
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !db.oidc_authorize_migration(
+                ISSUER,
+                subject,
+                operator.user_id,
+                operator.user_id,
+                "duplicate",
+                now
+            )
+            .await
+            .unwrap()
+        );
+        assert!(
+            !db.oidc_create_session(ISSUER, subject, "premature", now + 3600)
+                .await
+                .unwrap()
+        );
+        let app = router(Arc::new(state.clone()));
+        let forged = app
+            .clone()
+            .oneshot(
+                Request::get(format!(
+                    "/api/v1/auth/oidc/callback?code=fake&state={}",
+                    random_secret().unwrap()
+                ))
+                .header("X-authentik-uid", subject)
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            forged.headers().get(header::LOCATION).unwrap(),
+            "/?oidc=failed"
+        );
+        assert!(
+            !db.oidc_claim_migration(ISSUER, "other-subject", "wrong", now + 3600, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.oidc_claim_migration(
+                "https://other.example",
+                subject,
+                "wrong-issuer",
+                now + 3600,
+                now
+            )
+            .await
+            .unwrap()
+        );
+        let session = random_secret().unwrap();
+        assert!(
+            db.oidc_claim_migration(ISSUER, subject, &hash_secret(&session), now + 3600, now)
+                .await
+                .unwrap()
+        );
+        assert!(
+            !db.oidc_claim_migration(ISSUER, subject, "replay", now + 3600, now)
+                .await
+                .unwrap()
+        );
+        let browser = db
+            .oidc_session_principal(&hash_secret(&session), ISSUER, now)
+            .await
+            .unwrap()
+            .unwrap();
+        let cli = db.authenticate(KEY).await.unwrap().unwrap();
+        assert_eq!(browser.user_id, owner.user_id);
+        assert_eq!(browser.user_id, cli.user_id);
+        assert_eq!(browser.memberships, cli.memberships);
+        assert!(
+            browser
+                .memberships
+                .iter()
+                .any(|member| member.organization_id == organization.id
+                    && member.role == Role::OrganizationAdmin)
+        );
+        assert!(
+            browser
+                .api_key_scopes
+                .contains(&ApiKeyScope::ManageOrganization)
+        );
+        assert!(!browser.system_admin && !browser.may_manage_api_keys());
+        assert_eq!(
+            app.oneshot(
+                Request::get("/api/v1/me")
+                    .header(header::COOKIE, format!("{SESSION_COOKIE}={session}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::OK
+        );
+    }
 
     #[tokio::test]
     async fn browser_proof_needs_a_fresh_matching_flow_and_the_existing_api_key() {
