@@ -47,9 +47,14 @@ int main(int argc, char **argv) {
         int fd = open(argv[2], O_CREAT|O_WRONLY|O_APPEND, 0600);
         if (fd < 0) { perror("open"); return 1; }
         size_t count = 0;
+        size_t chunk = sizeof(data);
         for (;;) {
-            ssize_t n = write(fd, data, sizeof(data));
+            ssize_t n = write(fd, data, chunk);
             if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && errno == ENOSPC && chunk != 4096) {
+                chunk = 4096;
+                continue;
+            }
             if (n <= 0) break;
             count += (size_t)n;
         }
@@ -59,6 +64,19 @@ int main(int argc, char **argv) {
         printf("\"fsync_result\":%d,\"fsync_errno\":%d}\n", synced, sync_error);
         close(fd);
         return error == ENOSPC || error == EDQUOT ? 0 : 1;
+    }
+    if (!strcmp(argv[1], "pwrite-once")) {
+        /* The empty test file already exists. One block cannot fill another volume. */
+        int fd = open(argv[2], O_WRONLY);
+        if (fd < 0) { perror("open"); return 1; }
+        ssize_t n;
+        do { n = pwrite(fd, data, 4096, 0); } while (n < 0 && errno == EINTR);
+        int error = n < 0 ? errno : 0;
+        int synced = fsync(fd);
+        int sync_error = synced < 0 ? errno : 0;
+        if (close(fd) < 0) { perror("close"); return 1; }
+        printf("{\"pwrite_result\":%zd,\"pwrite_errno\":%d,\"fsync_errno\":%d}\n", n, error, sync_error);
+        return error == ENOSPC || sync_error == ENOSPC ? 0 : 1;
     }
     if (!strcmp(argv[1], "pwrite")) {
         int fd = open(argv[2], O_CREAT|O_WRONLY, 0600);
