@@ -38,6 +38,7 @@ prepare_layout() {
     chmod 0750 "$workspace_root"
     # Pod-lifetime volumes back these paths. Home contains durable user data only.
     install -d -m 1777 -o "$workspace_user" -g "$workspace_group" /tmp /var/tmp
+    install -d -m 1777 -o root -g root /run/lock
     install -d -m 0700 -o "$workspace_user" -g "$workspace_group" \
         "$build_scratch" "$build_scratch/bin" "$build_scratch/tmp" "$build_scratch/cache" \
         "$build_scratch/cargo-target" "$build_scratch/cargo-registry" \

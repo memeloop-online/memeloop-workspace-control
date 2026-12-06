@@ -63,8 +63,10 @@ EOF
           /var/lib/mwc/workspace-scratch/codex-session-scratch
       '
   fi
-  # Kubelet creates a missing subPath before launching the main container.
-  sudo mkdir -p "$root/scratch/tmp"
+  # Kubelet creates missing subPaths before launching the main container.
+  lock_sub_path=$(jq -er '.pod.containers[] | select(.name == "workspace") |
+    .volumeMounts[] | select(.mountPath == "/run/lock") | .subPath' "$fixture")
+  sudo mkdir -p "$root/scratch/tmp" "$root/scratch/$lock_sub_path"
 
   # Seed durable data, not layout. Both cases enter serve without prepare-layout or prepare.
   docker run --rm --network none --entrypoint sh \
@@ -100,6 +102,7 @@ EOF
     "${workspace_env[@]}" -e MWC_HOME_RESERVE_MIB=0 -e RUSTUP_HOME="$rustup_home" \
     --tmpfs /run/mwc-ssh:mode=0700 \
     -v "$root/scratch/tmp:/tmp" -v "$root/scratch/tmp:/var/tmp" \
+    -v "$root/scratch/$lock_sub_path:/run/lock" \
     -v "$root/home:/workspace" -v "$root/config:/etc/workspace-platform:ro" \
     -v "$root/identity:/etc/ssh/platform:ro" \
     -v "$root/injections/config:/var/run/workspace-injections/config:ro" \
@@ -140,6 +143,7 @@ EOF
     test "$(stat -c %a /var/tmp)" = 1777
     test "$(stat -c %d /tmp)" = "$(stat -c %d /var/lib/mwc/build-scratch)"
     test "$(stat -c %d /var/tmp)" = "$(stat -c %d /tmp)"
+    test "$(stat -c %d /run/lock)" = "$(stat -c %d /tmp)"
     test "$(stat -c %d /workspace)" != "$(stat -c %d /tmp)"
   '
   # The container and non-login SSH sessions must use the same writable tool locations,
@@ -190,7 +194,7 @@ EOF
   fi
   # A full temporary filesystem rejects ordinary writes without consuming Home or stopping SSH.
   if docker exec --user 1000:1000 "$workspace_container" \
-    env LC_ALL=C dd if=/dev/zero of=/tmp/capacity-fill bs=1M count=256 \
+    env LC_ALL=C dd if=/dev/zero of=/run/lock/capacity-fill bs=1M count=256 \
     2>"$root/tmp-full.stderr"; then
     echo "temporary storage unexpectedly exceeded its filesystem capacity" >&2
     exit 1
@@ -203,7 +207,7 @@ EOF
     'printf "%s\n" home-still-writable > "$HOME/tmp-capacity-home"'
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     ! printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full
-    rm /var/tmp/capacity-fill
+    rm /run/lock/capacity-fill
     printf "%s\n" recovered > /tmp/tmp-capacity-recovered
     test "$(cat /var/tmp/tmp-capacity-recovered)" = recovered
     test "$(cat /workspace/tmp-capacity-home)" = home-still-writable

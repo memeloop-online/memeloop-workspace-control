@@ -109,6 +109,24 @@ fn restricted_ssh_keeps_the_platform_host_key_outside_the_login_container() {
     assert!(!mounts(&pod.containers[1], "runtime-ssh"));
     assert!(!mounts(&pod.containers[0], "ssh-identity"));
     assert!(!mounts(&pod.containers[0], "restricted-ssh-gateway"));
+    assert!(
+        pod.containers[0]
+            .volume_mounts
+            .iter()
+            .flatten()
+            .any(|mount| {
+                mount.mount_path == "/run/lock"
+                    && mount.name == "workspace-scratch"
+                    && mount.sub_path.as_deref() == Some("run-lock")
+            })
+    );
+    assert!(
+        !pod.containers[1]
+            .volume_mounts
+            .iter()
+            .flatten()
+            .any(|mount| { mount.mount_path == "/run/lock" })
+    );
     for container in pod
         .containers
         .iter()
@@ -1845,6 +1863,7 @@ fn temporary_storage_uses_one_workspace_owned_claim_and_isolated_subpaths() {
     for (path, sub_path) in [
         ("/tmp", "tmp"),
         ("/var/tmp", "tmp"),
+        ("/run/lock", "run-lock"),
         ("/var/lib/mwc/build-scratch", "workspace-cache"),
         ("/var/lib/mwc/codex-scratch", "codex-session-scratch"),
         ("/run/mwc-buildkit", "build-cache"),
