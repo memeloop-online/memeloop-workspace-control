@@ -30,9 +30,18 @@ not_started() {
 case ${MWC_CI_STARTUP_WAVE:-baseline} in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
+  node-workers-ab)
+    # shellcheck source=tests/online-workspace-move/benchmark-node-workers.sh
+    source tests/online-workspace-move/benchmark-node-workers.sh
+    max_wave=8
+    ;;
   *) not_started unknown_startup_wave; exit 1 ;;
 esac
-run_plan=$(jq -nc '$ARGS.positional | map(if .=="warmup" then . else tonumber end)' --args "${waves[@]}")
+if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
+  run_plan=$(jq -nc '$ARGS.positional|map({arm:.,workers:(.[:1]|tonumber),waves:["warmup",8]})' --args "${worker_arms[@]}")
+else
+  run_plan=$(jq -nc '$ARGS.positional | map(if .=="warmup" then . else tonumber end)' --args "${waves[@]}")
+fi
 
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson plan "$run_plan" \
   '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
@@ -80,7 +89,9 @@ fi
   --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
   --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' \
   --set "workspace.storageClassName=$home_class,workspace.scratchStorageClassName=$tmp_class" | k create -f -
-k create token "mwc-$installation" --duration=30m > "$data/controller.token"
+token_duration=30m
+if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then token_duration=55m; fi
+k create token "mwc-$installation" --duration="$token_duration" > "$data/controller.token"
 k config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$data/controller.token" '
     .contexts[0].context |= (.user="controller" | .namespace=$ns) |
@@ -175,7 +186,7 @@ sample() {
   touch "$sample_dir/armed"
   until [[ -f $barrier ]]; do sleep 0.03; done
   deadline=$((SECONDS + 150))
-  if [[ $wave == warmup ]]; then deadline=$((SECONDS + 240)); fi
+  if [[ $wave == warmup* ]]; then deadline=$((SECONDS + 240)); fi
   start=$(now_ms)
   if ! status=$(api workspaces -H "Idempotency-Key: $name" --data-binary "@$sample_dir/request.json" -o "$sample_dir/accepted.json" -w '%{http_code}'); then
     mark post "$start"
@@ -310,10 +321,10 @@ cleanup_sample() {
 }
 
 wave8_capacity() {
-  local fit
-  if ! fit=$(jq -nce --slurpfile profile "$evidence/profile.jsonl" --slurpfile warmup "$evidence/warmup-1.jsonl" \
-    --slurpfile accepted "$data/warmup-1/accepted.json" "$quantity"'
-    ($warmup[]|select(.phase=="observed_objects")|.details.pod.requests) as $containers |
+  local warmup=$1 fit
+  if ! fit=$(jq -nce --slurpfile profile "$evidence/profile.jsonl" --slurpfile warmup_rows "$evidence/$warmup-1.jsonl" \
+    --slurpfile accepted "$data/$warmup-1/accepted.json" --arg warmup_name "$warmup" "$quantity"'
+    ($warmup_rows[]|select(.phase=="observed_objects")|.details.pod.requests) as $containers |
     def effective($key; parse):
       [([$containers[]|select(.init|not)|(.requests[$key]//"0"|parse)]|add//0),
         ([$containers[]|select(.init)|(.requests[$key]//"0"|parse)]|max//0)]|max;
@@ -325,6 +336,7 @@ wave8_capacity() {
       effective_request_per_pod:$pod,total_requested:$need,
       fits_node_allocatable:(($node.cpu|cpu_millis)>=$need.cpu_millis and ($node.memory|bytes)>=$need.memory_bytes and
         ($node["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($node.pods|tonumber)>=$need.pods)}
+    + (if $warmup_name=="warmup" then {} else {warmup:$warmup_name} end)
   '); then
     not_started wave_8_capacity_evidence_unavailable
     return 1
@@ -336,10 +348,10 @@ wave8_capacity() {
   fi
 }
 
-for wave in "${waves[@]}"; do
-  count=$wave; if [[ $wave == warmup ]]; then count=1; fi
-  if [[ $wave == 8 ]]; then wave8_capacity; fi
-  if [[ $wave != warmup ]]; then
+run_startup_wave() {
+  local wave=$1 count=$2 arm=${3:-} barrier barrier_deadline i pid failed
+  local -a pids
+  if [[ $wave != warmup* ]]; then
     if ! docker exec "$node" crictl inspecti "$image" >/dev/null; then
       jq -nc --arg wave "$wave" '{event:"wave_not_started",wave:$wave,reason:"warm_image_absent"}' >> "$evidence/profile.jsonl"
       exit 1
@@ -362,11 +374,22 @@ for wave in "${waves[@]}"; do
   touch "$barrier"
   failed=0
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  if [[ -n $arm ]]; then worker_wave_evidence "$arm" "$wave" "$count" || true; fi
   # Keep every sample alive until all wave probes have reached a terminal state.
   pids=()
   for ((i=1; i<=count; i++)); do cleanup_sample "$wave" "$i" & pids+=("$!"); done
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   jq -nc --arg wave "$wave" --argjson expected "$count" --argjson failed "$failed" \
     '{event:"wave_finished",wave:$wave,expected:$expected,passed:($failed==0)}' >> "$evidence/profile.jsonl"
-  if ((failed)); then exit 1; fi
-done
+  ((failed==0))
+}
+
+if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
+  benchmark_node_workers "$node" "$evidence"
+else
+  for wave in "${waves[@]}"; do
+    count=$wave; if [[ $wave == warmup ]]; then count=1; fi
+    if [[ $wave == 8 ]]; then wave8_capacity warmup; fi
+    run_startup_wave "$wave" "$count"
+  done
+fi
