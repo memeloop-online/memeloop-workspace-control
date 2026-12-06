@@ -631,11 +631,16 @@ fn local_class_on_node(class: Option<&StorageClass>, labels: &BTreeMap<String, S
             && class.allowed_topologies.as_ref().is_none_or(|terms| {
                 terms.is_empty()
                     || terms.iter().any(|term| {
-                        term.match_label_expressions.iter().all(|item| {
-                            labels
-                                .get(&item.key)
-                                .is_some_and(|value| item.values.contains(value))
-                        })
+                        term.match_label_expressions
+                            .as_ref()
+                            .filter(|items| !items.is_empty())
+                            .is_some_and(|items| {
+                                items.iter().all(|item| {
+                                    labels
+                                        .get(&item.key)
+                                        .is_some_and(|value| item.values.contains(value))
+                                })
+                            })
                     })
             })
     })
