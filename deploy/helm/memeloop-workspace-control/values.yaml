@@ -10,6 +10,9 @@ image:
 replicaCount: 2
 serviceAccount:
   create: true
+  # namespace: internal-only workspaces in the pre-owned product namespace; no
+  # workspace cluster identities, Ingress writes, storage moves or dynamic PV reads.
+  rbacScope: cluster
 
 database:
   postgresSecretName: ""

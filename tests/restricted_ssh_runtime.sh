@@ -80,26 +80,15 @@ if ! grep -E 'is forbidden: violates PodSecurity "restricted:v1\.36": .*runAsUse
   exit 1
 fi
 
-# Reuse the chart's workspace rules within this namespace only. The one cluster
-# permission is GET on the preowned namespace; no cluster identity management.
-controller=mwc-restricted-controller
-k create serviceaccount "$controller"
+# Install the chart's real controller identity and grants, without rewriting rules.
+controller="mwc-$installation"
 "$helm" template "$installation" deploy/helm/memeloop-workspace-control \
   --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
   --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
+  --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false' \
+  --set 'workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path' \
   --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' |
-  k create --dry-run=client --validate=false -f - -o json |
-  jq -se --arg name "$controller" --arg ns "$ns" --arg install "$installation" '
-    .[] | if .kind == "List" then .items[] else . end |
-    select(.kind == "ClusterRole" and .metadata.name == ("mwc-" + $install)) |
-    {apiVersion:"rbac.authorization.k8s.io/v1",kind:"Role",metadata:{name:$name,namespace:$ns},
-     rules:[.rules[] | select(.resources |
-       all(IN("services","secrets","configmaps","persistentvolumeclaims","pods","events",
-              "statefulsets","networkpolicies","ingresses")))]}
-  ' | k create -f -
-k create rolebinding "$controller" --role="$controller" --serviceaccount="$ns:$controller"
-k create clusterrole "$controller" --verb=get --resource=namespaces --resource-name="$ns"
-k create clusterrolebinding "$controller" --clusterrole="$controller" --serviceaccount="$ns:$controller"
+  k create -f -
 k create token "$controller" --duration=20m > "$dir/controller.token"
 k config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$dir/controller.token" '
@@ -110,7 +99,11 @@ rm "$dir/controller.token"
 
 as_controller() { sudo "$k3s" kubectl --kubeconfig "$dir/controller.kubeconfig" "$@"; }
 as_controller get "namespace/$ns" -o name
-for check in 'get clusterrolebindings' "patch namespace/$ns" 'get secret/unrelated -n default'; do
+as_controller get storageclass/local-path -o name
+for check in 'get clusterrolebindings' 'create clusterrolebindings' 'bind clusterrole/cluster-admin' \
+  "patch namespace/$ns" 'get namespace/default' 'get storageclass/unrelated' \
+  'get secret/unrelated -n default' 'patch statefulsets.apps -n default' \
+  'create serviceaccounts' 'list secrets' 'patch pods --subresource=resize'; do
   read -r -a access <<< "$check"
   if as_controller auth can-i "${access[@]}" > "$dir/auth.result"; then
     echo "unexpected controller permission: $check" >&2
