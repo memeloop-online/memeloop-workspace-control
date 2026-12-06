@@ -44,7 +44,7 @@ else
 fi
 
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson plan "$run_plan" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+  '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 k get node "$node" -o json | jq -c '{event:"node_allocatable",allocatable:.status.allocatable}' >> "$evidence/profile.jsonl"
 kubectl --request-timeout=6s -n topolvm-system get csistoragecapacities.storage.k8s.io -o json | jq -c --arg node "$node" --arg home "$home_class" --arg tmp "$tmp_class" '
@@ -121,7 +121,25 @@ unset token
 : > "$data/controller.log"
 KUBECONFIG="$data/controller.kubeconfig" RUST_LOG=info "$bin" > "$data/controller.log" 2>&1 &
 controller=$!
-trap 'kill "$controller" 2>/dev/null || true' EXIT
+finish_controller() {
+  local clock_file
+  kill "$controller" 2>/dev/null || true
+  # Join only on privately recorded POST clocks and workspace IDs. Neither the
+  # clocks, IDs, nor raw controller log go into the uploaded projection.
+  for clock_file in "$data"/*/observation-clock; do
+    if [[ -f $clock_file ]]; then cat "$clock_file"; fi
+  done > "$data/observation-clocks"
+  if [[ -s $data/observation-clocks ]]; then
+    if jq -Rc --rawfile samples "$data/observation-clocks" \
+      -f tests/online-workspace-move/startup-controller-events.jq "$data/controller.log" > "$data/controller-phases.jsonl" &&
+      [[ -s $data/controller-phases.jsonl ]]; then
+      mv "$data/controller-phases.jsonl" "$evidence/"
+    else
+      printf '%s\n' '{"event":"controller_phase_projection_unavailable"}' >> "$evidence/profile.jsonl"
+    fi
+  fi
+}
+trap finish_controller EXIT
 address=''
 for _ in {1..60}; do
   if ! kill -0 "$controller" 2>/dev/null; then
@@ -163,6 +181,9 @@ sample() {
   local name="startup-$wave-$index" sample_dir="$data/$wave-$index" log="$evidence/$wave-$index.jsonl"
   local start deadline status id pod home tmp resources observed state='' port failure='' shell_result
   local pod_uid='' observed_uid phase_state condition pin_port host_alias login bound_volumes claim role scheduled_node
+  local wall_us wall_ms read_started api_state last_not_ready_started last_not_ready_finished=''
+  local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
+  local ssh_started ssh_finished ssh_status ssh_result
   local -a pvs
   local -A seen=()
   forward=''
@@ -188,6 +209,8 @@ sample() {
   deadline=$((SECONDS + 150))
   if [[ $wave == warmup* ]]; then deadline=$((SECONDS + 240)); fi
   start=$(now_ms)
+  wall_us=${EPOCHREALTIME/./}
+  wall_ms=$((wall_us / 1000))
   if ! status=$(api workspaces -H "Idempotency-Key: $name" --data-binary "@$sample_dir/request.json" -o "$sample_dir/accepted.json" -w '%{http_code}'); then
     mark post "$start"
     mark post_transport_failure; return 1
@@ -201,6 +224,7 @@ sample() {
   home=workspace-data-$pod
   tmp=${pod%-0}-scratch
   printf '%s\n' "$id" "$pod" "$home" "$tmp" > "$sample_dir/owned"
+  printf '%s\t%s\t%s\t%s\n' "$id" "$wave" "$index" "$wall_ms" > "$sample_dir/observation-clock"
 
   while ((SECONDS < deadline)); do
     if ! resources=$(k get "pod/$pod" "pvc/$home" "pvc/$tmp" --ignore-not-found -o json); then failure=kubernetes_read; break; fi
@@ -226,6 +250,13 @@ sample() {
       for condition in PodScheduled PodReadyToStartContainers Initialized Ready; do
         if [[ ${seen[$condition]+x} ]]; then continue; fi
         phase_state=$(jq -c --arg c "$condition" '.pod.conditions[]|select(.type==$c)' <<< "$state")
+        if [[ $condition == Ready && -n $phase_state ]]; then
+          # The kubelet's condition time has only second precision; keep both
+          # that estimate and the independent client observation timestamp.
+          phase_state=$(jq -c --argjson wall "$wall_ms" '
+            . + {transition_elapsed_ms: (try ((.at | fromdateiso8601) * 1000 - $wall) catch null)}
+          ' <<< "$phase_state")
+        fi
         if [[ -n $phase_state ]]; then first "$condition" "$observed" "$phase_state"; fi
       done
     fi
@@ -236,13 +267,26 @@ sample() {
       if jq -e '.phase=="Bound"' <<< "$claim" >/dev/null; then first "${role}_bound" "$observed"; fi
     done < <(jq -c '.claims[]' <<< "$state")
     if [[ ! ${seen[mwc_ready]+x} || ! -s $sample_dir/known_hosts ]]; then
+      read_started=$(now_ms)
       if ! api "workspaces/$id" --fail > "$sample_dir/status.json"; then failure=mwc_read; break; fi
       observed=$(now_ms)
-      if jq -e '.workspace.state=="failed"' "$sample_dir/status.json" >/dev/null; then failure=mwc_failed; break; fi
-      if jq -e '.workspace.state=="ready"' "$sample_dir/status.json" >/dev/null; then first mwc_ready "$observed"; fi
+      api_state=$(jq -er '.workspace.state' "$sample_dir/status.json")
+      if [[ ! ${seen[mwc_ready]+x} ]]; then
+        if [[ $api_state == ready ]]; then
+          if [[ -n $last_not_ready_finished ]]; then
+            mark mwc_last_not_ready_get "$last_not_ready_finished" "{\"request_started_ms\":$((last_not_ready_started - start))}"
+            last_not_ready_finished=''
+          fi
+          first mwc_ready "$observed" "{\"request_started_ms\":$((read_started - start))}"
+        else
+          last_not_ready_started=$read_started
+          last_not_ready_finished=$observed
+        fi
+      fi
+      if [[ $api_state == failed ]]; then failure=mwc_failed; break; fi
       if jq -er '.ssh_connection.known_hosts_entry' "$sample_dir/status.json" > "$sample_dir/pin"; then
         mv "$sample_dir/pin" "$sample_dir/known_hosts"
-        first pin_ready "$observed"
+        first pin_ready "$observed" "{\"request_started_ms\":$((read_started - start)),\"saved_ms\":$(( $(now_ms) - start ))}"
       fi
     fi
     scheduled_node=$(jq -r '.pod.node//empty' <<< "$state")
@@ -252,18 +296,39 @@ sample() {
       host_alias=$(jq -er '.ssh_connection.host_key_alias' "$sample_dir/status.json")
       login=$(jq -er '.ssh_connection.user' "$sample_dir/status.json")
       if [[ -z $forward ]] || ! kill -0 "$forward" 2>/dev/null; then
-        : > "$sample_dir/forward.log"
-        kubectl -n "$ns" port-forward --address=127.0.0.1 --pod-running-timeout=4s "pod/$pod" ":$pin_port" > "$sample_dir/forward.log" 2>&1 &
+        forward_attempt=$((forward_attempt + 1))
+        forward_file="$sample_dir/forward.listen.$forward_attempt"
+        listener_pattern="^Forwarding from 127[.]0[.]0[.]1:([0-9]+) -> $pin_port$"
+        forward_started=$(now_ms)
+        kubectl -n "$ns" port-forward --address=127.0.0.1 --pod-running-timeout=4s "pod/$pod" ":$pin_port" > >(
+          while IFS= read -r line; do
+            if [[ $line =~ $listener_pattern ]]; then
+              printf '%s %s\n' "${BASH_REMATCH[1]}" "$(now_ms)" > "$forward_file"
+            fi
+          done
+        ) 2>&1 &
         forward=$!
+        mark ssh_forward_started "$forward_started" "{\"forward_attempt\":$forward_attempt}"
       fi
-      port=$(sed -En "s/^Forwarding from 127\.0\.0\.1:([0-9]+) -> $pin_port$/\1/p" "$sample_dir/forward.log")
-      if [[ -n $port ]]; then
-        first ssh_forward "$(now_ms)"
-        if shell_result=$(timeout 5 ssh -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o IdentitiesOnly=yes \
+      if [[ -s $forward_file ]] && read -r port forward_listened < "$forward_file"; then
+        forward_seen=$(now_ms)
+        ssh_started=$(now_ms)
+        ssh_status=0
+        shell_result=$(timeout 5 ssh -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o IdentitiesOnly=yes \
           -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$sample_dir/known_hosts" \
-          -o "HostKeyAlias=$host_alias" -i "$data/client" -p "$port" "$login@127.0.0.1" 'id -u' 2> "$sample_dir/ssh.err") && [[ $shell_result == 1000 ]]; then
-          first strict_ssh "$(now_ms)"
+          -o "HostKeyAlias=$host_alias" -i "$data/client" -p "$port" "$login@127.0.0.1" 'id -u' 2> "$sample_dir/ssh.err") || ssh_status=$?
+        ssh_finished=$(now_ms)
+        first ssh_forward_listening "$forward_listened" "{\"forward_attempt\":$forward_attempt}"
+        first ssh_forward "$forward_seen"
+        if ((ssh_status != 0)); then
+          ssh_result=ssh_error
+        elif [[ $shell_result != 1000 ]]; then
+          ssh_result=wrong_uid
+        else
+          ssh_result=success
+          first strict_ssh "$ssh_finished"
         fi
+        mark ssh_attempt "$ssh_finished" "{\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status,\"forward_attempt\":$forward_attempt,\"forward_listening_ms\":$((forward_listened - start))}"
       fi
     fi
     if [[ ${seen[strict_ssh]+x} && ${seen[mwc_ready]+x} && ${seen[PodScheduled]+x} && ${seen[PodReadyToStartContainers]+x} &&
@@ -284,6 +349,9 @@ sample() {
     fi
     sleep 0.5
   done
+  if [[ -n $last_not_ready_finished ]]; then
+    mark mwc_last_not_ready_get "$last_not_ready_finished" "{\"request_started_ms\":$((last_not_ready_started - start))}"
+  fi
   if [[ -n $state ]]; then mark observed_objects "$(now_ms)" "$state"; fi
   mark startup_failed "$(now_ms)" "$(jq -nc --arg reason "${failure:-deadline}" --argjson seen "$(jq -cs '[.[].phase]' "$log")" '{reason:$reason,last_phases:$seen}')"
   return 1
