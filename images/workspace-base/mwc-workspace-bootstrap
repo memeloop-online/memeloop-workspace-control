@@ -203,12 +203,8 @@ sync_injected_file() {
 }
 
 decode_injected_dictionary() {
-    dictionary_entry=$1
-    dictionary_source=$2
-    if ! expected_bytes=$(printf '%s' "$dictionary_entry" | jq -er \
-        '.decoded_bytes | select(type == "number" and . >= 0 and . == floor)'); then
-        return 1
-    fi
+    dictionary_source=$1
+    expected_bytes=$2
     # Emit validated string chunks directly, without adding a newline or reformatting JSON.
     # jq is already part of Image Contract v1; no additional runtime is required.
     if ! jq -jr '
@@ -225,8 +221,51 @@ decode_injected_dictionary() {
     [ "$(wc -c < "$attempt_dir/decoded")" -eq "$expected_bytes" ]
 }
 
-# Entry fields are assigned together from jq's fixed names and quoted scalar values below.
-# shellcheck disable=SC2154
+sync_injected_entry() {
+    object=$1
+    data_key=$2
+    target=$3
+    mode=$4
+    owner=${5:-$workspace_user}
+    group=${6:-$workspace_group}
+    kind=$7
+    encoding=$8
+    expected_bytes=$9
+    case "$object" in
+        secret) source="$injection_secret/$data_key" ;;
+        config_map) source="$injection_config/$data_key" ;;
+        *) : > "$injection_attempt_failed"; return ;;
+    esac
+    case "$encoding" in
+        '') ;;
+        dictionary_v1)
+            if [ "$object" != config_map ] || [ "$kind" != config_file ] \
+                || [ -z "$expected_bytes" ] || ! decode_injected_dictionary "$source" "$expected_bytes"; then
+                : > "$injection_attempt_failed"
+                return
+            fi
+            source="$attempt_dir/decoded"
+            ;;
+        *) : > "$injection_attempt_failed"; return ;;
+    esac
+    if [ -z "$mode" ]; then
+        case "$object" in secret) mode=384 ;; config_map) mode=420 ;; esac
+    fi
+    if ! numeric_mode=$(printf '%o' "$mode"); then
+        : > "$injection_attempt_failed"
+        return
+    fi
+    if [ "$kind" = ssh_public_key ]; then
+        if ! cat "$source" >> "$temporary_authorized" \
+            || ! printf '\n' >> "$temporary_authorized"; then
+            : > "$injection_attempt_failed"
+        fi
+    else
+        sync_injected_file "$source" "$target" "$numeric_mode" "$owner" "$group" \
+            || file_write_failed=true
+    fi
+}
+
 sync_injected_files() (
     manifest="$injection_config/workspace-files.json"
     # A manifest or key error keeps the previous key set. A file write failure only warns.
@@ -244,60 +283,22 @@ sync_injected_files() (
         exit 0
     fi
     if [ -n "$injection_config" ] && { [ "$injection_config" != "$config_projection" ] || [ -r "$manifest" ]; }; then
-        # Materialize the entries first: POSIX pipelines otherwise hide a jq parse failure
-        # behind a successful while loop, incorrectly clearing an existing warning.
-        if ! jq -c '.files | if type == "array" then .[] else error("invalid files manifest") end' \
+        # Parse the complete manifest once. Only fixed commands and @sh-quoted arguments
+        # reach the private plan, preserving even shell syntax and newlines in target paths.
+        if ! jq -r '
+            def entry:
+                [.object, .data_key, .target, (.mode // ""), (.owner // "" | strings),
+                 (.group // "" | strings), .kind, (.encoding // ""),
+                 (.decoded_bytes | if type == "number" and . >= 0 and . == floor then . else "" end)] |
+                select(length == 9) | "sync_injected_entry " + (map(tostring) | @sh);
+            .files | if type != "array" then error("invalid files manifest")
+                     else .[] | ((try entry catch null) // ": > \"$injection_attempt_failed\"") end' \
             "$manifest" > "$attempt_dir/files"; then
             : > "$runtime_dir/injection-failed"
             exit 0
         fi
-        while IFS= read -r entry; do
-            if ! fields=$(printf '%s' "$entry" | jq -er '
-                {object, data_key, target, mode:(.mode // ""), owner:(.owner // "" | strings),
-                 group:(.group // "" | strings), kind, encoding:(.encoding // "")} |
-                to_entries | map(.key + "=" + (.value | tostring | @sh)) | join(" ")'); then
-                : > "$injection_attempt_failed"
-                continue
-            fi
-            # Only fixed names and jq's shell-quoted scalar values enter eval, never raw metadata.
-            # This also preserves whitespace and newlines inside a target path.
-            eval "$fields"
-            [ -n "$owner" ] || owner=$workspace_user
-            [ -n "$group" ] || group=$workspace_group
-            case "$object" in
-                secret) source="$injection_secret/$data_key" ;;
-                config_map) source="$injection_config/$data_key" ;;
-                *) : > "$injection_attempt_failed"; continue ;;
-            esac
-            case "$encoding" in
-                '') ;;
-                dictionary_v1)
-                    if [ "$object" != config_map ] || [ "$kind" != config_file ] \
-                        || ! decode_injected_dictionary "$entry" "$source"; then
-                        : > "$injection_attempt_failed"
-                        continue
-                    fi
-                    source="$attempt_dir/decoded"
-                    ;;
-                *) : > "$injection_attempt_failed"; continue ;;
-            esac
-            if [ -z "$mode" ]; then
-                case "$object" in secret) mode=384 ;; config_map) mode=420 ;; esac
-            fi
-            if ! numeric_mode=$(printf '%o' "$mode"); then
-                : > "$injection_attempt_failed"
-                continue
-            fi
-            if [ "$kind" = ssh_public_key ]; then
-                if ! cat "$source" >> "$temporary_authorized" \
-                    || ! printf '\n' >> "$temporary_authorized"; then
-                    : > "$injection_attempt_failed"
-                fi
-            else
-                sync_injected_file "$source" "$target" "$numeric_mode" "$owner" "$group" \
-                    || file_write_failed=true
-            fi
-        done < "$attempt_dir/files"
+        # shellcheck source=/dev/null
+        . "$attempt_dir/files"
     elif [ -n "$injection_config" ] && [ -e "$manifest" ]; then
         : > "$injection_attempt_failed"
     fi
