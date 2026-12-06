@@ -271,6 +271,14 @@ tmp_pv=$(jq -r '.[1]' <<< "$tmp_before")
 test "$home_pv" != "$tmp_pv"
 record_storage create "$home_claim" "$home_pv"
 record_storage create "$tmp_claim" "$tmp_pv"
+k get "pod/$pod" -o json | jq -e --arg home "$home_claim" --arg tmp "$tmp_claim" '
+  .spec as $spec |
+  ($spec.containers[] | select(.name == "workspace") | .volumeMounts) as $mounts |
+  def claim($path):
+    ($mounts[] | select(.mountPath == $path) | .name) as $volume |
+    $spec.volumes[] | select(.name == $volume) | .persistentVolumeClaim.claimName;
+  claim("/workspace") == $home and claim("/tmp") == $tmp and claim("/run/lock") == $tmp
+' >/dev/null
 pod_before=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
 # The variables in this command belong to the remote workspace.
 # shellcheck disable=SC2016
@@ -284,6 +292,12 @@ strict client known_hosts -T -- "$login" '
   test ! -e /run/mwc-ssh/workspace_client
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
   touch "$TMPDIR/tmp-write"
+  grep -Eq "^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /run/lock " /proc/self/mountinfo
+  printf temporary-lock > /run/lock/mwc-ci-write
+  test "$(cat /run/lock/mwc-ci-write)" = temporary-lock
+  if [ "$(readlink -f /var/lock)" = /run/lock ]; then
+    test "$(cat /var/lock/mwc-ci-write)" = temporary-lock
+  fi
   printf persistent-home > "$HOME/home-write"
   mkdir -p "$HOME/.local/bin"
   printf "#!/bin/sh\nprintf leading-dash-ok\n" > "$HOME/.local/bin/-mwc-leading"
@@ -352,6 +366,7 @@ jq -e --argjson before "$tmp_before" \
 record_storage start "$tmp_claim" "$(jq -r '.[1]' <<< "$tmp_after")"
 # shellcheck disable=SC2016
 strict client known_hosts -T -- "$login" '
-  test "$(cat "$HOME/home-write")" = persistent-home && test ! -e "$TMPDIR/tmp-write"
+  test "$(cat "$HOME/home-write")" = persistent-home &&
+    test ! -e "$TMPDIR/tmp-write" && test ! -e /run/lock/mwc-ci-write
 '
 echo 'Restricted API lifecycle retained Home and its SSH pin, and recreated temporary storage.'

@@ -348,6 +348,7 @@ impl<'a> WorkspacePod<'a> {
         mounts.extend([
             scratch_sub_path_mount("/tmp", "tmp"),
             scratch_sub_path_mount("/var/tmp", "tmp"),
+            scratch_sub_path_mount("/run/lock", "run-lock"),
             scratch_sub_path_mount(BUILD_SCRATCH, WORKSPACE_CACHE_SUB_PATH),
             scratch_sub_path_mount(CODEX_SCRATCH, CODEX_SESSION_SUB_PATH),
         ]);

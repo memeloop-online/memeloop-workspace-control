@@ -77,7 +77,7 @@ MWC separates durable user data from regenerable data:
 - **Durable home** — a persistent volume mounted at the template's
   `workspace_home`. It survives stop/start and is sized independently.
 - **Temporary storage** — `temporary_storage_gib` sizes the scratch PVC used by
-  `TMPDIR`, `/tmp`, `/var/tmp`, build output and shared build caches. Filesystem
+  `TMPDIR`, `/tmp`, `/var/tmp`, `/run/lock`, build output and shared build caches. Filesystem
   capacity is enforced by the storage class. When the class supports expansion,
   the workspace storage settings can grow the disk without restarting. Shrinking
   pauses a running workspace to copy the data, then starts it again.

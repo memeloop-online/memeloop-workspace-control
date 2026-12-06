@@ -142,6 +142,15 @@ fn only_explicit_quota_handlers_move_container_budgets_to_scratch() {
                 pod.workspace_scratch_init_container(&template.image),
             ];
             containers.extend(pod.buildkit_container("buildkit"));
+            let lock_mount = containers[0]
+                .volume_mounts
+                .iter()
+                .flatten()
+                .find(|mount| mount.mount_path == "/run/lock")
+                .expect("workspace lock directory must use scratch");
+            assert_eq!(lock_mount.name, "workspace-scratch");
+            let lock_path = if quota { "data/run-lock" } else { "run-lock" };
+            assert_eq!(lock_mount.sub_path.as_deref(), Some(lock_path));
             for container in containers {
                 for mount in container
                     .volume_mounts

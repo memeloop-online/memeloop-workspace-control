@@ -10,7 +10,8 @@ secret=/var/run/workspace-injections/secret
 case "$1" in
     init)
         scratch=/var/lib/mwc/workspace-scratch
-        mkdir -p "$scratch/tmp" "$scratch/workspace-cache" "$scratch/codex-session-scratch"
+        mkdir -p "$scratch/tmp" "$scratch/run-lock" "$scratch/workspace-cache" \
+            "$scratch/codex-session-scratch"
 
         # Each server mounts only its own runtime directory. The shared input
         # to both servers contains public keys and is read-only after this init.
