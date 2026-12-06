@@ -361,9 +361,9 @@ export interface WorkspaceSshConnection {
   command: string;
   config: string;
   /** Human-readable host key alias; matches `alias` and the config HostKeyAlias line. */
-  host_key_alias?: string;
+  host_key_alias: string;
   /** Ready-to-append known_hosts line keyed by the host key alias. */
-  known_hosts_entry?: string | null;
+  known_hosts_entry: string | null;
   app: {
     display_name: string;
     hostname: string;

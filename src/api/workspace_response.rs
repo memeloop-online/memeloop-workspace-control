@@ -54,12 +54,6 @@ pub(super) async fn workspace_response(
         desktop_connection(state, &workspace, connectable),
     );
     let internal_endpoint = internal_endpoint?;
-    let (ssh_command, ssh_config) = ssh_commands(
-        &workspace,
-        internal_endpoint.as_ref(),
-        state.config.ssh_public_host.as_deref(),
-        connectable,
-    );
     let web_shell_url = (connectable && !workspace.template.restricted_ssh)
         .then(|| {
             state
@@ -70,30 +64,37 @@ pub(super) async fn workspace_response(
         })
         .flatten();
     let injection_sources = injection_sources(state, &workspace).await?;
-    let mut workspace_host_key = if connectable {
-        state
+    let (ssh_connection, workspace_host_key) = if connectable {
+        let alias = crate::ssh_connection::alias(&workspace.name, &workspace.short_id);
+        let mut key = state
             .database
             .workspace_ssh_public_identity(workspace.id)
-            .await?
+            .await?;
+        if let Some(key) = key.as_mut() {
+            key.public_key =
+                crate::ssh_connection::public_key_with_comment(&key.public_key, &alias)
+                    .ok_or(ApiError::BadRequest("workspace host key is invalid"))?;
+        }
+        let connection = build_ssh_connection(
+            &workspace,
+            internal_endpoint.as_ref(),
+            state.config.ssh_public_host.as_deref(),
+            alias,
+            key.as_ref(),
+        );
+        (connection, key)
     } else {
-        None
+        (None, None)
     };
-    normalize_host_key(&workspace, workspace_host_key.as_mut())?;
+    let ssh_command = ssh_connection
+        .as_ref()
+        .map(|connection| connection.command.clone());
+    let ssh_config = ssh_connection
+        .as_ref()
+        .map(|connection| connection.config.clone());
     let jump_host_key = (connectable && workspace.template.access_mode == AccessMode::Public)
         .then(|| state.jump_host_public_key.clone())
         .flatten();
-    let mut ssh_connection = structured_ssh_connection(
-        &workspace,
-        internal_endpoint.as_ref(),
-        ssh_command.as_ref(),
-        ssh_config.as_ref(),
-        connectable,
-    );
-    if let Some(connection) = ssh_connection.as_mut() {
-        connection.known_hosts_entry = workspace_host_key
-            .as_ref()
-            .map(|key| format!("{} {}", connection.host_key_alias, key.public_key));
-    }
     let desktop = desktop?;
     Ok(WorkspaceResponse {
         workspace,
@@ -149,18 +150,6 @@ async fn desktop_connection(
             None
         },
     }))
-}
-
-fn normalize_host_key(
-    workspace: &Workspace,
-    key: Option<&mut crate::storage::WorkspaceSshPublicIdentity>,
-) -> Result<(), ApiError> {
-    if let Some(key) = key {
-        let alias = crate::ssh_connection::alias(&workspace.name, &workspace.short_id);
-        key.public_key = crate::ssh_connection::public_key_with_comment(&key.public_key, &alias)
-            .ok_or(ApiError::BadRequest("workspace host key is invalid"))?;
-    }
-    Ok(())
 }
 
 fn desktop_mapping_is_connectable(workspace_connectable: bool, mapping_status: &str) -> bool {
@@ -222,70 +211,44 @@ async fn ssh_endpoint(
     )
 }
 
-fn ssh_commands(
+fn build_ssh_connection(
     workspace: &Workspace,
     endpoint: Option<&(String, u16)>,
     public_host: Option<&str>,
-    connectable: bool,
-) -> (Option<String>, Option<String>) {
-    if !connectable {
-        return (None, None);
-    }
-    let Some((host, port)) = endpoint else {
-        return (None, None);
-    };
+    alias: String,
+    host_key: Option<&crate::storage::WorkspaceSshPublicIdentity>,
+) -> Option<WorkspaceSshConnection> {
+    let (host, port) = endpoint?;
     let user = workspace.template.workspace_user.as_str();
-    let short = workspace.short_id.as_str();
-    let alias = crate::ssh_connection::alias(&workspace.name, short);
-    match (workspace.template.access_mode, public_host) {
+    let (command, config) = match (workspace.template.access_mode, public_host) {
         (AccessMode::Public, Some(jump_host)) => {
+            let short = workspace.short_id.as_str();
             let jump_login = format!("access+{short}@{jump_host}");
             (
-                Some(format!(
-                    "ssh -o HostKeyAlias={alias} -J {jump_login} -p {port} {user}@{host}"
-                )),
-                Some(format!(
+                format!("ssh -o HostKeyAlias={alias} -J {jump_login} -p {port} {user}@{host}"),
+                format!(
                     "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  ProxyJump {jump_login}\n  HostKeyAlias {alias}\n"
-                )),
+                ),
             )
         }
         (AccessMode::Internal, _) => (
-            Some(format!(
-                "ssh -o HostKeyAlias={alias} -p {port} {user}@{host}"
-            )),
-            Some(format!(
+            format!("ssh -o HostKeyAlias={alias} -p {port} {user}@{host}"),
+            format!(
                 "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  HostKeyAlias {alias}\n"
-            )),
+            ),
         ),
-        (AccessMode::Public, None) => (None, None),
-    }
-}
-
-fn structured_ssh_connection(
-    workspace: &Workspace,
-    endpoint: Option<&(String, u16)>,
-    command: Option<&String>,
-    config: Option<&String>,
-    connectable: bool,
-) -> Option<WorkspaceSshConnection> {
-    let ((hostname, port), command, config) = endpoint
-        .zip(command)
-        .zip(config)
-        .map(|(((hostname, port), command), config)| ((hostname, port), command, config))?;
-    if !connectable {
-        return None;
-    }
-    let alias = crate::ssh_connection::alias(&workspace.name, &workspace.short_id);
+        (AccessMode::Public, None) => return None,
+    };
     Some(WorkspaceSshConnection {
         display_name: workspace.name.clone(),
         alias: alias.clone(),
         host_key_alias: alias.clone(),
-        known_hosts_entry: None,
-        hostname: hostname.clone(),
+        known_hosts_entry: host_key.map(|key| format!("{alias} {}", key.public_key)),
+        hostname: host.clone(),
         port: *port,
-        user: workspace.template.workspace_user.clone(),
-        command: command.clone(),
-        config: config.clone(),
+        user: user.to_owned(),
+        command,
+        config,
         app: WorkspaceAppSshConnection {
             display_name: workspace.name.clone(),
             hostname: alias,
