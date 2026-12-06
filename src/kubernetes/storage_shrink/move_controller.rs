@@ -683,7 +683,7 @@ fn select_move_peer(importer: &Pod, existing_exporter: Option<&Pod>) -> Result<I
         .ok_or_else(|| "active destination importer has no Pod IP".to_owned())
 }
 
-pub(super) fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
+pub(in crate::kubernetes::client) fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
     let terms = &pv
         .spec
         .as_ref()?

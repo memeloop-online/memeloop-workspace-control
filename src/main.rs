@@ -218,6 +218,12 @@ async fn kubernetes_runtime(
     let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone())
         .with_workspace_cluster_access(workspace_cluster_access)
         .with_storage_move_source_node_snat(env_bool("MWC_STORAGE_MOVE_SOURCE_NODE_SNAT", false)?);
+    let coordinator =
+        if let Some((storage_class, capacity_namespace)) = kubernetes_config::scratch_fallback()? {
+            coordinator.with_scratch_fallback(storage_class, capacity_namespace)
+        } else {
+            coordinator
+        };
     let dynamic_egress = kubernetes_config::dynamic_egress_refresh(&builder)?;
     if let Some(refresh) = &dynamic_egress {
         let result = refresh.refresh_addresses().await?;

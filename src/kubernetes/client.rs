@@ -14,6 +14,7 @@ use super::{
 };
 use crate::{
     config::InstallationId,
+    storage::StorageError,
     workspace_runtime::{WorkspaceRuntimeIdentityError, WorkspaceRuntimeNames},
     workspaces::Workspace,
 };
@@ -28,6 +29,8 @@ mod delete;
 mod home_volume;
 #[path = "client_memory_resize.rs"]
 mod memory_resize;
+#[path = "client_scratch_fallback.rs"]
+mod scratch_fallback;
 #[path = "client_scratch_recovery.rs"]
 mod scratch_recovery;
 #[path = "client_storage_shrink.rs"]
@@ -35,6 +38,7 @@ mod storage_shrink;
 pub use home_volume::home_volume_capacity_bytes;
 pub(crate) use memory_resize::MemoryResize;
 pub(super) use memory_resize::retained_memory_revision;
+pub(crate) use scratch_fallback::{ScratchFallbackPlan, ScratchFallbackStart, ScratchFallbackStep};
 pub(crate) use storage_shrink::storage_shrink_image;
 pub(crate) use storage_shrink::{ShrinkPodStage, ShrinkUsage};
 
@@ -44,6 +48,7 @@ pub struct KubernetesCoordinator {
     pub(super) builder: ResourceBuilder,
     pub(super) workspace_cluster_access: bool,
     storage_move_source_node_snat: bool,
+    scratch_fallback: Option<scratch_fallback::ScratchFallback>,
 }
 
 impl KubernetesCoordinator {
@@ -53,6 +58,7 @@ impl KubernetesCoordinator {
             builder,
             workspace_cluster_access: true,
             storage_move_source_node_snat: false,
+            scratch_fallback: None,
         }
     }
 
@@ -78,7 +84,7 @@ impl KubernetesCoordinator {
 
     pub async fn reconcile(&self, workspace: &Workspace) -> Result<(), ReconcileError> {
         let desired = self.builder.build(workspace)?;
-        self.apply_desired(workspace, &desired).await
+        self.apply_desired(workspace, &desired, None).await
     }
 
     pub async fn reconcile_with_injections(
@@ -87,6 +93,18 @@ impl KubernetesCoordinator {
         placement: &ResolvedPlacement,
         injections: InjectionMaterialization,
         ssh_identity: Secret,
+    ) -> Result<(), ReconcileError> {
+        self.reconcile_with_start(workspace, placement, injections, ssh_identity, None)
+            .await
+    }
+
+    pub(crate) async fn reconcile_with_start(
+        &self,
+        workspace: &Workspace,
+        placement: &ResolvedPlacement,
+        injections: InjectionMaterialization,
+        ssh_identity: Secret,
+        scratch_start: Option<&ScratchFallbackStart<'_>>,
     ) -> Result<(), ReconcileError> {
         let mut desired = self.builder.build_with_placement(workspace, placement)?;
         let workspace_container = desired
@@ -107,7 +125,7 @@ impl KubernetesCoordinator {
         );
         desired.injections = injections;
         desired.ssh_identity = ssh_identity;
-        self.apply_desired(workspace, &desired).await
+        self.apply_desired(workspace, &desired, scratch_start).await
     }
 
     pub async fn has_observed_replicas(
@@ -437,4 +455,10 @@ pub enum ReconcileError {
     ProductNamespaceTerminating,
     #[error("waiting for temporary scratch PVC removal or concurrent creation")]
     ScratchVolumeRecreationPending,
+    #[error("the temporary storage fallback has been superseded by a newer workspace action")]
+    ScratchFallbackSuperseded,
+    #[error("temporary storage fallback is waiting for its recorded replacement: {0}")]
+    ScratchFallbackBlocked(&'static str),
+    #[error("could not verify the accepted Start for temporary storage fallback: {0}")]
+    ScratchFallbackIntent(#[source] StorageError),
 }
