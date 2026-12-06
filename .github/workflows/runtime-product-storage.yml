@@ -469,7 +469,8 @@ jobs:
         env:
           REPOSITORY: ${{ steps.release.outputs.repository }}
           DIGEST: ${{ steps.push.outputs.digest }}
-        run: printf 'Verified Haixia installer (no rollout): `%s@%s`\n' "$REPOSITORY" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
+        run: |
+          printf 'Verified Haixia installer (no rollout): `%s@%s`\n' "$REPOSITORY" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
   publish-runtime-bundle:
     needs: rust-topolvm
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
