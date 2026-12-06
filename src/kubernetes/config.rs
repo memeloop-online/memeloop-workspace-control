@@ -228,6 +228,23 @@ fn internet_egress_config() -> Result<Option<InternetEgressConfig>, io::Error> {
     }
 }
 
+pub fn scratch_fallback() -> Result<Option<(String, String)>, io::Error> {
+    let storage_class = optional_env("MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME")?;
+    let capacity_namespace = optional_env("MWC_SCRATCH_FALLBACK_CAPACITY_NAMESPACE")?;
+    match (storage_class, capacity_namespace) {
+        (None, None) => Ok(None),
+        (Some(storage_class), Some(capacity_namespace))
+            if !storage_class.is_empty() && !capacity_namespace.is_empty() =>
+        {
+            Ok(Some((storage_class, capacity_namespace)))
+        }
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME and MWC_SCRATCH_FALLBACK_CAPACITY_NAMESPACE must be set together",
+        )),
+    }
+}
+
 fn optional_env(name: &'static str) -> Result<Option<String>, io::Error> {
     match std::env::var(name) {
         Ok(value) => Ok(Some(value)),

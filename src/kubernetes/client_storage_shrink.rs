@@ -30,6 +30,7 @@ const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
+pub(super) use move_controller::topolvm_node;
 #[path = "storage_shrink/move_delta.rs"]
 mod move_delta;
 #[path = "storage_shrink/move_manifests.rs"]

@@ -8,7 +8,10 @@ use kube::Api;
 
 use crate::workspaces::{Workspace, WorkspaceState};
 
-use super::{DesiredResources, KubernetesCoordinator, ReconcileError, observe_apply_stage};
+use super::{
+    DesiredResources, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
+    observe_apply_stage,
+};
 
 const GATE_ANNOTATION: &str = "workspace.memeloop.dev/startup-gate";
 const GATE_VOLUME: &str = "workspace-startup-gate";
@@ -129,6 +132,7 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         desired: &DesiredResources,
         startup: &StartupPlan,
+        scratch_start: Option<&ScratchFallbackStart<'_>>,
     ) -> Result<(), ReconcileError> {
         tokio::try_join!(
             observe_apply_stage(
@@ -141,15 +145,20 @@ impl KubernetesCoordinator {
                 "workspace_identity",
                 self.apply_workspace_identity(namespace, workspace, desired)
             ),
-            observe_apply_stage(
-                workspace,
-                "scratch_claim",
-                Box::pin(self.apply_scratch_claim(
-                    workspace,
-                    desired.scratch_claim.as_ref(),
-                    startup.overlap && startup.existing.is_none(),
-                ))
-            ),
+            observe_apply_stage(workspace, "scratch_claim", async {
+                if scratch_start.is_some() {
+                    // The durable fallback has already verified its exact replacement.
+                    // Ordinary reconciliation must not recreate the default on absence.
+                    Ok(())
+                } else {
+                    Box::pin(self.apply_scratch_claim(
+                        workspace,
+                        desired.scratch_claim.as_ref(),
+                        startup.overlap && startup.existing.is_none(),
+                    ))
+                    .await
+                }
+            }),
             observe_apply_stage(
                 workspace,
                 "services",
@@ -185,6 +194,7 @@ impl KubernetesCoordinator {
                                 workspace,
                                 &startup.workload,
                                 startup.existing.as_ref(),
+                                scratch_start,
                             )),
                         )
                         .await?;

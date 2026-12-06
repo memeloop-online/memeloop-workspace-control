@@ -172,6 +172,12 @@ spec:
             {{- end }}
             - name: MWC_SCRATCH_STORAGE_CLASS_NAME
               value: {{ .Values.workspace.scratchStorageClassName | quote }}
+            {{- if .Values.workspace.scratchFallback.storageClassName }}
+            - name: MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME
+              value: {{ .Values.workspace.scratchFallback.storageClassName | quote }}
+            - name: MWC_SCRATCH_FALLBACK_CAPACITY_NAMESPACE
+              value: {{ .Values.workspace.scratchFallback.capacityNamespace | quote }}
+            {{- end }}
             {{- if .Values.workspace.storageShrink.helperImage }}
             - name: MWC_STORAGE_SHRINK_IMAGE
               value: {{ .Values.workspace.storageShrink.helperImage | quote }}

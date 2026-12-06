@@ -30,7 +30,9 @@ pub use client::{
     DeleteProgress, KubernetesCoordinator, ReconcileError, home_volume_capacity_bytes,
     workspace_ssh_node_port,
 };
-pub(crate) use client::{ShrinkPodStage, ShrinkUsage};
+pub(crate) use client::{
+    ScratchFallbackPlan, ScratchFallbackStart, ScratchFallbackStep, ShrinkPodStage, ShrinkUsage,
+};
 pub use egress_refresh::{
     DynamicEgressRefresh, DynamicEgressRefreshConfig, DynamicEgressRefreshError,
 };

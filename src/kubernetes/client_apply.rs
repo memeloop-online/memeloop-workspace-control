@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use super::super::{DesiredResources, InjectionMaterialization};
 use super::{
-    FIELD_MANAGER, KubernetesCoordinator, ReconcileError,
+    FIELD_MANAGER, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
     memory_resize::{keep_resize_strategy, sync_offline_memory_limit},
     restart_generation_is_stale, verify_existing,
 };
@@ -172,6 +172,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         desired: &DesiredResources,
+        scratch_start: Option<&ScratchFallbackStart<'_>>,
     ) -> Result<(), ReconcileError> {
         self.check_workspace_cluster_access(workspace)?;
         let namespace_name = desired
@@ -208,6 +209,7 @@ impl KubernetesCoordinator {
             workspace,
             desired,
             &startup,
+            scratch_start,
         ));
         let network = observe_apply_stage(
             workspace,
@@ -223,6 +225,7 @@ impl KubernetesCoordinator {
             network.await?;
         }
         if let Some(gate) = &startup.gate {
+            self.verify_scratch_start(scratch_start, workspace).await?;
             let config_maps = Api::<ConfigMap>::namespaced(self.client.clone(), namespace_name);
             let name = gate
                 .metadata
@@ -251,6 +254,7 @@ impl KubernetesCoordinator {
                     workspace,
                     &startup.workload,
                     startup.existing.as_ref(),
+                    scratch_start,
                 )),
             )
             .await?;
@@ -615,6 +619,7 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         desired: &StatefulSet,
         existing: Option<&StatefulSet>,
+        scratch_start: Option<&ScratchFallbackStart<'_>>,
     ) -> Result<(), ReconcileError> {
         let workspace_id = workspace.id;
         let runtime_names = self.builder.runtime_names(workspace)?;
@@ -622,6 +627,12 @@ impl KubernetesCoordinator {
         let apply = PatchParams::apply(FIELD_MANAGER);
         let stateful_sets = Api::<StatefulSet>::namespaced(self.client.clone(), namespace_name);
         let mut stateful_set = desired.clone();
+        if let Some(intent) = scratch_start {
+            intent.verify_set(existing)?;
+            let existing = existing.expect("checked the recorded StatefulSet");
+            stateful_set.metadata.uid = existing.metadata.uid.clone();
+            stateful_set.metadata.resource_version = existing.metadata.resource_version.clone();
+        }
         if let Some(existing) = existing {
             self.builder
                 .verify_delete_ownership(&existing.metadata, workspace_id)?;
@@ -648,6 +659,7 @@ impl KubernetesCoordinator {
             existing,
         )
         .await?;
+        self.verify_scratch_start(scratch_start, workspace).await?;
         let stateful_set_result = observe_apply_stage(
             workspace,
             "stateful_set",
@@ -655,7 +667,7 @@ impl KubernetesCoordinator {
         )
         .await;
         if let Err(error) = stateful_set_result {
-            if immutable_stateful_set_update(&error) {
+            if immutable_stateful_set_update(&error) && scratch_start.is_none() {
                 self.verify_home_volume_binding(workspace).await?;
                 stateful_sets
                     .delete(&names.stateful_set, &DeleteParams::default())

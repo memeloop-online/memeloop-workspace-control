@@ -50,9 +50,13 @@ workspace:
   clusterAccess: true
   # Opt in after verifying in-place Pod resize on the Kubernetes and CRI versions used by workspace nodes.
   liveMemoryResize: false
-  # Required CSI class for temporary build/cache storage. Each workspace uses one
-  # Pod-owned generic ephemeral PVC with a template-selected capacity.
+  # Default CSI class for temporary build and cache storage.
   scratchStorageClassName: mwc-local-scratch
+  # Optional same-node TopoLVM class for explicit Start when an unused default
+  # scratch claim has insufficient capacity. Capacity objects live in the CSI namespace.
+  scratchFallback:
+    storageClassName: ""
+    capacityNamespace: ""
   storageShrink:
     helperImage: ""
     xattrPolicy: ""

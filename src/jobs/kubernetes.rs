@@ -1,3 +1,5 @@
+use std::ops::ControlFlow;
+
 use uuid::Uuid;
 
 use crate::{
@@ -10,7 +12,8 @@ use crate::{
     jobs::{JobHandler, JobHandlerError},
     kubernetes::{
         DeleteProgress, InjectionMaterialization, KubernetesCoordinator, MemoryResize,
-        ReconcileError, ResourceBuilder, WorkspaceObservations,
+        ReconcileError, ResourceBuilder, ScratchFallbackPlan, ScratchFallbackStart,
+        ScratchFallbackStep, WorkspaceObservations,
     },
     storage::{
         ClaimedJob, Database, InjectionScopeRef, LIVE_MEMORY_INCREASE, PortMapping, StorageError,
@@ -106,30 +109,9 @@ impl WorkspaceReconcileHandler {
                 .map_err(|error| checkpoint_error(error, job, workspace, None));
         }
 
-        let materialization = self.materialize_workspace_injections(workspace).await?;
-        let identity = self
-            .database
-            .ensure_workspace_ssh_identity(&self.cipher, workspace.id, unix_timestamp()?)
-            .await
-            .map_err(job_error)?;
-        let ssh_identity = self
-            .builder
-            .materialize_ssh_identity(
-                workspace.id,
-                &workspace.short_id,
-                &workspace.runtime,
-                &identity,
-            )
-            .map_err(job_error)?;
-        let placement = self
-            .database
-            .resolve_workspace_placement(&workspace.node_pool)
-            .await
-            .map_err(job_error)?;
-        self.coordinator
-            .reconcile_with_injections(workspace, &placement, materialization, ssh_identity)
-            .await
-            .map_err(reconcile_error)?;
+        if !Box::pin(self.apply_workspace_for_job(workspace, job)).await? {
+            return Ok(());
+        }
         Box::pin(
             self.database
                 .ensure_desktop_port_mapping(workspace, unix_timestamp()?),
@@ -163,6 +145,162 @@ impl WorkspaceReconcileHandler {
         // must never mark a healthy workspace failed.
         metadata.map_err(|error| JobHandlerError::Pending(error.to_string()))?;
         observation.map_err(|error| checkpoint_error(error, job, workspace, Some(reconciled_at)))
+    }
+
+    async fn apply_workspace_for_job(
+        &self,
+        workspace: &Workspace,
+        job: &ClaimedJob,
+    ) -> Result<bool, JobHandlerError> {
+        let fallback_enabled = self.coordinator.scratch_fallback_enabled();
+        if fallback_enabled
+            && workspace.state == WorkspaceState::Starting
+            && job.payload["generation"].as_u64() != Some(workspace.generation)
+        {
+            // The worker releases the workspace lease while parking an unused claim
+            // replacement. An older reconcile must not consume the claim in that gap.
+            return Ok(false);
+        }
+        let fallback_plan = job
+            .payload
+            .get("scratch_fallback")
+            .cloned()
+            .map(serde_json::from_value::<ScratchFallbackPlan>)
+            .transpose()
+            .map_err(job_error)?;
+        let fallback_start = job.payload["action"].as_str() == Some("start")
+            && (fallback_enabled || fallback_plan.is_some());
+        let (fallback_placement, replacement) = if fallback_start {
+            if !scratch_fallback_is_current(workspace, job) {
+                return Ok(false);
+            }
+            let placement = self
+                .database
+                .resolve_workspace_placement(&workspace.node_pool)
+                .await
+                .map_err(job_error)?;
+            let ControlFlow::Continue(replacement) = Box::pin(self.step_scratch_start(
+                workspace,
+                job,
+                &placement,
+                fallback_plan.as_ref(),
+            ))
+            .await?
+            else {
+                return Ok(false);
+            };
+            (Some(placement), replacement)
+        } else {
+            (None, None)
+        };
+        let scratch_start = replacement.map(|replacement_uid| ScratchFallbackStart {
+            database: &self.database,
+            plan: fallback_plan
+                .as_ref()
+                .expect("verified durable fallback plan"),
+            replacement_uid,
+        });
+
+        let materialization = self.materialize_workspace_injections(workspace).await?;
+        let identity = self
+            .database
+            .ensure_workspace_ssh_identity(&self.cipher, workspace.id, unix_timestamp()?)
+            .await
+            .map_err(job_error)?;
+        let ssh_identity = self
+            .builder
+            .materialize_ssh_identity(
+                workspace.id,
+                &workspace.short_id,
+                &workspace.runtime,
+                &identity,
+            )
+            .map_err(job_error)?;
+        let placement = match fallback_placement {
+            Some(placement) => placement,
+            None => self
+                .database
+                .resolve_workspace_placement(&workspace.node_pool)
+                .await
+                .map_err(job_error)?,
+        };
+        match self
+            .coordinator
+            .reconcile_with_start(
+                workspace,
+                &placement,
+                materialization,
+                ssh_identity,
+                scratch_start.as_ref(),
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(ReconcileError::ScratchFallbackSuperseded) => Ok(false),
+            Err(error) => Err(reconcile_error(error)),
+        }
+    }
+
+    async fn step_scratch_start(
+        &self,
+        workspace: &Workspace,
+        job: &ClaimedJob,
+        placement: &crate::workspaces::ResolvedPlacement,
+        plan: Option<&ScratchFallbackPlan>,
+    ) -> Result<ControlFlow<(), Option<String>>, JobHandlerError> {
+        let step = match self
+            .coordinator
+            .scratch_fallback_step(workspace, placement, plan)
+            .await
+        {
+            Ok(step) => step,
+            Err(error) if plan.is_none() => {
+                tracing::warn!(workspace_id = %workspace.id, %error,
+                    "temporary storage fallback preflight unavailable");
+                return Ok(ControlFlow::Continue(None));
+            }
+            Err(error) => return Err(reconcile_error(error)),
+        };
+        match step {
+            ScratchFallbackStep::Proceed => Ok(ControlFlow::Continue(None)),
+            ScratchFallbackStep::Complete(uid) => Ok(ControlFlow::Continue(Some(uid))),
+            ScratchFallbackStep::Checkpoint(plan) => {
+                let mut payload = job.payload.clone();
+                payload["scratch_fallback"] = serde_json::to_value(plan).map_err(job_error)?;
+                Err(JobHandlerError::PendingWithCheckpoint {
+                    message: "temporary storage fallback selected".to_owned(),
+                    payload,
+                    short_retry: true,
+                })
+            }
+            ScratchFallbackStep::Wait => Err(scratch_fallback_pending()),
+            step => {
+                if !self
+                    .scratch_fallback_is_current_in_db(workspace, job)
+                    .await?
+                {
+                    return Ok(ControlFlow::Break(()));
+                }
+                self.coordinator
+                    .apply_scratch_fallback_step(workspace, step)
+                    .await
+                    .map_err(reconcile_error)?;
+                Err(scratch_fallback_pending())
+            }
+        }
+    }
+
+    async fn scratch_fallback_is_current_in_db(
+        &self,
+        workspace: &Workspace,
+        job: &ClaimedJob,
+    ) -> Result<bool, JobHandlerError> {
+        let current = self
+            .database
+            .get_workspace(workspace.id)
+            .await
+            .map_err(job_error)?;
+        Ok(scratch_fallback_is_current(&current, job))
     }
 
     async fn resize_memory_for_job(
@@ -623,6 +761,15 @@ fn startup_checkpoint_matches(workspace: &Workspace, job: &ClaimedJob, now: i64)
             .get("reconciled_at")
             .and_then(serde_json::Value::as_i64)
             .is_some_and(|at| (0..60).contains(&now.saturating_sub(at)))
+}
+
+fn scratch_fallback_is_current(workspace: &Workspace, job: &ClaimedJob) -> bool {
+    workspace.state == WorkspaceState::Starting
+        && job.payload["generation"].as_u64() == Some(workspace.generation)
+}
+
+fn scratch_fallback_pending() -> JobHandlerError {
+    JobHandlerError::Pending("waiting to replace the unused temporary storage PVC".to_owned())
 }
 
 fn memory_resize_is_current(workspace: &Workspace, job: &ClaimedJob) -> bool {
