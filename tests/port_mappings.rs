@@ -123,12 +123,13 @@ async fn create_and_list_port_mappings_converge_duplicate_ports() {
     assert_eq!(first.id, duplicate.id);
     assert_eq!(first.display_name.as_deref(), Some("frontend"));
 
+    let name = "浏览器预览🦀".repeat(20);
     let second = database
         .create_port_mapping(
             organization_id,
             workspace_id,
             4000,
-            Some("backend"),
+            Some(&name),
             None,
             user_id,
             112,
@@ -141,6 +142,7 @@ async fn create_and_list_port_mappings_converge_duplicate_ports() {
     assert_eq!(mappings[0].internal_port, 3000);
     assert_eq!(mappings[1].id, second.id);
     assert_eq!(mappings[1].internal_port, 4000);
+    assert_eq!(mappings[1].display_name.as_deref(), Some(name.as_str()));
 }
 
 #[tokio::test]
@@ -481,7 +483,7 @@ async fn updating_port_mapping_preserves_identity_and_revokes_credentials_only_f
         .issue_port_mapping_ticket(&original, user_id, 122)
         .await
         .unwrap();
-    let name = "中文".repeat(40);
+    let name = "中文🦀".repeat(30);
     let renamed = database
         .update_port_mapping(workspace_id, original.id, 3000, Some(&name), None, 150)
         .await
@@ -628,9 +630,9 @@ async fn port_mapping_update_is_workspace_scoped_and_validates_new_values() {
                 workspace_id,
                 original.id,
                 4000,
-                Some(&"中".repeat(81)),
+                Some("bad\nname"),
                 None,
-                150,
+                150
             )
             .await,
         Err(StorageError::InvalidPortMappingDisplayName)

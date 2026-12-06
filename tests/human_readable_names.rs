@@ -26,19 +26,19 @@ fn template(name: &str) -> WorkspaceTemplateDocument {
 }
 
 #[test]
-fn template_names_and_desktop_labels_count_unicode_characters() {
+fn template_name_limit_does_not_limit_desktop_labels() {
     for character in ["界", "🦀"] {
         let mut document = template(&character.repeat(120));
         document.spec.desktop = Some(DesktopEndpoint {
             internal_port: 6901,
-            display_name: Some(character.repeat(80)),
+            display_name: Some(character.repeat(121)),
         });
         let yaml = document.to_yaml().unwrap();
         assert_eq!(WorkspaceTemplateDocument::parse(&yaml).unwrap(), document);
         document.metadata.name = character.repeat(121);
         assert!(document.validate().is_err());
         document.metadata.name = character.repeat(120);
-        document.spec.desktop.as_mut().unwrap().display_name = Some(character.repeat(81));
+        document.spec.desktop.as_mut().unwrap().display_name = Some("bad\nname".to_owned());
         assert!(document.validate().is_err());
     }
 }
