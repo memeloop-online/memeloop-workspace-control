@@ -6,6 +6,27 @@ on:
   pull_request:
     paths: ['ops/scratch-runtime/**', 'tests/runtime_product_storage*', 'tests/runtime-product-vm/**', 'src/kubernetes/workspace_pod*', 'src/kubernetes/workspace_pod/**', '.github/workflows/runtime-product-storage.yml']
   workflow_dispatch:
+    inputs:
+      online_bundle_proof:
+        description: Run the experimental per-task isolation proof without publishing
+        type: boolean
+        default: false
+      integrated_worker_proof:
+        description: Run the integrated K3s service-isolation proof without publishing
+        type: boolean
+        default: false
+      haixia_kernel_proof:
+        description: Use Haixia's exact Arch kernel for the integrated K3s proof
+        type: boolean
+        default: false
+      haixia_installer_proof:
+        description: Also execute the actual switch and watchdog in the exact-kernel VM
+        type: boolean
+        default: false
+      attest_haixia_installer:
+        description: Attest a passing installer rehearsal and publish only when dispatched from main (requires haixia_installer_proof)
+        type: boolean
+        default: false
 permissions:
   contents: read
   actions: read
@@ -33,6 +54,13 @@ jobs:
           bash -n tests/runtime-product-vm/prepare-public-inputs.sh
           bash -n tests/runtime-product-vm/workspace-reboot-guest.sh
           bash -n ops/scratch-runtime/stage-release.sh
+          bash -n ops/scratch-runtime/ci/online-bundle-proof.sh
+          bash -n ops/scratch-runtime/ci/integrated-bundle-guest.sh
+          bash -n ops/scratch-runtime/ci/package-integrated-proof.sh
+          bash -n ops/scratch-runtime/ci/haixia-kernel.sh
+          bash -n ops/scratch-runtime/ci/pack-haixia-installer.sh
+          bash -n ops/scratch-runtime/ci/reconstruct-haixia-installer.sh
+          bash -n ops/scratch-runtime/online/haixia-k3s.sh
           python3 -m py_compile tests/runtime_product_storage_bdi.py tests/runtime-product-vm/*.py
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6
@@ -95,6 +123,64 @@ jobs:
           install -m 0755 bin/containerd "$RUNNER_TEMP/product-storage-bin/containerd-shim-cleanup"
           mkdir -p "$RUNNER_TEMP/containerd-licenses"
           cp LICENSE NOTICE "$RUNNER_TEMP/containerd-licenses/"
+      - name: Build the isolated experimental daemon (CI only)
+        if: github.event_name == 'pull_request' || inputs.online_bundle_proof || inputs.integrated_worker_proof || inputs.haixia_kernel_proof || inputs.haixia_installer_proof
+        working-directory: ci-containerd-source
+        env:
+          CGO_ENABLED: '1'
+          GOFLAGS: -mod=vendor
+          GOTOOLCHAIN: local
+        run: |
+          candidate="$GITHUB_WORKSPACE/ops/scratch-runtime/ci/containerd-private-bundle.patch"
+          test -s vendor/modules.txt
+          git apply --check "$candidate"
+          git apply "$candidate"
+          go test -c -o "$RUNNER_TEMP/private-bundle-test" ./core/runtime/v2
+          sudo unshare --mount --propagation private env MWC_TEST_PRIVATE_MOUNT_NAMESPACE=1 \
+            "$RUNNER_TEMP/private-bundle-test" -test.v -test.run='^TestPrivateBundleInterrupted$'
+          make VERSION=v2.3.2-k3s2-private-bundle-proof REVISION="$CONTAINERD_BASE_SHA+$CONTAINERD_CLEANUP_SHA" bin/containerd
+          install -m 0755 bin/containerd "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof"
+      - name: Collect Containerd source patch and license notices
+        if: github.event_name == 'pull_request' || inputs.haixia_installer_proof
+        working-directory: ci-containerd-source
+        run: |
+          dest="$RUNNER_TEMP/containerd-distribution"
+          install -d "$dest/licenses" "$dest/patches"
+          git ls-files -z | while IFS= read -r -d '' path; do
+            case "${path##*/}" in
+              LICENSE*|License*|license*|NOTICE*|Notice*|notice*|COPYING*|Copying*|copying*|COPYRIGHT*|Copyright*|copyright*|PATENTS*|UNLICENSE*|LICENCE*|THIRD_PARTY*|third_party_licenses*)
+                if [[ -f "$path" && ! -L "$path" ]]; then
+                  install -D -m 0644 "$path" "$dest/licenses/$path"
+                fi
+                ;;
+            esac
+          done
+          test -s "$dest/licenses/LICENSE"
+          test -s "$dest/licenses/NOTICE"
+          test -n "$(find "$dest/licenses/vendor" -type f -print -quit)"
+          install -D -m 0644 vendor/modules.txt "$dest/licenses/vendor/modules.txt"
+          go version -m "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof" > "$dest/containerd-go-build-info.txt"
+          goroot=$(go env GOROOT)
+          (
+            cd "$goroot"
+            find LICENSE PATENTS src -type f \( -iname 'LICENSE*' -o -iname 'NOTICE*' -o -iname 'COPYRIGHT*' -o -iname 'PATENTS*' -o -iname 'COPYING*' \) -print0 |
+              while IFS= read -r -d '' path; do install -D -m 0644 "$path" "$dest/licenses/go/$path"; done
+          )
+          install -m 0644 "$RUNNER_TEMP/containerd-shim-cleanup.patch" "$dest/patches/upstream-cleanup.patch"
+          printf 'Containerd source: https://github.com/k3s-io/containerd/tree/%s\nUpstream cleanup: https://github.com/containerd/containerd/commit/%s (applied only to core/runtime/v2/shim_manager.go)\nMWC also applied containerd-private-bundle.patch before compilation.\n' \
+            "$CONTAINERD_BASE_SHA" "$CONTAINERD_CLEANUP_SHA" > "$dest/PATCHES.txt"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: github.event_name == 'pull_request' || inputs.integrated_worker_proof || inputs.haixia_kernel_proof || inputs.haixia_installer_proof
+        with:
+          repository: k3s-io/k3s
+          ref: 01b6f04aaa69e8b09303f0393d4b4f1811da23aa
+          path: ci-k3s-source
+          persist-credentials: false
+      - name: Package the integrated worker candidate (CI only)
+        if: github.event_name == 'pull_request' || inputs.integrated_worker_proof || inputs.haixia_kernel_proof || inputs.haixia_installer_proof
+        run: |
+          bash ops/scratch-runtime/ci/package-integrated-proof.sh "$RUNNER_TEMP/product-storage-bin/containerd-private-bundle-proof" \
+            "$GITHUB_WORKSPACE/ci-k3s-source" "$RUNNER_TEMP/product-storage-bin" ops/scratch-runtime/ci/containerd-private-bundle.patch
       - name: Build exact renderer fixtures and probe (CI only)
         run: |
           mkdir -p artifacts "$RUNNER_TEMP/product-storage-fixtures" "$RUNNER_TEMP/product-storage-bin"
@@ -111,10 +197,12 @@ jobs:
           cp "$RUNNER_TEMP/product-storage-fixtures/"*.json input-bundle/fixtures/
           cp "$RUNNER_TEMP/wrapper-release/"{SHA256SUMS,artifact-identity.json} input-bundle/wrapper-release/
           cp -a "$RUNNER_TEMP/containerd-licenses" input-bundle/
+          if [[ -d "$RUNNER_TEMP/containerd-distribution" ]]; then cp -a "$RUNNER_TEMP/containerd-distribution" input-bundle/; fi
           jq -n --arg renderer "$PRODUCT_RENDERER_SHA" --arg wrapper "$WRAPPER_SHA" \
             --arg harness "$(git rev-parse HEAD)" --arg run "$GITHUB_RUN_ID" --arg attempt "$GITHUB_RUN_ATTEMPT" \
             '{renderer_sha:$renderer,wrapper_sha:$wrapper,harness_sha:$harness,run_id:$run,run_attempt:$attempt}' > input-bundle/source-shas.json
-          (cd input-bundle && sha256sum bin/* fixtures/* wrapper-release/* containerd-licenses/* source-shas.json > SHA256SUMS)
+          (cd input-bundle && sha256sum bin/* fixtures/* wrapper-release/* containerd-licenses/* source-shas.json > SHA256SUMS
+            if [[ -d containerd-distribution ]]; then find containerd-distribution -type f -print0 | sort -z | xargs -0 sha256sum >> SHA256SUMS; fi)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: product-storage-inputs-${{ github.run_id }}-${{ github.run_attempt }}
@@ -166,6 +254,7 @@ jobs:
           bash tests/runtime-product-vm/prepare-public-inputs.sh "$RUNNER_TEMP/product-storage-inputs"
           echo "MWC_PRODUCT_STORAGE_INPUTS=$RUNNER_TEMP/product-storage-inputs" >> "$GITHUB_ENV"
       - name: Verify native and gVisor workspace storage across cold boot
+        if: ${{ !inputs.online_bundle_proof && !inputs.integrated_worker_proof && !inputs.haixia_kernel_proof && !inputs.haixia_installer_proof }}
         run: |
           status=0
           for runtime in mwc-native mwc-runsc; do
@@ -180,16 +269,49 @@ jobs:
           done
           exit "$status"
       - name: Actual Rust product and TopoLVM lifecycle
+        if: ${{ !inputs.integrated_worker_proof && !inputs.haixia_kernel_proof && !inputs.haixia_installer_proof }}
+        env:
+          MWC_ONLINE_BUNDLE_PROOF: ${{ inputs.online_bundle_proof }}
         run: |
           status=0
-          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_WORKSPACE,RUNNER_TEMP,PRODUCT_RENDERER_SHA,WRAPPER_SHA,MWC_PRODUCT_STORAGE_INPUTS \
+          sudo --preserve-env=GITHUB_ACTIONS,GITHUB_WORKSPACE,RUNNER_ENVIRONMENT,RUNNER_TEMP,PRODUCT_RENDERER_SHA,WRAPPER_SHA,MWC_PRODUCT_STORAGE_INPUTS,MWC_ONLINE_BUNDLE_PROOF \
             unshare --mount --propagation private bash tests/runtime_product_storage.sh || status=$?
           sudo chown -R "$(id -u):$(id -g)" artifacts
           exit "$status"
+      - name: Fresh and preserved workloads across integrated worker restarts
+        if: github.event_name == 'pull_request' || inputs.integrated_worker_proof || inputs.haixia_kernel_proof || inputs.haixia_installer_proof
+        env:
+          MWC_HAIXIA_KERNEL_PROOF: ${{ inputs.haixia_kernel_proof }}
+          MWC_HAIXIA_INSTALLER_PROOF: ${{ github.event_name == 'pull_request' || inputs.haixia_installer_proof }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          proof="$RUNNER_TEMP/k3s-integrated-online"
+          mode=integrated-online
+          if [[ "$MWC_HAIXIA_KERNEL_PROOF" == true ]]; then mode=integrated-haixia-kernel; fi
+          if [[ "$MWC_HAIXIA_INSTALLER_PROOF" == true ]]; then mode=integrated-haixia-installer; fi
+          status=0
+          bash ops/scratch-runtime/ci/reboot.sh "$proof" "$mode" || status=$?
+          mkdir -p artifacts/integrated-worker
+          for file in k3s-guest.log integrated-proof.log integrated-diagnostics.log k3s-bootstrap-guest.log haixia-kernel-inputs.json haixia-kernel-readback.txt haixia-signature.txt haixia-prepare.log haixia-boot-id.txt; do
+            if [[ -f "$proof/$file" ]]; then cp "$proof/$file" artifacts/integrated-worker/; fi
+          done
+          if [[ -s "$proof/integrated-evidence.tar" ]]; then tar -xf "$proof/integrated-evidence.tar" -C artifacts/integrated-worker; fi
+          exit "$status"
+      - name: Package the exact installer and input hashes from this rehearsal
+        if: github.event_name == 'pull_request' || (inputs.haixia_installer_proof && inputs.attest_haixia_installer)
+        run: bash ops/scratch-runtime/ci/pack-haixia-installer.sh "$RUNNER_TEMP/k3s-integrated-online" "$PRODUCT_RENDERER_SHA"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: github.event_name == 'pull_request' || (inputs.haixia_installer_proof && inputs.attest_haixia_installer)
+        with:
+          name: haixia-installer-rehearsed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/haixia-installer-archive/*.tar.gz
+          if-no-files-found: error
       - name: Package the runtime files from this passing CSI run
+        if: ${{ github.event_name != 'pull_request' && !inputs.online_bundle_proof && !inputs.integrated_worker_proof && !inputs.haixia_kernel_proof && !inputs.haixia_installer_proof }}
         run: |
           bash ops/scratch-runtime/stage-release.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: ${{ github.event_name != 'pull_request' && !inputs.online_bundle_proof && !inputs.integrated_worker_proof && !inputs.haixia_kernel_proof && !inputs.haixia_installer_proof }}
         with:
           name: scratch-runtime-bundle-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/scratch-runtime-oci/
@@ -202,6 +324,153 @@ jobs:
           path: artifacts/
           retention-days: 14
           if-no-files-found: error
+  verify-haixia-reconstruction:
+    name: Verify Haixia installer reconstruction (required for the release)
+    needs: rust-topolvm
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: haixia-installer-rehearsed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.4'
+          cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: k3s-io/k3s
+          ref: 01b6f04aaa69e8b09303f0393d4b4f1811da23aa
+          path: ci-k3s-source
+          persist-credentials: false
+      - name: Rebuild and verify the rehearsed installer from the release archive alone
+        env:
+          RELEASE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          archive="release/mwc-haixia-online-$RELEASE_SOURCE_SHA.tar.gz"
+          stage=$(mktemp -d "$RUNNER_TEMP/haixia-installer-release.XXXXXX")
+          tar -xzf "$archive" -C "$stage" --no-same-owner
+          bash "$stage/reconstruction/reconstruct-haixia-installer.sh" "$GITHUB_WORKSPACE/ci-k3s-source" "$stage/installer"
+  attest-haixia-installer:
+    needs: rust-topolvm
+    if: github.event_name == 'workflow_dispatch' && inputs.haixia_installer_proof && inputs.attest_haixia_installer
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: haixia-installer-rehearsed-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        id: provenance
+        with:
+          subject-path: release/mwc-haixia-online-${{ github.sha }}.tar.gz
+      - name: Record the attestation and archive digest
+        env:
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp -- "$BUNDLE" "release/provenance.sigstore.json"
+          cd release
+          archive="mwc-haixia-online-$GITHUB_SHA.tar.gz"
+          gh attestation verify "$archive" --bundle provenance.sigstore.json --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/runtime-product-storage.yml" \
+            --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          sha256sum "$archive" > archive.sha256
+          { printf 'Exact rehearsed Haixia installer (no rollout): `'; cat archive.sha256; printf '`\n'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: haixia-installer-attested-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+  publish-haixia-installer:
+    needs: attest-haixia-installer
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      actions: read
+      attestations: write
+      contents: read
+      id-token: write
+      packages: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: haixia-installer-attested-${{ github.run_id }}-${{ github.run_attempt }}
+          path: release/
+      - name: Verify the main-branch installer attestation
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd release
+          archive="mwc-haixia-online-$GITHUB_SHA.tar.gz"
+          sha256sum --strict -c archive.sha256
+          gh attestation verify "$archive" --bundle provenance.sigstore.json --repo "$GITHUB_REPOSITORY" \
+            --signer-workflow "${GITHUB_REPOSITORY}/.github/workflows/runtime-product-storage.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          printf 'FROM scratch\nCOPY %s archive.sha256 provenance.sigstore.json /\n' "$archive" > Dockerfile
+          echo "repository=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        with:
+          go-version: '1.26.4'
+          cache: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: k3s-io/k3s
+          ref: 01b6f04aaa69e8b09303f0393d4b4f1811da23aa
+          path: ci-k3s-source
+          persist-credentials: false
+      - name: Rebuild and verify the rehearsed installer from the release archive alone
+        env:
+          RELEASE_SOURCE_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          test "$RUNNER_ENVIRONMENT" = github-hosted
+          archive="release/mwc-haixia-online-$RELEASE_SOURCE_SHA.tar.gz"
+          stage=$(mktemp -d "$RUNNER_TEMP/haixia-installer-release.XXXXXX")
+          tar -xzf "$archive" -C "$stage" --no-same-owner
+          bash "$stage/reconstruction/reconstruct-haixia-installer.sh" "$GITHUB_WORKSPACE/ci-k3s-source" "$stage/installer"
+      - uses: docker/setup-buildx-action@37fe631027851001ddb9b187196cc803df7f5f0e # v4.3.0
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f # v4.6.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@53b7df96c91f9c12dcc8a07bcb9ccacbed38856a # v7.3.0
+        id: push
+        with:
+          context: release/
+          file: release/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.release.outputs.repository }}:haixia-runtime-${{ github.sha }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          provenance: false
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.release.outputs.repository }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+      - name: Record the immutable installer
+        env:
+          REPOSITORY: ${{ steps.release.outputs.repository }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          printf 'Verified Haixia installer (no rollout): `%s@%s`\n' "$REPOSITORY" "$DIGEST" >> "$GITHUB_STEP_SUMMARY"
   publish-runtime-bundle:
     needs: rust-topolvm
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

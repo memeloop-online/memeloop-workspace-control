@@ -21,7 +21,7 @@ fetch k3s 'https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s' \
 disk_args=()
 case "$mode" in
   ordinary|agent) disk_size=16G; cpus=2; memory=4096 ;;
-  workspace)
+  workspace|integrated-online|integrated-haixia-kernel|integrated-haixia-installer)
     disk_size=24G; cpus=3; memory=5120
     truncate -s 14G "$dir/home.raw"
     truncate -s 7G "$dir/scratch.raw"
@@ -57,26 +57,42 @@ fi
 printf 'Starting %s guest with %s, %s vCPUs, %s MiB RAM\n' "$mode" "${acceleration[1]}" "$cpus" "$memory"
 # Explicit devices can be enumerated ahead of implicit virtio drives. Always
 # boot the OS disk rather than a newly attached empty CSI disk or the seed.
-qemu-system-x86_64 "${acceleration[@]}" -display none -smp "$cpus" -m "$memory" \
-  -drive "file=$dir/noble.img,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
-  -drive "file=$dir/seed.img,format=raw,if=virtio,readonly=on" \
-  "${disk_args[@]}" \
-  -nic user,model=virtio,hostfwd=tcp:127.0.0.1:22345-:22 -serial "file:$dir/k3s-guest.log" &
-vm_pid=$!
+launch_guest() {
+  local log=$1
+  shift
+  qemu-system-x86_64 "${acceleration[@]}" -display none -smp "$cpus" -m "$memory" \
+    -drive "file=$dir/noble.img,format=qcow2,if=none,id=os" -device virtio-blk-pci,drive=os,bootindex=1 \
+    -drive "file=$dir/seed.img,format=raw,if=virtio,readonly=on" \
+    "${disk_args[@]}" \
+    -nic user,model=virtio,hostfwd=tcp:127.0.0.1:22345-:22 -serial "file:$dir/$log" "$@" &
+  vm_pid=$!
+}
+if [[ $mode == integrated-haixia-* ]]; then
+  bash "$src/ci/haixia-kernel.sh" fetch "$dir"
+  launch_guest k3s-bootstrap-guest.log
+else
+  launch_guest k3s-guest.log
+fi
 cleanup() {
   local status=$?
   if [[ $status != 0 ]]; then
     if [[ $mode == workspace ]]; then
       timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo bash /home/ubuntu/mwc-ci/workspace-reboot-guest.sh "$runtime" diagnostics || true
+    elif [[ $mode == integrated-* ]]; then
+      timeout 30s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
+        sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh diagnostics \
+        > "$dir/integrated-diagnostics.log" 2>&1 || true
     elif [[ $mode == agent ]]; then
       timeout 20s ssh "${options[@]}" -p 22345 ubuntu@127.0.0.1 \
         sudo env MWC_BOOT_MODE=agent bash /home/ubuntu/mwc-ci/guest.sh diagnostics \
         > "$dir/agent-diagnostics.log" 2>&1 || true
     fi
   fi
-  kill "$vm_pid" 2>/dev/null || true
-  wait "$vm_pid" 2>/dev/null || true
+  if [[ -n $vm_pid ]]; then
+    kill "$vm_pid" 2>/dev/null || true
+    wait "$vm_pid" 2>/dev/null || true
+  fi
 }
 trap cleanup EXIT
 
@@ -105,8 +121,56 @@ reboot_guest() {
 
 first=$(boot_id)
 guest 'cloud-init status --wait && mkdir -m 0755 ~/mwc-ci'
+if [[ $mode == integrated-haixia-* ]]; then
+  scp -q "${options[@]}" -P 22345 "$src/ci/haixia-kernel.sh" "$dir/haixia-kernel.pkg.tar.zst" ubuntu@127.0.0.1:mwc-ci/
+  guest sudo bash /home/ubuntu/mwc-ci/haixia-kernel.sh guest 2>&1 | tee "$dir/haixia-prepare.log"
+  scp -q "${options[@]}" -P 22345 'ubuntu@127.0.0.1:mwc-ci/haixia-vmlinuz' 'ubuntu@127.0.0.1:mwc-ci/haixia-initrd' "$dir/"
+  guest sudo systemd-run --quiet --on-active=2s /usr/bin/systemctl poweroff
+  timeout 45s tail --pid="$vm_pid" -f /dev/null
+  wait "$vm_pid"
+  vm_pid=''
+  launch_guest k3s-guest.log -kernel "$dir/haixia-vmlinuz" -initrd "$dir/haixia-initrd" \
+    -append 'root=LABEL=cloudimg-rootfs ro console=tty1 console=ttyS0'
+  boot_id "$first" > "$dir/haixia-boot-id.txt"
+  guest sudo bash /home/ubuntu/mwc-ci/haixia-kernel.sh verify > "$dir/haixia-kernel-readback.txt"
+fi
 scp -q "${options[@]}" -P 22345 "$dir/k3s" "$src"/{mwc-scratch-mounts.sh,mwc-scratch-mounts.service,30-mwc-scratch-mounts.conf} \
   "$src/ci/guest.sh" ubuntu@127.0.0.1:mwc-ci/
+if [[ $mode == integrated-* ]]; then
+  (cd "$MWC_PRODUCT_STORAGE_INPUTS" && sha256sum -c SHA256SUMS)
+  cp "$MWC_PRODUCT_STORAGE_INPUTS/SHA256SUMS" "$dir/public-input-sha256sums"
+  bzip2 -dc "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" | gzip -n > "$dir/gvisor.tar.gz"
+  scp -q "${options[@]}" -P 22345 "$src/ci/"{integrated-bundle-guest.sh,online-bundle-proof.sh} \
+    "$GITHUB_WORKSPACE/tests/runtime-product-vm/topolvm-values.yaml" "$RUNNER_TEMP/product-storage-fixtures/"mwc-{native-buildkit-true,native-buildkit-false,runsc-buildkit-false}.json \
+    "$RUNNER_TEMP/product-storage-bin/"{k3s-integrated-bundle-proof,containerd-private-bundle-proof,mwc-runtime-wrapper,mwc-runsc-wrapper,mwc-budget-probe,integrated-packaging.json} \
+    "$MWC_PRODUCT_STORAGE_INPUTS/"{helm.tgz,topolvm.tgz,workspace-image.tar} \
+    "$MWC_PRODUCT_STORAGE_INPUTS/registry/public-input-identity.json" "$dir/"{gvisor.tar.gz,public-input-sha256sums} ubuntu@127.0.0.1:mwc-ci/
+  if [[ $mode == integrated-haixia-installer ]]; then
+    jq_release='https://github.com/jqlang/jq/releases/download/jq-1.8.2'
+    jq_commit=34f7186b86743a083a589741b6cea95293524108
+    jq_sha=b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f
+    jq_source_sha=71b8d6e8f5fe81f6c6d0d110e3892251f6ce76ed095abd315e26e6e1193af3af
+    fetch jq-linux-amd64 "$jq_release/jq-linux-amd64" "$jq_sha"
+    fetch jq-1.8.2.tar.gz "$jq_release/jq-1.8.2.tar.gz" "$jq_source_sha"
+    fetch jq-attestation.json "$jq_release/jq-attestation.json" \
+      01e9619236573939473c0f2eb2c5c38dc0f066fbdc89a5357a6f3f2954e00eed
+    for asset in jq-linux-amd64 jq-1.8.2.tar.gz; do
+      gh attestation verify "$dir/$asset" --bundle "$dir/jq-attestation.json" --repo jqlang/jq \
+        --signer-workflow jqlang/jq/.github/workflows/ci.yml --source-digest "$jq_commit" --deny-self-hosted-runners
+    done
+    tar -xOzf "$dir/jq-1.8.2.tar.gz" jq-1.8.2/COPYING > "$dir/jq-COPYING"
+    tar -xOzf "$dir/jq-1.8.2.tar.gz" jq-1.8.2/vendor/oniguruma/COPYING > "$dir/oniguruma-COPYING"
+    jq -n --arg release "$jq_release" --arg commit "$jq_commit" --arg bin "$jq_sha" --arg source "$jq_source_sha" \
+      '{source_commit:$commit,binary_url:($release+"/jq-linux-amd64"),binary_sha256:$bin,
+        source_url:($release+"/jq-1.8.2.tar.gz"),source_sha256:$source}' > "$dir/jq-origin.json"
+    scp -q "${options[@]}" -P 22345 "$src/online/haixia-k3s.sh" "$MWC_PRODUCT_STORAGE_INPUTS/gvisor.tar.bz2" \
+      "$dir/jq-linux-amd64" ubuntu@127.0.0.1:mwc-ci/
+  fi
+  status=0
+  guest sudo bash /home/ubuntu/mwc-ci/integrated-bundle-guest.sh "$mode" 2>&1 | tee "$dir/integrated-proof.log" || status=$?
+  guest sudo tar -C /var/lib/mwc-ci-integrated -cf - evidence > "$dir/integrated-evidence.tar" || status=1
+  exit "$status"
+fi
 if [[ $mode == workspace ]]; then
   fixture="$RUNNER_TEMP/product-storage-fixtures/$runtime-buildkit-true.json"
   vm_tests="$GITHUB_WORKSPACE/tests/runtime-product-vm"

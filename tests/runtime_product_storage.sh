@@ -11,6 +11,9 @@ copy_input() {
 : "${RUNNER_TEMP:?}"
 : "${GITHUB_WORKSPACE:?}"
 base=/var/lib/mwc-product-storage-ci
+online_bundle_proof="${MWC_ONLINE_BUNDLE_PROOF:-false}"
+if [ "$online_bundle_proof" = true ]; then test "${RUNNER_ENVIRONMENT:-}" = github-hosted; fi
+online_bundle_peer_pid=''
 containerd_state="$base/containerd-state"
 bundle_root="$containerd_state/io.containerd.runtime.v2.task/k8s.io"
 pod_log_root=/var/log/pods
@@ -34,8 +37,10 @@ mount --make-shared "$containerd_state"
 install -d -o root -g root -m 0711 "$bundle_root"
 test -z "$(find "$bundle_root" -mindepth 1 -print -quit)"
 if findmnt -n --mountpoint "$bundle_root" >/dev/null; then exit 1; fi
-mount --bind "$bundle_root" "$bundle_root"
-mount --make-private "$bundle_root"
+if [ "$online_bundle_proof" != true ]; then
+ mount --bind "$bundle_root" "$bundle_root"
+ mount --make-private "$bundle_root"
+fi
 # Model the canonical path on a node with group-writable /var/log without
 # touching the runner's log directory or changing the kubelet's log location.
 install -d -o root -g "$(id -g nobody)" -m 0775 "$base/node-logs"
@@ -43,10 +48,12 @@ install -d -o root -g root -m 0750 "$base/node-logs/pods"
 mount --bind "$base/node-logs" /var/log
 log_inode="$(stat -c %d:%i "$pod_log_root")"
 printf '%s\n' original-log-directory > "$pod_log_root/existing-marker"
-mount --bind "$pod_log_root" "$pod_log_root"
-test "$(stat -c %d:%i "$pod_log_root")" = "$log_inode"
-test "$(cat "$pod_log_root/existing-marker")" = original-log-directory
-runuser -u nobody -- python3 - <<'PY'
+pin_product_log_root() {
+ awk -v root="$pod_log_root" '$5==root || index($5,root"/")==1 {found=1} END {exit found}' /proc/self/mountinfo
+ mount --bind "$pod_log_root" "$pod_log_root"
+ test "$(stat -c %d:%i "$pod_log_root")" = "$log_inode"
+ test "$(cat "$pod_log_root/existing-marker")" = original-log-directory
+ runuser -u nobody -- python3 - <<'PY'
 import errno
 import os
 
@@ -60,6 +67,8 @@ else:
     raise RuntimeError('canonical log mount was renamed')
 os.rmdir('/var/log/rename-probe')
 PY
+}
+if [ "$online_bundle_proof" != true ]; then pin_product_log_root; fi
 k3s_pid=''; containerd_pid=''; loops=(); diagnostic_case=''; diagnostic_monitor_pid=''
 runtime_config=''; restore_config=''
 kube() { KUBECONFIG="$base/kubeconfig" "$base/k3s-bin" kubectl "$@"; }
@@ -414,6 +423,10 @@ finish() {
  status=$?
  trap - EXIT
  restore_wrapper_config || status=1
+ if [ -n "$online_bundle_peer_pid" ]; then
+  kill "$online_bundle_peer_pid" 2>/dev/null || true
+  wait "$online_bundle_peer_pid" || true
+ fi
  if [ -n "$diagnostic_monitor_pid" ]; then
   kill "$diagnostic_monitor_pid" 2>/dev/null || true
   wait "$diagnostic_monitor_pid" || true
@@ -564,6 +577,15 @@ state = '$containerd_state'
     [plugins.'io.containerd.cri.v1.runtime'.containerd.runtimes.mwc-runsc.options]
       ConfigPath = '$base/runsc.toml'
 TOML
+if [ "$online_bundle_proof" = true ]; then
+ set -E
+ trap 'printf "Online bundle proof failed at %s:%s\n" "${BASH_SOURCE[0]}" "$LINENO" >&2' ERR
+ source "$GITHUB_WORKSPACE/ops/scratch-runtime/ci/online-bundle-proof.sh"
+ prepare_online_bundle_proof
+ containerd_daemon="$base/k3s/data/current/bin/containerd"
+ "$containerd_daemon" --version | tee "$out/containerd-stock-version.txt"
+ test "$(awk '$1=="containerd" {print $3}' "$out/containerd-stock-version.txt")" = v2.3.2-k3s2
+fi
 "$containerd_daemon" --config "$base/containerd.toml" > "$out/containerd.log" 2>&1 & containerd_pid=$!
 for n in $(seq 1 60); do if cri info > "$out/cri-info.json" 2>/dev/null; then break; fi; sleep 1; done
 cri info > "$out/cri-info.json"
@@ -579,7 +601,7 @@ for n in $(seq 1 30); do
  sleep 1
 done
 jq -e --arg config "$(jq -er .workspace_config_digest "$identity")" '.status.id==$config' "$out/public-workspace-image.json"
-rm "$inputs/workspace-image.tar"
+# The integrated worker rehearsal reuses this verified archive on the same runner.
 for image in \
  ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:cc408d2cb9c3fe457b206cffae4a15264ae15f037eac0b1f4dde86058d499012 \
  docker.io/moby/buildkit:v0.33.0-rootless@sha256:80b15f0735e87bab7bf59ec4d695dfb4a7cfb25521cf56dc75d6f256285b63ef \
@@ -619,12 +641,17 @@ jq -n --arg host "$(readlink /proc/1/ns/mnt)" --arg harness "$(readlink "$mount_
 jq -e --arg namespace "$mount_namespace" '.host!=.harness and .harness==.containerd and .harness==.k3s and .wrapper_mount_namespace==$namespace' "$out/actual-mount-namespaces.json"
 findmnt -J -o TARGET,PROPAGATION --target /var/lib/kubelet > "$out/actual-kubelet-mount-propagation.json"
 test "$(findmnt -n -o PROPAGATION --target /var/lib/kubelet)" = shared
-for dir in / "$containerd_state" "$bundle_root"; do
+for dir in / "$containerd_state"; do
  findmnt -n -o TARGET,PROPAGATION --mountpoint "$dir"
 done > "$out/actual-bundle-mount-propagation.txt"
 test "$(findmnt -n -o PROPAGATION --mountpoint /)" = shared
 test "$(findmnt -n -o PROPAGATION --mountpoint "$containerd_state")" = shared
-test "$(findmnt -n -o PROPAGATION --mountpoint "$bundle_root")" = private
+if [ "$online_bundle_proof" = true ]; then
+ test "$(findmnt -n -o PROPAGATION --target "$bundle_root")" = shared
+else
+ findmnt -n -o TARGET,PROPAGATION --mountpoint "$bundle_root" >> "$out/actual-bundle-mount-propagation.txt"
+ test "$(findmnt -n -o PROPAGATION --mountpoint "$bundle_root")" = private
+fi
 kube get --raw /api/v1/nodes/mwc-product-ci/proxy/configz | jq '.kubeletconfig | {podLogsDir,evictionHard,evictionMinimumReclaim,containerLogMaxSize,containerLogMaxFiles}' > "$out/actual-kubelet-log-config.json"
 jq -e --arg logs "$pod_log_root" '.podLogsDir==$logs' "$out/actual-kubelet-log-config.json"
 kube apply -f - <<'YAML'
@@ -645,6 +672,10 @@ copy_input topolvm.tgz \
  4b6c070da0b38f098c9ef6b6a38ef4e2dfff52adecedc280ad92bfab408f90ee "$base/topolvm.tgz"
 KUBECONFIG="$base/kubeconfig" "$base/linux-amd64/helm" install topolvm "$base/topolvm.tgz" -n topolvm-system --create-namespace -f "$GITHUB_WORKSPACE/tests/runtime-product-vm/topolvm-values.yaml" --wait --timeout 5m
 kube get storageclasses,csidrivers,csinodes -o json > "$out/actual-csi-installation.json"
+if [ "$online_bundle_proof" = true ]; then
+ run_online_bundle_proof
+ exit
+fi
 
 # An ordinary, unwrapped workload must survive the whole CSI matrix in the
 # same containerd. Its own overlay and pod logs still use node storage.
