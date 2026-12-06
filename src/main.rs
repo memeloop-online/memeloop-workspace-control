@@ -118,15 +118,8 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     )
     .await?;
     let app = router(Arc::new(state));
-    let signal_tx = shutdown_tx.clone();
-
     info!(%address, %installation_id, kubernetes_enabled, "control plane listening");
-    let server_result = axum::serve(listener, app)
-        .with_graceful_shutdown(async move {
-            shutdown_signal().await;
-            let _ = signal_tx.send(true);
-        })
-        .await;
+    let server_result = serve_http(listener, app, shutdown_tx.clone()).await;
     let _ = shutdown_tx.send(true);
     await_background_tasks(worker_handle, internal_handle, kubernetes_background_handle).await?;
     for handle in [
@@ -140,14 +133,26 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     {
         handle.await?;
     }
-    server_result?;
-    Ok(())
+    server_result.map_err(Into::into)
 }
 
 type InternalServerHandle = tokio::task::JoinHandle<Result<(), io::Error>>;
 type WorkerHandle =
     tokio::task::JoinHandle<Result<(), memeloop_workspace_control::jobs::JobWorkerError>>;
 type KubernetesBackgroundHandle = tokio::task::JoinHandle<()>;
+
+async fn serve_http(
+    listener: TcpListener,
+    app: axum::Router,
+    signal: tokio::sync::watch::Sender<bool>,
+) -> io::Result<()> {
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            let _ = signal.send(true);
+        })
+        .await
+}
 
 #[derive(Default)]
 struct KubernetesRuntime {
