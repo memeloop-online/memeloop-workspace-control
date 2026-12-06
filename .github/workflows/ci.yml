@@ -333,8 +333,16 @@ jobs:
             --set secrets.encryptionSecretName=enc \
             --set secrets.internalAuthSecretName=auth \
             --set workspace.ttydImage=tsl0922/ttyd:1.7.7 \
+            --set workspace.clusterAccess=false \
             --set jumpHost.enabled=false \
             --set autoscaling.enabled=false)
+          for identity in '"serviceaccounts"' '"clusterrolebindings"' '"cluster-admin"'; do
+            grep -Fq "$identity" <<<"$rendered_public"
+            if grep -Fq "$identity" <<<"$rendered_sqlite_default"; then
+              echo "workspace.clusterAccess=false rendered workspace identity grant: $identity" >&2
+              exit 1
+            fi
+          done
           grep -q '^  persistentVolumeClaimRetentionPolicy:$' <<<"${rendered_sqlite_default}"
           grep -q '^    whenDeleted: Retain$' <<<"${rendered_sqlite_default}"
           grep -q '^    whenScaled: Retain$' <<<"${rendered_sqlite_default}"
