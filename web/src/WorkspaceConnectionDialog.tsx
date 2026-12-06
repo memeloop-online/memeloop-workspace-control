@@ -3,13 +3,10 @@ import { Button, Caption1, Dialog, DialogBody, DialogContent, DialogSurface, Dia
 import { CopyRegular, DismissRegular, PlugConnectedRegular } from "@fluentui/react-icons";
 import { useI18n } from "./i18n";
 import type { WorkspaceSshConnection } from "./types";
-import { knownHostsEntry } from "./workspaceStartup";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 
 interface Props {
   connection: WorkspaceSshConnection;
-  /** @deprecated Retained for caller compatibility; the host key alias comes from the connection. */
-  shortId: string;
   hostKey: { algorithm: string; public_key: string; fingerprint: string } | null;
 }
 
@@ -17,7 +14,6 @@ export function WorkspaceConnectionDialog({ connection, hostKey }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const [open, setOpen] = useState(false);
-  const knownHosts = hostKey ? knownHostsEntry(connection, hostKey.public_key) : null;
 
   function openDialog() {
     setOpen(true);
@@ -43,11 +39,11 @@ export function WorkspaceConnectionDialog({ connection, hostKey }: Props) {
               <Title3>{t("sshHostKey")}</Title3>
               <Caption1>{t("sshHostKeyHelp")}</Caption1>
               <dl className={styles.dialogFacts}>
-                <Fact label={t("sshHostKeyAlias")} value={connection.host_key_alias ?? connection.alias} code styles={styles} />
+                <Fact label={t("sshHostKeyAlias")} value={connection.host_key_alias} code styles={styles} />
                 <Fact label={t("sshHostKeyFingerprint")} value={hostKey.fingerprint} code styles={styles} />
               </dl>
               <CopyBlock label={t("copyHostKey")} value={hostKey.public_key} />
-              {knownHosts && <CopyBlock label={t("copyKnownHostsEntry")} value={knownHosts} multiline />}
+              {connection.known_hosts_entry && <CopyBlock label={t("copyKnownHostsEntry")} value={connection.known_hosts_entry} multiline />}
             </section>}
             <section className={styles.dialogSection}>
               <Title3>{t("sshConfig")}</Title3>

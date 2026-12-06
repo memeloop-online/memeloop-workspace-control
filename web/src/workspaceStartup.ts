@@ -1,23 +1,4 @@
 import type { MessageKey } from "./i18n";
-import type { WorkspaceSshConnection } from "./types";
-
-type HostKeySource = Pick<WorkspaceSshConnection, "alias" | "host_key_alias" | "known_hosts_entry">;
-
-/**
- * Returns the known_hosts line for the workspace host key.
- * Prefers the backend-provided entry; otherwise composes one from the host
- * key alias, which always matches connection.alias and the config HostKeyAlias.
- */
-export function knownHostsEntry(connection: HostKeySource, publicKey: string | null): string | null {
-  if (connection.known_hosts_entry) return connection.known_hosts_entry;
-  if (!publicKey) return null;
-  return `${connection.host_key_alias ?? connection.alias} ${publicKey}`;
-}
-
-/** Checks that the host key alias appears as the HostKeyAlias line in the SSH config. */
-export function hostKeyAliasMatchesConfig(alias: string, config: string): boolean {
-  return config.split("\n").some((line) => line.trim() === `HostKeyAlias ${alias}`);
-}
 
 export function formatDurationSeconds(value: number | null): string {
   if (value === null || !Number.isFinite(value) || value < 0) return "—";

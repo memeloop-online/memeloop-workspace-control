@@ -214,7 +214,9 @@ open_forward() {
 await_state ready
 api_ready_ms=$(now_ms)
 jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" > "$dir/known_hosts"
-alias=$(jq -er '.ssh_connection.host_key_alias' "$dir/state.json")
+alias=$(jq -er '.ssh_connection.alias' "$dir/state.json")
+jq -er '.ssh_connection.config' "$dir/state.json" > "$dir/workspace-ssh-config"
+ssh -G -T -F "$dir/workspace-ssh-config" "$alias" | grep -Fx "hostkeyalias $alias" > /dev/null
 login="$(jq -er '.ssh_connection.user' "$dir/state.json")@127.0.0.1"
 remote_port=$(jq -er '.ssh_connection.port | numbers' "$dir/state.json")
 printf '%s %s\n' "$alias" "$(cat "$dir/wrong.pub")" > "$dir/wrong_hosts"
