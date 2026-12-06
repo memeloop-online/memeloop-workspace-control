@@ -321,7 +321,7 @@ wave8_capacity() {
     {cpu_millis:effective("cpu";cpu_millis),memory_bytes:effective("memory";bytes),
       ephemeral_bytes:effective("ephemeral-storage";bytes),pods:1} as $pod |
     ($pod|map_values(. * 8)) as $need |
-    {event:"wave_capacity",wave:8,cpu_overcommit_ratio:$accepted[0].workspace.template.cpu_overcommit_ratio,
+    {event:"wave_capacity",wave:8,cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
       effective_request_per_pod:$pod,total_requested:$need,
       fits_node_allocatable:(($node.cpu|cpu_millis)>=$need.cpu_millis and ($node.memory|bytes)>=$need.memory_bytes and
         ($node["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($node.pods|tonumber)>=$need.pods)}
