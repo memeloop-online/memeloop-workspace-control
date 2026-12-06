@@ -13,7 +13,6 @@ import { queryClient, useAppStore } from "./state";
 import type { Principal } from "./types";
 
 const ERROR_NOTICE_DEDUPE_MS = 10_000;
-const NO_OIDC: OidcStatus = { enabled: false, signed_in: false };
 
 const viewTitles: Record<AppView, MessageKey> = {
   workspaces: "workspaces",
@@ -32,15 +31,18 @@ const SettingsPanel = lazy(() => import("./SettingsPanel").then(({ SettingsPanel
 export default function App() {
   const { locale, setLocale, t } = useI18n();
   const storedToken = useAppStore((state) => state.token);
-  const [oidc, setOidc] = useState<OidcStatus | null>(null);
+  const [oidcStatus, setOidcStatus] = useState<OidcStatus | "unavailable" | null>(null);
+  const [oidcStatusAttempt, setOidcStatusAttempt] = useState(0);
+  const oidc = oidcStatus === "unavailable" ? null : oidcStatus;
   const [callback, setCallback] = useState(() => oidcResult(window.location.search));
   const [proofKey, setProofKey] = useState("");
   const [oidcBusy, setOidcBusy] = useState(false);
   const [oidcFeedback, setOidcFeedback] = useState<{ key: MessageKey; error?: boolean } | null>(null);
   const pendingProof = callback === "bind" || callback === "unbind" ? callback : null;
   const proofAction = oidc?.enabled ? pendingProof : null;
-  const browserSession = !storedToken && Boolean(oidc?.signed_in);
-  const token = storedToken || (browserSession ? BROWSER_SESSION : "");
+  const browserSession = Boolean(oidc?.signed_in);
+  const allowKeySignIn = oidc?.enabled === false;
+  const token = browserSession ? BROWSER_SESSION : allowKeySignIn ? storedToken : "";
   const organizationId = useAppStore((state) => state.organizationId);
   const theme = useAppStore((state) => state.theme);
   const view = useAppStore((state) => state.view);
@@ -60,12 +62,12 @@ export default function App() {
   useEffect(() => {
     const abort = new AbortController();
     void readOidcStatus(abort.signal).then((status) => {
-      if (!abort.signal.aborted) setOidc(status);
+      if (!abort.signal.aborted) setOidcStatus(status);
     }).catch(() => {
-      if (!abort.signal.aborted) setOidc(NO_OIDC);
+      if (!abort.signal.aborted) setOidcStatus("unavailable");
     });
     return () => abort.abort();
-  }, []);
+  }, [oidcStatusAttempt]);
 
   const clearSession = useCallback(() => {
     activeTokenRef.current = "";
@@ -75,7 +77,7 @@ export default function App() {
     setView("workspaces");
     setTokenDraft("");
     setNoticeState(null);
-    setOidc((current) => current && ({ ...current, signed_in: false }));
+    setOidcStatus((current) => typeof current === "object" && current ? { ...current, signed_in: false } : current);
   }, [setOrganizationId, setToken, setView]);
 
   async function logout() {
@@ -274,12 +276,12 @@ export default function App() {
         return;
       }
       dismissProof();
-      let remainsSignedIn = Boolean(storedToken);
+      let remainsSignedIn = browserSession;
       if (proofAction === "unbind") {
         const status = await readOidcStatus().catch(() => ({ enabled: true, signed_in: false }));
         if (browserSession && !status.signed_in) clearSession();
-        setOidc(status);
-        remainsSignedIn ||= status.signed_in;
+        setOidcStatus(status);
+        remainsSignedIn = status.signed_in;
       }
       const key = proofAction === "bind" ? "ssoLinked" : "ssoUnlinked";
       if (remainsSignedIn) setNoticeState({ id: ++noticeSequence.current, message: t(key), intent: "success" });
@@ -300,19 +302,24 @@ export default function App() {
     setOrganizationId(next);
   }
 
-  if (pendingProof && oidc === null) {
+  if (oidcStatus === null || (browserSession && loading && !proofAction)) {
     return <FluentProvider theme={theme === "dark" ? darkTheme : lightTheme}><LoadingView label={t("loading")} /></FluentProvider>;
   }
 
   if (proofAction || !token || !principal || authError) {
     const callbackError = callback === "unbound" ? "ssoAccountNotLinked" : callback === "failed" || (pendingProof && !oidc?.enabled) ? "ssoFailed" : null;
-    const errorKey = oidcFeedback ? (oidcFeedback.error ? oidcFeedback.key : null) : callbackError;
+    const errorKey = oidcStatus === "unavailable" ? "ssoStatusUnavailable" : oidcFeedback ? (oidcFeedback.error ? oidcFeedback.key : null) : callbackError;
     return (
       <FluentProvider theme={theme === "dark" ? darkTheme : lightTheme} style={{ minHeight: "100vh" }}>
         <LoginScreen
           locale={locale} setLocale={setLocale} themeMode={theme} onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
           tokenDraft={proofAction ? proofKey : tokenDraft} setTokenDraft={proofAction ? setProofKey : setTokenDraft}
           onSubmit={proofAction ? submitProof : login} loading={proofAction ? oidcBusy : loading}
+          allowKeySignIn={allowKeySignIn}
+          onRetryStatus={oidcStatus === "unavailable" ? () => {
+            setOidcStatus(null);
+            setOidcStatusAttempt((attempt) => attempt + 1);
+          } : undefined}
           fatal={errorKey ? t(errorKey) : fatal} success={oidcFeedback && !oidcFeedback.error ? t(oidcFeedback.key) : undefined}
           sso={oidc?.enabled ? { busy: oidcBusy, proofAction, unbound: callback === "unbound", onStart: chooseOidc, onCancel: dismissProof } : undefined} t={t}
         />

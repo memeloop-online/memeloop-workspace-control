@@ -4,6 +4,8 @@ use crate::auth::{ApiKeyScope, Role};
 
 use super::{Database, Membership, Principal, StorageError, identity::hash_token};
 
+mod migration;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OidcBindingResult {
     Changed,
@@ -458,6 +460,11 @@ async fn change_sqlite(
     };
     let changed = statement.execute(&mut *tx).await?.rows_affected() == 1;
     if changed {
+        sqlx::query("DELETE FROM oidc_flows WHERE installation_id = $1 AND flow_hash = $2")
+            .bind(installation)
+            .bind(migration::key(issuer, subject))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(AUDIT)
             .bind(Uuid::now_v7().to_string())
             .bind(installation)
@@ -520,6 +527,11 @@ async fn change_postgres(
     };
     let changed = statement.execute(&mut *tx).await?.rows_affected() == 1;
     if changed {
+        sqlx::query("DELETE FROM oidc_flows WHERE installation_id = $1 AND flow_hash = $2")
+            .bind(installation)
+            .bind(migration::key(issuer, subject))
+            .execute(&mut *tx)
+            .await?;
         sqlx::query(AUDIT)
             .bind(Uuid::now_v7().to_string())
             .bind(installation)

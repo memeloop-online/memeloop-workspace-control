@@ -397,6 +397,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
       const payload = (await post).postDataJSON();
       assert.equal(payload.node_pool, pools[0].name);
       assert.equal(payload.node_name, "westlake-b");
+      await page.getByRole("textbox", { name: messages.name, exact: true }).waitFor({ state: "hidden" });
       assert.equal(submissions.length, 1);
       assert.deepEqual(unexpected, [], "pinned node: unexpected requests");
       assert.deepEqual(errors, [], "pinned node: browser errors");
@@ -416,6 +417,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
       const payload = (await post).postDataJSON();
       assert.equal(Object.hasOwn(payload, "node_pool"), false);
       assert.equal(Object.hasOwn(payload, "node_name"), false);
+      await page.getByRole("textbox", { name: messages.name, exact: true }).waitFor({ state: "hidden" });
       assert.equal(submissions.length, 1);
       assert.deepEqual(unexpected, [], "unavailable catalog: unexpected requests");
       assert.deepEqual(errors, [], "unavailable catalog: browser errors");
