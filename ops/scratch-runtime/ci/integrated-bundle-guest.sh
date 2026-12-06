@@ -51,6 +51,13 @@ worker_identity() {
 
 check_worker_services() {
  local phase=$1 pods sandboxes
+ # NodeReady can precede kubelet republishing readiness for the surviving CSI Pods.
+ # Wait on the original names, then still compare Pod, sandbox and container identities.
+ if [[ $phase == after-rollback || $phase == after-capacity-rollback ]]; then
+  local -a original_csi
+  mapfile -t original_csi < <(jq -r '.[] | "pod/" + .name' "$online_out/csi-before.json")
+  kube wait -n topolvm-system --for=condition=Ready --timeout=90s "${original_csi[@]}"
+ fi
  pods=$(kube get pod -n topolvm-system -o json)
  sandboxes=$(cri pods --namespace topolvm-system --state ready -o json)
  jq -e -S --argjson sandboxes "$sandboxes" '
@@ -111,7 +118,7 @@ restore_stock_links() (
 
 if [[ $1 == diagnostics ]]; then
  journalctl -b -n 150 -u k3s.service -u mwc-ci-control-plane.service -u mwc-online-k3s-rollback.service --no-pager
- timeout 15s kube get nodes,pod,pvc -A -o wide || true
+ kube --request-timeout=15s get nodes,pod,pvc -A -o wide || true
  exit
 fi
 case "$1" in
