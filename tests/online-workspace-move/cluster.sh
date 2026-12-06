@@ -104,6 +104,8 @@ for attempt in {1..60}; do
   sleep 2
 done
 
+if [[ ${MWC_CI_STARTUP:-false} == true ]]; then exit 0; fi
+
 # A single-platform OCI manifest is referenced by digest, not by a mutable CI
 # tag. Import the same blob under its digest on both nodes without a registry.
 repo=localhost/online-move-helper
