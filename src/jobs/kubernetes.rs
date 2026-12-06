@@ -281,10 +281,22 @@ impl WorkspaceReconcileHandler {
                 {
                     return Ok(ControlFlow::Break(()));
                 }
-                self.coordinator
+                let created = self
+                    .coordinator
                     .apply_scratch_fallback_step(workspace, step)
                     .await
                     .map_err(reconcile_error)?;
+                // The replacement is a WaitForFirstConsumer claim. Start can
+                // create that consumer as soon as the new claim is verified.
+                if created
+                    && let ScratchFallbackStep::Complete(uid) = self
+                        .coordinator
+                        .scratch_fallback_step(workspace, placement, plan)
+                        .await
+                        .map_err(reconcile_error)?
+                {
+                    return Ok(ControlFlow::Continue(Some(uid)));
+                }
                 Err(scratch_fallback_pending())
             }
         }
