@@ -181,7 +181,11 @@ for failure in malformed non_array invalid_metadata invalid_mode missing_key; do
     case "$failure" in
         malformed) printf '{' > "$injection_config/workspace-files.json" ;;
         non_array) printf '{"files":null}' > "$injection_config/workspace-files.json" ;;
-        invalid_metadata) jq '.files[0].owner = []' /tmp/good-injection-manifest > "$injection_config/workspace-files.json" ;;
+        invalid_metadata)
+            jq '.files[0].owner = [] | .files += [{
+                object:"config_map",data_key:"recovery-file",target:"/workspace/after-invalid-row",kind:"file"
+            }]' /tmp/good-injection-manifest > "$injection_config/workspace-files.json"
+            ;;
         invalid_mode) jq '.files[0].mode = "invalid"' /tmp/good-injection-manifest > "$injection_config/workspace-files.json" ;;
         missing_key) jq '.files[1].data_key = "missing-key"' /tmp/good-injection-manifest > "$injection_config/workspace-files.json" ;;
     esac
@@ -189,6 +193,9 @@ for failure in malformed non_array invalid_metadata invalid_mode missing_key; do
     test -e /run/mwc-ssh/injection-failed
     cmp /tmp/expected-authorized-keys /run/mwc-ssh/authorized_keys
     test "$(cat /workspace/recovery-file)" = new
+    if [ "$failure" = invalid_metadata ]; then
+        cmp "$injection_config/recovery-file" /workspace/after-invalid-row
+    fi
     cp /tmp/enospc-client.pub "$injection_config/recovery-key"
     cp /tmp/good-injection-manifest "$injection_config/workspace-files.json"
     prepare_recovery_fixture
