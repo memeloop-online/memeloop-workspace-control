@@ -1,0 +1,62 @@
+name: Two-node online workspace move
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/online-workspace-move.yml'
+      - 'tests/online-workspace-move/**'
+      - 'src/jobs/storage_move.rs'
+      - 'src/kubernetes/storage_shrink/move_*.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  controller:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@1.98.0
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: 24
+      - run: npm ci && npm run build
+        working-directory: web
+      - run: cargo build --locked --release --bin memeloop-workspace-control
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: online-move-controller
+          path: target/release/memeloop-workspace-control
+          retention-days: 1
+  move:
+    needs: controller
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: online-move-controller
+          path: ${{ runner.temp }}/online-move-bin
+      - name: Prepare the ephemeral runner
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs
+          sudo modprobe dm_thin_pool
+          chmod +x "$RUNNER_TEMP/online-move-bin/memeloop-workspace-control"
+      - name: Create an isolated two-worker TopoLVM cluster
+        run: bash tests/online-workspace-move/cluster.sh
+      - name: Exercise failed and successful moves through the product
+        run: bash tests/online-workspace-move/move.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always()
+        with:
+          name: online-move-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/online-move/evidence
+          if-no-files-found: warn

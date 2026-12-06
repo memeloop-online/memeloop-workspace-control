@@ -356,15 +356,47 @@ async fn set_move_test_generation(database: &Database, workspace_id: Uuid, gener
     }
 }
 
-async fn assert_atomic_node_move(database: Database) -> Database {
-    let manual_nodes = ["east-one".to_owned()];
-    let (database, stopped, actor) =
-        stopped_workspace_with_manual_nodes(database, &manual_nodes).await;
+fn move_volume_bindings(workspace: &Workspace, operation: &mut StorageShrinkOperation) {
+    let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", workspace.short_id));
+    for (role, volume, claim_name, gib) in [
+        (
+            "home",
+            &mut operation.home,
+            names.data_pvc_ordinal_zero(),
+            workspace.template.resources.disk_gib,
+        ),
+        (
+            "temporary",
+            &mut operation.temporary,
+            names.scratch_pvc(),
+            workspace.template.storage_policy.temporary_storage_gib,
+        ),
+    ] {
+        let replacement = format!("shrink-{}-{role}", operation.id.simple());
+        volume.target_gib = Some(gib);
+        volume.source = Some(binding(&claim_name, gib));
+        volume.destination = Some(binding(&replacement, gib));
+        let local = |name| StorageVolumeIdentity {
+            csi_driver: "topolvm.io".to_owned(),
+            storage_class_name: format!("local-{role}"),
+            longhorn_namespace: None,
+            longhorn_volume_uid: None,
+            ..identity(name)
+        };
+        volume.source_volume = Some(local(&claim_name));
+        volume.destination_volume = Some(local(&replacement));
+    }
+}
+
+async fn authorize_move_target(
+    database: &Database,
+    workspace: &Workspace,
+) -> (StorageMoveRequest, PutNodePool, WorkspacePlacement) {
     let target = StorageMoveRequest {
         node_pool: "east".to_owned(),
         node_name: "east-one".to_owned(),
     };
-    let mut pool = PutNodePool {
+    let pool = PutNodePool {
         display_name: "East".to_owned(),
         placement: ResolvedPlacement {
             required_hosts: vec![target.node_name.clone()],
@@ -376,7 +408,7 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         .put_node_pool(&target.node_pool, &pool, 7)
         .await
         .unwrap();
-    let template_id = stopped.template_id.unwrap();
+    let template_id = workspace.template_id.unwrap();
     let template = database.get_workspace_template(template_id).await.unwrap();
     let mut document = WorkspaceTemplateDocument::parse(&template.yaml).unwrap();
     document
@@ -389,7 +421,14 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         .replace_workspace_template(template_id, &document.to_yaml().unwrap(), true, 7)
         .await
         .unwrap();
+    (target, pool, document.spec.placement)
+}
 
+async fn assert_atomic_node_move(database: Database) -> Database {
+    let manual_nodes = ["east-one".to_owned()];
+    let (database, stopped, actor) =
+        stopped_workspace_with_manual_nodes(database, &manual_nodes).await;
+    let (target, mut pool, target_placement) = authorize_move_target(&database, &stopped).await;
     let mut operation = database
         .enqueue_storage_shrink(
             stopped.id,
@@ -406,37 +445,9 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         )
         .await
         .unwrap();
-    let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", stopped.short_id));
-    for (role, volume, claim_name, gib) in [
-        (
-            "home",
-            &mut operation.home,
-            names.data_pvc_ordinal_zero(),
-            stopped.template.resources.disk_gib,
-        ),
-        (
-            "temporary",
-            &mut operation.temporary,
-            names.scratch_pvc(),
-            stopped.template.storage_policy.temporary_storage_gib,
-        ),
-    ] {
-        let replacement = format!("shrink-{}-{role}", operation.id.simple());
-        volume.target_gib = Some(gib);
-        volume.source = Some(binding(&claim_name, gib));
-        volume.destination = Some(binding(&replacement, gib));
-        let local = |name| StorageVolumeIdentity {
-            csi_driver: "topolvm.io".to_owned(),
-            storage_class_name: format!("local-{role}"),
-            longhorn_namespace: None,
-            longhorn_volume_uid: None,
-            ..identity(name)
-        };
-        volume.source_volume = Some(local(&claim_name));
-        volume.destination_volume = Some(local(&replacement));
-        volume.verified = role == "home";
-        volume.digest = volume.verified.then(|| "a".repeat(64));
-    }
+    move_volume_bindings(&stopped, &mut operation);
+    operation.home.verified = true;
+    operation.home.digest = Some("a".repeat(64));
     operation.phase = StorageShrinkPhase::Stopping;
     database
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
@@ -545,7 +556,7 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         (moved.node_pool, moved.node_name),
         (target.node_pool, Some(target.node_name))
     );
-    assert_eq!(moved.template.placement, document.spec.placement);
+    assert_eq!(moved.template.placement, target_placement);
     assert_eq!(moved.template.automatic_excluded_hosts, manual_nodes);
     assert_eq!(moved.template.image, stopped.template.image);
     assert_eq!(
@@ -634,6 +645,270 @@ async fn postgres_moves_both_verified_volumes_and_placement_atomically_when_conf
         .execute(&admin)
         .await
         .unwrap();
+}
+
+async fn move_cutover_fixture(online: bool) -> (Database, Workspace, StorageShrinkOperation) {
+    let (database, stopped, actor) = stopped_workspace().await;
+    let (target, _, _) = authorize_move_target(&database, &stopped).await;
+    let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", stopped.short_id));
+    let stopped = database
+        .bind_workspace_home_volume(
+            stopped.id,
+            &binding(
+                &names.data_pvc_ordinal_zero(),
+                stopped.template.resources.disk_gib,
+            ),
+            stopped.generation,
+            actor,
+            8,
+            false,
+        )
+        .await
+        .unwrap();
+    let workspace = if online {
+        let starting = database
+            .request_workspace_action(stopped.id, WorkspaceAction::Start, actor, 9)
+            .await
+            .unwrap();
+        database
+            .record_workspace_observation(
+                starting.id,
+                starting.generation,
+                WorkspaceObservation::Ready,
+                actor,
+                10,
+            )
+            .await
+            .unwrap()
+            .unwrap()
+    } else {
+        stopped
+    };
+    let mut operation = database
+        .enqueue_storage_shrink(
+            workspace.id,
+            StorageShrinkRequest {
+                home_gib: None,
+                temporary_storage_gib: None,
+                expected_generation: workspace.generation,
+                reclaim_source: false,
+                move_to: Some(target),
+                upgrade_scratch_runtime: false,
+            },
+            actor,
+            11,
+        )
+        .await
+        .unwrap();
+    move_volume_bindings(&workspace, &mut operation);
+    assert_eq!(operation.resume, online);
+    (database, workspace, operation)
+}
+
+async fn rollback_reconcile_job(
+    database: &Database,
+    workspace_id: Uuid,
+    at: i64,
+) -> Option<serde_json::Value> {
+    let Database::Sqlite { pool, .. } = database else {
+        unreachable!()
+    };
+    let payload: Option<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM jobs WHERE workspace_id = ?1 AND kind = 'reconcile_workspace' AND status = 'pending' AND available_at = ?2",
+    )
+    .bind(workspace_id.to_string())
+    .bind(at)
+    .fetch_optional(pool)
+    .await
+    .unwrap();
+    payload.map(|payload| serde_json::from_str(&payload).unwrap())
+}
+
+#[tokio::test]
+async fn online_cutover_window_is_only_set_at_durable_stop_and_cannot_be_extended() {
+    let (database, ready, mut queued) = move_cutover_fixture(true).await;
+    let mut stopping = queued.clone();
+    stopping.phase = StorageShrinkPhase::Stopping;
+    stopping.move_seed_complete = true;
+    stopping.move_cutover_deadline = Some(600);
+    assert!(matches!(
+        database
+            .save_storage_shrink(&stopping, ShrinkWorkspaceUpdate::Stopping)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    queued.move_seed_complete = true;
+    database
+        .save_storage_shrink(&queued, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let mut missing_deadline = stopping.clone();
+    missing_deadline.move_cutover_deadline = None;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&missing_deadline, ShrinkWorkspaceUpdate::Stopping)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    let mut premature = queued.clone();
+    premature.move_cutover_deadline = stopping.move_cutover_deadline;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&premature, ShrinkWorkspaceUpdate::None)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    assert_eq!(
+        database.get_workspace(ready.id).await.unwrap().state,
+        WorkspaceState::Ready
+    );
+
+    database
+        .save_storage_shrink(&stopping, ShrinkWorkspaceUpdate::Stopping)
+        .await
+        .unwrap();
+    let mut reloaded = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.phase, StorageShrinkPhase::Stopping);
+    assert!(reloaded.move_seed_complete);
+    assert_eq!(reloaded.move_cutover_deadline, Some(600));
+    reloaded.phase = StorageShrinkPhase::Copying;
+    reloaded.move_cutover_deadline = Some(1_200);
+    assert!(matches!(
+        database
+            .save_storage_shrink(&reloaded, ShrinkWorkspaceUpdate::Stopped)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    assert_eq!(
+        database.get_workspace(ready.id).await.unwrap().state,
+        WorkspaceState::Stopping
+    );
+    let stored = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.phase, StorageShrinkPhase::Stopping);
+    assert_eq!(stored.move_cutover_deadline, Some(600));
+}
+
+#[tokio::test]
+async fn expired_online_cutover_keeps_original_bindings_and_rolls_back_to_running() {
+    let (database, ready, mut operation) = move_cutover_fixture(true).await;
+    operation.move_seed_complete = true;
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    operation.phase = StorageShrinkPhase::Stopping;
+    operation.move_cutover_deadline = Some(600);
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
+        .await
+        .unwrap();
+    operation.phase = StorageShrinkPhase::Copying;
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopped)
+        .await
+        .unwrap();
+
+    operation.phase = StorageShrinkPhase::Switching;
+    for volume in [&mut operation.home, &mut operation.temporary] {
+        volume.verified = true;
+        volume.digest = Some("a".repeat(64));
+    }
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let original = database.get_workspace(ready.id).await.unwrap();
+    assert_eq!(original.home_volume_binding, operation.home.source);
+    assert_eq!(original.scratch_volume_binding, operation.temporary.source);
+    let recorded = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut cutover = operation.clone();
+    cutover.phase = StorageShrinkPhase::Resuming;
+    cutover.switched = true;
+    // A stale worker's timestamp cannot open the window after actual wall time.
+    cutover.updated_at = 599;
+    cutover
+        .prepare_save(
+            &original,
+            &serde_json::to_string(&recorded).unwrap(),
+            ShrinkWorkspaceUpdate::Switch,
+        )
+        .unwrap();
+    assert!(matches!(
+        database
+            .save_storage_shrink(&cutover, ShrinkWorkspaceUpdate::Switch)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    assert_eq!(database.get_workspace(ready.id).await.unwrap(), original);
+    let mut reloaded = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(reloaded.phase, StorageShrinkPhase::Switching);
+    assert!(!reloaded.switched);
+    assert_eq!(reloaded.move_cutover_deadline, Some(600));
+    assert!(
+        !database
+            .list_audit(ready.organization_id, 30)
+            .await
+            .unwrap()
+            .iter()
+            .any(|entry| entry.action == "workspace.storage_move_switched")
+    );
+
+    reloaded.phase = StorageShrinkPhase::RollingBack;
+    reloaded.updated_at = 601;
+    database
+        .save_storage_shrink(&reloaded, ShrinkWorkspaceUpdate::Rollback)
+        .await
+        .unwrap();
+    let recovering = database.get_workspace(ready.id).await.unwrap();
+    assert_eq!(recovering.state, WorkspaceState::Starting);
+    assert_eq!(recovering.home_volume_binding, original.home_volume_binding);
+    assert_eq!(
+        recovering.scratch_volume_binding,
+        original.scratch_volume_binding
+    );
+    assert_eq!(recovering.node_pool, original.node_pool);
+    assert_eq!(recovering.node_name, original.node_name);
+    assert_eq!(
+        rollback_reconcile_job(&database, ready.id, reloaded.updated_at).await,
+        None // The active storage job reconciles the original workspace itself.
+    );
+}
+
+#[tokio::test]
+async fn rollback_of_an_offline_move_leaves_the_original_workspace_stopped() {
+    let (database, stopped, mut operation) = move_cutover_fixture(false).await;
+    operation.phase = StorageShrinkPhase::RollingBack;
+    operation.updated_at = 12;
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Rollback)
+        .await
+        .unwrap();
+    let workspace = database.get_workspace(stopped.id).await.unwrap();
+    assert_eq!(workspace.state, WorkspaceState::Stopped);
+    assert_eq!(workspace.home_volume_binding, operation.home.source);
+    assert_eq!(workspace.scratch_volume_binding, operation.temporary.source);
+    assert_eq!(workspace.node_pool, stopped.node_pool);
+    assert_eq!(workspace.node_name, stopped.node_name);
+    assert_eq!(
+        rollback_reconcile_job(&database, stopped.id, operation.updated_at).await,
+        None
+    );
 }
 
 fn scratch_upgrade_request(workspace: &Workspace) -> StorageShrinkRequest {

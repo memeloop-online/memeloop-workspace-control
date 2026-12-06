@@ -1,0 +1,413 @@
+use std::net::IpAddr;
+
+use kube::ResourceExt;
+
+use super::{
+    move_controller::{is_sha256, move_delete_params, move_pod_failed, move_target_node},
+    move_manifests::{
+        DeltaVolume, MovePod, Side, delta_move_metadata, delta_move_pod, delta_move_policy,
+        side_binding, validate_move_policy,
+    },
+    *,
+};
+
+impl KubernetesCoordinator {
+    pub(crate) async fn advance_move_delta(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<bool, MoveError> {
+        let image = storage_shrink_image().map_err(safe_error)?;
+        let target = move_target_node(operation)?.to_owned();
+        let starting = DeltaVolume::ALL.into_iter().any(|volume| {
+            volume.binding(operation).source.is_some()
+                && !operation
+                    .helper_pod_uids
+                    .contains_key(&volume.resource_name(operation, Side::Import))
+        });
+        let (source, ()) =
+            tokio::try_join!(self.storage_move_source_node(workspace, operation), async {
+                if starting {
+                    tokio::try_join!(
+                        self.verify_move_destination_bindings(workspace, operation),
+                        self.ensure_move_credentials(workspace, operation),
+                    )?;
+                }
+                Ok::<(), MoveError>(())
+            },)?;
+
+        let mut home_pins = BTreeMap::new();
+        let mut temporary_pins = BTreeMap::new();
+        let (home, temporary) = tokio::join!(
+            self.advance_delta_volume(
+                DeltaPair::new(workspace, operation, DeltaVolume::Home),
+                &source,
+                &target,
+                &image,
+                &mut home_pins,
+            ),
+            self.advance_delta_volume(
+                DeltaPair::new(workspace, operation, DeltaVolume::Temporary),
+                &source,
+                &target,
+                &image,
+                &mut temporary_pins,
+            ),
+        );
+        // Preserve the UIDs observed on either side even if the other operation failed.
+        // The caller persists new pins before taking any phase transition.
+        operation.helper_pod_uids.extend(home_pins);
+        operation.helper_pod_uids.extend(temporary_pins);
+        let Some(home) = home? else {
+            temporary?;
+            return Ok(false);
+        };
+        let temporary = temporary?;
+        if operation.temporary.source.is_some() && temporary.is_none() {
+            return Ok(false);
+        }
+
+        self.verify_move_destination_bindings(workspace, operation)
+            .await?;
+        operation.home.digest = Some(home);
+        operation.home.verified = true;
+        if let Some(temporary) = temporary {
+            operation.temporary.digest = Some(temporary);
+            operation.temporary.verified = true;
+        }
+        Ok(true)
+    }
+
+    async fn advance_delta_volume(
+        &self,
+        pair: DeltaPair<'_>,
+        source: &str,
+        target: &str,
+        image: &str,
+        pins: &mut BTreeMap<String, String>,
+    ) -> Result<Option<String>, MoveError> {
+        if pair.volume.binding(pair.operation).source.is_none() {
+            return Ok(None);
+        }
+        let pods = Api::<Pod>::namespaced(self.client.clone(), pair.workspace.runtime.namespace());
+        let importer_name = pair.name(Side::Import);
+        let exporter_name = pair.name(Side::Export);
+        let (importer, exporter) =
+            tokio::try_join!(pods.get_opt(&importer_name), pods.get_opt(&exporter_name),)
+                .map_err(MoveError::Observe)?;
+        if importer.is_none() && exporter.is_some() {
+            return Err("storage delta importer disappeared after starting its exporter".into());
+        }
+        let importer = self
+            .ensure_delta_pod(
+                &pair,
+                &MovePod {
+                    side: Side::Import,
+                    node: target,
+                    image,
+                    peer_ip: None,
+                },
+                importer,
+                pins,
+            )
+            .await?;
+        let import_proof = delta_proof(&pair, Side::Import, &importer)?;
+        if exporter.is_none() {
+            if pair.operation.helper_pod_uids.contains_key(&exporter_name) {
+                return Err("storage delta exporter disappeared; refusing a new attempt".into());
+            }
+            if import_proof.is_some() {
+                return Err("storage delta importer finished without its paired exporter".into());
+            }
+            if !delta_importer_ready(&importer)
+                || !pair.operation.helper_pod_uids.contains_key(&importer_name)
+            {
+                // Always persist the receiving Pod's UID before an exporter can
+                // use its address. A replacement importer is never adopted later.
+                return Ok(None);
+            }
+        }
+        let peer = delta_peer(&importer, exporter.as_ref())?;
+        let exporter = self
+            .ensure_delta_pod(
+                &pair,
+                &MovePod {
+                    side: Side::Export,
+                    node: source,
+                    image,
+                    peer_ip: Some(peer),
+                },
+                exporter,
+                pins,
+            )
+            .await?;
+        let export_proof = delta_proof(&pair, Side::Export, &exporter)?;
+        let (Some(import), Some(export)) = (import_proof, export_proof) else {
+            return Ok(None);
+        };
+        if import.proof.entries != export.proof.entries
+            || import.proof.sha256 != export.proof.sha256
+        {
+            return Err(format!(
+                "{} storage delta proofs differ (source {} entries, replacement {} entries)",
+                pair.volume.name(),
+                export.proof.entries,
+                import.proof.entries,
+            )
+            .into());
+        }
+        Ok(Some(import.proof.sha256))
+    }
+
+    async fn ensure_delta_pod(
+        &self,
+        pair: &DeltaPair<'_>,
+        plan: &MovePod<'_>,
+        actual: Option<Pod>,
+        pins: &mut BTreeMap<String, String>,
+    ) -> Result<Pod, MoveError> {
+        let name = pair.name(plan.side);
+        let metadata = self.move_metadata(pair.workspace, pair.operation, plan.side);
+        let expected_uid = pair.operation.helper_pod_uids.get(&name);
+        if expected_uid.is_some() && actual.is_none() {
+            return Err("storage delta helper disappeared; refusing a new attempt".into());
+        }
+        self.ensure_delta_policy(pair, plan.side, metadata.clone(), actual.is_some())
+            .await?;
+        let desired = delta_move_pod(pair.operation, metadata, plan, pair.volume)?;
+        let pod = match actual {
+            Some(pod) => pod,
+            None => {
+                let pods =
+                    Api::<Pod>::namespaced(self.client.clone(), pair.workspace.runtime.namespace());
+                match pods.create(&PostParams::default(), &desired).await {
+                    Ok(pod) => pod,
+                    Err(kube::Error::Api(status)) if status.code == 409 => {
+                        pods.get(&name).await.map_err(MoveError::Observe)?
+                    }
+                    Err(error) => return Err(MoveError::Observe(error)),
+                }
+            }
+        };
+        self.validate_delta_metadata(pair, plan.side, &pod.metadata)?;
+        validate_helper_spec(&pod, &desired)?;
+        let uid = pod.uid().ok_or("storage delta helper Pod UID is missing")?;
+        if expected_uid.is_some_and(|expected| expected != &uid) {
+            return Err("storage delta helper Pod UID changed".into());
+        }
+        if pod
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.node_name.as_deref())
+            .is_some_and(|node| node != plan.node)
+        {
+            return Err("storage delta helper was scheduled on an unexpected node".into());
+        }
+        if expected_uid.is_none() {
+            pins.insert(name, uid);
+        }
+        Ok(pod)
+    }
+
+    fn validate_delta_metadata(
+        &self,
+        pair: &DeltaPair<'_>,
+        side: Side,
+        actual: &ObjectMeta,
+    ) -> Result<(), MoveError> {
+        self.shrink_owned(actual, pair.workspace)?;
+        let expected = delta_move_metadata(
+            pair.operation,
+            pair.volume,
+            side,
+            self.move_metadata(pair.workspace, pair.operation, side),
+        );
+        if actual.name != expected.name
+            || actual.namespace != expected.namespace
+            || !actual.labels.as_ref().is_some_and(|labels| {
+                expected
+                    .labels
+                    .iter()
+                    .flatten()
+                    .all(|(key, label)| labels.get(key) == Some(label))
+            })
+        {
+            return Err("storage delta helper has the wrong operation, volume, or side".into());
+        }
+        Ok(())
+    }
+
+    async fn ensure_delta_policy(
+        &self,
+        pair: &DeltaPair<'_>,
+        side: Side,
+        metadata: ObjectMeta,
+        pod_exists: bool,
+    ) -> Result<(), MoveError> {
+        let policies = Api::<NetworkPolicy>::namespaced(
+            self.client.clone(),
+            pair.workspace.runtime.namespace(),
+        );
+        let name = pair.name(side);
+        let desired = delta_move_policy(pair.operation, side, metadata, pair.volume)?;
+        let actual = match policies.get_opt(&name).await.map_err(MoveError::Observe)? {
+            Some(policy) => policy,
+            None if pod_exists => {
+                return Err("storage delta helper lost its transport policy".into());
+            }
+            None => match policies.create(&PostParams::default(), &desired).await {
+                Ok(policy) => policy,
+                Err(kube::Error::Api(status)) if status.code == 409 => {
+                    policies.get(&name).await.map_err(MoveError::Observe)?
+                }
+                Err(error) => return Err(MoveError::Observe(error)),
+            },
+        };
+        self.validate_delta_metadata(pair, side, &actual.metadata)?;
+        Ok(validate_move_policy(&actual, &desired)?)
+    }
+
+    pub(super) async fn remove_move_delta_policies(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        let policies =
+            Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let mut gone = true;
+        for volume in DeltaVolume::ALL {
+            let pair = DeltaPair::new(workspace, operation, volume);
+            for side in Side::ALL {
+                let name = pair.name(side);
+                if let Some(policy) = policies.get_opt(&name).await.map_err(safe_error)? {
+                    gone = false;
+                    if policy.metadata.deletion_timestamp.is_none() {
+                        self.validate_delta_metadata(&pair, side, &policy.metadata)?;
+                        policies
+                            .delete(&name, &move_delete_params(policy.metadata))
+                            .await
+                            .map_err(safe_error)?;
+                    }
+                }
+            }
+        }
+        Ok(gone)
+    }
+}
+
+struct DeltaPair<'a> {
+    workspace: &'a Workspace,
+    operation: &'a StorageShrinkOperation,
+    volume: DeltaVolume,
+}
+
+impl<'a> DeltaPair<'a> {
+    fn new(
+        workspace: &'a Workspace,
+        operation: &'a StorageShrinkOperation,
+        volume: DeltaVolume,
+    ) -> Self {
+        Self {
+            workspace,
+            operation,
+            volume,
+        }
+    }
+
+    fn name(&self, side: Side) -> String {
+        self.volume.resource_name(self.operation, side)
+    }
+}
+
+fn delta_importer_ready(pod: &Pod) -> bool {
+    pod.status.as_ref().is_some_and(|status| {
+        status.phase.as_deref() == Some("Running")
+            && status
+                .conditions
+                .iter()
+                .flatten()
+                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+    })
+}
+
+fn delta_peer(importer: &Pod, exporter: Option<&Pod>) -> Result<IpAddr, String> {
+    importer
+        .status
+        .as_ref()
+        .and_then(|status| status.pod_ip.as_deref())
+        .or_else(|| {
+            // Kubernetes can clear the importer IP once it succeeds; an existing
+            // exporter's immutable spec still identifies the assigned address.
+            exporter?
+                .spec
+                .as_ref()?
+                .containers
+                .first()?
+                .args
+                .as_ref()?
+                .get(5)
+                .map(String::as_str)
+        })
+        .and_then(|value| value.parse().ok())
+        .ok_or_else(|| "storage delta importer has no valid peer address".to_owned())
+}
+
+#[derive(Deserialize)]
+struct DeltaEvidence {
+    kind: String,
+    operation_id: uuid::Uuid,
+    role: String,
+    volume: String,
+    proof: DeltaProof,
+}
+
+#[derive(Deserialize)]
+struct DeltaProof {
+    claim_uid: String,
+    sha256: String,
+    entries: u64,
+}
+
+fn delta_proof(
+    pair: &DeltaPair<'_>,
+    side: Side,
+    pod: &Pod,
+) -> Result<Option<DeltaEvidence>, String> {
+    if move_pod_failed(pod)? {
+        return Err(format!(
+            "{} storage delta {} helper failed",
+            pair.volume.name(),
+            side.name()
+        ));
+    }
+    let Some(status) = pod
+        .status
+        .as_ref()
+        .filter(|status| status.phase.as_deref() == Some("Succeeded"))
+    else {
+        return Ok(None);
+    };
+    let message = status
+        .container_statuses
+        .iter()
+        .flatten()
+        .find(|container| container.name == "migrate")
+        .and_then(|container| container.state.as_ref())
+        .and_then(|state| state.terminated.as_ref())
+        .filter(|terminated| terminated.exit_code == 0)
+        .and_then(|terminated| terminated.message.as_deref())
+        .ok_or("successful storage delta helper has no termination proof")?;
+    let evidence: DeltaEvidence =
+        serde_json::from_str(message).map_err(|_| "storage delta proof is malformed")?;
+    let binding = side_binding(side, pair.volume.binding(pair.operation))?;
+    if evidence.kind != "delta-volume"
+        || evidence.operation_id != pair.operation.id
+        || evidence.role != side.name()
+        || evidence.volume != pair.volume.name()
+        || evidence.proof.claim_uid != binding.claim_uid
+        || !is_sha256(&evidence.proof.sha256)
+    {
+        return Err("storage delta proof does not match its operation or volume claim".to_owned());
+    }
+    Ok(Some(evidence))
+}

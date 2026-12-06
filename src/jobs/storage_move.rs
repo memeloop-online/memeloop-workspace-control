@@ -1,5 +1,7 @@
 use super::*;
 
+const LIVE_CUTOVER_SECONDS: i64 = 10 * 60;
+
 impl WorkspaceReconcileHandler {
     pub(super) async fn recover_failed_storage_move(
         &self,
@@ -85,19 +87,26 @@ impl WorkspaceReconcileHandler {
                 .await
                 .map_err(job_error)?;
         }
-        let previous = operation.helper_pod_uids.len();
-        let importer = self
-            .coordinator
-            .prepare_move_importer(workspace, operation)
-            .await;
-        if operation.helper_pod_uids.len() != previous {
-            self.database
-                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
-                .await
-                .map_err(job_error)?;
-        }
-        if !importer.map_err(job_error)? {
-            return pending("waiting for replacement volumes and importer on the destination node");
+        if operation.resume {
+            self.seed_running_storage_move(workspace, operation, now)
+                .await?;
+        } else {
+            let previous = operation.helper_pod_uids.len();
+            let importer = self
+                .coordinator
+                .prepare_move_importer(workspace, operation)
+                .await;
+            if operation.helper_pod_uids.len() != previous {
+                self.database
+                    .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                    .await
+                    .map_err(job_error)?;
+            }
+            if !importer.map_err(job_error)? {
+                return pending(
+                    "waiting for replacement volumes and importer on the destination node",
+                );
+            }
         }
         if !self
             .coordinator
@@ -111,12 +120,128 @@ impl WorkspaceReconcileHandler {
         }
         let mut stopping = operation.clone();
         stopping.phase = StorageShrinkPhase::Stopping;
-        stopping.updated_at = now;
+        stopping.updated_at = unix_timestamp()?;
+        if stopping.resume {
+            stopping.move_cutover_deadline = Some(stopping.updated_at + LIVE_CUTOVER_SECONDS);
+        }
         self.database
             .save_storage_shrink(&stopping, ShrinkWorkspaceUpdate::Stopping)
             .await
             .map_err(job_error)?;
         pending("destination volumes are ready; stopping the source workspace")
+    }
+
+    async fn seed_running_storage_move(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        now: i64,
+    ) -> Result<(), JobHandlerError> {
+        if !operation.move_seed_complete {
+            for role in ["home", "temporary"] {
+                if let Some(source) = volume(operation, role).source.as_ref()
+                    && !operation.move_seeds.contains_key(role)
+                {
+                    let seed = match self
+                        .coordinator
+                        .ensure_move_seed_claim(workspace, operation, role, source)
+                        .await
+                    {
+                        Ok(seed) => seed,
+                        Err(error) if error.retryable_observation() => {
+                            return pending(
+                                "waiting for Kubernetes to confirm the move seed claim",
+                            );
+                        }
+                        Err(error) => return Err(job_error(error)),
+                    };
+                    operation.move_seeds.insert(role.to_owned(), seed);
+                    self.database
+                        .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                        .await
+                        .map_err(job_error)?;
+                }
+            }
+            let previous = (
+                operation.helper_pod_uids.len(),
+                operation.home.destination_volume.clone(),
+                operation.temporary.destination_volume.clone(),
+            );
+            let result = self.coordinator.copy_move_seed(workspace, operation).await;
+            if (
+                operation.helper_pod_uids.len(),
+                &operation.home.destination_volume,
+                &operation.temporary.destination_volume,
+            ) != (previous.0, &previous.1, &previous.2)
+            {
+                self.database
+                    .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                    .await
+                    .map_err(job_error)?;
+            }
+            match result {
+                Ok(false) => {
+                    return pending(
+                        "seeding the destination while the source workspace stays online",
+                    );
+                }
+                Err(error) if error.retryable_observation() => {
+                    return pending(
+                        "Kubernetes temporarily unavailable while observing the migration seed",
+                    );
+                }
+                Err(error) => return Err(job_error(error)),
+                Ok(true) => {}
+            }
+            operation.move_seed_complete = true;
+            operation.updated_at = now;
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error)?;
+        }
+        if !self
+            .coordinator
+            .remove_shrink_helpers(workspace, operation)
+            .await
+            .map_err(job_error)?
+            || !self.remove_move_seeds(workspace, operation).await?
+        {
+            return pending("unmounting the verified seed before stopping the source workspace");
+        }
+        operation.helper_pod_uids.clear();
+        Ok(())
+    }
+
+    pub(super) async fn remove_move_seeds(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, JobHandlerError> {
+        let mut gone = true;
+        if operation.resume {
+            for role in ["home", "temporary"] {
+                if volume(operation, role).source.is_none() {
+                    continue;
+                }
+                let seed = match operation.move_seeds.get(role) {
+                    Some(recorded) => Some(recorded.clone()),
+                    None => self
+                        .coordinator
+                        .find_move_seed_claim(workspace, operation, role)
+                        .await
+                        .map_err(job_error)?,
+                };
+                if let Some(seed) = seed {
+                    gone &= self
+                        .coordinator
+                        .remove_move_seed_claim(workspace, operation, role, &seed)
+                        .await
+                        .map_err(job_error)?;
+                }
+            }
+        }
+        Ok(gone)
     }
 
     pub(super) async fn copy_storage_move(
@@ -126,10 +251,15 @@ impl WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), JobHandlerError> {
         let previous = operation.helper_pod_uids.len();
-        let result = self
-            .coordinator
-            .copy_storage_move(workspace, operation)
-            .await;
+        let result = if operation.move_cutover_deadline.is_some() {
+            self.coordinator
+                .advance_move_delta(workspace, operation)
+                .await
+        } else {
+            self.coordinator
+                .copy_storage_move(workspace, operation)
+                .await
+        };
         if operation.helper_pod_uids.len() != previous {
             self.database
                 .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)

@@ -97,6 +97,16 @@ before validated Pod owner references are removed from source claims. Lifecycle,
 placement, image and storage mutations are transactionally blocked while an
 operation is active; ordinary reconciliation cannot race the migration.
 
+A move of a running TopoLVM workspace seeds the destination from independent
+Home and temporary volume clones while the workspace keeps running. The seed
+does not authorize cutover. After the source stops and releases its original
+claims, the controller updates both destination volumes from those original
+claims. It exchanges bindings only if all selected volumes pass verification
+within the same ten-minute cutover window. If the window expires, the controller
+starts the workspace on its original volumes and cleans unused replacements
+afterwards. This limits when a cutover may occur; it cannot guarantee when an
+unavailable cluster will let the source start.
+
 With `reclaim_source: false`, success becomes `completed`, with
 `sources_retained: true` and `reclaimable: true`. **This is recovery success, not
 freed backend capacity.** Both old and new allocations remain until confirmation.
@@ -128,8 +138,9 @@ remain allocated while the product claims to have freed space.
 
 Copy/checksum failures never exchange bindings. Cleanup removes helper Pods and
 their NetworkPolicy before releasing the operation guard. Before switching, a
-failed migration restores source bindings and leaves the workspace stopped so it
-can be restarted. Preflight failures clean up without changing its original state.
+failed migration restores source bindings. A previously running cross-node move
+requests a start on those original volumes; an originally stopped workspace
+stays stopped. Preflight failures clean up without changing its original state.
 After switching, a recovery failure stops on the verified replacements and keeps
 both replacements and originals: it does not throw away writes made on a new
 volume by silently reverting to an older copy.

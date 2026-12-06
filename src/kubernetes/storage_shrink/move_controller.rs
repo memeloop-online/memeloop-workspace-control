@@ -98,6 +98,16 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, String> {
+        self.prepare_full_move_importer(workspace, operation, false)
+            .await
+    }
+
+    async fn prepare_full_move_importer(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        seeding: bool,
+    ) -> Result<bool, String> {
         if operation.helper_pod_uids.is_empty() {
             self.ensure_move_credentials(workspace, operation).await?;
         }
@@ -119,23 +129,25 @@ impl KubernetesCoordinator {
         if move_pod_failed(&importer)? {
             return Err(move_helper_failure(Side::Import, &importer));
         }
-        if importer
+        let succeeded = importer
             .status
             .as_ref()
             .and_then(|status| status.phase.as_deref())
-            == Some("Succeeded")
-        {
+            == Some("Succeeded");
+        if succeeded && !seeding {
             return Err(
                 "destination importer ended before the source workspace stopped".to_owned(),
             );
         }
-        if !importer.status.as_ref().is_some_and(|status| {
-            status
-                .conditions
-                .iter()
-                .flatten()
-                .any(|condition| condition.type_ == "Ready" && condition.status == "True")
-        }) {
+        if !succeeded
+            && !importer.status.as_ref().is_some_and(|status| {
+                status
+                    .conditions
+                    .iter()
+                    .flatten()
+                    .any(|condition| condition.type_ == "Ready" && condition.status == "True")
+            })
+        {
             return Ok(false);
         }
         for selected in [&mut operation.home, &mut operation.temporary]
@@ -166,11 +178,70 @@ impl KubernetesCoordinator {
         self.observe_move_copy(workspace, operation, &image).await
     }
 
+    pub(crate) async fn copy_move_seed(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<bool, MoveError> {
+        let source = self.storage_move_source_node(workspace, operation).await?;
+        let image = storage_shrink_image().map_err(safe_error)?;
+        let mut seed = operation.clone();
+        for (role, volume) in [("home", &mut seed.home), ("temporary", &mut seed.temporary)] {
+            if volume.source.is_some() {
+                // Seed proof binds only the independent clones. The original claims
+                // and their final verification fields are never overwritten here.
+                volume.source = Some(
+                    operation
+                        .move_seeds
+                        .get(role)
+                        .cloned()
+                        .ok_or("move seed is missing")?,
+                );
+            }
+        }
+        let ready =
+            if selected_volumes(&seed).all(|(_, volume)| volume.destination_volume.is_some()) {
+                Ok(true)
+            } else {
+                self.prepare_full_move_importer(workspace, &mut seed, true)
+                    .await
+            };
+        let result = match ready {
+            Ok(true) => {
+                operation
+                    .home
+                    .destination_volume
+                    .clone_from(&seed.home.destination_volume);
+                operation
+                    .temporary
+                    .destination_volume
+                    .clone_from(&seed.temporary.destination_volume);
+                self.observe_move_copy_at(workspace, &mut seed, &image, Some(&source))
+                    .await
+            }
+            Ok(false) => Ok(false),
+            Err(error) => Err(error.into()),
+        };
+        operation.helper_pod_uids = seed.helper_pod_uids;
+        result
+    }
+
     async fn observe_move_copy(
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
         image: &str,
+    ) -> Result<bool, MoveError> {
+        self.observe_move_copy_at(workspace, operation, image, None)
+            .await
+    }
+
+    async fn observe_move_copy_at(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        image: &str,
+        seed_node: Option<&str>,
     ) -> Result<bool, MoveError> {
         let target = move_target_node(operation)?.to_owned();
         let importer = self
@@ -190,14 +261,20 @@ impl KubernetesCoordinator {
         let (peer_ip, existing_exporter) = self
             .move_export_peer(workspace, operation, &importer)
             .await?;
-        let source = self.storage_move_source_node(workspace, operation).await?;
+        let source_node;
+        let source = if let Some(node) = seed_node {
+            node
+        } else {
+            source_node = self.storage_move_source_node(workspace, operation).await?;
+            &source_node
+        };
         let exporter = self
             .ensure_move_pod(
                 workspace,
                 operation,
                 &MovePod {
                     side: Side::Export,
-                    node: &source,
+                    node: source,
                     peer_ip: Some(peer_ip),
                     image,
                 },
@@ -424,7 +501,7 @@ impl KubernetesCoordinator {
         Ok(())
     }
 
-    fn move_metadata(
+    pub(super) fn move_metadata(
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
@@ -492,7 +569,7 @@ impl KubernetesCoordinator {
         Ok(validate_move_policy(&policy, &desired)?)
     }
 
-    async fn ensure_move_credentials(
+    pub(super) async fn ensure_move_credentials(
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
@@ -575,7 +652,7 @@ impl KubernetesCoordinator {
     }
 }
 
-fn move_target_node(operation: &StorageShrinkOperation) -> Result<&str, String> {
+pub(super) fn move_target_node(operation: &StorageShrinkOperation) -> Result<&str, String> {
     operation
         .request
         .move_to
@@ -633,7 +710,7 @@ pub(super) fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
     node
 }
 
-fn move_delete_params(metadata: ObjectMeta) -> DeleteParams {
+pub(super) fn move_delete_params(metadata: ObjectMeta) -> DeleteParams {
     DeleteParams {
         preconditions: Some(Preconditions {
             uid: metadata.uid,
@@ -690,7 +767,7 @@ struct VolumeEvidence {
     entries: u64,
 }
 
-fn is_sha256(value: &str) -> bool {
+pub(super) fn is_sha256(value: &str) -> bool {
     value.len() == 64
         && value
             .bytes()
@@ -707,7 +784,7 @@ fn proof_category_differs(
     (is_sha256(origin) && is_sha256(received)).then_some(origin != received)
 }
 
-fn move_pod_failed(pod: &Pod) -> Result<bool, String> {
+pub(super) fn move_pod_failed(pod: &Pod) -> Result<bool, String> {
     if pod.metadata.deletion_timestamp.is_some() {
         return Err("storage move helper was deleted".to_owned());
     }
