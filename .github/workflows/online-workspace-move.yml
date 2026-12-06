@@ -2,6 +2,12 @@ name: Two-node online workspace move
 
 on:
   workflow_dispatch:
+    inputs:
+      mode:
+        description: Scenario to run on disposable hosted TopoLVM
+        type: choice
+        options: [move, startup]
+        default: move
   pull_request:
     paths:
       - '.github/workflows/online-workspace-move.yml'
@@ -51,12 +57,26 @@ jobs:
           sudo modprobe dm_thin_pool
           chmod +x "$RUNNER_TEMP/online-move-bin/memeloop-workspace-control"
       - name: Create an isolated two-worker TopoLVM cluster
+        env:
+          MWC_CI_STARTUP: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' }}
         run: bash tests/online-workspace-move/cluster.sh
       - name: Exercise failed and successful moves through the product
+        if: github.event_name != 'workflow_dispatch' || inputs.mode != 'startup'
         run: bash tests/online-workspace-move/move.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
-        if: always()
+        if: always() && (github.event_name != 'workflow_dispatch' || inputs.mode != 'startup')
         with:
           name: online-move-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/online-move/evidence
           if-no-files-found: warn
+      - name: Measure warm workspace startup at 1, 2, and 4 concurrent creates
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
+        timeout-minutes: 22
+        run: bash tests/online-workspace-move/startup.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
+        with:
+          name: hosted-topolvm-startup-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/online-move/evidence/startup/*.jsonl
+          if-no-files-found: error
+          retention-days: 7
