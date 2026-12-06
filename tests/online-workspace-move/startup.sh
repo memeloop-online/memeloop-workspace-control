@@ -24,6 +24,9 @@ now_ms() {
   read -r ticks _ < /proc/uptime
   printf '%s0\n' "${ticks/./}"
 }
+not_started() {
+  jq -nc --arg reason "$1" '{event:"startup_not_run",reason:$reason}' >> "$evidence/profile.jsonl"
+}
 
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" \
   '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:["warmup",1,2,4]}' \
@@ -45,7 +48,7 @@ jq -se --arg home "$home_class" --arg tmp "$tmp_class" '
       .class==$class and ((.capacity//"0"|bytes)>=4294967296)
       and ((.maximumVolumeSize//.capacity//"0"|bytes)>=1073741824))))
 ' "$evidence/profile.jsonl" >/dev/null || {
-  jq -nc '{event:"startup_not_run",reason:"insufficient_allocatable_or_advertised_capacity_for_wave_of_4"}' >> "$evidence/profile.jsonl"
+  not_started insufficient_allocatable_or_advertised_capacity_for_wave_of_4
   exit 1
 }
 k create namespace "$ns"
@@ -53,7 +56,16 @@ k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted \
   pod-security.kubernetes.io/enforce-version=v1.35 \
   "workspace.memeloop.dev/owner-installation=$installation" app.kubernetes.io/managed-by=memeloop-workspace-control
 k wait --for=create serviceaccount/default --timeout=30s
-helm template "$installation" deploy/helm/memeloop-workspace-control \
+# Match the verified Helm used by the Restricted K3s fixture. The runner's
+# Helm 3 render created the RoleBinding but omitted its namespaced Role.
+if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-max-time 60 \
+    https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz -o "$data/helm.tgz" ||
+  ! printf '%s  %s\n' c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3 "$data/helm.tgz" | sha256sum -c - ||
+  ! tar -xzf "$data/helm.tgz" -C "$data" linux-amd64/helm; then
+  not_started verified_helm_unavailable
+  exit 1
+fi
+"$data/linux-amd64/helm" template "$installation" deploy/helm/memeloop-workspace-control \
   --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
   --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
   --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' \
@@ -65,6 +77,13 @@ k config view --raw --minify --flatten -o json |
     .users=[{name:"controller",user:{token:($token|rtrimstr("\n"))}}]
   ' > "$data/controller.kubeconfig"
 rm "$data/controller.token"
+# This is the server's first Kubernetes request. Use its actual credential
+# so a missing Role or unusable kubeconfig fails before the benchmark.
+if ! k --kubeconfig "$data/controller.kubeconfig" --request-timeout=10s \
+    get networkpolicies.networking.k8s.io -o name >/dev/null 2>"$data/kube-preflight.err"; then
+  not_started controller_kubernetes_preflight_failed
+  exit 1
+fi
 
 export MWC_INSTALLATION_ID=$installation MWC_INSTANCE_ID=$installation
 export MWC_DATABASE_URL="sqlite://$data/ci.sqlite?mode=rwc"
@@ -82,14 +101,24 @@ unset token
 KUBECONFIG="$data/controller.kubeconfig" RUST_LOG=info "$bin" > "$data/controller.log" 2>&1 &
 controller=$!
 trap 'kill "$controller" 2>/dev/null || true' EXIT
+address=''
 for _ in {1..60}; do
-  kill -0 "$controller"
+  if ! kill -0 "$controller" 2>/dev/null; then
+    controller_exit=0
+    wait "$controller" || controller_exit=$?
+    jq -nc --rawfile log "$data/controller.log" --argjson code "$controller_exit" '
+      {event:"startup_not_run",reason:"controller_exited_before_listening",exit_code:$code,
+        kubernetes_client_configured:($log|contains("configured finite Kubernetes API requests")),
+        network_policies_refreshed:($log|contains("existing workspace network policies refreshed"))}
+    ' >> "$evidence/profile.jsonl"
+    exit 1
+  fi
   address=$(jq -Rr 'fromjson?|.fields|select(.message=="control plane listening")|.address' "$data/controller.log")
   if [[ -n $address ]]; then break; fi
   sleep 0.5
 done
-[[ $address == 127.0.0.1:* ]]
-curl -fsS --noproxy '*' --max-time 5 "http://$address/readyz" >/dev/null
+if [[ $address != 127.0.0.1:* ]]; then not_started controller_listener_timeout; exit 1; fi
+if ! curl -fsS --noproxy '*' --max-time 5 "http://$address/readyz" >/dev/null; then not_started controller_readiness_failed; exit 1; fi
 api() {
   local path=$1; shift
   curl -sS --noproxy '*' --max-time 10 -H "@$data/api.header" -H 'Content-Type: application/json' \
