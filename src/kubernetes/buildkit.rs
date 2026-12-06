@@ -128,14 +128,20 @@ fn start_script() -> &'static str {
 mkdir -p /var/lib/mwc-buildkit/bin /var/lib/mwc-buildkit/config \
   /var/lib/mwc-buildkit/runtime /var/lib/mwc-buildkit/state /var/lib/mwc-buildkit/tmp
 chmod 0700 /var/lib/mwc-buildkit/runtime
-# Publish the complete client in one rename. A BuildKit restart may occur
-# while a workspace session is already using the previous executable.
-client=$(mktemp /var/lib/mwc-buildkit/bin/.buildctl.XXXXXX)
+installed=/var/lib/mwc-buildkit/bin/buildctl
+client=
 config=
 trap 'rm -f -- "$client" "$config"' EXIT
-cp /usr/bin/buildctl "$client"
-chmod 0555 "$client"
-mv -fT -- "$client" /var/lib/mwc-buildkit/bin/buildctl
+# Reuse the installed client on restart. When it changes, publish it in one
+# rename so a workspace session can keep using the previous executable.
+if [ -L "$installed" ] || [ ! -f "$installed" ] ||
+   [ "$(stat -c '%a' -- "$installed")" != 555 ] ||
+   ! cmp -s /usr/bin/buildctl "$installed"; then
+  client=$(mktemp /var/lib/mwc-buildkit/bin/.buildctl.XXXXXX)
+  cp /usr/bin/buildctl "$client"
+  chmod 0555 "$client"
+  mv -fT -- "$client" "$installed"
+fi
 config=$(mktemp /var/lib/mwc-buildkit/config/.buildkitd.XXXXXX)
 cat > "$config" <<'CONFIG'
 root = "/var/lib/mwc-buildkit/state"
