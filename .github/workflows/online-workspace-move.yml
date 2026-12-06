@@ -9,9 +9,9 @@ on:
         options: [move, startup]
         default: move
       startup_wave:
-        description: Startup scenario only — baseline (1, 2, 4) or one wave of 8
+        description: Startup only — baseline, one wave of 8, or compare TopoLVM node workers
         type: choice
-        options: [baseline, '8']
+        options: [baseline, '8', node-workers-ab]
         default: baseline
   pull_request:
     paths:
@@ -75,10 +75,22 @@ jobs:
           path: ${{ runner.temp }}/online-move/evidence
           if-no-files-found: warn
       - name: Measure warm workspace startup at the selected concurrency
-        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && inputs.startup_wave != 'node-workers-ab'
         timeout-minutes: 22
         env:
           MWC_CI_STARTUP_WAVE: ${{ inputs.startup_wave }}
+        run: bash tests/online-workspace-move/startup.sh
+      - name: Verify provenance of the public TopoLVM node benchmark image
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && inputs.startup_wave == 'node-workers-ab'
+        timeout-minutes: 3
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash tests/online-workspace-move/benchmark-node-workers.sh
+      - name: Compare one vs two TopoLVM workers at eight concurrent creates
+        if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && inputs.startup_wave == 'node-workers-ab'
+        timeout-minutes: 46
+        env:
+          MWC_CI_STARTUP_WAVE: node-workers-ab
         run: bash tests/online-workspace-move/startup.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
