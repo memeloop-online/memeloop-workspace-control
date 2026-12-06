@@ -27,28 +27,38 @@ now_ms() {
 not_started() {
   jq -nc --arg reason "$1" '{event:"startup_not_run",reason:$reason}' >> "$evidence/profile.jsonl"
 }
+case ${MWC_CI_STARTUP_WAVE:-baseline} in
+  baseline) waves=(warmup 1 2 4); max_wave=4 ;;
+  8) waves=(warmup 8); max_wave=8 ;;
+  *) not_started unknown_startup_wave; exit 1 ;;
+esac
+run_plan=$(jq -nc '$ARGS.positional | map(if .=="warmup" then . else tonumber end)' --args "${waves[@]}")
 
-jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:["warmup",1,2,4]}' \
+jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson plan "$run_plan" \
+  '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 k get node "$node" -o json | jq -c '{event:"node_allocatable",allocatable:.status.allocatable}' >> "$evidence/profile.jsonl"
 kubectl --request-timeout=6s -n topolvm-system get csistoragecapacities.storage.k8s.io -o json | jq -c --arg node "$node" --arg home "$home_class" --arg tmp "$tmp_class" '
   [.items[] | select(.nodeTopology.matchLabels["topology.topolvm.io/node"]==$node and (.storageClassName==$home or .storageClassName==$tmp)) |
     {class:.storageClassName,capacity,maximumVolumeSize}] | {event:"csi_capacity",classes:.}
 ' >> "$evidence/profile.jsonl"
-# Each of the four wave members needs one 1 GiB claim in each thin pool.
-jq -se --arg home "$home_class" --arg tmp "$tmp_class" '
+quantity='
   def bytes: capture("^(?<n>[0-9]+)(?<u>Ki|Mi|Gi|Ti)?$") |
     (.n|tonumber) * ({"Ki":1024,"Mi":1048576,"Gi":1073741824,"Ti":1099511627776}[.u//""]//1);
-  (map(select(.event=="node_allocatable"))[0].allocatable |
-    ((.cpu | if endswith("m") then rtrimstr("m")|tonumber else tonumber*1000 end) >= 2000)
-    and ((.memory|bytes) >= 1073741824))
+  def cpu_millis: if endswith("m") then rtrimstr("m")|tonumber else tonumber*1000 end;
+'
+# One 1 GiB claim per workspace in each thin pool. The optional larger wave
+# checks scheduler requests using its warmup Pod rather than template CPU.
+jq -se --arg home "$home_class" --arg tmp "$tmp_class" --argjson count "$max_wave" "$quantity"'
+  ($count!=4 or (map(select(.event=="node_allocatable"))[0].allocatable |
+    ((.cpu|cpu_millis) >= 2000)
+    and ((.memory|bytes) >= 1073741824)))
   and (map(select(.event=="csi_capacity"))[0].classes as $classes |
     all(($home,$tmp); . as $class | any($classes[];
-      .class==$class and ((.capacity//"0"|bytes)>=4294967296)
+      .class==$class and ((.capacity//"0"|bytes)>=(1073741824*$count))
       and ((.maximumVolumeSize//.capacity//"0"|bytes)>=1073741824))))
 ' "$evidence/profile.jsonl" >/dev/null || {
-  not_started insufficient_allocatable_or_advertised_capacity_for_wave_of_4
+  not_started "insufficient_allocatable_or_advertised_capacity_for_wave_of_$max_wave"
   exit 1
 }
 k create namespace "$ns"
@@ -188,7 +198,8 @@ sample() {
       ([.items[]?|select(.kind=="Pod")][0]) as $pod |
       {pod:{uid:$pod.metadata.uid,created_at:$pod.metadata.creationTimestamp,
         node:$pod.spec.nodeName,conditions:[$pod.status.conditions[]?|select(.status=="True")|{type,at:.lastTransitionTime}],
-        requests:[($pod.spec.containers[]?, $pod.spec.initContainers[]?)|{name,requests:.resources.requests}],
+        requests:[($pod.spec.containers[]?|{name,requests:.resources.requests,init:false}),
+          ($pod.spec.initContainers[]?|{name,requests:.resources.requests,init:true})],
         init_finished:[$pod.status.initContainerStatuses[]?|{name,at:.state.terminated.finishedAt}],
         container_started:[$pod.status.containerStatuses[]?|{name,at:.state.running.startedAt}],
         image_id:[$pod.status.containerStatuses[]?|select(.name=="workspace")|.imageID]},
@@ -298,8 +309,36 @@ cleanup_sample() {
   return 1
 }
 
-for wave in warmup 1 2 4; do
+wave8_capacity() {
+  local fit
+  if ! fit=$(jq -nce --slurpfile profile "$evidence/profile.jsonl" --slurpfile warmup "$evidence/warmup-1.jsonl" \
+    --slurpfile accepted "$data/warmup-1/accepted.json" "$quantity"'
+    ($warmup[]|select(.phase=="observed_objects")|.details.pod.requests) as $containers |
+    def effective($key; parse):
+      [([$containers[]|select(.init|not)|(.requests[$key]//"0"|parse)]|add//0),
+        ([$containers[]|select(.init)|(.requests[$key]//"0"|parse)]|max//0)]|max;
+    ($profile[]|select(.event=="node_allocatable")|.allocatable) as $node |
+    {cpu_millis:effective("cpu";cpu_millis),memory_bytes:effective("memory";bytes),
+      ephemeral_bytes:effective("ephemeral-storage";bytes),pods:1} as $pod |
+    ($pod|map_values(. * 8)) as $need |
+    {event:"wave_capacity",wave:8,cpu_overcommit_ratio:$accepted[0].workspace.template.cpu_overcommit_ratio,
+      effective_request_per_pod:$pod,total_requested:$need,
+      fits_node_allocatable:(($node.cpu|cpu_millis)>=$need.cpu_millis and ($node.memory|bytes)>=$need.memory_bytes and
+        ($node["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($node.pods|tonumber)>=$need.pods)}
+  '); then
+    not_started wave_8_capacity_evidence_unavailable
+    return 1
+  fi
+  printf '%s\n' "$fit" >> "$evidence/profile.jsonl"
+  if ! jq -e '.fits_node_allocatable' <<< "$fit" >/dev/null; then
+    not_started wave_8_exceeds_node_allocatable
+    return 1
+  fi
+}
+
+for wave in "${waves[@]}"; do
   count=$wave; if [[ $wave == warmup ]]; then count=1; fi
+  if [[ $wave == 8 ]]; then wave8_capacity; fi
   if [[ $wave != warmup ]]; then
     if ! docker exec "$node" crictl inspecti "$image" >/dev/null; then
       jq -nc --arg wave "$wave" '{event:"wave_not_started",wave:$wave,reason:"warm_image_absent"}' >> "$evidence/profile.jsonl"

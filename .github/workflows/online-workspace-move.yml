@@ -8,6 +8,11 @@ on:
         type: choice
         options: [move, startup]
         default: move
+      startup_wave:
+        description: Startup scenario only — baseline (1, 2, 4) or one wave of 8
+        type: choice
+        options: [baseline, '8']
+        default: baseline
   pull_request:
     paths:
       - '.github/workflows/online-workspace-move.yml'
@@ -69,9 +74,11 @@ jobs:
           name: online-move-evidence-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/online-move/evidence
           if-no-files-found: warn
-      - name: Measure warm workspace startup at 1, 2, and 4 concurrent creates
+      - name: Measure warm workspace startup at the selected concurrency
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
         timeout-minutes: 22
+        env:
+          MWC_CI_STARTUP_WAVE: ${{ inputs.startup_wave }}
         run: bash tests/online-workspace-move/startup.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
