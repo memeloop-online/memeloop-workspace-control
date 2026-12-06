@@ -175,6 +175,7 @@ use super::{
         workspaces::WorkspaceSshConnection,
         workspaces::WorkspaceAppSshConnection,
         workspaces::SshPortStrategy,
+        runtime::ssh_endpoint_health::SshEndpointHealth,
         runtime::WorkspaceRuntimeStatus,
         runtime::WorkspaceRuntimeResponse,
         runtime::WorkspaceRuntimeEntry,

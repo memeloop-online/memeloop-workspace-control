@@ -331,6 +331,7 @@
   "metricsUnavailable": "Live metrics are still loading",
   "pvcCapacity": "Disk capacity",
   "ready": "Ready",
+  "workspaceSshNotResponding": "SSH not responding",
   "notReady": "Not ready",
   "operationsTitle": "Administration and operation records",
   "adminOnly": "This area is for system administrators and administrators of the current organization.",

@@ -13,6 +13,7 @@ pub(super) struct WorkspaceRuntimeDetails {
     pub(super) storage_pvcs: WorkspaceStoragePvcIdentities,
     pub(super) scratch_backing: StorageBacking,
     pub(super) node_name: Option<String>,
+    pub(super) running_pod_uid: Option<String>,
     pub(super) pods: Vec<PodRuntime>,
     pub(super) metrics: Vec<PodMetric>,
     pub(super) scheduling_events: Vec<PodEvent>,
@@ -80,6 +81,11 @@ pub(super) async fn fetch_workspace_runtime_details(
         node_name: show_runtime
             .then(|| active_pod_node_name(&pod_list.items))
             .flatten(),
+        running_pod_uid: pod_list
+            .items
+            .iter()
+            .filter_map(ssh_pod_uid)
+            .find_map(|(id, uid)| (id == workspace.id).then_some(uid)),
         pods,
         metrics,
         scheduling_events,

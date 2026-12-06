@@ -331,6 +331,7 @@
   "metricsUnavailable": "实时指标暂未返回",
   "pvcCapacity": "磁盘容量",
   "ready": "就绪",
+  "workspaceSshNotResponding": "SSH 暂无响应",
   "notReady": "未就绪",
   "operationsTitle": "管理与操作记录",
   "adminOnly": "此区域仅对系统管理员和当前组织管理员开放。",

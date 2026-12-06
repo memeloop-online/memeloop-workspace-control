@@ -79,6 +79,7 @@ pub struct AppState {
     organization_metrics: runtime::organization_metrics::OrganizationMetricsCache,
     storage_metrics: runtime::storage_metrics::StorageMetricsCache,
     pod_metrics: runtime::pod_metrics::PodMetricsCache,
+    ssh_endpoint_health: Option<runtime::ssh_endpoint_health::Sampler>,
 }
 
 impl AppState {
@@ -106,6 +107,7 @@ impl AppState {
             job_wakeup: None,
             organization_metrics: Default::default(),
             pod_metrics: Default::default(),
+            ssh_endpoint_health: None,
         }
     }
 
@@ -133,6 +135,7 @@ impl AppState {
             job_wakeup: None,
             organization_metrics: Default::default(),
             pod_metrics: Default::default(),
+            ssh_endpoint_health: None,
         }
     }
 
@@ -234,6 +237,16 @@ impl AppState {
 
     pub fn observability(&self) -> Observability {
         self.observability.clone()
+    }
+
+    pub fn spawn_ssh_endpoint_health(
+        &mut self,
+        observations: WorkspaceObservations,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (sampler, task) = runtime::ssh_endpoint_health::Sampler::spawn(observations, shutdown);
+        self.ssh_endpoint_health = Some(sampler);
+        task
     }
 
     pub fn spawn_pod_metrics(

@@ -39,6 +39,7 @@ fn ssh_route_follows_only_the_owned_ready_pod() {
     state.pods.insert(
         id,
         PodView {
+            ssh_pod_ip: None,
             uid: "pod-a".into(),
             node: Some("first-node".into()),
             generation: 7,
@@ -60,6 +61,56 @@ fn ssh_route_follows_only_the_owned_ready_pod() {
     assert_eq!(state.ready_workspace_node(id), None);
 }
 
+#[tokio::test]
+async fn ssh_probe_target_requires_the_current_owned_running_pod() {
+    let installation: InstallationId = "observer-ssh-probe".parse().unwrap();
+    let database = Database::connect("sqlite::memory:", installation.clone())
+        .await
+        .unwrap();
+    let observer = WorkspaceObservations::new(database, installation.clone());
+    let id = job().workspace_id;
+    let owner = format!("w-{}", workspace_short_id_for(id));
+    let mut pod: Pod = serde_json::from_value(json!({
+        "metadata": {
+            "name": format!("{owner}-0"),
+            "namespace": WORKSPACE_NAMESPACE,
+            "uid": "pod-a",
+            "labels": {
+                (OWNER_INSTALLATION_LABEL): installation.as_str(),
+                (WORKSPACE_ID_LABEL): id
+            },
+            "annotations": {(GENERATION): "7"},
+            "ownerReferences": [{
+                "apiVersion": "apps/v1",
+                "kind": "StatefulSet",
+                "name": owner,
+                "uid": "old-set",
+                "controller": true
+            }]
+        },
+        "spec": {"containers": []},
+        "status": {"phase": "Running", "podIP": "192.0.2.1"}
+    }))
+    .unwrap();
+    {
+        let mut state = observer.state.lock().unwrap();
+        state.sets.insert(id, ready_set());
+        Pod::update(&mut state, pod.clone(), installation.as_str(), false);
+    }
+    assert_eq!(observer.ssh_probe_target(id, 7), None);
+
+    pod.metadata.owner_references.as_mut().unwrap()[0].uid = "set-a".into();
+    {
+        let mut state = observer.state.lock().unwrap();
+        Pod::update(&mut state, pod, installation.as_str(), false);
+    }
+    assert_eq!(observer.ssh_probe_target(id, 6), None);
+    assert_eq!(
+        observer.ssh_probe_target(id, 7),
+        Some(("pod-a".into(), "192.0.2.1".parse().unwrap()))
+    );
+}
+
 #[test]
 fn running_workload_accepts_only_the_revision_retained_for_resize() {
     let job = job();
@@ -72,6 +123,7 @@ fn running_workload_accepts_only_the_revision_retained_for_resize() {
     state.pods.insert(
         job.workspace_id,
         PodView {
+            ssh_pod_ip: None,
             uid: "pod-a".into(),
             node: None,
             generation: 7,
@@ -250,6 +302,7 @@ fn pod_ready_fallback_requires_current_controller_revision_and_generation() {
     state.pods.insert(
         job.workspace_id,
         PodView {
+            ssh_pod_ip: None,
             uid: "pod-a".into(),
             node: None,
             generation: 7,
@@ -424,6 +477,7 @@ fn aggregate_catching_up_keeps_the_pod_ready_identity() {
     state.pods.insert(
         job.workspace_id,
         PodView {
+            ssh_pod_ip: None,
             uid: "pod-a".into(),
             node: None,
             generation: 7,
@@ -449,6 +503,7 @@ fn replaced_ready_pod_is_a_new_edge_even_when_aggregate_stays_ready() {
     state.pods.insert(
         job.workspace_id,
         PodView {
+            ssh_pod_ip: None,
             uid: "pod-a".into(),
             node: None,
             generation: 7,

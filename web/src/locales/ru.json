@@ -331,6 +331,7 @@
   "metricsUnavailable": "Метрики ещё не получены",
   "pvcCapacity": "Ёмкость диска",
   "ready": "Готово",
+  "workspaceSshNotResponding": "SSH не отвечает",
   "notReady": "Не готово",
   "operationsTitle": "Управление и журнал операций",
   "adminOnly": "Этот раздел доступен системным администраторам и администраторам текущей организации.",

@@ -149,6 +149,7 @@ struct SetView {
 #[derive(Clone)]
 struct PodView {
     uid: String,
+    ssh_pod_ip: Option<std::net::IpAddr>,
     node: Option<String>,
     generation: u64,
     owner_uid: String,
@@ -169,6 +170,27 @@ impl WorkspaceObservations {
     pub fn with_job_wakeup(mut self, job_wakeup: Arc<Notify>) -> Self {
         self.job_wakeup = job_wakeup;
         self
+    }
+
+    /// Current owned Running Pod identity for a diagnostic independent of readiness.
+    pub(crate) fn ssh_probe_target(
+        &self,
+        id: Uuid,
+        generation: u64,
+    ) -> Option<(String, std::net::IpAddr)> {
+        let state = self
+            .state
+            .lock()
+            .expect("workspace observations lock poisoned");
+        let set = state.sets.get(&id)?;
+        let pod = state.pods.get(&id)?;
+        (set.desired == 1
+            && !set.terminating
+            && set.generation == generation
+            && pod.generation == generation
+            && pod.owner_uid == set.uid)
+            .then_some(())?;
+        Some((pod.uid.clone(), pod.ssh_pod_ip?))
     }
 
     /// Live node of the owned Ready Pod, when the existing watches have observed it.
@@ -1116,6 +1138,15 @@ impl ObservedResource for Pod {
             return;
         }
         let ready = workspace_connection_ready(&object);
+        let ssh_pod_ip = object.status.as_ref().and_then(|status| {
+            let ip = status.pod_ip.as_deref()?;
+            (status.phase.as_deref() == Some("Running")
+                && object.metadata.deletion_timestamp.is_none()
+                && object.spec.as_ref()?.host_network != Some(true)
+                && status.host_ip.as_deref() != Some(ip))
+            .then(|| ip.parse().ok())
+            .flatten()
+        });
         let Some(uid) = object.metadata.uid else {
             return;
         };
@@ -1151,6 +1182,7 @@ impl ObservedResource for Pod {
             id,
             PodView {
                 uid,
+                ssh_pod_ip,
                 node: object.spec.and_then(|spec| spec.node_name),
                 generation,
                 owner_uid,

@@ -377,6 +377,7 @@ export interface WorkspaceRuntimeStatus {
   persistent_storage: WorkspaceStorageTelemetry;
   temporary_storage: WorkspaceStorageTelemetry;
   metrics_available: boolean;
+  ssh_endpoint_health: "available" | "unavailable" | "unknown";
   /** The Kubernetes node hosting the active workspace Pod, when scheduled. */
   node_name: string | null;
   pods: WorkspaceRuntimePod[];

@@ -81,6 +81,9 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     state.set_job_wakeup(job_wakeup.clone());
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     state.set_workspace_cluster_access(workspace_cluster_access);
+    let ssh_endpoint_health_handle = observations.as_ref().map(|observations| {
+        state.spawn_ssh_endpoint_health(observations.clone(), shutdown_tx.subscribe())
+    });
     configure_ssh_node_hosts(&mut state, observations)?;
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
@@ -126,9 +129,14 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         .await;
     let _ = shutdown_tx.send(true);
     await_background_tasks(worker_handle, internal_handle, kubernetes_background_handle).await?;
-    for handle in [incident_handle, storage_metrics_handle, pod_metrics_handle]
-        .into_iter()
-        .flatten()
+    for handle in [
+        incident_handle,
+        storage_metrics_handle,
+        pod_metrics_handle,
+        ssh_endpoint_health_handle,
+    ]
+    .into_iter()
+    .flatten()
     {
         handle.await?;
     }
