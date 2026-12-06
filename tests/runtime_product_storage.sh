@@ -601,7 +601,7 @@ for n in $(seq 1 30); do
  sleep 1
 done
 jq -e --arg config "$(jq -er .workspace_config_digest "$identity")" '.status.id==$config' "$out/public-workspace-image.json"
-rm "$inputs/workspace-image.tar"
+# The integrated worker rehearsal reuses this verified archive on the same runner.
 for image in \
  ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:cc408d2cb9c3fe457b206cffae4a15264ae15f037eac0b1f4dde86058d499012 \
  docker.io/moby/buildkit:v0.33.0-rootless@sha256:80b15f0735e87bab7bf59ec4d695dfb4a7cfb25521cf56dc75d6f256285b63ef \
