@@ -12,6 +12,7 @@ export KUBECONFIG=$lab/kubeconfig
 test "$(kubectl config current-context)" = kind-move
 ns=memeloop-workspace-control
 node=move-worker
+nodes=("$node")
 installation=online-startup-ci
 image=ghcr.io/memeloop-online/memeloop-workspace-control-workspace-rust@sha256:bf8fe7a669283da38740f9e39b991aa95becafc5af72183b0d31c1a84c6091d6
 home_class=mwc-ci-home
@@ -30,6 +31,7 @@ not_started() {
 case ${MWC_CI_STARTUP_WAVE:-baseline} in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
+  16) waves=(warmup-1 warmup-2 16); max_wave=8; nodes+=(move-worker2) ;;
   node-workers-ab)
     # shellcheck source=tests/online-workspace-move/benchmark-node-workers.sh
     source tests/online-workspace-move/benchmark-node-workers.sh
@@ -40,16 +42,21 @@ esac
 if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
   run_plan=$(jq -nc '$ARGS.positional|map({arm:.,workers:(.[:1]|tonumber),waves:["warmup",8]})' --args "${worker_arms[@]}")
 else
-  run_plan=$(jq -nc '$ARGS.positional | map(if .=="warmup" then . else tonumber end)' --args "${waves[@]}")
+  run_plan=$(jq -nc '$ARGS.positional | map(if startswith("warmup") then . else tonumber end)' --args "${waves[@]}")
 fi
 
-jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson plan "$run_plan" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
+jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" \
+  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
-k get node "$node" -o json | jq -c '{event:"node_allocatable",allocatable:.status.allocatable}' >> "$evidence/profile.jsonl"
-kubectl --request-timeout=6s -n topolvm-system get csistoragecapacities.storage.k8s.io -o json | jq -c --arg node "$node" --arg home "$home_class" --arg tmp "$tmp_class" '
-  [.items[] | select(.nodeTopology.matchLabels["topology.topolvm.io/node"]==$node and (.storageClassName==$home or .storageClassName==$tmp)) |
-    {class:.storageClassName,capacity,maximumVolumeSize}] | {event:"csi_capacity",classes:.}
+for target in "${nodes[@]}"; do
+  k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
+done >> "$evidence/profile.jsonl"
+kubectl --request-timeout=6s -n topolvm-system get csistoragecapacities.storage.k8s.io -o json | jq -c --argjson nodes "$pool_hosts" --arg home "$home_class" --arg tmp "$tmp_class" '
+  .items as $items | $nodes[] as $node |
+  {event:"csi_capacity",node:$node,classes:[$items[] |
+    select(.nodeTopology.matchLabels["topology.topolvm.io/node"]==$node and (.storageClassName==$home or .storageClassName==$tmp)) |
+    {class:.storageClassName,capacity,maximumVolumeSize}]}
 ' >> "$evidence/profile.jsonl"
 quantity='
   def bytes: capture("^(?<n>[0-9]+)(?<u>Ki|Mi|Gi|Ti)?$") |
@@ -62,7 +69,7 @@ jq -se --arg home "$home_class" --arg tmp "$tmp_class" --argjson count "$max_wav
   ($count!=4 or (map(select(.event=="node_allocatable"))[0].allocatable |
     ((.cpu|cpu_millis) >= 2000)
     and ((.memory|bytes) >= 1073741824)))
-  and (map(select(.event=="csi_capacity"))[0].classes as $classes |
+  and all(.[]|select(.event=="csi_capacity")|.classes; . as $classes |
     all(($home,$tmp); . as $class | any($classes[];
       .class==$class and ((.capacity//"0"|bytes)>=(1073741824*$count))
       and ((.maximumVolumeSize//.capacity//"0"|bytes)>=1073741824))))
@@ -119,7 +126,11 @@ printf 'Authorization: Bearer %s\n' "$token" > "$data/api.header"
 MWC_ADMIN_TOKEN="$token" "$bin" admin create-user --display-name 'Hosted startup CI' --system-admin > "$data/admin.log" 2>&1
 unset token
 : > "$data/controller.log"
-KUBECONFIG="$data/controller.kubeconfig" RUST_LOG=info "$bin" > "$data/controller.log" 2>&1 &
+controller_log_level=info
+if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == 16 ]]; then
+  controller_log_level=info,memeloop_workspace_control::kubernetes::client::apply=debug
+fi
+KUBECONFIG="$data/controller.kubeconfig" RUST_LOG="$controller_log_level" "$bin" > "$data/controller.log" 2>&1 &
 controller=$!
 finish_controller() {
   local clock_file
@@ -167,7 +178,7 @@ owner=$(api me --fail | jq -er '.user_id')
 org=$(api organizations --fail -H 'Idempotency-Key: startup-org' -d \
   "$(jq -nc --arg owner "$owner" '{name:"Hosted startup CI",owner_user_id:$owner}')" | jq -er '.id')
 api admin/node-pools/default --fail -X PUT -H 'Idempotency-Key: startup-pool' -d \
-  '{"display_name":"Hosted startup worker","placement":{"selector":{},"required_hosts":["move-worker"],"preferred_hosts":[]},"enabled":true}' >/dev/null
+  "$(jq -nc --argjson hosts "$pool_hosts" '{display_name:"Hosted startup worker",placement:{selector:{},required_hosts:$hosts,preferred_hosts:[]},enabled:true}')" >/dev/null
 api admin/images --fail -X PUT -H 'Idempotency-Key: startup-image' -d "$(jq -nc --arg image "$image" '{image:$image}')" >/dev/null
 template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
   "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
@@ -177,7 +188,7 @@ template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
 ssh-keygen -q -t ed25519 -N '' -f "$data/client"
 
 sample() {
-  local wave=$1 index=$2 barrier=$3
+  local wave=$1 index=$2 barrier=$3 target=$4 barrier_ms post_details
   local name="startup-$wave-$index" sample_dir="$data/$wave-$index" log="$evidence/$wave-$index.jsonl"
   local start deadline status id pod home tmp resources observed state='' port failure='' shell_result
   local pod_uid='' observed_uid phase_state condition pin_port host_alias login bound_volumes claim role scheduled_node
@@ -199,24 +210,26 @@ sample() {
   trap 'if [[ -n $forward ]]; then kill "$forward" 2>/dev/null || true; wait "$forward" 2>/dev/null || true; fi' EXIT
   mkdir -p "$sample_dir"
   jq -nc --arg name "$name" --arg org "$org" --arg owner "$owner" --arg template "$template" \
-    --arg node "$node" --rawfile pub "$data/client.pub" '
+    --arg node "$target" --rawfile pub "$data/client.pub" '
     {organization_id:$org,owner_id:$owner,template_id:$template,name:$name,node_pool:"default",node_name:$node,
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
         value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}
   ' > "$sample_dir/request.json"
   touch "$sample_dir/armed"
   until [[ -f $barrier ]]; do sleep 0.03; done
+  read -r barrier_ms < "$barrier"
   deadline=$((SECONDS + 150))
   if [[ $wave == warmup* ]]; then deadline=$((SECONDS + 240)); fi
   start=$(now_ms)
   wall_us=${EPOCHREALTIME/./}
   wall_ms=$((wall_us / 1000))
+  post_details="{\"target_node\":\"$target\",\"wave_offset_ms\":$((start - barrier_ms))}"
   if ! status=$(api workspaces -H "Idempotency-Key: $name" --data-binary "@$sample_dir/request.json" -o "$sample_dir/accepted.json" -w '%{http_code}'); then
-    mark post "$start"
+    mark post "$start" "$post_details"
     mark post_transport_failure; return 1
   fi
   observed=$(now_ms)
-  mark post "$start"
+  mark post "$start" "$post_details"
   mark post_response "$observed" "{\"http\":$((10#$status))}"
   if [[ $status != 201 ]]; then mark post_rejected; return 1; fi
   id=$(jq -er '.workspace.id' "$sample_dir/accepted.json")
@@ -290,7 +303,7 @@ sample() {
       fi
     fi
     scheduled_node=$(jq -r '.pod.node//empty' <<< "$state")
-    if [[ -n $scheduled_node && $scheduled_node != "$node" ]]; then failure=wrong_node; break; fi
+    if [[ -n $scheduled_node && $scheduled_node != "$target" ]]; then failure=wrong_node; break; fi
     if [[ -n $scheduled_node && -s $sample_dir/known_hosts && ! ${seen[strict_ssh]+x} ]]; then
       pin_port=$(jq -er '.ssh_connection.port|numbers' "$sample_dir/status.json")
       host_alias=$(jq -er '.ssh_connection.host_key_alias' "$sample_dir/status.json")
@@ -389,21 +402,21 @@ cleanup_sample() {
 }
 
 wave8_capacity() {
-  local warmup=$1 fit
+  local warmup=$1 target=${2:-$node} wave=${3:-8} fit
   if ! fit=$(jq -nce --slurpfile profile "$evidence/profile.jsonl" --slurpfile warmup_rows "$evidence/$warmup-1.jsonl" \
-    --slurpfile accepted "$data/$warmup-1/accepted.json" --arg warmup_name "$warmup" "$quantity"'
+    --slurpfile accepted "$data/$warmup-1/accepted.json" --arg warmup_name "$warmup" --arg node "$target" --argjson wave "$wave" "$quantity"'
     ($warmup_rows[]|select(.phase=="observed_objects")|.details.pod.requests) as $containers |
     def effective($key; parse):
       [([$containers[]|select(.init|not)|(.requests[$key]//"0"|parse)]|add//0),
         ([$containers[]|select(.init)|(.requests[$key]//"0"|parse)]|max//0)]|max;
-    ($profile[]|select(.event=="node_allocatable")|.allocatable) as $node |
+    ($profile[]|select(.event=="node_allocatable" and .node==$node)|.allocatable) as $alloc |
     {cpu_millis:effective("cpu";cpu_millis),memory_bytes:effective("memory";bytes),
       ephemeral_bytes:effective("ephemeral-storage";bytes),pods:1} as $pod |
     ($pod|map_values(. * 8)) as $need |
-    {event:"wave_capacity",wave:8,cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
+    {event:"wave_capacity",wave:$wave,node:$node,expected_on_node:8,cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
       effective_request_per_pod:$pod,total_requested:$need,
-      fits_node_allocatable:(($node.cpu|cpu_millis)>=$need.cpu_millis and ($node.memory|bytes)>=$need.memory_bytes and
-        ($node["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($node.pods|tonumber)>=$need.pods)}
+      fits_node_allocatable:(($alloc.cpu|cpu_millis)>=$need.cpu_millis and ($alloc.memory|bytes)>=$need.memory_bytes and
+        ($alloc["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($alloc.pods|tonumber)>=$need.pods)}
     + (if $warmup_name=="warmup" then {} else {warmup:$warmup_name} end)
   '); then
     not_started wave_8_capacity_evidence_unavailable
@@ -416,19 +429,73 @@ wave8_capacity() {
   fi
 }
 
+runner_resources() {
+  local point=$1 cpu memory raw_device raw_free container_root container_device container_free pools
+  cpu=$(nproc) || return 1
+  memory=$(free -b | awk '$1=="Mem:" {print $7}') || return 1
+  raw_device=$(stat -Lc %d "$lab") || return 1
+  raw_free=$(df -B1 --output=avail "$lab" | awk 'NR==2 {print $1}') || return 1
+  container_root=$(docker info --format '{{.DockerRootDir}}') || return 1
+  container_device=$(sudo stat -Lc %d "$container_root") || return 1
+  container_free=$(sudo df -B1 --output=avail "$container_root" | awk 'NR==2 {print $1}') || return 1
+  pools=$(sudo lvs --reportformat json --units b --nosuffix -o vg_name,lv_size,data_percent,metadata_percent \
+    mwc-ci-{1,2}-{home,scratch}/pool | jq -ce '[.report[].lv[] | (.vg_name|split("-")) as $vg |
+      {worker:($vg[2]|tonumber),role:$vg[3],bytes:(.lv_size|tonumber),
+      data_percent:(.data_percent|tonumber),metadata_percent:(.metadata_percent|tonumber)}] | select(length==4)') || return 1
+  jq -nc --arg point "$point" --argjson cpu "$cpu" --argjson memory "$memory" \
+    --argjson raw_device "$raw_device" --argjson raw_free "$raw_free" \
+    --argjson container_device "$container_device" --argjson container_free "$container_free" --argjson pools "$pools" '
+    {event:"runner_resources",wave:16,point:$point,cpu_millis:($cpu*1000),memory_available_bytes:$memory,thin_pools:$pools,
+      backings:([{device:$raw_device,purpose:"kind_kubelet_and_thin_backing",available_bytes:$raw_free},
+        {device:$container_device,purpose:"docker_storage",available_bytes:$container_free}] |
+        group_by(.device) | map({device:.[0].device,purposes:map(.purpose),available_bytes:(map(.available_bytes)|min)}))}
+  ' >> "$evidence/profile.jsonl"
+}
+
+wave16_runner_capacity() {
+  local fit
+  if ! runner_resources before_wave || ! fit=$(jq -sce '
+    map(select(.event=="wave_capacity" and .wave==16)) as $nodes |
+    select(($nodes|length)==2 and ($nodes|map(.node)|unique|length)==2) |
+    (reduce ($nodes[].total_requested|to_entries[]) as $request ({};
+      .[$request.key] += $request.value)) as $need |
+    (map(select(.event=="runner_resources" and .point=="before_wave"))|last) as $runner |
+    {event:"runner_capacity",wave:16,total_requested:$need,checks:{
+      cpu:($need.cpu_millis <= $runner.cpu_millis),memory:($need.memory_bytes <= $runner.memory_available_bytes),
+      ephemeral:all($runner.backings[]; .available_bytes >= $need.ephemeral_bytes),
+      thin_pool_space:all($runner.thin_pools[]; .data_percent < 100 and .metadata_percent < 100)}}
+  ' "$evidence/profile.jsonl"); then
+    not_started wave_16_runner_capacity_unavailable
+    return 1
+  fi
+  printf '%s\n' "$fit" >> "$evidence/profile.jsonl"
+  # Kubelet does not split the ephemeral request between its filesystems. When
+  # separate, require that headroom on each; CSI checks the separate PVC quotas.
+  if ! jq -e '.checks|all(.[]; .)' <<< "$fit" >/dev/null; then
+    not_started wave_16_runner_capacity_insufficient
+    return 1
+  fi
+}
+
 run_startup_wave() {
-  local wave=$1 count=$2 arm=${3:-} barrier barrier_deadline i pid failed
-  local -a pids
+  local wave=$1 count=$2 arm=${3:-} target barrier barrier_deadline i pid failed
+  local -a pids targets=("${4:-$node}")
+  if [[ $wave == 16 ]]; then targets=("${nodes[@]}"); fi
   if [[ $wave != warmup* ]]; then
-    if ! docker exec "$node" crictl inspecti "$image" >/dev/null; then
-      jq -nc --arg wave "$wave" '{event:"wave_not_started",wave:$wave,reason:"warm_image_absent"}' >> "$evidence/profile.jsonl"
-      exit 1
-    fi
+    for target in "${targets[@]}"; do
+      if ! docker exec "$target" crictl inspecti "$image" >/dev/null; then
+        jq -nc --arg wave "$wave" --arg node "$target" '{event:"wave_not_started",wave:$wave,node:$node,reason:"warm_image_absent"}' >> "$evidence/profile.jsonl"
+        exit 1
+      fi
+    done
     jq -nc --arg wave "$wave" '{event:"warm_image_present",wave:$wave}' >> "$evidence/profile.jsonl"
   fi
   barrier=$data/$wave.go
   pids=()
-  for ((i=1; i<=count; i++)); do sample "$wave" "$i" "$barrier" & pids+=("$!"); done
+  for ((i=1; i<=count; i++)); do
+    target=${targets[$(( (i - 1) * ${#targets[@]} / count ))]}
+    sample "$wave" "$i" "$barrier" "$target" & pids+=("$!")
+  done
   barrier_deadline=$((SECONDS + 15))
   for ((i=1; i<=count; i++)); do
     until [[ -f $data/$wave-$i/armed ]] || ((SECONDS>=barrier_deadline)); do sleep 0.03; done
@@ -439,10 +506,14 @@ run_startup_wave() {
       exit 1
     fi
   done
-  touch "$barrier"
+  now_ms > "$barrier.pending"
+  mv "$barrier.pending" "$barrier"
   failed=0
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   if [[ -n $arm ]]; then worker_wave_evidence "$arm" "$wave" "$count" || true; fi
+  if [[ $wave == 16 ]]; then
+    runner_resources before_cleanup || printf '%s\n' '{"event":"runner_resources_unavailable","wave":16,"point":"before_cleanup"}' >> "$evidence/profile.jsonl"
+  fi
   # Keep every sample alive until all wave probes have reached a terminal state.
   pids=()
   for ((i=1; i<=count; i++)); do cleanup_sample "$wave" "$i" & pids+=("$!"); done
@@ -454,6 +525,13 @@ run_startup_wave() {
 
 if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
   benchmark_node_workers "$node" "$evidence"
+elif [[ ${MWC_CI_STARTUP_WAVE:-baseline} == 16 ]]; then
+  run_startup_wave warmup-1 1 '' "${nodes[0]}"
+  run_startup_wave warmup-2 1 '' "${nodes[1]}"
+  wave8_capacity warmup-1 "${nodes[0]}" 16
+  wave8_capacity warmup-2 "${nodes[1]}" 16
+  wave16_runner_capacity
+  run_startup_wave 16 16
 else
   for wave in "${waves[@]}"; do
     count=$wave; if [[ $wave == warmup ]]; then count=1; fi
