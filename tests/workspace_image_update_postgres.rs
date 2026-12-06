@@ -4,7 +4,7 @@ use memeloop_workspace_control::{
         CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, StorageError,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
-    workspaces::{AccessMode, WorkspaceAction, WorkspaceObservation},
+    workspaces::{AccessMode, WorkspaceAction, WorkspaceObservation, WorkspaceState},
 };
 use uuid::Uuid;
 
@@ -12,7 +12,7 @@ const OLD_IMAGE: &str = "registry.example/workspace@sha256:aaaaaaaaaaaaaaaaaaaaa
 const NEW_IMAGE: &str = "registry.example/workspace@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 #[tokio::test]
-async fn postgres_updates_a_locked_stopped_workspace_image() {
+async fn postgres_updates_a_locked_workspace_image_and_can_restart_it() {
     let Ok(database_url) = std::env::var("MWC_TEST_POSTGRES_URL") else {
         eprintln!("skipping PostgreSQL image update test: MWC_TEST_POSTGRES_URL is not set");
         return;
@@ -137,10 +137,18 @@ async fn postgres_updates_a_locked_stopped_workspace_image() {
         .unwrap();
 
     let updated = database
-        .update_stopped_workspace_image(stopped.id, NEW_IMAGE, stopped.generation, admin.user_id, 7)
+        .update_workspace_image(
+            stopped.id,
+            NEW_IMAGE,
+            stopped.generation,
+            false,
+            admin.user_id,
+            7,
+        )
         .await
         .unwrap();
     assert_eq!(updated.template.image, NEW_IMAGE);
+    assert_eq!(updated.state, WorkspaceState::Stopped);
     assert_eq!(
         updated.template.storage_policy,
         workspace.template.storage_policy
@@ -148,16 +156,52 @@ async fn postgres_updates_a_locked_stopped_workspace_image() {
     assert_eq!(updated.generation, stopped.generation + 1);
     assert!(matches!(
         database
-            .update_stopped_workspace_image(
+            .update_workspace_image(
                 stopped.id,
                 NEW_IMAGE,
                 stopped.generation,
+                false,
                 admin.user_id,
                 8
             )
             .await,
         Err(StorageError::WorkspaceImageUpdateConflict)
     ));
+    let starting = database
+        .request_workspace_action(workspace.id, WorkspaceAction::Start, admin.user_id, 9)
+        .await
+        .unwrap();
+    let ready = database
+        .record_workspace_observation(
+            starting.id,
+            starting.generation,
+            WorkspaceObservation::Ready,
+            admin.user_id,
+            10,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let restarted = database
+        .update_workspace_image(
+            ready.id,
+            OLD_IMAGE,
+            ready.generation,
+            true,
+            admin.user_id,
+            11,
+        )
+        .await
+        .unwrap();
+    let persisted = database.get_workspace(ready.id).await.unwrap();
+    assert_eq!(restarted.state, WorkspaceState::Restarting);
+    assert_eq!(persisted.state, WorkspaceState::Restarting);
+    assert_eq!(persisted.generation, ready.generation + 1);
+    assert_eq!(persisted.template.image, OLD_IMAGE);
+    assert_eq!(
+        persisted.template.storage_policy,
+        ready.template.storage_policy
+    );
     let events = database
         .list_events(organization.id, Some(stopped.id), 20)
         .await
@@ -165,7 +209,9 @@ async fn postgres_updates_a_locked_stopped_workspace_image() {
     assert!(
         events
             .iter()
-            .any(|event| event.kind == "workspace.image_updated")
+            .any(|event| event.kind == "workspace.image_updated"
+                && event.payload["image"] == OLD_IMAGE
+                && event.payload["generation"] == persisted.generation)
     );
 
     drop(database);

@@ -81,7 +81,9 @@ MWC 将持久用户数据与可再生数据分离：
 ## 更新镜像
 
 工作区镜像可通过 `PUT /api/v1/workspaces/{workspace_id}/image` 原地更新，
-同样受 Image Contract v1 白名单约束。变更在下一次启动时生效。
+同样受 Image Contract v1 白名单约束。已停止的工作区会在下次启动时使用新镜像。
+就绪的工作区须传入 `restart: true` 和当前 `expected_generation`。系统会重启 Pod，
+保留当前挂载的 Home 和临时盘。运行中的进程和 SSH 会话会中断；工作区重新就绪后可使用新镜像。
 
 ## 运行时观测
 

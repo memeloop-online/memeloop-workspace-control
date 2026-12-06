@@ -92,7 +92,11 @@ org=$(api organizations -H 'Idempotency-Key: move-org' -d \
 api admin/node-pools/default -X PUT -H 'Idempotency-Key: move-pool' -d \
   '{"display_name":"CI nodes","placement":{"selector":{},"required_hosts":["move-worker","move-worker2"],"preferred_hosts":[]},"enabled":true}' >/dev/null
 image=ghcr.io/memeloop-online/memeloop-workspace-control-workspace@sha256:93360d7ff4ab3d1c46e87eb156f3ba5c6367b0b5c816491a3f1d00e72aafd379
+# The published sha-3962491 linux/amd64 manifest and its OCI config digest.
+restart_image=ghcr.io/memeloop-online/memeloop-workspace-control-workspace@sha256:9719e4ef29c042a520cccff687edc709c78ad8917c72b26cd0cbf6466fad459a
+restart_config=sha256:3db4feec139332f0c1267f09230c29acaecce49e6fcabfd05aff97b96a431df0
 api admin/images -X PUT -H 'Idempotency-Key: move-image' -d "$(jq -nc --arg image "$image" '{image:$image}')" >/dev/null
+api admin/images -X PUT -H 'Idempotency-Key: restart-image' -d "$(jq -nc --arg image "$restart_image" '{image:$image}')" >/dev/null
 template=$(api templates -H 'Idempotency-Key: move-template' -d \
   "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
     metadata:{name:"CI move"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,
@@ -115,24 +119,63 @@ await_ready() {
 }
 exec_workspace() { w exec "$pod" -c workspace -- sh -euc "$@"; }
 pod_node() { w get "pod/$pod" -o jsonpath='{.spec.nodeName}'; }
+snapshot_volumes() {
+  local phase=$1 pod_json=$2 volume mount claim
+  for volume in home temporary; do
+    mount=/tmp
+    if [[ $volume == home ]]; then mount=/workspace; fi
+    claim=$(jq -er --arg path "$mount" '
+      (.spec.containers[]|select(.name=="workspace")|.volumeMounts[]|select(.mountPath==$path).name) as $v |
+      .spec.volumes[]|select(.name==$v)|.persistentVolumeClaim.claimName' "$pod_json")
+    w get pvc "$claim" -o json > "$dir/$volume-claim.json"
+    kubectl get pv "$(jq -er .spec.volumeName "$dir/$volume-claim.json")" -o json |
+      jq -e --slurpfile claim "$dir/$volume-claim.json" '
+        $claim[0] as $pvc | select($pvc.status.phase=="Bound" and $pvc.metadata.deletionTimestamp==null and
+          .spec.csi.driver=="topolvm.io" and .spec.claimRef.uid==$pvc.metadata.uid) |
+        {name:$pvc.metadata.name,uid:$pvc.metadata.uid,class:.spec.storageClassName,pv:.metadata.uid,handle:.spec.csi.volumeHandle}' \
+        > "$dir/evidence/$phase-$volume.json"
+  done
+}
 await_ready
 test "$(pod_node)" = move-worker
 exec_workspace 'for d in /workspace /tmp; do printf "before\n" > "$d/move-marker"; done; sync'
 w get "pod/$pod" -o json > "$dir/original-pod.json"
+snapshot_volumes original "$dir/original-pod.json"
+
+# Default TMP has no explicit binding. Using Stop here would delete the claim.
+generation=$(jq -er '.workspace | select(.scratch_volume_binding==null) | .generation' "$dir/workspace.json")
+restart_generation=$((generation+1))
+api "workspaces/$id/image" -X PUT -H 'Idempotency-Key: restart-workspace-image' -d \
+  "$(jq -nc --arg image "$restart_image" --argjson g "$generation" \
+    '{image:$image,expected_generation:$g,restart:true}')" > "$dir/restart-accepted.json"
+jq -e --arg image "$restart_image" --argjson g "$restart_generation" \
+  '.workspace | .state=="restarting" and .generation==$g and .image==$image' "$dir/restart-accepted.json" >/dev/null
+await_ready
+jq -e --arg image "$restart_image" --argjson g "$restart_generation" \
+  '.workspace | .generation==$g and .image==$image and .scratch_volume_binding==null' "$dir/workspace.json" >/dev/null
+w wait --for=condition=Ready "pod/$pod" --timeout=30s
+w get "pod/$pod" -o json > "$dir/restarted-pod.json"
+jq -e --arg image "$restart_image" --arg manifest "${restart_image##*@}" --arg config "$restart_config" \
+  --arg g "$restart_generation" --slurpfile original "$dir/original-pod.json" '
+  .metadata.uid!=$original[0].metadata.uid and .metadata.deletionTimestamp==null and
+  .metadata.annotations["workspace.memeloop.dev/generation"]==$g and .spec.nodeName==$original[0].spec.nodeName and
+  any(.spec.containers[]; .name=="workspace" and .image==$image) and
+  any(.status.conditions[]; .type=="Ready" and .status=="True") and
+  any(.status.containerStatuses[]; .name=="workspace" and .ready and
+    (.imageID | endswith($manifest) or endswith($config)))' \
+  "$dir/restarted-pod.json" >/dev/null
+snapshot_volumes restarted "$dir/restarted-pod.json"
 for volume in home temporary; do
-  mount=/tmp
-  if [[ $volume == home ]]; then mount=/workspace; fi
-  claim=$(jq -er --arg path "$mount" '
-    . as $pod | (.spec.containers[]|select(.name=="workspace")|.volumeMounts[]|select(.mountPath==$path).name) as $v |
-    .spec.volumes[]|select(.name==$v) |
-    .persistentVolumeClaim.claimName // (select(.ephemeral != null) | $pod.metadata.name+"-"+$v)' "$dir/original-pod.json")
-  w get pvc "$claim" -o json > "$dir/$volume-claim.json"
-  kubectl get pv "$(jq -er .spec.volumeName "$dir/$volume-claim.json")" -o json |
-    jq -e --slurpfile claim "$dir/$volume-claim.json" \
-      'select(.spec.csi.driver=="topolvm.io") | {name:$claim[0].metadata.name,uid:$claim[0].metadata.uid,
-        class:.spec.storageClassName,pv:.metadata.uid,handle:.spec.csi.volumeHandle}' \
-      > "$dir/evidence/original-$volume.json"
+  cmp "$dir/evidence/original-$volume.json" "$dir/evidence/restarted-$volume.json"
 done
+marker_checksum=$(printf 'before\n' | sha256sum | cut -d ' ' -f 1)
+exec_workspace 'for d in /workspace /tmp; do printf "%s  %s\n" "$1" "$d/move-marker" | sha256sum --check --status; done' sh "$marker_checksum"
+jq --slurpfile original "$dir/original-pod.json" --slurpfile accepted "$dir/restart-accepted.json" \
+  --slurpfile ready "$dir/workspace.json" '
+  {old_pod_uid:$original[0].metadata.uid,new_pod_uid:.metadata.uid,node:.spec.nodeName,
+   accepted:($accepted[0].workspace|{state,generation,image}), ready:($ready[0].workspace|{state,generation}),
+   image_id:(.status.containerStatuses[]|select(.name=="workspace")|.imageID)}' \
+  "$dir/restarted-pod.json" > "$dir/evidence/restarted-pod.json"
 
 for outcome in failed completed; do
   generation=$(jq -er .workspace.generation "$dir/workspace.json")

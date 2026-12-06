@@ -228,6 +228,19 @@ async fn growth_reserves_home_and_commits_the_applied_size_without_a_new_revisio
             .await,
         Err(StorageError::WorkspaceStorageGrowthConflict)
     ));
+    assert!(matches!(
+        database
+            .update_workspace_image(
+                ready.id,
+                REPLACEMENT_IMAGE,
+                ready.generation,
+                true,
+                admin,
+                10
+            )
+            .await,
+        Err(StorageError::WorkspaceStorageGrowthConflict)
+    ));
     database
         .apply_storage_growth(ready.id, &growth(), 11)
         .await
@@ -1537,10 +1550,11 @@ async fn active_operation_blocks_lifecycle_and_all_storage_mutations() {
     ));
     assert!(matches!(
         database
-            .update_stopped_workspace_image(
+            .update_workspace_image(
                 stopped.id,
                 REPLACEMENT_IMAGE,
                 current.generation,
+                false,
                 actor,
                 8
             )

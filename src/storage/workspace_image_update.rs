@@ -13,12 +13,13 @@ use super::{
 };
 
 impl Database {
-    /// Atomically changes the image in a stopped workspace's immutable template snapshot.
-    pub async fn update_stopped_workspace_image(
+    /// Changes a stopped workspace's image, or applies it to a ready workspace on restart.
+    pub async fn update_workspace_image(
         &self,
         workspace_id: Uuid,
         image: &str,
         expected_generation: u64,
+        restart: bool,
         actor_user_id: Uuid,
         now: i64,
     ) -> Result<Workspace, StorageError> {
@@ -26,6 +27,7 @@ impl Database {
         let update = ImageUpdate {
             image,
             expected_generation,
+            restart,
             actor_user_id,
             now,
         };
@@ -86,8 +88,26 @@ impl Database {
 struct ImageUpdate<'a> {
     image: &'a str,
     expected_generation: u64,
+    restart: bool,
     actor_user_id: Uuid,
     now: i64,
+}
+
+impl ImageUpdate<'_> {
+    fn required_state(self) -> WorkspaceState {
+        if self.restart {
+            WorkspaceState::Ready
+        } else {
+            WorkspaceState::Stopped
+        }
+    }
+
+    fn check_current(self, workspace: &Workspace) -> Result<(), StorageError> {
+        (workspace.state == self.required_state()
+            && workspace.generation == self.expected_generation)
+            .then_some(())
+            .ok_or(StorageError::WorkspaceImageUpdateConflict)
+    }
 }
 
 async fn update_sqlite(
@@ -99,16 +119,22 @@ async fn update_sqlite(
 ) -> Result<(), StorageError> {
     super::workspace_storage_shrink::guard_sqlite(connection, installation_id, workspace.id)
         .await?;
-    ensure_stopped_at_generation(workspace, update.expected_generation)?;
+    update.check_current(workspace)?;
+    if update.restart {
+        super::workspace_storage_growth::guard_sqlite(connection, installation_id, workspace.id)
+            .await?;
+    }
     ensure_image_allowed_sqlite(connection, installation_id, update.image).await?;
-    let snapshot_yaml = apply_image(workspace, snapshot_yaml, update.image, update.now)?;
-    let affected = sqlx::query("UPDATE workspaces SET image = ?1, template_snapshot_yaml = ?2, generation = ?3, updated_at = ?4 WHERE installation_id = ?5 AND id = ?6 AND state = 'stopped' AND generation = ?7")
+    let snapshot_yaml = apply_image(workspace, snapshot_yaml, update)?;
+    let affected = sqlx::query("UPDATE workspaces SET image = ?1, template_snapshot_yaml = ?2, generation = ?3, updated_at = ?4, state = ?5 WHERE installation_id = ?6 AND id = ?7 AND state = ?8 AND generation = ?9")
         .bind(update.image)
         .bind(snapshot_yaml)
         .bind(as_i64(workspace.generation)?)
         .bind(update.now)
+        .bind(workspace.state.as_str())
         .bind(installation_id)
         .bind(workspace.id.to_string())
+        .bind(update.required_state().as_str())
         .bind(as_i64(update.expected_generation)?)
         .execute(&mut *connection)
         .await?
@@ -135,16 +161,22 @@ async fn update_postgres(
 ) -> Result<(), StorageError> {
     super::workspace_storage_shrink::guard_postgres(connection, installation_id, workspace.id)
         .await?;
-    ensure_stopped_at_generation(workspace, update.expected_generation)?;
+    update.check_current(workspace)?;
+    if update.restart {
+        super::workspace_storage_growth::guard_postgres(connection, installation_id, workspace.id)
+            .await?;
+    }
     ensure_image_allowed_postgres(connection, installation_id, update.image).await?;
-    let snapshot_yaml = apply_image(workspace, snapshot_yaml, update.image, update.now)?;
-    let affected = sqlx::query("UPDATE workspaces SET image = $1, template_snapshot_yaml = $2, generation = $3, updated_at = $4 WHERE installation_id = $5 AND id = $6 AND state = 'stopped' AND generation = $7")
+    let snapshot_yaml = apply_image(workspace, snapshot_yaml, update)?;
+    let affected = sqlx::query("UPDATE workspaces SET image = $1, template_snapshot_yaml = $2, generation = $3, updated_at = $4, state = $5 WHERE installation_id = $6 AND id = $7 AND state = $8 AND generation = $9")
         .bind(update.image)
         .bind(snapshot_yaml)
         .bind(as_i64(workspace.generation)?)
         .bind(update.now)
+        .bind(workspace.state.as_str())
         .bind(installation_id)
         .bind(workspace.id.to_string())
+        .bind(update.required_state().as_str())
         .bind(as_i64(update.expected_generation)?)
         .execute(&mut *connection)
         .await?
@@ -160,15 +192,6 @@ async fn update_postgres(
         update.now,
     )
     .await
-}
-
-fn ensure_stopped_at_generation(
-    workspace: &Workspace,
-    expected_generation: u64,
-) -> Result<(), StorageError> {
-    (workspace.state == WorkspaceState::Stopped && workspace.generation == expected_generation)
-        .then_some(())
-        .ok_or(StorageError::WorkspaceImageUpdateConflict)
 }
 
 async fn ensure_image_allowed_sqlite(
@@ -204,18 +227,20 @@ async fn ensure_image_allowed_postgres(
 fn apply_image(
     workspace: &mut Workspace,
     snapshot_yaml: &str,
-    image: &str,
-    now: i64,
+    update: ImageUpdate<'_>,
 ) -> Result<String, StorageError> {
     let mut snapshot = WorkspaceTemplateDocument::parse(snapshot_yaml)
         .map_err(|_| StorageError::InvalidWorkspace)?;
-    snapshot.spec.image = image.to_owned();
-    workspace.template.image = image.to_owned();
+    snapshot.spec.image = update.image.to_owned();
+    workspace.template.image = update.image.to_owned();
+    if update.restart {
+        workspace.state = WorkspaceState::Restarting;
+    }
     workspace.generation = workspace
         .generation
         .checked_add(1)
         .ok_or(StorageError::InvalidWorkspace)?;
-    workspace.updated_at = now;
+    workspace.updated_at = update.now;
     snapshot
         .to_yaml()
         .map_err(|_| StorageError::InvalidWorkspace)
@@ -242,7 +267,7 @@ async fn record_side_effects_sqlite(
         .bind(actor_user_id.to_string())
         .bind(workspace.organization_id.to_string())
         .bind(workspace.id.to_string())
-        .bind(serde_json::json!({"image": workspace.template.image, "generation": workspace.generation}).to_string())
+        .bind(image_audit_metadata(workspace))
         .bind(now)
         .execute(&mut *connection)
         .await?;
@@ -276,7 +301,7 @@ async fn record_side_effects_postgres(
         .bind(actor_user_id.to_string())
         .bind(workspace.organization_id.to_string())
         .bind(workspace.id.to_string())
-        .bind(serde_json::json!({"image": workspace.template.image, "generation": workspace.generation}).to_string())
+        .bind(image_audit_metadata(workspace))
         .bind(now)
         .execute(&mut *connection)
         .await?;
@@ -287,6 +312,15 @@ async fn record_side_effects_postgres(
         now,
     )
     .await
+}
+
+fn image_audit_metadata(workspace: &Workspace) -> String {
+    serde_json::json!({
+        "image": workspace.template.image,
+        "generation": workspace.generation,
+        "restart": workspace.state == WorkspaceState::Restarting,
+    })
+    .to_string()
 }
 
 fn validate_pinned_image(image: &str) -> Result<(), StorageError> {

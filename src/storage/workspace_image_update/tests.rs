@@ -12,7 +12,7 @@ use super::*;
 const OLD_IMAGE: &str = "registry.example/workspace@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const NEW_IMAGE: &str = "registry.example/workspace@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
-async fn stopped_workspace() -> (Database, Workspace, Uuid) {
+async fn workspace_fixture() -> (Database, Workspace, Uuid) {
     let database = Database::connect("sqlite::memory:", "image-update-test".parse().unwrap())
         .await
         .unwrap();
@@ -77,7 +77,7 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
             CreateWorkspace {
                 organization_id: organization.id,
                 owner_id: admin.user_id,
-                name: "Stopped image update".to_owned(),
+                name: "Image update".to_owned(),
                 template_id: template.id,
                 resources: None,
                 temporary_storage_gib: None,
@@ -91,8 +91,13 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
         )
         .await
         .unwrap();
+    (database, workspace, admin.user_id)
+}
+
+async fn stopped_workspace() -> (Database, Workspace, Uuid) {
+    let (database, workspace, admin) = workspace_fixture().await;
     let stopping = database
-        .request_workspace_action(workspace.id, WorkspaceAction::Stop, admin.user_id, 5)
+        .request_workspace_action(workspace.id, WorkspaceAction::Stop, admin, 5)
         .await
         .unwrap();
     let stopped = database
@@ -100,20 +105,20 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
             stopping.id,
             stopping.generation,
             WorkspaceObservation::Stopped,
-            admin.user_id,
+            admin,
             6,
         )
         .await
         .unwrap()
         .unwrap();
-    (database, stopped, admin.user_id)
+    (database, stopped, admin)
 }
 
 #[tokio::test]
 async fn updates_both_image_copies_and_records_image_specific_side_effects() {
     let (database, stopped, admin) = stopped_workspace().await;
     let updated = database
-        .update_stopped_workspace_image(stopped.id, NEW_IMAGE, stopped.generation, admin, 7)
+        .update_workspace_image(stopped.id, NEW_IMAGE, stopped.generation, false, admin, 7)
         .await
         .unwrap();
     assert_eq!(updated.template.image, NEW_IMAGE);
@@ -175,14 +180,63 @@ async fn updates_both_image_copies_and_records_image_specific_side_effects() {
 }
 
 #[tokio::test]
+async fn ready_image_update_persists_a_restart_and_one_reconcile_job() {
+    let (database, workspace, admin) = workspace_fixture().await;
+    let ready = database
+        .record_workspace_observation(
+            workspace.id,
+            workspace.generation,
+            WorkspaceObservation::Ready,
+            admin,
+            5,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let updated = database
+        .update_workspace_image(ready.id, NEW_IMAGE, ready.generation, true, admin, 6)
+        .await
+        .unwrap();
+    assert_eq!(updated.state, WorkspaceState::Restarting);
+    let persisted = database.get_workspace(ready.id).await.unwrap();
+    assert_eq!(persisted.state, WorkspaceState::Restarting);
+    assert_eq!(persisted.generation, ready.generation + 1);
+    assert_eq!(persisted.template.image, NEW_IMAGE);
+    assert_eq!(
+        persisted.template.storage_policy,
+        ready.template.storage_policy
+    );
+    assert_eq!(
+        persisted.scratch_volume_binding,
+        ready.scratch_volume_binding
+    );
+
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!();
+    };
+    let jobs: Vec<String> = sqlx::query_scalar(
+        "SELECT payload_json FROM jobs WHERE workspace_id = ?1 AND kind = 'reconcile_workspace' AND created_at = 6",
+    )
+    .bind(ready.id.to_string())
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(jobs.len(), 1);
+    let job: serde_json::Value = serde_json::from_str(&jobs[0]).unwrap();
+    assert_eq!(job["reason"], "image_updated");
+    assert_eq!(job["generation"], persisted.generation);
+}
+
+#[tokio::test]
 async fn rejects_unpinned_nonhex_or_stale_updates_without_writing() {
     let (database, stopped, admin) = stopped_workspace().await;
     assert!(matches!(
         database
-            .update_stopped_workspace_image(
+            .update_workspace_image(
                 stopped.id,
                 "registry.example/workspace:next",
                 stopped.generation,
+                false,
                 admin,
                 7
             )
@@ -192,10 +246,11 @@ async fn rejects_unpinned_nonhex_or_stale_updates_without_writing() {
     let nonhex_digest = format!("registry.example/workspace@sha256:{}g", "a".repeat(63));
     assert!(matches!(
         database
-            .update_stopped_workspace_image(
+            .update_workspace_image(
                 stopped.id,
                 &nonhex_digest,
                 stopped.generation,
+                false,
                 admin,
                 7
             )
@@ -204,7 +259,14 @@ async fn rejects_unpinned_nonhex_or_stale_updates_without_writing() {
     ));
     assert!(matches!(
         database
-            .update_stopped_workspace_image(stopped.id, NEW_IMAGE, stopped.generation + 1, admin, 7)
+            .update_workspace_image(
+                stopped.id,
+                NEW_IMAGE,
+                stopped.generation + 1,
+                false,
+                admin,
+                7
+            )
             .await,
         Err(StorageError::WorkspaceImageUpdateConflict)
     ));
