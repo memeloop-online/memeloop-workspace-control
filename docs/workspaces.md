@@ -114,7 +114,11 @@ that node. Changing placement does not move storage.
 
 A workspace's image can be updated in place through
 `PUT /api/v1/workspaces/{workspace_id}/image`, subject to the same Image
-Contract v1 allowlist. The change is reconciled on the next start.
+Contract v1 allowlist. On a stopped workspace the image is used at the next start.
+For a ready workspace, send `restart: true` with the current `expected_generation`.
+The update schedules a restart of its Pod, leaving the mounted Home and temporary
+volume claims in place. Running processes and SSH sessions are interrupted; the
+new image is available when the workspace returns to Ready.
 
 ## Runtime inspection
 

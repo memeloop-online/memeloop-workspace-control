@@ -25,6 +25,9 @@ use crate::storage::IdempotencyDecision;
 pub(super) struct UpdateWorkspaceImageRequest {
     pub image: String,
     pub expected_generation: u64,
+    /// Update a ready workspace and schedule its normal restart without stopping it first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub restart: bool,
 }
 
 #[utoipa::path(
@@ -36,7 +39,7 @@ pub(super) struct UpdateWorkspaceImageRequest {
         ("Idempotency-Key" = String, Header, description = "Unique key for this request")
     ),
     responses(
-        (status = 200, description = "Stopped workspace image updated", body = super::workspaces::WorkspaceResponse),
+        (status = 200, description = "Workspace image updated; restart scheduled if requested", body = super::workspaces::WorkspaceResponse),
         (status = 400, body = super::ErrorEnvelope),
         (status = 401, body = super::ErrorEnvelope),
         (status = 403, body = super::ErrorEnvelope),
@@ -83,10 +86,11 @@ pub(super) async fn update(
     }
     let workspace = match state
         .database
-        .update_stopped_workspace_image(
+        .update_workspace_image(
             workspace_id,
             &request.image,
             request.expected_generation,
+            request.restart,
             actor.user_id,
             now,
         )

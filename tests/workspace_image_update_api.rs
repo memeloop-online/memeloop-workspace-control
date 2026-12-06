@@ -159,16 +159,24 @@ async fn app() -> (
     )
 }
 
-fn request(token: &str, workspace_id: uuid::Uuid, generation: u64, key: &str) -> Request<Body> {
+fn request(
+    token: &str,
+    workspace_id: uuid::Uuid,
+    generation: u64,
+    key: &str,
+    restart: Option<bool>,
+) -> Request<Body> {
+    let mut payload = json!({"image": NEW_IMAGE, "expected_generation": generation});
+    if let Some(restart) = restart {
+        payload["restart"] = json!(restart);
+    }
     Request::builder()
         .method(Method::PUT)
         .uri(format!("/api/v1/workspaces/{workspace_id}/image"))
         .header("Authorization", format!("Bearer {token}"))
         .header("Idempotency-Key", key)
         .header("Content-Type", "application/json")
-        .body(Body::from(
-            json!({"image": NEW_IMAGE, "expected_generation": generation}).to_string(),
-        ))
+        .body(Body::from(payload.to_string()))
         .unwrap()
 }
 
@@ -188,6 +196,7 @@ async fn system_admin_updates_a_stopped_workspace_once_and_replays_the_response(
             workspace.id,
             workspace.generation,
             "image-update-1",
+            None,
         ))
         .await
         .unwrap();
@@ -207,6 +216,7 @@ async fn system_admin_updates_a_stopped_workspace_once_and_replays_the_response(
             workspace.id,
             workspace.generation,
             "image-update-1",
+            Some(false),
         ))
         .await
         .unwrap();
@@ -227,6 +237,58 @@ async fn system_admin_updates_a_stopped_workspace_once_and_replays_the_response(
 }
 
 #[tokio::test]
+async fn a_ready_workspace_updates_and_restarts_only_when_requested() {
+    let (app, database, workspace) = app().await;
+    let starting = database
+        .request_workspace_action(workspace.id, WorkspaceAction::Start, workspace.owner_id, 7)
+        .await
+        .unwrap();
+    let ready = database
+        .record_workspace_observation(
+            workspace.id,
+            starting.generation,
+            WorkspaceObservation::Ready,
+            workspace.owner_id,
+            8,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let rejected = app
+        .clone()
+        .oneshot(request(
+            ADMIN_TOKEN,
+            ready.id,
+            ready.generation,
+            "image-restart-without-confirmation",
+            None,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+
+    let restart = || {
+        request(
+            ADMIN_TOKEN,
+            ready.id,
+            ready.generation,
+            "image-restart-once",
+            Some(true),
+        )
+    };
+    let (status, first) = body(app.clone().oneshot(restart()).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let response: Value = serde_json::from_slice(&first).unwrap();
+    assert_eq!(response["workspace"]["image"], NEW_IMAGE);
+    assert_eq!(response["workspace"]["state"], "restarting");
+    assert_eq!(response["workspace"]["generation"], ready.generation + 1);
+    assert_eq!(
+        body(app.oneshot(restart()).await.unwrap()).await,
+        (status, first)
+    );
+}
+
+#[tokio::test]
 async fn non_system_admin_cannot_change_a_workspace_image() {
     let (app, _, workspace) = app().await;
     let response = app
@@ -235,6 +297,7 @@ async fn non_system_admin_cannot_change_a_workspace_image() {
             workspace.id,
             workspace.generation,
             "member-image-update",
+            None,
         ))
         .await
         .unwrap();

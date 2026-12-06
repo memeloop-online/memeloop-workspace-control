@@ -212,7 +212,7 @@ fn workspace_storage_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::WorkspaceImageUpdateConflict => response(
             StatusCode::CONFLICT,
             "workspace_image_update_conflict",
-            "workspace must be stopped and at the expected generation before its image can change",
+            "use the current workspace generation, and set restart to true for a ready workspace; otherwise the workspace must be stopped",
         ),
         StorageError::InvalidWorkspaceTemporaryStorage => response(
             StatusCode::BAD_REQUEST,
