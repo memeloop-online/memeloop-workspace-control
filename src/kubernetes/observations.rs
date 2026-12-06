@@ -55,7 +55,7 @@ struct State {
     waiter_tickets: HashMap<Uuid, u64>,
     by_workspace: HashMap<Uuid, HashSet<Uuid>>,
     cycles: HashMap<Cycle, CycleHistory>,
-    edges: HashMap<Uuid, HashMap<(u64, i32), Edge>>,
+    edges: HashMap<Uuid, HashMap<(u64, i32, bool), Edge>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -80,6 +80,7 @@ struct CycleHistory {
     until: i64,
     workspace_id: Uuid,
     desired_replicas: i32,
+    runtime_observation: bool,
     consumed: HashSet<u64>,
     // A failed CAS invalidates that park, not the edge for its successor nonce.
     attempted: HashSet<(String, u64)>,
@@ -681,22 +682,23 @@ impl State {
     }
 
     fn runtime_ready(&self, id: Uuid) -> bool {
-        let Some(set) = self.sets.get(&id) else {
-            return false;
-        };
-        let Some(pod) = self.pods.get(&id) else {
-            return false;
-        };
+        self.ready_runtime(id).is_some()
+    }
+
+    fn ready_runtime(&self, id: Uuid) -> Option<(&SetView, &PodView)> {
+        let set = self.sets.get(&id)?;
+        let pod = self.pods.get(&id)?;
         if set.desired != 1 || set.terminating {
-            return false;
+            return None;
         }
         let retained =
             set.retained_memory_revision.is_some() && pod.revision == set.retained_memory_revision;
-        pod.ready
+        (pod.ready
             && pod.generation == set.generation
             && pod.owner_uid == set.uid
             && (retained
-                || (set.observed && pod.revision.is_some() && pod.revision == set.update_revision))
+                || (set.observed && pod.revision.is_some() && pod.revision == set.update_revision)))
+            .then_some((set, pod))
     }
 
     fn next_ticket(&mut self) -> u64 {
@@ -724,6 +726,7 @@ impl State {
         history.until = job.until;
         history.workspace_id = job.workspace_id;
         history.desired_replicas = job.desired_replicas;
+        history.runtime_observation = job.runtime_observation;
         if let Some(previous) = self.waiters.insert(job.id, job.clone())
             && let Some(jobs) = self.by_workspace.get_mut(&previous.workspace_id)
         {
@@ -764,18 +767,21 @@ impl State {
             .get(&workspace_id)
             .into_iter()
             .flat_map(|edges| edges.keys().copied())
-            .chain(
-                jobs.iter()
-                    .map(|job| (job.generation, job.desired_replicas)),
-            )
+            .chain(jobs.iter().map(|job| {
+                (
+                    job.generation,
+                    job.desired_replicas,
+                    job.runtime_observation,
+                )
+            }))
             .collect();
-        for (generation, desired) in keys {
-            let candidate = self.candidate(workspace_id, generation, desired);
+        for (generation, desired, runtime_observation) in keys {
+            let candidate = self.candidate(workspace_id, generation, desired, runtime_observation);
             let edge = self
                 .edges
                 .entry(workspace_id)
                 .or_default()
-                .entry((generation, desired))
+                .entry((generation, desired, runtime_observation))
                 .or_default();
             if edge.candidate != candidate {
                 if candidate.is_some() {
@@ -789,7 +795,24 @@ impl State {
             .collect()
     }
 
-    fn candidate(&self, workspace_id: Uuid, generation: u64, desired: i32) -> Option<Candidate> {
+    fn candidate(
+        &self,
+        workspace_id: Uuid,
+        generation: u64,
+        desired: i32,
+        runtime_observation: bool,
+    ) -> Option<Candidate> {
+        if runtime_observation && desired == 1 {
+            // Runtime recovery reuses the already-applied workload. The parked
+            // job and the database wake CAS still carry the current intent.
+            let (set, pod) = self.ready_runtime(workspace_id)?;
+            return (set.generation <= generation).then(|| Candidate {
+                set_uid: set.uid.clone(),
+                revision: pod.revision.clone(),
+                generation: set.generation,
+                pod_uid: Some(pod.uid.clone()),
+            });
+        }
         let set = self.sets.get(&workspace_id)?;
         if set.generation != generation
             || set.desired != desired
@@ -835,10 +858,11 @@ impl State {
         if job.until <= now {
             return None;
         }
-        let edge = self
-            .edges
-            .get(&job.workspace_id)?
-            .get(&(job.generation, job.desired_replicas))?;
+        let edge = self.edges.get(&job.workspace_id)?.get(&(
+            job.generation,
+            job.desired_replicas,
+            job.runtime_observation,
+        ))?;
         edge.candidate.as_ref()?;
         let epoch = edge.epoch;
         let cycle = Cycle::for_job(&job);
@@ -929,12 +953,13 @@ impl State {
                     history.workspace_id,
                     cycle.generation,
                     history.desired_replicas,
+                    history.runtime_observation,
                 )
             })
             .collect();
         self.edges.retain(|workspace_id, edges| {
-            edges.retain(|(generation, desired), _| {
-                live_scopes.contains(&(*workspace_id, *generation, *desired))
+            edges.retain(|(generation, desired, runtime_observation), _| {
+                live_scopes.contains(&(*workspace_id, *generation, *desired, *runtime_observation))
             });
             !edges.is_empty()
         });

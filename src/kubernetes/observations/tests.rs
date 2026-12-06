@@ -10,6 +10,7 @@ fn job() -> ParkedWorkspaceJob {
         generation: 7,
         reconciled_at: 100,
         desired_replicas: 1,
+        runtime_observation: false,
     }
 }
 
@@ -80,16 +81,21 @@ fn running_workload_accepts_only_the_revision_retained_for_resize() {
         },
     );
     assert!(state.runtime_ready(job.workspace_id));
-    assert!(state.candidate(job.workspace_id, 7, 1).is_none());
+    assert!(state.candidate(job.workspace_id, 7, 1, false).is_none());
+    assert!(state.candidate(job.workspace_id, 7, 1, true).is_some());
+    assert!(state.candidate(job.workspace_id, 8, 1, true).is_some());
+    assert!(state.candidate(job.workspace_id, 6, 1, true).is_none());
+    assert!(state.candidate(job.workspace_id, 8, 1, false).is_none());
     let set = state.sets.get_mut(&job.workspace_id).unwrap();
     set.observed = true;
     assert!(state.runtime_ready(job.workspace_id));
-    assert!(state.candidate(job.workspace_id, 7, 1).is_none());
+    assert!(state.candidate(job.workspace_id, 7, 1, false).is_none());
     state.pods.get_mut(&job.workspace_id).unwrap().revision = Some("revision-b".into());
     assert!(state.runtime_ready(job.workspace_id));
-    assert!(state.candidate(job.workspace_id, 7, 1).is_some());
+    assert!(state.candidate(job.workspace_id, 7, 1, false).is_some());
     state.pods.get_mut(&job.workspace_id).unwrap().revision = Some("unrelated-revision".into());
     assert!(!state.runtime_ready(job.workspace_id));
+    assert!(state.candidate(job.workspace_id, 8, 1, true).is_none());
 }
 
 fn ready_state(job: &ParkedWorkspaceJob) -> State {
@@ -482,7 +488,7 @@ fn pruning_old_generations_keeps_only_unexpired_cycle_edges() {
     state.prune(161);
     assert_eq!(state.cycles.len(), 1);
     assert_eq!(state.edges[&job.workspace_id].len(), 1);
-    assert!(state.edges[&job.workspace_id].contains_key(&(101, 1)));
+    assert!(state.edges[&job.workspace_id].contains_key(&(101, 1, false)));
 }
 
 #[tokio::test]

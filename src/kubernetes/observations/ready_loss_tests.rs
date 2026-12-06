@@ -842,7 +842,7 @@ async fn sqlite_ready_loss_recovers_without_reapplying_or_changing_generation() 
 }
 
 #[tokio::test]
-async fn runtime_health_recovers_the_applied_generation_after_live_home_adoption() {
+async fn runtime_watch_recovers_the_applied_generation_before_its_deadline() {
     let database = Database::connect("sqlite::memory:", INSTALLATION.parse().unwrap())
         .await
         .unwrap();
@@ -868,20 +868,30 @@ async fn runtime_health_recovers_the_applied_generation_after_live_home_adoption
     let coordinator = KubernetesCoordinator::new(runtime.client(), builder());
     let observer = WorkspaceObservations::new(database.clone(), INSTALLATION.parse().unwrap());
     let worker = worker(&database, &observer, &runtime);
-    let set_ready = || {
-        runtime.pod.lock().unwrap().as_mut().unwrap()["status"] =
-            json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}]});
+    let set_pod_status = |status| {
+        let mut pod = runtime.pod.lock().unwrap();
+        let pod = pod.as_mut().unwrap();
+        pod["status"] = status;
+        serde_json::from_value::<Pod>(pod.clone()).unwrap()
     };
-    set_ready();
+    let ready = json!({"phase":"Running","conditions":[{"type":"Ready","status":"True"}]});
+    observer
+        .apply_event(
+            WatchEvent::Modified(
+                serde_json::from_value::<StatefulSet>(runtime.set.clone()).unwrap(),
+            ),
+            &mut None,
+        )
+        .await;
+    observer
+        .apply_event(
+            WatchEvent::Modified(set_pod_status(ready.clone())),
+            &mut None,
+        )
+        .await;
     assert!(
         !coordinator
             .has_observed_replicas(&desired, 1)
-            .await
-            .unwrap()
-    );
-    assert!(
-        database
-            .enqueue_ready_workspace_observation(workspace.id, unix_now())
             .await
             .unwrap()
     );
@@ -892,13 +902,12 @@ async fn runtime_health_recovers_the_applied_generation_after_live_home_adoption
     );
     assert_eq!(database.job_counts().await.unwrap().pending, 0);
 
-    runtime.pod.lock().unwrap().as_mut().unwrap()["status"] = json!({"phase":"Pending"});
-    assert!(
-        database
-            .enqueue_ready_workspace_observation(workspace.id, unix_now())
-            .await
-            .unwrap()
-    );
+    observer
+        .apply_event(
+            WatchEvent::Modified(set_pod_status(json!({"phase":"Pending"}))),
+            &mut None,
+        )
+        .await;
     assert!(worker.run_once(unix_now()).await.unwrap());
     assert_eq!(
         database.get_workspace(workspace.id).await.unwrap().state,
@@ -909,14 +918,26 @@ async fn runtime_health_recovers_the_applied_generation_after_live_home_adoption
         .await
         .unwrap();
     assert_eq!(parked.jobs.len(), 1);
+    let parked = &parked.jobs[0];
+    assert!(parked.runtime_observation);
+    assert_eq!(parked.generation, desired.generation);
+    assert!(!worker.run_once(unix_now()).await.unwrap());
 
-    set_ready();
-    assert!(worker.run_once(parked.jobs[0].until).await.unwrap());
+    observer
+        .apply_event(WatchEvent::Modified(set_pod_status(ready)), &mut None)
+        .await;
+    let now = unix_now();
+    assert!(
+        now < parked.until,
+        "the Pod event must wake before the deadline"
+    );
+    assert!(worker.run_once(now).await.unwrap());
     let recovered = database.get_workspace(workspace.id).await.unwrap();
     assert_eq!(recovered.state, WorkspaceState::Ready);
     assert_eq!(recovered.generation, desired.generation);
     assert_eq!(database.job_counts().await.unwrap().pending, 0);
     assert!(runtime.deletes.lock().unwrap().is_empty());
+    assert!(runtime.created_scratch.lock().unwrap().is_none());
 }
 
 #[tokio::test]

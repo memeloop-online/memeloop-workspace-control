@@ -33,6 +33,7 @@ pub struct ParkedWorkspaceJob {
     pub generation: u64,
     pub reconciled_at: i64,
     pub desired_replicas: i32,
+    pub runtime_observation: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +111,8 @@ fn decode_parked_job_fields(
         generation,
         reconciled_at,
         desired_replicas,
+        runtime_observation: payload.get("runtime_observation").and_then(Value::as_bool)
+            == Some(true),
     }))
 }
 
