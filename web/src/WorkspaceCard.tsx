@@ -70,6 +70,9 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     shortId={workspace.short_id}
     state={workspace.state}
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
+    statusBadge={running && runtime?.ssh_endpoint_health === "unavailable"
+      ? <Badge appearance="tint" color="warning">{t("workspaceSshNotResponding")}</Badge>
+      : undefined}
     metadata={<div className={styles.workspaceMetadata}>
       <div className={styles.workspaceContext}>
         {templateName && <dl className={styles.workspaceFacts}>

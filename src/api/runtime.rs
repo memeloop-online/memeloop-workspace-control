@@ -33,6 +33,7 @@ mod memory_metrics;
 pub(super) mod organization_metrics;
 pub(super) mod pod_metrics;
 mod pod_views;
+pub(super) mod ssh_endpoint_health;
 mod startup;
 pub(super) mod storage_metrics;
 
@@ -58,6 +59,9 @@ pub(super) struct WorkspaceRuntimeStatus {
     metrics_available: bool,
     /// The node hosting the workspace's active Pod, when it has been scheduled.
     node_name: Option<String>,
+    /// Last background check for the current Pod's SSH protocol identification
+    /// line, independent of the workspace lifecycle and SSH authentication.
+    ssh_endpoint_health: ssh_endpoint_health::SshEndpointHealth,
     pods: Vec<PodRuntime>,
     metrics: Vec<PodMetric>,
 }
@@ -126,6 +130,7 @@ type WorkspaceNodeNameMap = BTreeMap<Uuid, String>;
 
 struct KubernetesRuntimeBatch {
     pods: PodRuntimeMap,
+    running_pod_uids: BTreeMap<Uuid, String>,
     node_names: WorkspaceNodeNameMap,
     storage_pvcs: WorkspaceStoragePvcMap,
     scratch_backings: ScratchBackingMap,
@@ -166,12 +171,41 @@ pub(super) async fn list(
     )
     .await?;
     let storage_metrics = state.storage_metrics.snapshot();
+    let ssh_health = workspaces
+        .iter()
+        .map(|workspace| {
+            let uid = kubernetes_runtime
+                .running_pod_uids
+                .get(&workspace.id)
+                .map(String::as_str);
+            (workspace.id, ssh_health(&state, workspace, uid))
+        })
+        .collect();
     Ok(Json(build_runtime_entries(
         workspaces,
         kubernetes_runtime,
         &storage_metrics,
         unix_timestamp(),
+        ssh_health,
     )))
+}
+
+fn ssh_health(
+    state: &AppState,
+    workspace: &Workspace,
+    observed_uid: Option<&str>,
+) -> ssh_endpoint_health::SshEndpointHealth {
+    if workspace.state != crate::workspaces::WorkspaceState::Ready {
+        return ssh_endpoint_health::SshEndpointHealth::Unknown;
+    }
+    let Some(observed_uid) = observed_uid else {
+        return ssh_endpoint_health::SshEndpointHealth::Unknown;
+    };
+    state
+        .ssh_endpoint_health
+        .as_ref()
+        .map(|sampler| sampler.observe(workspace.id, workspace.generation, observed_uid))
+        .unwrap_or_default()
 }
 
 fn runtime_selector(installation_id: &InstallationId, workspaces: &[Workspace]) -> String {
@@ -229,13 +263,28 @@ async fn fetch_kubernetes_runtime(
         .collect();
     request.success();
     let (pods, node_names, scratch_backings) = index_pods(&pod_list.items);
+    let running_pod_uids = pod_list.items.iter().filter_map(ssh_pod_uid).collect();
     Ok(KubernetesRuntimeBatch {
         pods,
+        running_pod_uids,
         node_names,
         storage_pvcs,
         scratch_backings,
         metrics,
     })
+}
+
+fn ssh_pod_uid(pod: &Pod) -> Option<(Uuid, String)> {
+    let id = object_workspace_id(&pod.metadata.labels)?;
+    let expected_name = format!(
+        "w-{}-0",
+        crate::workspace_runtime::workspace_short_id_for(id)
+    );
+    (is_active_pod(pod)
+        && pod.metadata.name.as_deref() == Some(expected_name.as_str())
+        && pod.status.as_ref()?.phase.as_deref() == Some("Running"))
+    .then_some(())?;
+    Some((id, pod.metadata.uid.clone()?))
 }
 
 fn index_pods(pods: &[Pod]) -> (PodRuntimeMap, WorkspaceNodeNameMap, ScratchBackingMap) {
@@ -291,6 +340,7 @@ fn build_runtime_entries(
     mut kubernetes: KubernetesRuntimeBatch,
     storage_metrics: &StorageMetricBatch,
     observed_now: i64,
+    mut ssh_health: BTreeMap<Uuid, ssh_endpoint_health::SshEndpointHealth>,
 ) -> Vec<WorkspaceRuntimeEntry> {
     workspaces
         .into_iter()
@@ -337,6 +387,7 @@ fn build_runtime_entries(
                         observed_now,
                     ),
                     metrics_available: !metrics.is_empty(),
+                    ssh_endpoint_health: ssh_health.remove(&workspace_id).unwrap_or_default(),
                     node_name,
                     pods,
                     metrics,
@@ -428,6 +479,7 @@ pub(super) async fn get(
                 observed_now,
             ),
             metrics_available: !details.metrics.is_empty(),
+            ssh_endpoint_health: ssh_health(&state, &workspace, details.running_pod_uid.as_deref()),
             node_name: details.node_name,
             pods: details.pods,
             metrics: details.metrics,

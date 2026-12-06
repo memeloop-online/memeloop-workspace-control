@@ -33,18 +33,24 @@ const nativeEvents = [
   { id: "historical-other", category: "other", count: 6, observed_at: observedAt, last_observed_at: null,
     details: { event_uid: null, pod_uid: null, reason: null, container: null, scheduling_blockers: [], diagnostic: null } },
 ];
+const nativeSshConnection = {
+  display_name: names[3], alias: "mwc-native-fixture", hostname: "fixture.example.invalid", port: 2222,
+  user: "fixture", command: "ssh mwc-native-fixture", config: "Host mwc-native-fixture",
+  host_key_alias: "mwc-native-fixture", known_hosts_entry: null,
+  app: { display_name: names[3], hostname: "mwc-native-fixture", ssh_port: null, port_strategy: "ssh_config" },
+};
 const workspaces = names.map((name, index) => ({
   workspace: {
-    id: `scheduling-${index}`, short_id: `scheduling-${index}`, name, state: "starting", resources,
+    id: `scheduling-${index}`, short_id: `scheduling-${index}`, name, state: index === 3 ? "ready" : "starting", resources,
     organization_id: organizationId, owner_id: "fixture-user", template_id: "fixture-template",
     node_pool: "default", image: "example.invalid/fixture:latest", access_mode: "internal",
     pod_requests: { cpu_millis: 2000, memory_mib: 4096 }, workspace_user: "fixture", workspace_home: "/home/fixture",
-    buildkit: false, storage_policy: { temporary_storage_gib: 8 }, cluster_access: false,
+    buildkit: false, storage_policy: { temporary_storage_gib: 8 }, cluster_access: false, restricted_ssh: index === 3,
     egress_policy: "internet_only", runtime_class_name: null,
     placement: { allowed_node_pools: ["default"], default_node_pool: "default" },
     generation: 1, created_at: 1_700_000_000, updated_at: 1_700_000_000,
   },
-  namespace: "fixture", ssh_connection: null, ssh_host: null, ssh_port: null, ssh_command: null,
+  namespace: "fixture", ssh_connection: index === 3 ? nativeSshConnection : null, ssh_host: null, ssh_port: null, ssh_command: null,
   ssh_config: null, web_shell_url: null, injection_sources: [], workspace_host_key: null, jump_host_key: null,
 }));
 const runtimes = workspaces.map(({ workspace }, index) => ({
@@ -52,7 +58,8 @@ const runtimes = workspaces.map(({ workspace }, index) => ({
   runtime: {
     allocated: resources, persistent_storage: { configured_bytes: 24 * 1024 ** 3, used_bytes: null, capacity_bytes: null, available_bytes: null, observed_at: null, used_percent: null, coverage: "unavailable", backing: "persistent_volume", pressure: "unknown" },
     temporary_storage: { configured_bytes: 8 * 1024 ** 3, used_bytes: null, capacity_bytes: null, available_bytes: null, observed_at: null, used_percent: null, coverage: "unavailable", backing: "ephemeral_volume", pressure: "unknown" },
-    metrics_available: false, node_name: null, pods: [], metrics: [],
+    metrics_available: false, ssh_endpoint_health: index === 3 ? "unavailable" : "unknown", node_name: null,
+    pods: index === 3 ? [{ name: "fixture-running-pod", phase: "Running", ready: true, restarts: 0 }] : [], metrics: [],
     events: index === 3 ? nativeEvents : [{ id: `scheduling-event-${index}`, category: "scheduling", count: 1,
       observed_at: observedAt, last_observed_at: observedAt,
       details: { event_uid: index === 1 ? null : `scheduling-native-event-${index}`, pod_uid: null,
@@ -62,19 +69,23 @@ const runtimes = workspaces.map(({ workspace }, index) => ({
     }],
   },
 }));
-const summary = { total_count: workspaces.length, requested: resources, temporary_requested_gib: 32, state_counts: { starting: workspaces.length } };
-function fixture(path) {
+const summary = { total_count: workspaces.length, requested: resources, temporary_requested_gib: 32, state_counts: { starting: 3, ready: 1 } };
+function fixture(path, nativeSshHealth = "unavailable") {
   if (path === "/api/v1/me") return {
     user_id: "fixture-user", display_name: "Scheduling fixture", system_admin: false,
-    memberships: [{ organization_id: organizationId, role: "member" }], api_key_scopes: ["read_workspace"],
+    memberships: [{ organization_id: organizationId, role: "member" }], api_key_scopes: ["read_workspace", "connect_workspace"],
     api_key_expires_at: 2_100_000_000, allowed_template_ids: null,
   };
   if (path === "/api/v1/me/profile") return { display_name: "Scheduling fixture", avatar_url: null };
   if (path === "/api/v1/organizations") return { items: [{ id: organizationId, name: "Scheduling fixture", created_at: 1_700_000_000 }], next_cursor: null };
   if (path === "/api/v1/workspaces") return { items: workspaces, next_cursor: null, summary };
-  if (path === "/api/v1/workspace-runtimes") return runtimes.map(({ workspace_id, runtime: { events, ...status } }) => ({ workspace_id, runtime: status }));
+  if (path === "/api/v1/workspace-runtimes") return runtimes.map(({ workspace_id, runtime: { events, ...status } }) => ({
+    workspace_id, runtime: workspace_id === "scheduling-3" ? { ...status, ssh_endpoint_health: nativeSshHealth } : status,
+  }));
   const runtime = /^\/api\/v1\/workspaces\/scheduling-(\d)\/runtime$/.exec(path);
-  if (runtime) return runtimes[Number(runtime[1])].runtime;
+  if (runtime) return runtime[1] === "3"
+    ? { ...runtimes[3].runtime, ssh_endpoint_health: nativeSshHealth }
+    : runtimes[Number(runtime[1])].runtime;
   if (path === `/api/v1/organizations/${organizationId}/quota`) return null;
   if (path === `/api/v1/organizations/${organizationId}/usage-summary`) return {
     ...summary, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null,
@@ -97,6 +108,7 @@ test("workspace event log preserves native identity and distinguishes local limi
       const errors = [];
       const firstHistory = Promise.withResolvers();
       let firstHistoryRequests = 0;
+      let nativeSshHealth = "unavailable";
       await context.addInitScript(({ locale, organizationId }) => {
         sessionStorage.setItem("mwc.api-token", "scheduling-fixture-token");
         localStorage.setItem("mwc.locale", locale);
@@ -109,7 +121,7 @@ test("workspace event log preserves native identity and distinguishes local limi
         if (url.origin !== new URL(baseUrl).origin) { unexpected.push("external request"); return route.abort(); }
         if (!url.pathname.startsWith("/api/")) return route.continue();
         if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: false, signed_in: false } });
-        const body = request.method() === "GET" ? fixture(url.pathname) : undefined;
+        const body = request.method() === "GET" ? fixture(url.pathname, nativeSshHealth) : undefined;
         if (body === undefined) unexpected.push(`${request.method()} ${url.pathname}`);
         if (url.pathname === "/api/v1/workspaces/scheduling-0/runtime") {
           firstHistoryRequests++;
@@ -150,7 +162,19 @@ test("workspace event log preserves native identity and distinguishes local limi
         assert.doesNotMatch(await eventLog.innerText(), /__proto__|unknown_cause|\[object Object\]/);
       }
       const nativeCard = page.getByRole("group", { name: names[3], exact: true });
+      const nativeSummary = page.getByRole("article", { name: names[3], exact: true });
+      await nativeSummary.getByText(messages.workspaceSshNotResponding, { exact: true }).waitFor();
+      assert.equal(await nativeSummary.getByText(messages.stateReady, { exact: true }).count(), 0);
+      await nativeCard.getByRole("button", { name: messages.openSshConnection, exact: true }).click();
+      const sshDialog = page.getByRole("dialog", { name: messages.sshConnectionTitle, exact: true });
+      await sshDialog.getByText(nativeSshConnection.config, { exact: true }).waitFor();
+      await sshDialog.getByRole("button", { name: messages.close, exact: true }).click();
+      await nativeCard.getByRole("button", { name: messages.runtimeStatus, exact: true }).click();
+      await page.locator("#workspace-scheduling-3-runtime-status").getByText(messages.ready, { exact: true }).waitFor();
+      nativeSshHealth = "available";
       await nativeCard.getByRole("button", { name: messages.eventLog, exact: true }).click();
+      await nativeSummary.getByText(messages.stateReady, { exact: true }).waitFor();
+      assert.equal(await nativeSummary.getByText(messages.workspaceSshNotResponding, { exact: true }).count(), 0);
       const nativeLog = page.locator("#workspace-scheduling-3-event-log");
       const rows = nativeLog.getByRole("article");
       await rows.nth(nativeEvents.length - 1).waitFor();

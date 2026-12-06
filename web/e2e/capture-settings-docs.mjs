@@ -52,7 +52,7 @@ const demoRuntimes = demoWorkspaces.map(({ workspace }) => ({
     allocated: workspace.resources,
     persistent_storage: storage(workspace.resources.disk_gib, workspace.id === "demo-web" ? 3 : 2, "persistent_volume"),
     temporary_storage: storage(8, workspace.id === "demo-web" ? 1 : 0, "ephemeral_volume"),
-    metrics_available: workspace.state === "ready", node_name: workspace.state === "ready" ? "demo-node" : null,
+    metrics_available: workspace.state === "ready", ssh_endpoint_health: "unknown", node_name: workspace.state === "ready" ? "demo-node" : null,
     pods: [], metrics: workspace.state === "ready"
       ? [{ pod: "demo-web-0", container: "workspace", cpu: "320m", memory: "768Mi" }]
       : [], events: [],
