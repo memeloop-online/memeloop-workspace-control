@@ -340,6 +340,7 @@ async fn shutdown_cancels_unresponsive_list_watch_headers_body_and_database_wake
             generation: 7,
             reconciled_at: unix_now(),
             desired_replicas: 1,
+            runtime_observation: false,
         };
         if mode == "wake" {
             assert!(
