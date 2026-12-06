@@ -50,32 +50,6 @@ export interface PortMappingsApi {
 export const PORT_MIN = 1;
 export const PORT_MAX = 65_535;
 
-/** Matches the backend Unicode scalar (code point) limit, not UTF-16 units. */
-export const DISPLAY_NAME_MAX_CODE_POINTS = 80;
-
-/**
- * Count code points so a name of 80 astral characters (for example emoji) is
- * accepted while 81 is rejected — the same rule the Rust backend applies.
- * A user-perceived emoji may be several code points; the contract is explicit.
- */
-export function codePointLength(value: string): number {
-  return Array.from(value).length;
-}
-
-export interface DisplayNameValidation {
-  /** Trimmed value sent to the API; empty means no name. */
-  value: string;
-  length: number;
-  tooLong: boolean;
-}
-
-/** Trim first, then measure; whitespace-only input is treated as cleared. */
-export function validateDisplayName(raw: string): DisplayNameValidation {
-  const value = raw.trim();
-  const length = codePointLength(value);
-  return { value, length, tooLong: length > DISPLAY_NAME_MAX_CODE_POINTS };
-}
-
 /**
  * Maximum length of the user-editable subdomain portion, matching the backend.
  * The system adds the fixed "p-" prefix, so the full DNS label stays within the

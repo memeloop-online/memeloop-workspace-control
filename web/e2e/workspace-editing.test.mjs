@@ -268,11 +268,10 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     const name = dialog.getByLabel(messages.displayNameOptional, { exact: true });
     const subdomain = dialog.getByLabel(messages.portMappingSubdomainOptional, { exact: true });
     assert.equal(await subdomain.inputValue(), "mapping-one");
-    await name.fill("名".repeat(81));
-    assert.equal(await dialog.getByRole("button", { name: messages.saveMapping, exact: true }).isDisabled(), true);
-    await name.fill("名".repeat(80));
+    const longDisplayName = "Preview名称🦀".repeat(12);
+    await name.fill(`  ${longDisplayName}  `);
     await dialog.getByRole("button", { name: messages.saveMapping, exact: true }).click();
-    await dialog.getByText("名".repeat(80), { exact: true }).waitFor();
+    await dialog.getByText(longDisplayName, { exact: true }).waitFor();
     await dialog.getByRole("button", { name: messages.edit, exact: true }).click();
     await dialog.getByLabel(messages.internalPort, { exact: true }).fill("4000");
     await name.fill("");
@@ -283,6 +282,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(mappings[0].https_url, "https://p-mapping-one.example.test");
     assert.equal(mappings[0].display_name, null);
     const mappingWrites = writes.filter(({ path }) => path.endsWith("/port-mappings/mapping-one"));
+    assert.equal(mappingWrites[0].input.display_name, longDisplayName);
     assert.equal(mappingWrites[0].input.subdomain, "mapping-one");
     assert.equal("subdomain" in mappingWrites[mappingWrites.length - 1].input, false);
     assert.equal(mappings[0].subdomain, "mapping-one");

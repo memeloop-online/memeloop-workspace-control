@@ -7,8 +7,7 @@ test("validates internal ports without accepting decimals or reserved values", (
   assert.equal(parseInternalPort("1"), null);
   assert.equal(parseInternalPort("80"), 80);
   assert.equal(parseInternalPort("443"), 443);
-  assert.equal(parseInternalPort("2222"), null);
-  assert.equal(parseInternalPort("7681"), null);
+  for (const port of ["22", "2222", "3389", "7681", "8080", "8081", "8443"]) assert.equal(parseInternalPort(port), null);
   assert.equal(parseInternalPort("65535"), 65535);
   assert.equal(parseInternalPort("0"), null);
   assert.equal(parseInternalPort("65536"), null);
@@ -34,16 +33,6 @@ test("accepts only non-credentialed HTTPS bootstrap destinations", () => {
   assert.equal(safeBootstrapUrl("javascript:alert(1)"), null);
   assert.equal(safeBootstrapUrl("https://token@desktop.example.test/session"), null);
   assert.equal(safeBootstrapUrl("/relative-path"), null);
-});
-
-test("display names count trimmed Chinese and emoji characters rather than bytes or UTF-16 units", async () => {
-  const { validateDisplayName } = await import("./portMappings.ts");
-  for (const character of ["名", "😀"]) {
-    assert.deepEqual(validateDisplayName(`  ${character.repeat(80)}  `), { value: character.repeat(80), length: 80, tooLong: false });
-    assert.equal(validateDisplayName(character.repeat(81)).tooLong, true);
-  }
-  assert.deepEqual(validateDisplayName("   "), { value: "", length: 0, tooLong: false });
-  for (const port of ["22", "2222", "3389", "7681", "8080", "8081", "8443"]) assert.equal(parseInternalPort(port), null);
 });
 
 test("normalizes and validates the user portion after the fixed p- prefix as a DNS single label", () => {

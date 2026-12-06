@@ -88,10 +88,7 @@ impl DesktopEndpoint {
         }
         if self.display_name.as_deref().is_some_and(|value| {
             let trimmed = value.trim();
-            trimmed.is_empty()
-                || trimmed != value
-                || trimmed.chars().count() > 80
-                || trimmed.chars().any(char::is_control)
+            trimmed.is_empty() || trimmed != value || trimmed.chars().any(char::is_control)
         }) {
             return Err(TemplateError::Desktop);
         }

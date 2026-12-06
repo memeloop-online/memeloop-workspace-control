@@ -8,11 +8,9 @@ import type { MessageKey } from "./i18n";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import {
-  DISPLAY_NAME_MAX_CODE_POINTS,
   mappingUrl,
   parseInternalPort,
   safeBootstrapUrl,
-  validateDisplayName,
   validateSubdomain,
   type PortMapping,
   type PortMappingsApi,
@@ -58,7 +56,6 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
   const [dialogOpen, setDialogOpen] = useState(false);
   const [showEditor, setShowEditor] = useState(false);
   const [pendingDelete, setPendingDelete] = useState<PortMapping | null>(null);
-  const nameValidation = validateDisplayName(draft.displayName);
   const subdomainValidation = validateSubdomain(draft.subdomain);
   const editing = draft.id !== null;
   const busy = saving || deleting !== null;
@@ -68,7 +65,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
     const code = failure?.code;
     // Validation and conflict failures stay inline; they are not global errors.
     if (code === "port_mapping_port_conflict") { setError(t("portMappingConflictUseEdit")); return; }
-    if (code === "invalid_port_mapping_display_name") { setError(t("portMappingNameTooLong")); return; }
+    if (code === "invalid_port_mapping_display_name") { setError(t("portMappingNameInvalid")); return; }
     if (code === "invalid_port_mapping_port") { setError(t("portMappingInvalidPort")); return; }
     // Subdomain failures keep the draft inline so the user can pick a new value.
     if (code === "subdomain_conflict") { setError(t("portMappingSubdomainConflict")); return; }
@@ -128,7 +125,6 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
     event.preventDefault();
     const internalPort = parseInternalPort(draft.port);
     if (internalPort === null) return setError(t("portMappingInvalidPort"));
-    if (nameValidation.tooLong) return setError(t("portMappingNameTooLong"));
     if (!subdomainValidation.valid) return setError(t("portMappingSubdomainInvalid"));
     const duplicate = items.some((item) => item.internal_port === internalPort && item.id !== draft.id);
     if (duplicate) return setError(t(editing ? "portMappingConflictEditOther" : "portMappingConflictUseEdit"));
@@ -136,7 +132,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
     mutationRevision.current += 1;
     setSaving(true); setError(null);
     try {
-      const displayName = nameValidation.value ? nameValidation.value : null;
+      const displayName = draft.displayName.trim() || null;
       if (editing) {
         const updated = await api.updatePortMapping(workspaceId, draft.id as string, {
           internal_port: internalPort,
@@ -209,7 +205,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
             {showEditor ? <>
             <form className={styles.formGrid} onSubmit={(event) => void save(event)}>
               <Field label={t("internalPort")} required hint={t("portMappingPortHelp")}><Input aria-label={t("internalPort")} disabled={(!editing && !workspaceReady) || busy} autoFocus type="number" min={1} max={65535} step={1} required value={draft.port} onChange={(_, data) => setDraft((current) => ({ ...current, port: data.value }))} placeholder={t("portMappingPortPlaceholder")} /></Field>
-              <Field label={t("displayNameOptional")} hint={nameValidation.length > 0 ? <span aria-live="polite">{t("portMappingNameCounter", { count: nameValidation.length, max: DISPLAY_NAME_MAX_CODE_POINTS })}</span> : undefined} validationState={nameValidation.tooLong ? "error" : undefined} validationMessage={nameValidation.tooLong ? t("portMappingNameTooLong") : undefined}>
+              <Field label={t("displayNameOptional")}>
                 <Input disabled={(!editing && !workspaceReady) || busy} value={draft.displayName} onChange={(_, data) => setDraft((current) => ({ ...current, displayName: data.value }))} placeholder={t("portMappingNamePlaceholder")} />
               </Field>
               <Field className={styles.formWide} label={t("portMappingSubdomainOptional")} hint={t(editing ? "portMappingSubdomainChangeHelp" : "portMappingSubdomainAutoHelp")} validationState={subdomainValidation.valid ? undefined : "error"} validationMessage={subdomainValidation.valid ? undefined : t("portMappingSubdomainInvalid")}>
@@ -217,7 +213,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
               </Field>
               {!workspaceReady && !workspaceStopped && <Caption1 className={styles.formWide} role="status">{t("portMappingWorkspaceNotReady")}</Caption1>}
               <div className={`${styles.formActions} ${styles.formWide}`}>
-                <Button type="submit" appearance="primary" icon={editing ? undefined : <AddRegular />} disabled={(!editing && !workspaceReady) || busy || nameValidation.tooLong || !subdomainValidation.valid}>{saving ? (editing ? t("saving") : t("portMappingAdding")) : (editing ? t("saveMapping") : t("addMapping"))}</Button>
+                <Button type="submit" appearance="primary" icon={editing ? undefined : <AddRegular />} disabled={(!editing && !workspaceReady) || busy || !subdomainValidation.valid}>{saving ? (editing ? t("saving") : t("portMappingAdding")) : (editing ? t("saveMapping") : t("addMapping"))}</Button>
                 <Button type="button" appearance="secondary" disabled={busy} onClick={closeEditor}>{t("cancel")}</Button>
               </div>
             </form>

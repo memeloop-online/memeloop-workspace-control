@@ -602,7 +602,7 @@ fn validate_display_name(value: Option<&str>) -> Result<Option<String>, StorageE
     let Some(value) = value.map(str::trim).filter(|value| !value.is_empty()) else {
         return Ok(None);
     };
-    if value.chars().count() > 80 || value.chars().any(|character| character.is_control()) {
+    if value.chars().any(char::is_control) {
         return Err(StorageError::InvalidPortMappingDisplayName);
     }
     Ok(Some(value.to_owned()))
@@ -665,18 +665,6 @@ mod tests {
         assert!(validate_http_port(7681).is_err());
         assert!(validate_http_port(8080).is_err());
         assert!(validate_http_port(3389).is_err());
-    }
-
-    #[test]
-    fn display_name_limit_counts_unicode_characters_instead_of_utf8_bytes() {
-        for character in ["中", "a", "🦀"] {
-            let name = character.repeat(80);
-            assert_eq!(validate_display_name(Some(&name)).unwrap(), Some(name));
-            assert!(matches!(
-                validate_display_name(Some(&character.repeat(81))),
-                Err(StorageError::InvalidPortMappingDisplayName)
-            ));
-        }
     }
 
     #[test]

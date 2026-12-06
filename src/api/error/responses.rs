@@ -268,7 +268,7 @@ fn port_mapping_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidPortMappingDisplayName => response(
             StatusCode::BAD_REQUEST,
             "invalid_port_mapping_display_name",
-            "port mapping display name must be at most 80 characters",
+            "port mapping display name cannot contain control characters",
         ),
         StorageError::InvalidPortMappingSubdomain => response(
             StatusCode::BAD_REQUEST,
