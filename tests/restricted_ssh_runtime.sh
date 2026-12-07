@@ -159,7 +159,7 @@ api admin/images -X PUT -H 'Idempotency-Key: restricted-ci-image' --data \
 template=$(api templates -H 'Idempotency-Key: restricted-ci-template' --data \
   "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
     metadata:{name:"Restricted Rust CI"},spec:{image:$image,access_mode:"internal",
-      restricted_ssh:true,workspace_user:"workspace",workspace_home:"/workspace",
+      restricted_ssh:true,workspace_user:"workspace",codex_daemon_uid:1000,workspace_home:"/workspace",
       resources:{cpu_millis:2000,memory_mib:4096,gpu_count:0,disk_gib:20},
       pod_requests:{cpu_millis:1000,memory_mib:1024},
       storage_policy:{temporary_storage_gib:10}}} | tojson)}')" | jq -er '.id')
@@ -293,6 +293,10 @@ strict client known_hosts -T -- "$login" '
   test ! -e /etc/ssh/platform/ssh_host_ed25519_key
   test ! -e /run/mwc-ssh/workspace_client
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
+  socket_dir=/tmp/codex-daemon-$(id -u)
+  test "$(stat -c %u:%a "$socket_dir")" = 1000:700
+  test "$(stat -c %d "$socket_dir")" != "$(stat -c %d /tmp)"
+  touch "$socket_dir/mwc-ci-write"
   touch "$TMPDIR/tmp-write"
   grep -Eq "^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /run/lock " /proc/self/mountinfo
   printf temporary-lock > /run/lock/mwc-ci-write
@@ -369,6 +373,8 @@ record_storage start "$tmp_claim" "$(jq -r '.[1]' <<< "$tmp_after")"
 # shellcheck disable=SC2016
 strict client known_hosts -T -- "$login" '
   test "$(cat "$HOME/home-write")" = persistent-home &&
-    test ! -e "$TMPDIR/tmp-write" && test ! -e /run/lock/mwc-ci-write
+    test ! -e "$TMPDIR/tmp-write" && test ! -e /run/lock/mwc-ci-write &&
+    test "$(stat -c %u:%a "/tmp/codex-daemon-$(id -u)")" = 1000:700 &&
+    test ! -e "/tmp/codex-daemon-$(id -u)/mwc-ci-write"
 '
 echo 'Restricted API lifecycle retained Home and its SSH pin, and recreated temporary storage.'

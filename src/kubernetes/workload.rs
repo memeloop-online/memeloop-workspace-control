@@ -26,7 +26,7 @@ use crate::{
 use super::{
     ResolvedPlacement, ResourceBuilder, namespaced_metadata,
     resource_helpers::{mount, pod_labels},
-    workspace_pod::WorkspacePod,
+    workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod},
 };
 
 #[path = "workload_restricted_ssh.rs"]
@@ -138,6 +138,13 @@ fn pod_spec(
     };
     if workspace.template.restricted_ssh {
         restricted_ssh::configure(&mut spec, pod, &workspace.template.image);
+    }
+    if workspace.template.codex_daemon_uid.is_some() {
+        spec.volumes.get_or_insert_default().push(Volume {
+            name: CODEX_DAEMON_VOLUME.to_owned(),
+            empty_dir: Some(bounded_empty_dir("1Mi", Some("Memory"))),
+            ..Volume::default()
+        });
     }
     spec
 }

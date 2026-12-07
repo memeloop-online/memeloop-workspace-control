@@ -18,6 +18,24 @@ kubeconfig="$runtime_dir/kubeconfig"
 runtime_sshd_config="$runtime_dir/sshd_config"
 reserve_file="$state_dir/storage-reserve"
 
+prepare_codex_socket_dir() {
+    [ -n "${MWC_CODEX_DAEMON_UID:-}" ] || return 0
+    if ! socket_uid=$(id -u "$workspace_user") || [ "$socket_uid" != "$MWC_CODEX_DAEMON_UID" ]; then
+        echo "Codex socket directory: expected workspace UID $MWC_CODEX_DAEMON_UID, got ${socket_uid:-unknown} for $workspace_user" >&2
+        return 0
+    fi
+
+    # The runtime mounts this directory before startup.
+    socket_dir="/tmp/codex-daemon-$socket_uid"
+    if [ -L "$socket_dir" ] || ! awk -v target="$socket_dir" '$5 == target { found = 1; exit } END { exit !found }' /proc/self/mountinfo; then
+        echo "Codex socket directory: expected mount at $socket_dir" >&2
+        return 0
+    fi
+    if ! chown "$socket_uid:$workspace_group" "$socket_dir" || ! chmod 0700 "$socket_dir"; then
+        echo "Codex socket directory: could not set owner and mode on $socket_dir" >&2
+    fi
+}
+
 prepare_layout() {
     # Runtime mounts are prepared first. A full durable PVC must never prevent the platform from
     # recording pressure or starting its SSH runtime.
@@ -25,6 +43,7 @@ prepare_layout() {
     # to traverse the memory-backed runtime directory without granting directory listing access;
     # host and ttyd private keys inside it remain root-owned 0600 files.
     install -d -m 0710 -o root -g "$workspace_group" "$runtime_dir"
+    prepare_codex_socket_dir
     if [ ! -d "$workspace_root" ]; then
         echo "workspace Home volume is not mounted" >&2
         exit 70

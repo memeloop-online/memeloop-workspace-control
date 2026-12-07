@@ -26,7 +26,10 @@ const CODEX_SESSION_SUB_PATH: &str = "codex-session-scratch";
 const BUILD_SCRATCH: &str = "/var/lib/mwc/build-scratch";
 const CODEX_SCRATCH: &str = "/var/lib/mwc/codex-scratch";
 const BUILDKIT_VOLUME_MOUNT: &str = "/run/mwc-buildkit";
-const INTERNAL_PLATFORM_ENVIRONMENT: [&str; 10] = [
+pub(super) const CODEX_DAEMON_VOLUME: &str = "codex-daemon";
+const CODEX_DAEMON_UID_ENV: &str = "MWC_CODEX_DAEMON_UID";
+const INTERNAL_PLATFORM_ENVIRONMENT: [&str; 11] = [
+    CODEX_DAEMON_UID_ENV,
     "MWC_WORKSPACE_USER",
     "MWC_WORKSPACE_HOME",
     "MWC_IN_CLUSTER_KUBECONFIG",
@@ -75,6 +78,18 @@ impl<'a> WorkspacePod<'a> {
 
     pub fn restricted_ssh(self) -> bool {
         self.template.restricted_ssh
+    }
+
+    fn stock_codex_daemon_uid(self) -> Option<u32> {
+        if self.restricted_ssh() {
+            None
+        } else {
+            self.template.codex_daemon_uid
+        }
+    }
+
+    pub(super) fn has_codex_daemon_mount(self) -> bool {
+        self.template.codex_daemon_uid.is_some()
     }
 
     pub fn ssh_set_env(self) -> String {
@@ -275,6 +290,15 @@ impl<'a> WorkspacePod<'a> {
                 &fixed_home_disk_margin_mib(self.template.resources.disk_gib).to_string(),
             ),
         ];
+        if !self.restricted_ssh() {
+            // An explicit empty value prevents an injected variable from enabling the
+            // bootstrap action on a stock template without a socket mount.
+            let uid = self.stock_codex_daemon_uid().map(|uid| uid.to_string());
+            environment.push(env(
+                CODEX_DAEMON_UID_ENV,
+                uid.as_deref().unwrap_or_default(),
+            ));
+        }
         environment.extend(self.session_platform_env());
         if let Some(desktop) = &self.template.desktop {
             environment.extend([
@@ -358,8 +382,19 @@ impl<'a> WorkspacePod<'a> {
                 buildkit::CACHE_SUB_PATH,
             ));
         }
+        if let Some(uid) = self.stock_codex_daemon_uid() {
+            mounts.push(codex_daemon_mount(uid));
+        }
         mounts
     }
+}
+
+pub(super) fn codex_daemon_mount(uid: u32) -> VolumeMount {
+    mount(
+        CODEX_DAEMON_VOLUME,
+        &format!("/tmp/codex-daemon-{uid}"),
+        false,
+    )
 }
 
 fn scratch_sub_path_mount(path: &str, sub_path: &str) -> VolumeMount {

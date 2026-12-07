@@ -28,6 +28,7 @@ start_workspace() {
     "${workspace_env[@]}" -e MWC_HOME_RESERVE_MIB=0 -e RUSTUP_HOME="$rustup_home" \
     --tmpfs /run/mwc-ssh:mode=0700 \
     -v "$root/scratch/tmp:/tmp" -v "$root/scratch/tmp:/var/tmp" \
+    -v "$root/codex-socket:$socket_dir" \
     -v "$root/scratch/$lock_sub_path:/run/lock" \
     -v "$root/home:/workspace" -v "$root/config:/etc/workspace-platform:ro" \
     -v "$root/identity:/etc/ssh/platform:ro" \
@@ -44,10 +45,13 @@ for enabled in false true; do
   root="$fixture_root/$enabled"
   workspace_container="mwc-cold-start-$$-$enabled"
   buildkit_container="mwc-cold-buildkit-$$-$enabled"
-  mkdir -p "$root/home" "$root/scratch" "$root/config" "$root/identity" \
+  mkdir -p "$root/home" "$root/scratch" "$root/config" "$root/identity" "$root/codex-socket" \
     "$root/injections/config" "$root/injections/secret"
   sudo mount -t tmpfs -o size=128m,nr_inodes=512,mode=0755 tmpfs "$root/scratch"
-  scratch_mounts+=("$root/scratch")
+  sudo mount -t tmpfs -o size=1m,mode=0700 tmpfs "$root/codex-socket"
+  scratch_mounts+=("$root/scratch" "$root/codex-socket")
+  socket_dir=$(jq -er '.pod.containers[] | select(.name == "workspace") |
+    .volumeMounts[] | select(.name == "codex-daemon") | .mountPath' "$fixture")
   jq -er '.config["mwc-workspace-bootstrap"]' "$fixture" > "$root/config/mwc-workspace-bootstrap"
   jq -er '.config.sshd_config' "$fixture" > "$root/config/sshd_config"
   chmod 0555 "$root/config/mwc-workspace-bootstrap"
@@ -69,6 +73,14 @@ EOF
       -v "$root/scratch:/var/lib/mwc/workspace-scratch" \
       "$image" -c "$scratch_script"
   else
+    # A stale template variable must not grant access to an ordinary directory
+    # under /tmp when the Pod does not have the dedicated volume.
+    docker run --rm --network none --entrypoint sh -e MWC_CODEX_DAEMON_UID=1000 \
+      -v "$root/config/mwc-workspace-bootstrap:/bootstrap:ro" "$image" -ec '
+        mkdir -m 0755 /tmp/codex-daemon-1000
+        /bootstrap prepare-layout
+        test "$(stat -c %u:%a /tmp/codex-daemon-1000)" = 0:755
+      '
     # Kubelet creates missing subPath directories before starting the root workspace container.
     # Leave them empty and root-owned; serve must prepare ownership and children itself.
     docker run --rm --network none --entrypoint sh \
@@ -83,6 +95,7 @@ EOF
   lock_sub_path=$(jq -er '.pod.containers[] | select(.name == "workspace") |
     .volumeMounts[] | select(.mountPath == "/run/lock") | .subPath' "$fixture")
   sudo mkdir -p "$root/scratch/tmp" "$root/scratch/$lock_sub_path"
+  sudo mkdir -p "$root/scratch/tmp/${socket_dir##*/}"
 
   # Seed durable data, not layout. Both cases enter serve without prepare-layout or prepare.
   docker run --rm --network none --entrypoint sh \
@@ -257,7 +270,11 @@ EOF
       test ! -d /var/lib/mwc/build-scratch/cargo-target
       test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp
       test "$(cat "$HOME/tmp-capacity-home")" = home-still-writable
-      test "$(cat "$HOME/.codex/sessions/keep")" = keep-session'
+      test "$(cat "$HOME/.codex/sessions/keep")" = keep-session
+      socket_dir=/tmp/codex-daemon-$(id -u)
+      test "$(stat -c %u:%a "$socket_dir")" = 1000:700
+      test "$(stat -c %d "$socket_dir")" != "$(stat -c %d /tmp)"
+      touch "$socket_dir/mwc-ci-write"'
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then
