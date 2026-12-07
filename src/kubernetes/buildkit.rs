@@ -8,9 +8,29 @@ use k8s_openapi::{
     apimachinery::pkg::api::resource::Quantity,
 };
 
+use super::resource_helpers::mount;
+
 pub(super) const ENDPOINT: &str = "tcp://127.0.0.1:1234";
 pub(super) const SCRATCH_VOLUME: &str = "workspace-scratch";
 pub(super) const CACHE_SUB_PATH: &str = "build-cache";
+pub(super) const CONFIG: &str = r#"root = "/var/lib/mwc-buildkit/state"
+[grpc]
+  address = ["tcp://127.0.0.1:1234"]
+[cdi]
+  disabled = true
+[worker.oci]
+  enabled = true
+  rootless = true
+  noProcessSandbox = true
+  snapshotter = "native"
+  gc = true
+  reservedSpace = "10%"
+  maxUsedSpace = "45%"
+  minFreeSpace = "20%"
+  max-parallelism = 4
+[worker.containerd]
+  enabled = false
+"#;
 
 fn buildkit_tmp_mount() -> VolumeMount {
     cache_mount("/tmp", "build-cache/tmp")
@@ -68,6 +88,7 @@ pub(super) fn container(enabled: bool, image: &str, cpu_request_millis: u64) -> 
             // Override the rootless image's VOLUME so CRI cannot allocate a node-local volume.
             cache_mount("/home/user/.local/share/buildkit", CACHE_SUB_PATH),
             buildkit_tmp_mount(),
+            mount("workspace-config", "/etc/workspace-platform", true),
         ]),
         security_context: Some(security_context()),
         ..Container::default()
@@ -125,13 +146,12 @@ fn security_context() -> SecurityContext {
 
 fn start_script() -> &'static str {
     r#"set -eu
-mkdir -p /var/lib/mwc-buildkit/bin /var/lib/mwc-buildkit/config \
+mkdir -p /var/lib/mwc-buildkit/bin \
   /var/lib/mwc-buildkit/runtime /var/lib/mwc-buildkit/state /var/lib/mwc-buildkit/tmp
 chmod 0700 /var/lib/mwc-buildkit/runtime
 installed=/var/lib/mwc-buildkit/bin/buildctl
 client=
-config=
-trap 'rm -f -- "$client" "$config"' EXIT
+trap 'rm -f -- "$client"' EXIT
 # Reuse the installed client on restart. When it changes, publish it in one
 # rename so a workspace session can keep using the previous executable.
 if [ -L "$installed" ] || [ ! -f "$installed" ] ||
@@ -142,27 +162,6 @@ if [ -L "$installed" ] || [ ! -f "$installed" ] ||
   chmod 0555 "$client"
   mv -fT -- "$client" "$installed"
 fi
-config=$(mktemp /var/lib/mwc-buildkit/config/.buildkitd.XXXXXX)
-cat > "$config" <<'CONFIG'
-root = "/var/lib/mwc-buildkit/state"
-[grpc]
-  address = ["tcp://127.0.0.1:1234"]
-[cdi]
-  disabled = true
-[worker.oci]
-  enabled = true
-  rootless = true
-  noProcessSandbox = true
-  snapshotter = "native"
-  gc = true
-  reservedSpace = "10%"
-  maxUsedSpace = "45%"
-  minFreeSpace = "20%"
-  max-parallelism = 4
-[worker.containerd]
-  enabled = false
-CONFIG
-mv -fT -- "$config" /var/lib/mwc-buildkit/config/buildkitd.toml
-exec /usr/bin/rootlesskit /usr/bin/buildkitd --config /var/lib/mwc-buildkit/config/buildkitd.toml
+exec /usr/bin/rootlesskit /usr/bin/buildkitd --config /etc/workspace-platform/buildkitd.toml
 "#
 }
