@@ -123,6 +123,7 @@ impl KubernetesCoordinator {
                 workspace,
                 "workspace.memeloop.dev/injection-projection-revision",
                 revision,
+                false,
             )
             .await?;
         }
@@ -135,6 +136,7 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         annotation: &str,
         revision: String,
+        allow_native_projection_refresh: bool,
     ) -> Result<(), ReconcileError> {
         let pod_name = self
             .builder
@@ -167,6 +169,16 @@ impl KubernetesCoordinator {
         {
             Ok(_) => Ok(()),
             Err(kube::Error::Api(error)) if error.code == 404 => Ok(()),
+            Err(kube::Error::Api(error))
+                if error.code == 403 && allow_native_projection_refresh =>
+            {
+                tracing::debug!(
+                    workspace_id = %workspace.id,
+                    annotation,
+                    "Pod refresh not permitted; using kubelet projection sync"
+                );
+                Ok(())
+            }
             Err(error) => Err(error.into()),
         }
     }

@@ -381,3 +381,60 @@ async fn metadata_changes_preserve_config_and_only_refresh_existing_pod_once_per
     assert_eq!(state.1["metadata"]["uid"], "original-pod-uid");
     assert_eq!(state.1["spec"]["containers"][0]["image"], "keep-image");
 }
+
+#[tokio::test]
+async fn forbidden_pod_refresh_does_not_hide_a_failed_mapping_write() {
+    for deny_config_write in [false, true] {
+        let (base, _, _) = setup(false, false);
+        let (workspace, mapping) = overlap::metadata_fixture();
+        let mut builder = base.builder;
+        builder.port_mapping_domain = Some("apps.example".to_owned());
+        let labels = builder.labels(workspace.id);
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let captured = writes.clone();
+        let service = service_fn(move |request: Request<kube::client::Body>| {
+            let is_config = request.uri().path().contains("/configmaps/");
+            assert!(is_config || request.uri().path().contains("/pods/"));
+            let resource = if is_config { "ConfigMap" } else { "Pod" };
+            let denied = if request.method() == Method::PATCH {
+                captured.lock().unwrap().push(resource);
+                !is_config || deny_config_write
+            } else {
+                assert_eq!(request.method(), Method::GET);
+                false
+            };
+            let (status, body) = if denied {
+                (
+                    StatusCode::FORBIDDEN,
+                    json!({"apiVersion":"v1","kind":"Status","status":"Failure","reason":"Forbidden","message":"patch is forbidden","code":403}),
+                )
+            } else {
+                (
+                    StatusCode::OK,
+                    json!({"apiVersion":"v1","kind":resource,"metadata":{"name":"fixture","uid":"pod-uid","resourceVersion":"1","labels":labels}}),
+                )
+            };
+            std::future::ready(Ok::<_, Infallible>(
+                Response::builder()
+                    .status(status)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            ))
+        });
+        let coordinator =
+            KubernetesCoordinator::new(kube::Client::new(service, NAMESPACE), builder);
+        let result = coordinator
+            .apply_port_mapping_metadata(&workspace, &[mapping])
+            .await;
+        if deny_config_write {
+            assert!(
+                matches!(result, Err(ReconcileError::Kubernetes(kube::Error::Api(status))) if status.code == 403)
+            );
+            assert_eq!(writes.lock().unwrap().as_slice(), ["ConfigMap"]);
+        } else {
+            result.unwrap();
+            assert_eq!(writes.lock().unwrap().as_slice(), ["ConfigMap", "Pod"]);
+        }
+    }
+}

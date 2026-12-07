@@ -112,10 +112,13 @@ impl KubernetesCoordinator {
             )
             .await?;
         }
+        // The ConfigMap is the source of truth. A Pod annotation only prompts
+        // kubelet to refresh its mounted files sooner.
         self.refresh_projected_inputs(
             workspace,
             "workspace.memeloop.dev/port-mappings-hash",
             format!("{:x}", Sha256::digest(contents.as_bytes())),
+            true,
         )
         .await
     }
