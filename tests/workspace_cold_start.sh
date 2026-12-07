@@ -220,7 +220,7 @@ EOF
     while ( : > "/tmp/inode-fill/$i" ) 2>/dev/null; do i=$((i + 1)); done
     test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
   '
-  docker cp "$workspace_container:/run/mwc-ssh/known_hosts" "$root/config/known_hosts.before"
+  docker exec "$workspace_container" cat /run/mwc-ssh/known_hosts > "$root/config/known_hosts.before"
   original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
