@@ -20,7 +20,8 @@ use uuid::Uuid;
 use crate::kubernetes::WorkspaceObservations;
 
 const CADENCE: Duration = Duration::from_secs(10);
-const EXPIRY: Duration = Duration::from_secs(30);
+// Keep the latest sample across the dashboard's 30-second refresh and its jitter.
+const EXPIRY: Duration = Duration::from_secs(45);
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(2);
 const CONCURRENT: usize = 8;
 const QUEUE_SIZE: usize = 32;
@@ -287,14 +288,24 @@ mod tests {
             original.clone(),
             Entry {
                 pending: false,
-                sample: Some((now, SshEndpointHealth::Available)),
+                sample: Some((now, SshEndpointHealth::Unavailable)),
             },
         );
         assert_eq!(
             observe_target(&cache, &queue, original.clone(), now),
-            SshEndpointHealth::Available
+            SshEndpointHealth::Unavailable
         );
         assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            observe_target(
+                &cache,
+                &queue,
+                original.clone(),
+                now + Duration::from_secs(32)
+            ),
+            SshEndpointHealth::Unavailable
+        );
+        assert_eq!(receiver.try_recv().unwrap(), original);
         let replacement = Target {
             uid: "replacement".into(),
             ..original.clone()
