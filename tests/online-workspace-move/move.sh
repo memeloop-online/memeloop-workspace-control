@@ -43,6 +43,7 @@ KUBECONFIG="$dir/controller.kubeconfig" RUST_LOG=info "$bin" > "$dir/controller.
 cleanup() {
   result=$?
   trap - EXIT
+  if [[ -n ${recovery_cordoned_node:-} ]]; then kubectl uncordon "$recovery_cordoned_node" || true; fi
   kill -CONT "$controller" 2>/dev/null || true
   kill "$controller" 2>/dev/null || true
   if ((result)); then
@@ -256,3 +257,105 @@ YAML
     temporary:{verified:.temporary.verified,source:.temporary.source_volume,destination:.temporary.destination_volume}}' \
     "$dir/operation.json" > "$dir/evidence/$outcome.json"
 done
+
+# Reuse the moved workspace. Re-adopt its mounted Home to advance intent without
+# changing the already-applied StatefulSet, as in an in-place Home adoption.
+set_name=${pod%-0}
+w get "statefulset/$set_name" -o json > "$dir/recovery-set.json"
+jq -e '.spec.template.spec.nodeName == null' "$dir/recovery-set.json" >/dev/null
+set_uid=$(jq -er .metadata.uid "$dir/recovery-set.json")
+gen_key=workspace.memeloop.dev/generation
+applied=$(jq -er --arg key "$gen_key" '.spec.template.metadata.annotations[$key]|tonumber' "$dir/recovery-set.json")
+old_uid=$(jq -er .metadata.uid "$dir/current-pod.json")
+revision=$(jq -er '.metadata.labels["controller-revision-hash"]' "$dir/current-pod.json")
+node=$(jq -er .spec.nodeName "$dir/current-pod.json")
+snapshot_volumes before-recovery "$dir/current-pod.json"
+generation=$(jq -er '.workspace | select(.state=="ready") | .generation' "$dir/workspace.json")
+if ((applied == generation)); then
+  payload=$(jq -ec --argjson g "$generation" '.workspace.home_volume_binding |
+    {namespace,claim_name,claim_uid,capacity_gib,expected_generation:$g}' "$dir/workspace.json")
+  api "workspaces/$id/home-pvc" -X PUT -H 'Idempotency-Key: adopt-mounted-home' -d "$payload" > "$dir/adopted.json"
+  generation=$(jq -er --argjson g "$generation" '.workspace | select(.state=="ready" and .generation==($g+1)) | .generation' "$dir/adopted.json")
+fi
+((applied < generation))
+w get "pod/$pod" -o json | jq -e --arg uid "$old_uid" --arg key "$gen_key" --arg applied "$applied" '
+  .metadata.uid==$uid and .metadata.annotations[$key]==$applied and
+  any(.status.conditions[]; .type=="Ready" and .status=="True")' >/dev/null
+kubectl get node "$node" -o json | jq -e '.spec.unschedulable != true' >/dev/null
+
+# Hold the replacement Pending until the real controller has parked recovery.
+recovery_log_start=$((1 + $(wc -l < "$dir/controller.log")))
+recovery_event() {
+  tail -n "+$recovery_log_start" "$dir/controller.log" | jq -Rnce \
+    --arg message "$1" --arg workspace "$id" --arg job "${2:-}" '
+    [inputs | fromjson? | select(.fields.message==$message and
+      (.fields.workspace_id|contains($workspace)) and ($job=="" or .fields.job_id==$job))] | last // empty'
+}
+recovery_cordoned_node=$node
+kubectl cordon "$node"
+w delete "pod/$pod" --wait=false
+observed_pending=false
+for _ in {1..45}; do
+  if parked=$(recovery_event 'workspace readiness job parked') &&
+    w get "pod/$pod" -o json > "$dir/pending-replacement.json" 2>/dev/null &&
+    jq -e --arg old "$old_uid" --arg set "$set_uid" '
+      .metadata.uid!=$old and any(.metadata.ownerReferences[]; .controller and .uid==$set) and
+      .status.phase=="Pending" and (.spec.nodeName==null)' "$dir/pending-replacement.json" >/dev/null; then
+    observed_pending=true; break
+  fi
+  sleep 1
+done
+test "$observed_pending" = true
+api "workspaces/$id" | jq -e --argjson g "$generation" '.workspace | .state=="starting" and .generation==$g' >/dev/null
+job=$(jq -er .fields.job_id <<< "$parked")
+deadline=$(jq -er .fields.wake_at <<< "$parked")
+# Read only this fixture's parked job; an ordinary start job cannot pass.
+python3 - "$dir/ci.sqlite" "$job" "$generation" "$deadline" <<'PY'
+import sqlite3
+import sys
+
+path, job, generation, deadline = sys.argv[1:]
+with sqlite3.connect(f"file:{path}?mode=ro", uri=True) as db:
+    row = db.execute("""SELECT status, available_at,
+        json_extract(payload_json,'$.runtime_observation'),
+        json_extract(payload_json,'$.reconciled_generation') FROM jobs WHERE id=?""", (job,)).fetchone()
+assert row == ("pending", int(deadline), 1, int(generation)), row
+PY
+kubectl uncordon "$node"
+recovery_cordoned_node=
+await_ready
+awakened=$(recovery_event 'workspace readiness job awakened' "$job")
+awakened_at=$(jq -er .timestamp <<< "$awakened")
+jq -e --argjson g "$generation" '.fields.generation==$g' <<< "$awakened" >/dev/null
+execution=$(recovery_event 'workspace readiness job execution started' "$job")
+execution_at=$(jq -er .timestamp <<< "$execution")
+committed=$(recovery_event 'workspace observation committed')
+jq -e --argjson g "$generation" '.fields | .generation==$g and .state=="Ready"' <<< "$committed" >/dev/null
+committed_at=$(jq -er .timestamp <<< "$committed")
+parked_at=$(jq -er .timestamp <<< "$parked")
+for at in "$awakened_at" "$execution_at" "$committed_at"; do
+  test "$(date -u -d "$at" +%s)" -lt "$deadline"
+done
+execution_ns=$(date -u -d "$execution_at" +%s%N)
+(( $(date -u -d "$parked_at" +%s%N) <= execution_ns && execution_ns <= $(date -u -d "$committed_at" +%s%N) ))
+# An early wake followed by another park does not prove an early Ready commit.
+test "$(recovery_event 'workspace readiness job parked' "$job" | jq -er .timestamp)" = "$parked_at"
+jq -e --argjson g "$generation" '.workspace | .state=="ready" and .generation==$g' "$dir/workspace.json" >/dev/null
+
+uid=$(jq -er .metadata.uid "$dir/pending-replacement.json")
+w get "pod/$pod" -o json > "$dir/recovered-pod.json"
+jq -e --arg uid "$uid" --arg set "$set_uid" --arg revision "$revision" --arg node "$node" \
+  --arg key "$gen_key" --arg applied "$applied" '
+  .metadata.uid==$uid and .metadata.labels["controller-revision-hash"]==$revision and
+  .metadata.annotations[$key]==$applied and .spec.nodeName==$node and
+  any(.metadata.ownerReferences[]; .controller and .uid==$set) and
+  any(.status.conditions[]; .type=="Ready" and .status=="True")' "$dir/recovered-pod.json" >/dev/null
+snapshot_volumes after-recovery "$dir/recovered-pod.json"
+for volume in home temporary; do
+  cmp "$dir/evidence/before-recovery-$volume.json" "$dir/evidence/after-recovery-$volume.json"
+done
+exec_workspace 'for d in /workspace /tmp; do grep -Fx "$1" "$d/move-marker"; done' sh "$op"
+jq -n --arg timestamp "$awakened_at" --arg committed "$committed_at" --argjson deadline "$deadline" \
+  --argjson applied "$applied" --argjson desired "$generation" \
+  '{awakened_at:$timestamp,committed_ready_at:$committed,scheduled_fallback_epoch:$deadline,applied_generation:$applied,
+    desired_generation:$desired,replaced_pod_ready:true,both_volumes_preserved:true}' > "$dir/evidence/runtime-recovery.json"
