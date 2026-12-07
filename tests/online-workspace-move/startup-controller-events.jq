@@ -15,10 +15,12 @@ fromjson? | .fields as $f |
   elif $f.message == "workspace observation committed" and $f.state == "Ready" then "ready_committed"
   elif $f.message == "workspace resource apply stage completed" and
     ([$f.phase] | inside(["observe_ready_replicas", "observe_running_workspace_connection",
-      "observe_ready_pod_read", "observe_statefulset_read"])) then $f.phase
+      "observe_ready_pod_read", "observe_statefulset_read", "startup_plan", "scratch_claim",
+      "stateful_set", "startup_approval"])) then $f.phase
   else empty end
 ) as $event |
 {event: $event, wave: $sample.wave, sample: $sample.sample,
   elapsed_ms: ((.timestamp | unix_millis) - $sample.start_ms)} +
 (if ($f.elapsed_ms | type) == "number" then {duration_ms: $f.elapsed_ms} else {} end) +
+(if ($f.generation | type) == "number" then {generation: $f.generation} else {} end) +
 (if ($f.success | type) == "boolean" then {success: $f.success} else {} end)

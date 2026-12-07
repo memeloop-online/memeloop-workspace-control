@@ -49,6 +49,8 @@ case ${MWC_CI_STARTUP_WAVE:-baseline} in
     source tests/online-workspace-move/startup-ssh-phases.sh
     # shellcheck source=tests/online-workspace-move/startup-object-snapshot.sh
     source tests/online-workspace-move/startup-object-snapshot.sh
+    # shellcheck source=tests/online-workspace-move/startup-scheduler-phases.sh
+    source tests/online-workspace-move/startup-scheduler-phases.sh
     ;;
   node-workers-ab)
     # shellcheck source=tests/online-workspace-move/benchmark-node-workers.sh
@@ -591,6 +593,8 @@ run_startup_wave() {
   if wide_wave "$wave"; then
     startup_node_phase_finish "$wave" "$count" || jq -nc --arg wave "$wave" '{event:"node_phases_unavailable",wave:$wave,point:"after_wave"}' >> "$evidence/profile.jsonl"
     runner_resources before_cleanup "$wave" || jq -nc --arg wave "$wave" '{event:"runner_resources_unavailable",wave:$wave,point:"before_cleanup"}' >> "$evidence/profile.jsonl"
+    startup_scheduler_phase_finish "$wave" "$count" ||
+      printf '%s\n' 'scheduler evidence unavailable; continuing cleanup' >&2
   fi
   # Keep every sample alive until all wave probes have reached a terminal state.
   pids=()
