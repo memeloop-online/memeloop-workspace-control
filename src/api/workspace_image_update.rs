@@ -18,7 +18,7 @@ use super::{
     },
     workspace_response::complete_workspace_response,
 };
-use crate::storage::IdempotencyDecision;
+use crate::storage::{IdempotencyDecision, WorkspaceImageUpdate};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -28,6 +28,19 @@ pub(super) struct UpdateWorkspaceImageRequest {
     /// Update a ready workspace and schedule its normal restart without stopping it first.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restart: bool,
+    /// Verified login UID for this pinned image. Null clears it.
+    #[serde(
+        default,
+        deserialize_with = "deserialize_codex_daemon_uid",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub codex_daemon_uid: Option<Option<u32>>,
+}
+
+fn deserialize_codex_daemon_uid<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<u32>>, D::Error> {
+    Option::<u32>::deserialize(deserializer).map(Some)
 }
 
 #[utoipa::path(
@@ -88,9 +101,12 @@ pub(super) async fn update(
         .database
         .update_workspace_image(
             workspace_id,
-            &request.image,
-            request.expected_generation,
-            request.restart,
+            WorkspaceImageUpdate {
+                image: &request.image,
+                expected_generation: request.expected_generation,
+                restart: request.restart,
+                codex_daemon_uid: request.codex_daemon_uid,
+            },
             actor.user_id,
             now,
         )

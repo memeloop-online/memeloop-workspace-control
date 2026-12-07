@@ -96,6 +96,7 @@ pub use user_settings::{
 };
 pub use web_shell::{IssuedWebShellTicket, WebShellIdentity};
 pub use webhook_store::{CreateWebhookSubscription, WebhookDelivery, WebhookSubscriptionSummary};
+pub use workspace_image_update::WorkspaceImageUpdate;
 pub use workspace_injection_refs::WorkspaceInjectionRefs;
 pub use workspace_placement_update::WorkspacePlacementUpdate;
 pub use workspace_storage_shrink::StorageVolumeIdentity;
