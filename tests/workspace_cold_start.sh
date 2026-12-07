@@ -244,6 +244,16 @@ EOF
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
   if [ "${#codex_mount[@]}" -ne 0 ]; then
+    # Teardown releases inodes held by the old container. Preserve zero free
+    # inodes at the replacement boundary, after all those references are gone.
+    sudo sh -eu -c '
+      parent=$1
+      before=$(df -Pi "$parent" | awk "NR == 2 {print \$4}")
+      i=0
+      while ( : > "$parent/inode-fill/post-teardown-$i" ) 2>/dev/null; do i=$((i + 1)); done
+      printf "retained TMP after old container exit: free inodes=%s, refilled=%s\n" "$before" "$i"
+      test "$(df -Pi "$parent" | awk "NR == 2 {print \$4}")" = 0
+    ' sh "$root/scratch/tmp"
     # Match the K3s fixture: bind an independently mounted tmpfs at the existing
     # target. Keep both parent and child in Docker's destination-ordered bind list.
     mkdir "$root/socket"
