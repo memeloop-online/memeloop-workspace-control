@@ -7,8 +7,8 @@ use super::{
     ErrorBody, ErrorEnvelope, admin, auth, catalog, events, injections, node_pools,
     organization_usage, organizations, plugins, port_mappings, runtime, ssh, system, user_quota,
     web_shell, webhooks, workspace_cpu_overcommit, workspace_home_capacity, workspace_home_pvc,
-    workspace_image_update, workspace_placement, workspace_scratch_resize, workspace_settings,
-    workspace_storage_growth, workspace_storage_shrink, workspaces,
+    workspace_image_update, workspace_move_progress, workspace_placement, workspace_scratch_resize,
+    workspace_settings, workspace_storage_growth, workspace_storage_shrink, workspaces,
 };
 
 #[derive(OpenApi)]
