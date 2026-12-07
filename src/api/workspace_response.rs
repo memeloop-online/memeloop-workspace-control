@@ -114,6 +114,7 @@ pub(super) async fn workspace_response(
         workspace_host_key,
         jump_host_key,
         desktop,
+        storage_move: None,
     })
 }
 

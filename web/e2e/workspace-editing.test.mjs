@@ -24,6 +24,17 @@ function item(id, state) {
 test("workspace settings and mapping editing retain drafts, stable addresses and current generations", { timeout: 120_000 }, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped")];
+  const moveProgress = { stage: "home", archive_bytes: 2 * 1024 ** 3, observed_at: 1_700_000_000 };
+  workspaces[0].storage_move = { phase: "queued", target_node: "test-worker", progress: moveProgress };
+  const moving = {
+    id: "real-copy-during-queued-phase",
+    workspace_id: "ready-workspace",
+    phase: "queued",
+    request: { move_to: { node_name: "test-worker", node_pool: "replacement" } },
+    move_progress: { stage: "temporary", archive_bytes: 3 * 1024 ** 3, observed_at: 1_700_000_060 },
+    home: { target_gib: 20, used_bytes: null, verified: false },
+    temporary: { target_gib: 10, used_bytes: null, verified: false },
+  };
   const currentPlacement = { allowed_node_pools: ["replacement"], default_node_pool: "replacement" };
   const mappings = [{ id: "mapping-one", internal_port: 3000, display_name: "Application", subdomain: "mapping-one", status: "stopped", managed: false, purpose: "user", https_url: "https://p-mapping-one.example.test" }];
   const writes = [];
@@ -60,6 +71,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           detailReads.push(id);
           body = workspaces.find(({ workspace }) => workspace.id === id);
         }
+        else if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") body = moving;
         else if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
           if (growth && finishGrowth) {
             workspaces[0].workspace.resources.disk_gib = growth.requested_gib;
@@ -67,7 +79,10 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           }
           body = growth;
         }
-        else if (path === "/api/v1/workspace-runtimes") body = [];
+        else if (path === "/api/v1/workspace-runtimes") body = [{
+          workspace_id: "ready-workspace",
+          runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available", node_name: null },
+        }];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
         else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 2, state_counts: { ready: 1, stopped: 1 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 2, eligible_workspaces: 1, template_label_coverage: "complete" } };
         else if (path === "/api/v1/templates") body = [{ id: "fixture-template", name: "Fixture", enabled: true, placement: currentPlacement }];
@@ -141,6 +156,20 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     const page = await context.newPage();
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const moveSummary = page.locator("summary").filter({ hasText: messages.workspaceMoveCopyingHome });
+    await moveSummary.getByText(messages.workspaceMoveToNode.replace("{{node}}", "test-worker"), { exact: true }).waitFor();
+    await moveSummary.click();
+    const transferred = messages.workspaceMoveTransferred.replace("{{size}}", "2.0 GiB");
+    await page.getByText(transferred, { exact: false }).waitFor();
+    await page.getByText(messages.workspaceMoveAvailable, { exact: true }).waitFor();
+    const readyActions = page.getByRole("group", { name: "ready-workspace", exact: true });
+    await readyActions.getByRole("button", { name: messages.workspaceMoveDetails, exact: true }).click();
+    const moveDialog = page.getByRole("dialog", {
+      name: messages.workspaceMoveTitle.replace("{{name}}", "ready-workspace"),
+    });
+    await moveDialog.getByText(messages.workspaceMoveCopyingTemporary, { exact: true }).waitFor();
+    await moveDialog.getByText(messages.workspaceMoveTransferred.replace("{{size}}", "3.0 GiB"), { exact: false }).waitFor();
+    await moveDialog.getByRole("button", { name: messages.close, exact: true }).click();
     await page.getByRole("group", { name: "ready-workspace", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
     let dialog = page.getByRole("dialog");
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).isDisabled(), true);

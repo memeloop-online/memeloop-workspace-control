@@ -23,6 +23,7 @@ import type { ApiClient } from "../api";
 import { useI18n } from "../i18n";
 import type { StorageShrinkOperation, WorkspaceResponse, WorkspaceRuntimeStatus } from "../types";
 import { ConfirmDialog } from "../components/ConfirmDialog";
+import { WorkspaceMoveProgress } from "./WorkspaceMoveProgress";
 import { useWorkspaceStyles } from "./workspaceStyles";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
 import {
@@ -49,7 +50,9 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
   const styles = useWorkspaceStyles();
   const workspace = item?.workspace;
   const workspaceId = workspace?.id ?? null;
-  const [operation, setOperation] = useState<StorageShrinkOperation | null>(null);
+  const [loadedOperation, setOperation] = useState<StorageShrinkOperation | null>(null);
+  const operation = loadedOperation?.workspace_id === workspaceId ? loadedOperation : null;
+  const [showShrinkForm, setShowShrinkForm] = useState(false);
   const [loading, setLoading] = useState(false);
   const [homeRaw, setHomeRaw] = useState("");
   const [temporaryRaw, setTemporaryRaw] = useState("");
@@ -66,6 +69,7 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
 
   useEffect(() => {
     setOperation(null);
+    setShowShrinkForm(false);
     setHomeRaw("");
     setTemporaryRaw("");
     setSubmitError(null);
@@ -116,6 +120,7 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
   if (!workspace) return null;
 
   const liveRuntime = workspace.state === "stopped" ? undefined : runtime;
+  const available = workspace.state === "ready" && liveRuntime?.ssh_endpoint_health === "available";
   const homeUsedBytes = liveRuntime?.persistent_storage?.used_bytes ?? null;
   const temporaryUsedBytes = liveRuntime?.temporary_storage?.used_bytes ?? null;
   const validation = validateStorageShrink(
@@ -179,10 +184,38 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
     return usedBytes === null ? t("usageNotObserved") : `${t("shrinkStorageUsed")} ${formatBytesAsGiB(usedBytes)} GiB`;
   }
 
-  const title = t("shrinkStorageTitle", { name: workspace.name });
+  const move = operation?.request.move_to ? {
+    phase: operation.phase,
+    target_node: operation.request.move_to.node_name,
+    progress: operation.move_progress ?? null,
+  } : !operation && item?.storage_move && (!showShrinkForm || storageShrinkInFlight(item.storage_move)) ? item.storage_move : null;
+  const title = t(move ? "workspaceMoveTitle" : "shrinkStorageTitle", { name: workspace.name });
   const closeButton = (
     <Button appearance="subtle" icon={<DismissRegular />} aria-label={t("cancel")} disabled={submitting} onClick={onClose} />
   );
+
+  if (move && (storageShrinkInFlight(move) || move.phase === "failed")) {
+    return (
+      <Dialog open onOpenChange={(_, data) => { if (!data.open) onClose(); }}>
+        <DialogSurface className={styles.dialogSurface}>
+          <DialogBody>
+            <DialogTitle action={closeButton}>{title}</DialogTitle>
+            <DialogContent className={styles.dialogBody}>
+              <WorkspaceMoveProgress move={move} ready={available} />
+              {operation?.phase === "failed" && operation.error &&
+                <MessageBar intent="error"><MessageBarBody>{operation.error}</MessageBarBody></MessageBar>}
+              {resumeError && <MessageBar intent="error"><MessageBarBody>{resumeError}</MessageBarBody></MessageBar>}
+            </DialogContent>
+            <DialogActions className={styles.dialogActions}>
+              {move.phase === "failed" && <Button appearance="secondary" disabled={busy} onClick={() => { setShowShrinkForm(true); setOperation(null); }}>{t("shrinkStorage")}</Button>}
+              {resumable && <Button appearance="primary" disabled={busy} onClick={() => void resumeOperation()}>{t("retry")}</Button>}
+              <Button appearance="secondary" onClick={onClose}>{t("close")}</Button>
+            </DialogActions>
+          </DialogBody>
+        </DialogSurface>
+      </Dialog>
+    );
+  }
 
   if (inFlight && operation) {
     const volumes = [
@@ -233,7 +266,7 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
               <MessageBar intent="success"><MessageBarBody>{t("shrinkStorageReclaimed")}</MessageBarBody></MessageBar>
             </DialogContent>
             <DialogActions className={styles.dialogActions}>
-              <Button appearance="secondary" onClick={() => setOperation(null)}>{t("shrinkStorageAgain")}</Button>
+              <Button appearance="secondary" onClick={() => { setShowShrinkForm(true); setOperation(null); }}>{t(move ? "shrinkStorage" : "shrinkStorageAgain")}</Button>
               <Button appearance="primary" onClick={onClose}>{t("close")}</Button>
             </DialogActions>
           </DialogBody>
@@ -251,7 +284,9 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
           <DialogBody>
             <DialogTitle action={closeButton}>{title}</DialogTitle>
             <DialogContent className={styles.dialogBody}>
-              <MessageBar intent="success"><MessageBarBody>{operation.resume ? t("shrinkStorageSucceeded") : t("shrinkStorageSucceededStopped")}</MessageBarBody></MessageBar>
+              {move
+                ? <WorkspaceMoveProgress move={move} ready={available} />
+                : <MessageBar intent="success"><MessageBarBody>{operation.resume ? t("shrinkStorageSucceeded") : t("shrinkStorageSucceededStopped")}</MessageBarBody></MessageBar>}
               {operation.sources_retained && (
                 <>
                   <Text as="p">{t("shrinkStorageRetained")}</Text>
@@ -266,7 +301,7 @@ export function StorageShrinkDialog({ api, item, runtime, onClose, onSettled }: 
                   {t("shrinkStorageReclaim")}
                 </Button>
               )}
-              <Button appearance="secondary" onClick={() => setOperation(null)}>{t("shrinkStorageAgain")}</Button>
+              <Button appearance="secondary" onClick={() => { setShowShrinkForm(true); setOperation(null); }}>{t(move ? "shrinkStorage" : "shrinkStorageAgain")}</Button>
               <Button appearance="primary" onClick={onClose}>{t("close")}</Button>
             </DialogActions>
           </DialogBody>

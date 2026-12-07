@@ -41,6 +41,7 @@ mod workspace_creation;
 mod workspace_home_capacity;
 mod workspace_home_pvc;
 mod workspace_image_update;
+mod workspace_move_progress;
 mod workspace_placement;
 mod workspace_response;
 mod workspace_scratch_resize;
@@ -80,6 +81,7 @@ pub struct AppState {
     storage_metrics: runtime::storage_metrics::StorageMetricsCache,
     pod_metrics: runtime::pod_metrics::PodMetricsCache,
     ssh_endpoint_health: Option<runtime::ssh_endpoint_health::Sampler>,
+    move_progress: workspace_move_progress::MoveProgressCache,
 }
 
 impl AppState {
@@ -108,6 +110,7 @@ impl AppState {
             organization_metrics: Default::default(),
             pod_metrics: Default::default(),
             ssh_endpoint_health: None,
+            move_progress: Default::default(),
         }
     }
 
@@ -136,6 +139,7 @@ impl AppState {
             organization_metrics: Default::default(),
             pod_metrics: Default::default(),
             ssh_endpoint_health: None,
+            move_progress: Default::default(),
         }
     }
 
