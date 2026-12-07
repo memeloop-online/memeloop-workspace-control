@@ -244,7 +244,12 @@ EOF
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
   if [ "${#codex_mount[@]}" -ne 0 ]; then
-    codex_mount+=(--tmpfs '/tmp/codex-daemon-1000:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=1000,gid=1000')
+    # Match the K3s fixture: bind an independently mounted tmpfs at the existing
+    # target. Keep both parent and child in Docker's destination-ordered bind list.
+    mkdir "$root/socket"
+    sudo mount -t tmpfs -o size=1m,nosuid,nodev,noexec,mode=0700,uid=1000,gid=1000 tmpfs "$root/socket"
+    scratch_mounts+=("$root/socket")
+    codex_mount+=(-v "$root/socket:/tmp/codex-daemon-1000")
   fi
   start_workspace
   test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
@@ -268,9 +273,18 @@ EOF
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
   if [ "${#codex_mount[@]}" -ne 0 ]; then
     docker exec --user 1000:1000 "$workspace_container" sh -ec '
-      test "$(stat -c "%u:%a" /tmp/codex-daemon-1000)" = 1000:700
-      test "$(stat -c %d /tmp/codex-daemon-1000)" != "$(stat -c %d /tmp)"
-      test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
+      socket_dir=/tmp/codex-daemon-1000
+      owner_mode=$(stat -c "%u:%a" "$socket_dir")
+      socket_device=$(stat -c %d "$socket_dir")
+      tmp_device=$(stat -c %d /tmp)
+      tmp_free_inodes=$(df -Pi /tmp | awk "NR == 2 {print \$4}")
+      printf "native replacement: socket owner:mode=%s socket device=%s TMP device=%s TMP free inodes=%s\n" \
+        "$owner_mode" "$socket_device" "$tmp_device" "$tmp_free_inodes"
+      test "$owner_mode" = 1000:700 || { echo "socket UID or mode mismatch" >&2; exit 1; }
+      test "$socket_device" != "$tmp_device" || { echo "socket mount did not reach the container" >&2; exit 1; }
+      test "$tmp_free_inodes" = 0 || { echo "ordinary TMP recovered inodes before Codex" >&2; exit 1; }
+      : > "$socket_dir/synthetic-writable"
+      rm "$socket_dir/synthetic-writable"
     '
     node tests/workspace_codex_handshake.mjs "$workspace_container" \
       /etc/workspace-platform/known_hosts.before retained-full-socket-tmpfs
