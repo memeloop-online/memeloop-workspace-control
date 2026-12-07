@@ -244,7 +244,7 @@ EOF
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
   if [ "${#codex_mount[@]}" -ne 0 ]; then
-    codex_mount+=(--tmpfs /tmp/codex-daemon-1000:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=1000,gid=1000)
+    codex_mount+=(--tmpfs '/tmp/codex-daemon-1000:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=1000,gid=1000')
   fi
   start_workspace
   test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
