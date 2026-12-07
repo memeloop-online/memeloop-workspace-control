@@ -9,9 +9,9 @@ on:
         options: [move, startup]
         default: move
       startup_wave:
-        description: Startup only — baseline, one wave of 8 or 16, or compare TopoLVM node workers
+        description: Startup only — baseline, 8 or 16, Pod/PVC polling comparison, or TopoLVM worker comparison
         type: choice
-        options: [baseline, '8', '16', node-workers-ab]
+        options: [baseline, '8', '16', poll-ab, poll-ba, node-workers-ab]
         default: baseline
   pull_request:
     paths:
