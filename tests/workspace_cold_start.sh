@@ -292,7 +292,12 @@ EOF
         "$owner_mode" "$socket_device" "$tmp_device" "$tmp_free_inodes"
       test "$owner_mode" = 1000:700 || { echo "socket UID or mode mismatch" >&2; exit 1; }
       test "$socket_device" != "$tmp_device" || { echo "socket mount did not reach the container" >&2; exit 1; }
-      test "$tmp_free_inodes" = 0 || { echo "ordinary TMP recovered inodes before Codex" >&2; exit 1; }
+      # Bootstrap can clear Codex temporary files after the full-volume restart.
+      # Recreate user pressure before the native client starts, as an ordinary user.
+      i=0
+      while ( : > "/tmp/inode-fill/post-start-$i" ) 2>/dev/null; do i=$((i + 1)); done
+      test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
+      printf "native handshake preflight: refilled=%s, ordinary TMP free inodes=0\n" "$i"
       : > "$socket_dir/synthetic-writable"
       rm "$socket_dir/synthetic-writable"
     '
