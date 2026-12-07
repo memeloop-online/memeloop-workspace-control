@@ -270,8 +270,16 @@ async fn kubernetes_runtime(
     let background_database = database.clone();
     let observer_shutdown = shutdown.clone();
     let route_observations = observations.clone();
+    let bootstrap_coordinator = coordinator.clone();
+    let bootstrap_shutdown = shutdown.clone();
     let background_handle = tokio::spawn(async move {
         tokio::join!(
+            async move {
+                tokio::select! {
+                    () = wait_for_shutdown(bootstrap_shutdown) => {},
+                    () = bootstrap_coordinator.refresh_workspace_bootstrap() => {},
+                }
+            },
             observations.run_until_shutdown(background_client, stream_client, observer_shutdown),
             async move {
                 if let Some(refresh) = dynamic_egress {
