@@ -248,7 +248,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
   }));
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
-    const openCreationPage = async ({ availablePools, nodePoolFailures = 0 }) => {
+    const openCreationPage = async ({ availablePools, nodePoolFailures = 0, referenceCatalog }) => {
       const context = await browser.newContext();
       const unexpected = [];
       const errors = [];
@@ -274,6 +274,14 @@ test("workspace creation offers automatic, pool and node placement without waiti
         if (request.method() === "GET") {
           if (url.pathname === "/api/v1/me") response = { ...response, api_key_scopes: ["read_workspace", "create_workspace"] };
           if (url.pathname === "/api/v1/templates") response = templates;
+          if (referenceCatalog && url.pathname === `/api/v1/injections/organization/${organizationId}`) {
+            await referenceCatalog.ready;
+            response = referenceCatalog.organization;
+          }
+          if (referenceCatalog && url.pathname === "/api/v1/injections/user/fixture-user") {
+            await referenceCatalog.ready;
+            response = referenceCatalog.user;
+          }
           if (url.pathname === "/api/v1/node-pools") {
             nodePoolRequests += 1;
             if (nodePoolRequests <= nodePoolFailures) {
@@ -343,6 +351,8 @@ test("workspace creation offers automatic, pool and node placement without waiti
       assert.equal(defaultPayload.resources, null, "temporary capacity must not change template CPU, memory, GPU, or Home");
       assert.equal(defaultPayload.template_id, templates[0].id);
       assert.equal(defaultPayload.use_longhorn, false, "an untouched checkbox keeps the local Home default");
+      assert.equal(defaultPayload.organization_injection_refs, null);
+      assert.equal(defaultPayload.user_injection_refs, null);
       await temporaryStorage.waitFor({ state: "hidden" });
       await page.getByRole("button", { name: messages.newWorkspace, exact: true }).click();
       await chooseTemplate(templates[0].name);
@@ -426,6 +436,54 @@ test("workspace creation offers automatic, pool and node placement without waiti
       assert.deepEqual(unexpected, [], "pinned node: unexpected requests");
       assert.deepEqual(errors, [], "pinned node: browser errors");
       await context.close();
+    }
+
+    // A late catalog response cannot reset manual mode. Template switches keep
+    // common selections and remove choices the API would reject.
+    {
+      const { promise: ready, resolve: release } = Promise.withResolvers();
+      const item = (key, options = {}) => ({
+        key, target: key, kind: "environment_variable", scope: "organization", scope_id: organizationId,
+        template_selector: null, labels: {}, locked: false, ...options,
+      });
+      const referenceCatalog = { ready,
+        organization: [item("FIRST_ONLY", { template_selector: templates[0].id }), item("SHARED"),
+          item("FIRST_LOCKED", { template_selector: templates[0].id, locked: true })],
+        user: [item("SECOND_ONLY", { scope: "user", scope_id: "fixture-user", labels: { template_id: templates[1].id } })],
+      };
+      try {
+        const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools, referenceCatalog });
+        await chooseTemplate(templates[0].name);
+        const mode = page.getByRole("combobox", { name: messages.injectionReferences });
+        await mode.click();
+        await page.getByRole("option", { name: messages.selectedReferences, exact: true }).click();
+        const picker = page.getByRole("button", { name: messages.organizationAndUserCredentials });
+        await picker.click();
+        release();
+        const row = (key) => page.getByRole("checkbox", { name: key, exact: true });
+        await row("FIRST_ONLY").check();
+        await row("SHARED").check();
+        assert.equal(await row("FIRST_LOCKED").isDisabled(), true);
+        await page.getByRole("button", { name: messages.close, exact: true }).click();
+        await chooseTemplate(templates[1].name);
+        await picker.click();
+        await row("SECOND_ONLY").check();
+        assert.equal(await row("SHARED").isChecked(), true);
+        assert.equal(await row("FIRST_ONLY").count(), 0);
+        assert.equal(await row("FIRST_LOCKED").count(), 0);
+        await page.getByRole("button", { name: messages.close, exact: true }).click();
+        await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Same-template credentials only");
+        const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
+        await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
+        const payload = (await post).postDataJSON();
+        assert.deepEqual(payload.organization_injection_refs, ["SHARED"]);
+        assert.deepEqual(payload.user_injection_refs, ["SECOND_ONLY"]);
+        await page.getByRole("textbox", { name: messages.name, exact: true }).waitFor({ state: "hidden" });
+        assert.equal(submissions.length, 1);
+        assert.deepEqual(unexpected, []);
+        assert.deepEqual(errors, []);
+        await context.close();
+      } finally { release(); }
     }
 
     // A failed catalog still allows creation with the template's default;

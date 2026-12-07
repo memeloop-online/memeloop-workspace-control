@@ -66,7 +66,7 @@ export function WorkspaceCreationForm(props: Props) {
         <Option value="all">{t("allMatching")}</Option><Option value="selected">{t("selectedReferences")}</Option>
       </Dropdown>
     </Field>
-    {props.explicitInjectionRefs && <div className={styles.formWide}><CredentialReferencePicker organizationItems={props.organizationInjections} userItems={props.userInjections} organizationSelected={props.organizationRefs} userSelected={props.userRefs} onOrganizationSelected={props.onOrganizationRefsChange} onUserSelected={props.onUserRefsChange} /></div>}
+    {selectedTemplate && props.explicitInjectionRefs && <div className={styles.formWide}><CredentialReferencePicker organizationItems={props.organizationInjections} userItems={props.userInjections} organizationSelected={props.organizationRefs} userSelected={props.userRefs} onOrganizationSelected={props.onOrganizationRefsChange} onUserSelected={props.onUserRefsChange} /></div>}
     <div className={`${styles.formActions} ${styles.formWide}`}><Button appearance="primary" icon={<AddRegular />} type="submit" disabled={props.submitting || !props.templateId}>{props.submitting ? t("creating") : t("submitCreate")}</Button></div>
     </form>
   </Card>;

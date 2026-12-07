@@ -15,6 +15,7 @@ import { reserveWebShellWindow } from "./workspaceShell";
 import { aggregateRuntimeUsage } from "./workspaceMetrics";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 import { WorkspaceCreationForm } from "./workspaces/WorkspaceCreationForm";
+import { availableReferenceKeys, creationReferenceChoices } from "./workspaces/workspaceCreationReferences";
 import type { NodePoolCatalogStatus } from "./forms/WorkspaceLocationPicker";
 import { WorkspaceStats } from "./workspaces/WorkspaceStats";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
@@ -112,6 +113,7 @@ export function WorkspacePanel(props: Props) {
   activeIdsRef.current = workspaces.map(({ workspace }) => workspace.id);
   const runtimeHasData = Object.keys(runtime).length > 0;
   const selectedTemplate = templates.find((template) => template.id === templateId);
+  const creationReferences = creationReferenceChoices(selectedTemplate, props.organizationId, props.principal.user_id, organizationInjections, userInjections);
   const placementTemplate = templates.find((template) => template.id === placementTarget?.workspace.template_id);
   const canCreate = hasApiKeyScope(props.principal, "create_workspace");
   const canConnect = hasApiKeyScope(props.principal, "connect_workspace");
@@ -213,11 +215,18 @@ export function WorkspacePanel(props: Props) {
   }, [props.api, nodePoolsRetry]);
 
   useEffect(() => {
+    setExplicitInjectionRefs(false);
+    setOrganizationRefs([]);
+    setUserRefs([]);
+    setPendingCreate(null);
+  }, [props.organizationId, props.principal.user_id]);
+
+  useEffect(() => {
     let active = true;
     void Promise.all([props.api.injections("organization", props.organizationId), props.api.injections("user", props.principal.user_id)])
       .then(([organization, user]) => {
         if (!active) return;
-        setOrganizationInjections(organization); setUserInjections(user); setExplicitInjectionRefs(false); setOrganizationRefs([]); setUserRefs([]);
+        setOrganizationInjections(organization); setUserInjections(user);
       }).catch((error) => props.onError(errorMessage(error, t("operationFailed"))));
     return () => { active = false; };
   }, [props.api, props.organizationId, props.principal.user_id, props.onError]);
@@ -277,8 +286,8 @@ export function WorkspacePanel(props: Props) {
       resources: resources && selectedTemplate && !sameResources(resources, selectedTemplate.resources) ? resources : null,
       ...(selectedTemplate && temporaryStorage !== selectedTemplate.storage_policy.temporary_storage_gib ? { temporary_storage_gib: temporaryStorage } : {}),
       use_longhorn: useLonghorn,
-      organization_injection_refs: explicitInjectionRefs ? organizationInjections.filter((item) => item.locked || organizationRefs.includes(item.key)).map((item) => item.key) : null,
-      user_injection_refs: explicitInjectionRefs ? userRefs : null,
+      organization_injection_refs: explicitInjectionRefs ? availableReferenceKeys(creationReferences.organization, organizationRefs) : null,
+      user_injection_refs: explicitInjectionRefs ? availableReferenceKeys(creationReferences.user, userRefs) : null,
     };
     if (selectedTemplate?.cluster_access) {
       setPendingCreate(command);
@@ -337,6 +346,9 @@ export function WorkspacePanel(props: Props) {
     setTemplateId(id);
     setLocation({});
     const template = templates.find((item) => item.id === id);
+    const references = creationReferenceChoices(template, props.organizationId, props.principal.user_id, organizationInjections, userInjections);
+    setOrganizationRefs((current) => availableReferenceKeys(references.organization, current));
+    setUserRefs((current) => availableReferenceKeys(references.user, current));
     const resources = template?.resources;
     setResourceDraft(resources ? {
       cpu_millis: String(resources.cpu_millis),
@@ -460,7 +472,7 @@ export function WorkspacePanel(props: Props) {
   const styles = useWorkspaceStyles();
   return <Page title={t("workspaces")} wide actions={canCreate ? <Button appearance="primary" icon={<AddRegular />} aria-expanded={showCreate} onClick={() => setShowCreate((current) => !current)}>{t("newWorkspace")}</Button> : undefined}>
     <WorkspaceStats summary={usageSummaryOrganization === props.organizationId ? usageSummary : null} quota={quota} stale={usageSummaryStale} />
-    {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} location={location} resourceDraft={resourceDraft} temporaryStorageGiB={temporaryStorageGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={organizationInjections} userInjections={userInjections} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onLocationChange={setLocation} onNodePoolsRetry={retryNodePools} onResourceChange={updateResource} onTemporaryStorageChange={setTemporaryStorageGiB} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
+    {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} location={location} resourceDraft={resourceDraft} temporaryStorageGiB={temporaryStorageGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={creationReferences.organization} userInjections={creationReferences.user} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onLocationChange={setLocation} onNodePoolsRetry={retryNodePools} onResourceChange={updateResource} onTemporaryStorageChange={setTemporaryStorageGiB} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
     <div className={styles.filters}><Field className={styles.searchField} label={t("searchWorkspaces")}><Input type="search" contentBefore={<SearchRegular aria-hidden="true" />} contentAfter={search ? <Button appearance="transparent" size="small" icon={<DismissRegular aria-hidden="true" />} aria-label={t("clearSearch")} onClick={() => setSearch("")} /> : undefined} value={search} onChange={(_, data) => setSearch(data.value)} placeholder={t("searchWorkspacesHint")} /></Field><Field className={styles.sortField} label={t("sortWorkspaces")}><Dropdown value={sort === "newest" ? t("sortNewestFirst") : t("sortOldestFirst")} selectedOptions={[sort]} onOptionSelect={(_, data) => { if (data.optionValue === "newest" || data.optionValue === "oldest") setSort(data.optionValue); }}><Option value="newest" text={t("sortNewestFirst")}>{t("sortNewestFirst")}</Option><Option value="oldest" text={t("sortOldestFirst")}>{t("sortOldestFirst")}</Option></Dropdown></Field><div className={styles.pagination} role="group" aria-label={t("workspacePagination")}><Button icon={<ChevronLeftRegular />} aria-label={t("previousPage")} disabled={page <= 1 || loading} onClick={() => void previousPage()}>{t("previousPage")}</Button><Text className={styles.paginationStatus} role="status">{t("workspacePageStatus")} {page}</Text><Button icon={<ChevronRightRegular />} iconPosition="after" aria-label={t("nextPage")} disabled={!nextCursor || loading} onClick={() => void nextPage()}>{t("nextPage")}</Button></div></div>
     {runtimeError && workspaces.length > 0 && <MessageBar intent="warning"><MessageBarBody>{runtimeHasData ? t("runtimeDataStale", { message: runtimeError }) : t("runtimeDataUnavailable", { message: runtimeError })}</MessageBarBody><Button appearance="subtle" onClick={() => setRuntimeRetry((value) => value + 1)}>{t("retryRuntime")}</Button></MessageBar>}
     <div ref={listAnchorRef} className={styles.list} aria-busy={props.busy || loading}>
