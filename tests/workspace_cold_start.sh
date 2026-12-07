@@ -134,6 +134,8 @@ EOF
   test "$ready" = true
   if [ "${#codex_mount[@]}" -ne 0 ]; then
     node tests/workspace_codex_handshake.mjs "$workspace_container" /run/mwc-ssh/known_hosts fresh
+    docker exec --user 1000:1000 "$workspace_container" \
+      timeout 20 /opt/mwc-ci-codex/bin/codex app-server daemon stop
   fi
   docker exec "$workspace_container" sh -ec '
     test "$(stat -c %U:%G /workspace)" = workspace:workspace
@@ -203,6 +205,16 @@ EOF
     test "$ready" = true
     docker exec "$buildkit_container" sh -ec 'test "$(id -u)" = 1000'
   fi
+  docker exec --user 1000:1000 "$workspace_container" sh -ec '
+    rmdir /var/lib/mwc/build-scratch/cargo-target
+    if [ -x /opt/mwc-ci-codex/bin/codex ]; then
+      # The stopped fixture daemon leaves disposable data under its .tmp link.
+      rm -rf -- /var/lib/mwc/codex-scratch/dot-tmp
+    else
+      rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
+      rmdir /var/lib/mwc/codex-scratch/dot-tmp
+    fi
+  '
   # A full temporary filesystem rejects ordinary writes without consuming Home or stopping SSH.
   if docker exec --user 1000:1000 "$workspace_container" \
     env LC_ALL=C dd if=/dev/zero of=/run/lock/capacity-fill bs=1M count=256 \
@@ -219,9 +231,6 @@ EOF
   # Replace the container holding the same Home and still-full TMP, with the original host pin.
   # Exhaust inodes too so an absent cache directory cannot be recreated before SSH.
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
-    rmdir /var/lib/mwc/build-scratch/cargo-target
-    rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
-    rmdir /var/lib/mwc/codex-scratch/dot-tmp
     mkdir /tmp/inode-fill
     i=0
     while ( : > "/tmp/inode-fill/$i" ) 2>/dev/null; do i=$((i + 1)); done
