@@ -460,7 +460,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
         const picker = page.getByRole("button", { name: messages.organizationAndUserCredentials });
         await picker.click();
         release();
-        const row = (key) => page.getByRole("checkbox", { name: new RegExp(`^${key} `) });
+        const row = (key) => page.getByRole("checkbox", { name: key, exact: true });
         await row("FIRST_ONLY").check();
         await row("SHARED").check();
         assert.equal(await row("FIRST_LOCKED").isDisabled(), true);

@@ -215,7 +215,7 @@ function ReferenceGroup({
               <span className={styles.optionMeta}>{injectionKindLabel(item, t)} · {item.target}{locked ? ` · ${t("locked")}` : ""}</span>
             </span>
           );
-          const checkbox = <Checkbox checked={locked || selected.includes(item.key)} disabled={locked} onChange={() => onToggle(item.key)} label={label} />;
+          const checkbox = <Checkbox aria-label={item.key} checked={locked || selected.includes(item.key)} disabled={locked} onChange={() => onToggle(item.key)} label={label} />;
           return <div className={styles.option} key={item.key}>{locked ? <Tooltip content={t("lockedHelp")} relationship="description">{checkbox}</Tooltip> : checkbox}</div>;
         })}
       </div>
