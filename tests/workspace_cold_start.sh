@@ -23,6 +23,22 @@ cleanup() {
 }
 trap cleanup EXIT
 
+start_workspace() {
+  docker run --detach --name "$workspace_container" --network none \
+    "${workspace_env[@]}" -e MWC_HOME_RESERVE_MIB=0 -e RUSTUP_HOME="$rustup_home" \
+    --tmpfs /run/mwc-ssh:mode=0700 \
+    -v "$root/scratch/tmp:/tmp" -v "$root/scratch/tmp:/var/tmp" \
+    -v "$root/scratch/$lock_sub_path:/run/lock" \
+    -v "$root/home:/workspace" -v "$root/config:/etc/workspace-platform:ro" \
+    -v "$root/identity:/etc/ssh/platform:ro" \
+    -v "$root/injections/config:/var/run/workspace-injections/config:ro" \
+    -v "$root/injections/secret:/var/run/workspace-injections/secret:ro" \
+    -v "$root/scratch/workspace-cache:/var/lib/mwc/build-scratch" \
+    -v "$root/scratch/codex-session-scratch:/var/lib/mwc/codex-scratch" \
+    "${buildkit_mount[@]}" --entrypoint /etc/workspace-platform/mwc-workspace-bootstrap \
+    "$image" serve >/dev/null
+}
+
 for enabled in false true; do
   fixture="$fixtures/buildkit-$enabled.json"
   root="$fixture_root/$enabled"
@@ -30,7 +46,7 @@ for enabled in false true; do
   buildkit_container="mwc-cold-buildkit-$$-$enabled"
   mkdir -p "$root/home" "$root/scratch" "$root/config" "$root/identity" \
     "$root/injections/config" "$root/injections/secret"
-  sudo mount -t tmpfs -o size=128m,mode=0755 tmpfs "$root/scratch"
+  sudo mount -t tmpfs -o size=128m,nr_inodes=512,mode=0755 tmpfs "$root/scratch"
   scratch_mounts+=("$root/scratch")
   jq -er '.config["mwc-workspace-bootstrap"]' "$fixture" > "$root/config/mwc-workspace-bootstrap"
   jq -er '.config.sshd_config' "$fixture" > "$root/config/sshd_config"
@@ -98,19 +114,7 @@ EOF
   rustup_home=/usr/local/rustup
   if [ "$enabled" = true ]; then rustup_home=/workspace/.rustup; fi
   containers+=("$workspace_container")
-  docker run --detach --name "$workspace_container" --network none \
-    "${workspace_env[@]}" -e MWC_HOME_RESERVE_MIB=0 -e RUSTUP_HOME="$rustup_home" \
-    --tmpfs /run/mwc-ssh:mode=0700 \
-    -v "$root/scratch/tmp:/tmp" -v "$root/scratch/tmp:/var/tmp" \
-    -v "$root/scratch/$lock_sub_path:/run/lock" \
-    -v "$root/home:/workspace" -v "$root/config:/etc/workspace-platform:ro" \
-    -v "$root/identity:/etc/ssh/platform:ro" \
-    -v "$root/injections/config:/var/run/workspace-injections/config:ro" \
-    -v "$root/injections/secret:/var/run/workspace-injections/secret:ro" \
-    -v "$root/scratch/workspace-cache:/var/lib/mwc/build-scratch" \
-    -v "$root/scratch/codex-session-scratch:/var/lib/mwc/codex-scratch" \
-    "${buildkit_mount[@]}" --entrypoint /etc/workspace-platform/mwc-workspace-bootstrap \
-    "$image" serve >/dev/null
+  start_workspace
 
   ready=false
   for _attempt in $(seq 1 30); do
@@ -205,13 +209,52 @@ EOF
     -o UserKnownHostsFile=/run/mwc-ssh/known_hosts \
     -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 \
     'printf "%s\n" home-still-writable > "$HOME/tmp-capacity-home"'
+  # Replace the container holding the same Home and still-full TMP, with the original host pin.
+  # Exhaust inodes too so an absent cache directory cannot be recreated before SSH.
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
-    ! printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full
+    rmdir /var/lib/mwc/build-scratch/cargo-target
+    rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
+    rmdir /var/lib/mwc/codex-scratch/dot-tmp
+    mkdir /tmp/inode-fill
+    i=0
+    while ( : > "/tmp/inode-fill/$i" ) 2>/dev/null; do i=$((i + 1)); done
+    test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
+  '
+  docker cp "$workspace_container:/run/mwc-ssh/known_hosts" "$root/config/known_hosts.before"
+  original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
+  if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
+  docker rm --force "$workspace_container" >/dev/null
+  start_workspace
+  test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
+  ready=false
+  for _attempt in $(seq 1 30); do
+    if docker exec "$workspace_container" ssh -p 2222 \
+      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
+      -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
+      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 \
+      'test -s /run/lock/capacity-fill &&
+        test ! -d /var/lib/mwc/build-scratch/cargo-target &&
+        test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp &&
+        test "$(cat "$HOME/tmp-capacity-home")" = home-still-writable &&
+        test "$(cat "$HOME/.codex/sessions/keep")" = keep-session'; then
+      ready=true
+      break
+    fi
+    sleep 1
+  done
+  test "$ready" = true
+  docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
+  docker exec --user 1000:1000 "$workspace_container" sh -ec '
+    if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then
+      echo "temporary storage is no longer full after container replacement" >&2
+      exit 1
+    fi
+    rm -rf /tmp/inode-fill
     rm /run/lock/capacity-fill
     printf "%s\n" recovered > /tmp/tmp-capacity-recovered
     test "$(cat /var/tmp/tmp-capacity-recovered)" = recovered
     test "$(cat /workspace/tmp-capacity-home)" = home-still-writable
   '
-  echo "cold serve strict SSH and durable-data preservation passed (buildkit=$enabled)"
+  echo "cold start and replacement with full TMP preserved strict SSH and Home (buildkit=$enabled)"
 done
 success=true

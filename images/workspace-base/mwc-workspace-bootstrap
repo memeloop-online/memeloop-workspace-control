@@ -40,11 +40,14 @@ prepare_layout() {
     install -d -m 1777 -o "$workspace_user" -g "$workspace_group" /tmp /var/tmp
     install -d -m 1777 -o root -g root /run/lock
     install -d -m 0700 -o "$workspace_user" -g "$workspace_group" \
-        "$build_scratch" "$build_scratch/bin" "$build_scratch/tmp" "$build_scratch/cache" \
-        "$build_scratch/cargo-target" "$build_scratch/cargo-registry" \
-        "$build_scratch/cargo-git" "$codex_scratch"
+        "$build_scratch" "$codex_scratch"
+    # Missing cache directories on a full TMP must not stop the SSH recovery path.
     install -d -m 0700 -o "$workspace_user" -g "$workspace_group" \
-        "$codex_scratch/tmp" "$codex_scratch/dot-tmp"
+        "$build_scratch/bin" "$build_scratch/tmp" "$build_scratch/cache" \
+        "$build_scratch/cargo-target" "$build_scratch/cargo-registry" \
+        "$build_scratch/cargo-git" || :
+    install -d -m 0700 -o "$workspace_user" -g "$workspace_group" \
+        "$codex_scratch/tmp" "$codex_scratch/dot-tmp" || :
     if [ "$home_has_data" = true ]; then
         durable_dir_best_effort "$state_dir"
         regenerable_link_best_effort "$workspace_root/.cache" "$build_scratch/cache"
@@ -86,6 +89,7 @@ regenerable_link_best_effort() {
 }
 
 codex_scratch_link_best_effort() {
+    [ -d "$2" ] || return 0
     if ! reset_codex_scratch_link "$1" "$2"; then
         mark_home_degraded
     fi
@@ -559,7 +563,7 @@ start_browser_desktop() {
 
     # X servers run as the workspace user. Prepare their socket directories while
     # the bootstrap still has root privileges.
-    install -d -o root -g root -m 1777 /tmp/.X11-unix /tmp/.ICE-unix
+    install -d -o root -g root -m 1777 /tmp/.X11-unix /tmp/.ICE-unix || return 0
 
     rm -f "$runtime_dir/desktop.pid"
     runuser --user "$workspace_user" --preserve-environment -- \
