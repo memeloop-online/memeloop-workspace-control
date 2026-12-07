@@ -665,7 +665,7 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
 }
 
 #[tokio::test]
-async fn template_restricted_key_enforces_http_create_action_image_override_and_mint_boundaries() {
+async fn template_restricted_key_filters_catalog_and_enforces_http_boundaries() {
     let (app, database, admin_id) = test_app().await;
     let organization = database
         .create_organization(
@@ -727,6 +727,7 @@ async fn template_restricted_key_enforces_http_create_action_image_override_and_
             "template A automation",
             vec![
                 ApiKeyScope::ManageApiKeys,
+                ApiKeyScope::ReadWorkspace,
                 ApiKeyScope::CreateWorkspace,
                 ApiKeyScope::ChangeWorkspaceState,
                 ApiKeyScope::ManageSystem,
@@ -737,6 +738,25 @@ async fn template_restricted_key_enforces_http_create_action_image_override_and_
         )
         .await
         .unwrap();
+    let catalog_path = format!("/api/v1/templates?organization_id={}", organization.id);
+    for (token, expected) in [
+        (restricted.token.as_str(), vec![template_a.id]),
+        (ADMIN_TOKEN, vec![template_a.id, template_b.id]),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(Method::GET, &catalog_path, Some(token), None, None))
+            .await
+            .unwrap();
+        let (status, bytes) = body(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let templates: Vec<Value> = serde_json::from_slice(&bytes).unwrap();
+        let ids: Vec<Uuid> = templates
+            .iter()
+            .map(|template| serde_json::from_value(template["id"].clone()).unwrap())
+            .collect();
+        assert_eq!(ids, expected);
+    }
     let workspace = |name: &str, template_id: Uuid| {
         json!({
             "organization_id": organization.id, "owner_id": admin_id, "name": name, "template_id": template_id,
