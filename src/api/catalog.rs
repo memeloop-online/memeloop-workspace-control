@@ -106,12 +106,12 @@ pub(super) async fn list_templates(
     {
         return Err(ApiError::Forbidden);
     }
-    Ok(Json(
-        state
-            .database
-            .list_workspace_templates(query.organization_id)
-            .await?,
-    ))
+    let mut templates = state
+        .database
+        .list_workspace_templates(query.organization_id)
+        .await?;
+    templates.retain(|template| actor.may_use_template(template.id));
+    Ok(Json(templates))
 }
 
 #[utoipa::path(post, path = "/api/v1/templates", request_body = CreateWorkspaceTemplate, params(("Idempotency-Key" = String, Header)), responses((status = 201, body = WorkspaceTemplate), (status = 403, body = super::ErrorEnvelope)))]
