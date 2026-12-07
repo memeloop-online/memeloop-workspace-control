@@ -12,7 +12,7 @@ use k8s_openapi::{
 };
 
 use super::{
-    COMPONENT_LABEL, bootstrap_refresh::WORKSPACE_BOOTSTRAP, workload::restricted_ssh,
+    COMPONENT_LABEL, bootstrap_refresh::WORKSPACE_BOOTSTRAP, buildkit, workload::restricted_ssh,
     workspace_pod::WorkspacePod,
 };
 use crate::{workspace_runtime::WorkspaceRuntimeNames, workspaces::AccessMode};
@@ -166,31 +166,35 @@ pub(super) fn workspace_config(
     labels: &BTreeMap<String, String>,
     pod: WorkspacePod<'_>,
 ) -> ConfigMap {
+    let mut data = if pod.restricted_ssh() {
+        restricted_ssh::config(pod)
+    } else {
+        BTreeMap::from([
+            (
+                "sshd_config".to_owned(),
+                format!(
+                    "Port 2222\nListenAddress 0.0.0.0\nHostKey /run/mwc-ssh/ssh_host_ed25519_key\nAuthorizedKeysFile /run/mwc-ssh/authorized_keys\nBanner /run/mwc-ssh/storage-banner\nStrictModes {}\n{}PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers {}\nAllowTcpForwarding yes\nPermitTunnel no\nX11Forwarding no\nSubsystem sftp internal-sftp\nPidFile /run/mwc-ssh/sshd.pid\n",
+                    pod.ssh_strict_modes(),
+                    pod.ssh_set_env(),
+                    pod.login_user
+                ),
+            ),
+            (
+                WORKSPACE_BOOTSTRAP.0.to_owned(),
+                WORKSPACE_BOOTSTRAP.1.to_owned(),
+            ),
+        ])
+    };
+    if pod.has_buildkit() {
+        data.insert("buildkitd.toml".to_owned(), buildkit::CONFIG.to_owned());
+    }
     ConfigMap {
         metadata: namespaced_metadata(
             &runtime.resources.workspace_config,
             &runtime.namespace,
             labels,
         ),
-        data: Some(if pod.restricted_ssh() {
-            restricted_ssh::config(pod)
-        } else {
-            BTreeMap::from([
-                (
-                    "sshd_config".to_owned(),
-                    format!(
-                        "Port 2222\nListenAddress 0.0.0.0\nHostKey /run/mwc-ssh/ssh_host_ed25519_key\nAuthorizedKeysFile /run/mwc-ssh/authorized_keys\nBanner /run/mwc-ssh/storage-banner\nStrictModes {}\n{}PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers {}\nAllowTcpForwarding yes\nPermitTunnel no\nX11Forwarding no\nSubsystem sftp internal-sftp\nPidFile /run/mwc-ssh/sshd.pid\n",
-                        pod.ssh_strict_modes(),
-                        pod.ssh_set_env(),
-                        pod.login_user
-                    ),
-                ),
-                (
-                    WORKSPACE_BOOTSTRAP.0.to_owned(),
-                    WORKSPACE_BOOTSTRAP.1.to_owned(),
-                ),
-            ])
-        }),
+        data: Some(data),
         ..ConfigMap::default()
     }
 }

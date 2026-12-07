@@ -230,7 +230,7 @@ impl<'a> WorkspacePod<'a> {
         None
     }
 
-    fn has_buildkit(&self) -> bool {
+    pub(super) fn has_buildkit(&self) -> bool {
         self.template.buildkit
     }
 

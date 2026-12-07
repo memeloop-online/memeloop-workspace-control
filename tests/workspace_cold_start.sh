@@ -175,14 +175,18 @@ EOF
     'printf "%s\n" "$RUSTUP_HOME" "$MWC_COLD_CONFIG" "$MWC_COLD_SECRET"')" = "$expected_environment"
   if [ "$enabled" = true ]; then
     docker exec "$workspace_container" sh -ec 'test ! -e /run/mwc-buildkit/bin/buildctl'
+    jq -er '.config["buildkitd.toml"]' "$fixture" > "$root/config/buildkitd.toml"
     mapfile -t buildkit_env < <(jq -r '.pod.containers[] | select(.name == "buildkitd") | .env[] | "-e", (.name + "=" + .value)' "$fixture")
     setup=$(jq -er '.pod.containers[] | select(.name == "buildkitd") | .args[0]' "$fixture")
+    buildkit_config_mount=$(jq -er '.pod.containers[] | select(.name == "buildkitd") |
+      .volumeMounts[] | select(.name == "workspace-config" and .readOnly) | .mountPath' "$fixture")
     containers+=("$buildkit_container")
     docker run --detach --name "$buildkit_container" --network "container:$workspace_container" \
       --privileged --read-only --user 1000:1000 "${buildkit_env[@]}" \
       -v "$root/scratch/build-cache:/var/lib/mwc-buildkit" \
       -v "$root/scratch/build-cache:/home/user/.local/share/buildkit" \
       -v "$root/scratch/build-cache/tmp:/tmp" \
+      -v "$root/config:$buildkit_config_mount:ro" \
       --entrypoint sh "$buildkit_image" -c "$setup" >/dev/null
     ready=false
     for _attempt in $(seq 1 30); do
@@ -194,8 +198,20 @@ EOF
       sleep 1
     done
     test "$ready" = true
-    docker exec "$buildkit_container" sh -ec 'test "$(id -u)" = 1000'
+    docker exec "$buildkit_container" sh -ec '
+      test "$(id -u)" = 1000
+      test ! -e /var/lib/mwc-buildkit/config
+    '
+    # This phase keeps the BuildKit configuration but tests the workspace on its own.
+    # End other TMP writes before filling the shared filesystem.
+    docker rm --force "$buildkit_container" >/dev/null
   fi
+  docker exec --user 1000:1000 "$workspace_container" sh -ec '
+    rmdir /var/lib/mwc/build-scratch/cargo-target
+    rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
+    rmdir /var/lib/mwc/codex-scratch/dot-tmp
+    mkdir /tmp/inode-fill
+  '
   # A full temporary filesystem rejects ordinary writes without consuming Home or stopping SSH.
   if docker exec --user 1000:1000 "$workspace_container" \
     env LC_ALL=C dd if=/dev/zero of=/run/lock/capacity-fill bs=1M count=256 \
@@ -212,17 +228,12 @@ EOF
   # Replace the container holding the same Home and still-full TMP, with the original host pin.
   # Exhaust inodes too so an absent cache directory cannot be recreated before SSH.
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
-    rmdir /var/lib/mwc/build-scratch/cargo-target
-    rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
-    rmdir /var/lib/mwc/codex-scratch/dot-tmp
-    mkdir /tmp/inode-fill
     i=0
     while ( : > "/tmp/inode-fill/$i" ) 2>/dev/null; do i=$((i + 1)); done
     test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
   '
   docker exec "$workspace_container" cat /run/mwc-ssh/known_hosts > "$root/config/known_hosts.before"
   original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
-  if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
   start_workspace
   test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
@@ -231,18 +242,22 @@ EOF
     if docker exec "$workspace_container" ssh -p 2222 \
       -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
       -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
-      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 \
-      'test -s /run/lock/capacity-fill &&
-        test ! -d /var/lib/mwc/build-scratch/cargo-target &&
-        test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp &&
-        test "$(cat "$HOME/tmp-capacity-home")" = home-still-writable &&
-        test "$(cat "$HOME/.codex/sessions/keep")" = keep-session'; then
+      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 'test "$(id -u)" = 1000'; then
       ready=true
       break
     fi
     sleep 1
   done
   test "$ready" = true
+  docker exec "$workspace_container" ssh -p 2222 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
+    -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 'set -ex
+      test -s /run/lock/capacity-fill
+      test ! -d /var/lib/mwc/build-scratch/cargo-target
+      test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp
+      test "$(cat "$HOME/tmp-capacity-home")" = home-still-writable
+      test "$(cat "$HOME/.codex/sessions/keep")" = keep-session'
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then

@@ -707,16 +707,22 @@ test "$(kube exec mwc-default-runtime -- cat /tmp/mwc-sentinel)" = ordinary-runt
 # before the wrapped TopoLVM matrix is allowed to run.
 stock_out="$out/stock-runc-buildkit-shim"
 stock_pod=mwc-stock-buildkit-shim
+stock_fixture="$fixtures/mwc-native-buildkit-true.json"
 mkdir "$stock_out"
+jq -e --arg name "$stock_pod" '
+ {apiVersion:"v1",kind:"ConfigMap",metadata:{name:$name},
+  data:{"buildkitd.toml":(.config.data["buildkitd.toml"]|strings)}}
+' "$stock_fixture" | kube apply -f -
 jq --arg name "$stock_pod" '
  .pod as $product |
  {apiVersion:"v1",kind:"Pod",metadata:{name:$name},spec:{
   automountServiceAccountToken:false,securityContext:$product.spec.securityContext,
-  volumes:[{name:"workspace-scratch",emptyDir:{}}],
+  volumes:[{name:"workspace-scratch",emptyDir:{}},
+    ($product.spec.volumes[]|select(.name=="workspace-config")|.configMap.name=$name)],
   initContainers:[$product.spec.initContainers[]|select(.name=="workspace-scratch-init")],
   containers:[$product.spec.containers[]|select(.name=="buildkitd")]
  }}
-' "$fixtures/mwc-native-buildkit-true.json" | kube apply -f -
+' "$stock_fixture" | kube apply -f -
 kube wait --for=condition=Ready "pod/$stock_pod" --timeout=180s
 kube get pod "$stock_pod" -o json > "$stock_out/pod-before.json"
 stock_uid="$(jq -er '.metadata.uid' "$stock_out/pod-before.json")"
