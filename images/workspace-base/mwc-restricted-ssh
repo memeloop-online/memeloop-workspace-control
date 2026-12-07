@@ -14,6 +14,7 @@ case "$1" in
             "$scratch/codex-session-scratch"
         if [ -d /run/mwc-codex ]; then
             install -d -m 0700 /run/mwc-codex/socket
+            chmod g-s /run/mwc-codex/socket
         fi
 
         # Each server mounts only its own runtime directory. The shared input

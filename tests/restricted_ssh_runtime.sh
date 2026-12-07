@@ -294,8 +294,12 @@ strict client known_hosts -T -- "$login" '
   test ! -e /run/mwc-ssh/workspace_client
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
   socket_dir=/tmp/codex-daemon-$(id -u)
-  test "$(stat -c %u:%a "$socket_dir")" = 1000:700
-  test "$(stat -c %d "$socket_dir")" != "$(stat -c %d /tmp)"
+  socket_permissions=$(stat -c %u:%a "$socket_dir")
+  socket_device=$(stat -c %d "$socket_dir")
+  tmp_device=$(stat -c %d /tmp)
+  printf "Restricted Codex socket uid:mode=%s devices socket=%s tmp=%s\n" "$socket_permissions" "$socket_device" "$tmp_device"
+  test "$socket_permissions" = 1000:700
+  test "$socket_device" != "$tmp_device"
   touch "$socket_dir/mwc-ci-write"
   touch "$TMPDIR/tmp-write"
   grep -Eq "^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /run/lock " /proc/self/mountinfo
