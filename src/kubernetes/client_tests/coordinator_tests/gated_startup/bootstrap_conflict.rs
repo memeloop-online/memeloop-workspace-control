@@ -1,8 +1,12 @@
 use super::*;
+use crate::kubernetes::bootstrap_refresh::{RESTRICTED_SSH, WORKSPACE_BOOTSTRAP};
 
 #[derive(Clone, Copy)]
 enum Recovery {
     Owned,
+    Restricted,
+    CurrentScript,
+    MixedFields,
     ForeignReplacement,
     OtherField,
     StaleVersion,
@@ -12,13 +16,16 @@ enum Recovery {
 async fn bootstrap_conflict_recovery_requires_owned_unchanged_config_and_no_other_conflicts() {
     for recovery in [
         Recovery::Owned,
+        Recovery::Restricted,
+        Recovery::CurrentScript,
+        Recovery::MixedFields,
         Recovery::ForeignReplacement,
         Recovery::OtherField,
         Recovery::StaleVersion,
     ] {
         let (result, attempts) = reconcile_conflicting_workspace_config(recovery).await;
         match recovery {
-            Recovery::Owned => {
+            Recovery::Owned | Recovery::Restricted => {
                 result.unwrap();
                 assert_eq!(attempts, 5);
             }
@@ -26,16 +33,19 @@ async fn bootstrap_conflict_recovery_requires_owned_unchanged_config_and_no_othe
                 assert!(matches!(result, Err(ReconcileError::Ownership(_))));
                 assert_eq!(attempts, 3);
             }
-            Recovery::OtherField | Recovery::StaleVersion => {
+            Recovery::OtherField
+            | Recovery::StaleVersion
+            | Recovery::CurrentScript
+            | Recovery::MixedFields => {
                 assert!(
                     matches!(result, Err(ReconcileError::Kubernetes(kube::Error::Api(status))) if status.code == 409)
                 );
                 assert_eq!(
                     attempts,
-                    if matches!(recovery, Recovery::OtherField) {
-                        4
-                    } else {
+                    if matches!(recovery, Recovery::StaleVersion) {
                         5
+                    } else {
+                        4
                     }
                 );
             }
@@ -48,6 +58,8 @@ async fn reconcile_conflicting_workspace_config(
 ) -> (Result<(), ReconcileError>, usize) {
     let mut workspace = workspace(workspace_id());
     workspace.state = WorkspaceState::Provisioning;
+    workspace.template.restricted_ssh =
+        matches!(recovery, Recovery::Restricted | Recovery::MixedFields);
     let mock = Arc::new(GateMock::default());
     let builder = coordinator(mock.clone()).builder;
     let name = builder
@@ -85,6 +97,11 @@ async fn config_response(
     attempt: usize,
     name: &str,
 ) -> Response<Body> {
+    let (key, script) = if matches!(recovery, Recovery::Restricted | Recovery::MixedFields) {
+        RESTRICTED_SSH
+    } else {
+        WORKSPACE_BOOTSTRAP
+    };
     if matches!(attempt, 0 | 2) {
         assert_eq!(request.method(), Method::GET);
         let owner = if attempt == 2 && matches!(recovery, Recovery::ForeignReplacement) {
@@ -92,7 +109,23 @@ async fn config_response(
         } else {
             "public-a"
         };
-        return config_metadata(name, owner);
+        if attempt == 0 {
+            return config_metadata(name, owner);
+        }
+        let current = if matches!(recovery, Recovery::CurrentScript) {
+            script
+        } else {
+            "old script"
+        };
+        return json_response(
+            StatusCode::OK,
+            json!({
+                "apiVersion":"v1", "kind":"ConfigMap",
+                "metadata":{"name":name, "uid":"owned-config-uid", "resourceVersion":"7",
+                    "labels":ownership_labels(owner, workspace_id())},
+                "data":{(key):current}
+            }),
+        );
     }
 
     assert_eq!(request.method(), Method::PATCH);
@@ -121,20 +154,25 @@ async fn config_response(
         patch["metadata"]["resourceVersion"].as_str(),
         (attempt != 1).then_some("7")
     );
+    assert_eq!(patch["data"][key].as_str(), Some(script));
     assert!(patch["data"].get("port-mappings.json").is_none());
 
-    if attempt == 4 && matches!(recovery, Recovery::Owned) {
+    if attempt == 4 && matches!(recovery, Recovery::Owned | Recovery::Restricted) {
         return config_metadata(name, "public-a");
     }
     let causes = if attempt == 4 {
         vec![] // The API rejected the resourceVersion before saving.
     } else {
-        let field = if attempt == 3 && matches!(recovery, Recovery::OtherField) {
-            ".data.sshd_config"
-        } else {
-            ".data.mwc-workspace-bootstrap"
-        };
-        vec![json!({"reason":"FieldManagerConflict", "field":field})]
+        let mut causes =
+            vec![json!({"reason":"FieldManagerConflict", "field":format!(".data.{key}")})];
+        if attempt == 3 && matches!(recovery, Recovery::OtherField | Recovery::MixedFields) {
+            let unrelated = json!({"reason":"FieldManagerConflict", "field":".data.sshd_config"});
+            if matches!(recovery, Recovery::OtherField) {
+                causes.clear();
+            }
+            causes.push(unrelated);
+        }
+        causes
     };
     json_response(
         StatusCode::CONFLICT,

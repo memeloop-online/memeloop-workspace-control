@@ -5,7 +5,10 @@ use k8s_openapi::api::core::v1::{
     SecurityContext, Volume,
 };
 
-use super::{super::workspace_pod::WorkspacePod, bounded_empty_dir, mount};
+use super::{
+    super::{bootstrap_refresh::RESTRICTED_SSH, workspace_pod::WorkspacePod},
+    bounded_empty_dir, mount,
+};
 
 const SCRIPT: &str = "/etc/workspace-platform/mwc-restricted-ssh";
 const RUNTIME: &str = "/run/mwc-ssh";
@@ -116,10 +119,7 @@ pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) 
 pub(in crate::kubernetes) fn config(pod: WorkspacePod<'_>) -> BTreeMap<String, String> {
     const COMMON: &str = "UsePAM no\nAllowUsers workspace\nPermitRootLogin no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nAuthenticationMethods publickey\nAuthorizedKeysFile none\nAuthorizedKeysCommandUser workspace\nPermitUserRC no\nDisableForwarding yes\nPidFile /run/mwc-ssh/sshd.pid\n";
     BTreeMap::from([
-        (
-            "mwc-restricted-ssh".to_owned(),
-            include_str!("../../images/workspace-base/mwc-restricted-ssh").to_owned(),
-        ),
+        (RESTRICTED_SSH.0.to_owned(), RESTRICTED_SSH.1.to_owned()),
         (
             "restricted_workspace_sshd".to_owned(),
             format!(

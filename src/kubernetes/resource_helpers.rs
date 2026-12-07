@@ -11,7 +11,10 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::ObjectMeta, util::intstr::IntOrString},
 };
 
-use super::{COMPONENT_LABEL, workload::restricted_ssh, workspace_pod::WorkspacePod};
+use super::{
+    COMPONENT_LABEL, bootstrap_refresh::WORKSPACE_BOOTSTRAP, workload::restricted_ssh,
+    workspace_pod::WorkspacePod,
+};
 use crate::{workspace_runtime::WorkspaceRuntimeNames, workspaces::AccessMode};
 
 pub(super) fn service(
@@ -183,8 +186,8 @@ pub(super) fn workspace_config(
                     ),
                 ),
                 (
-                    "mwc-workspace-bootstrap".to_owned(),
-                    include_str!("../../images/workspace-base/mwc-workspace-bootstrap").to_owned(),
+                    WORKSPACE_BOOTSTRAP.0.to_owned(),
+                    WORKSPACE_BOOTSTRAP.1.to_owned(),
                 ),
             ])
         }),

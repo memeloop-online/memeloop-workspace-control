@@ -14,7 +14,10 @@ use serde::{Serialize, de::DeserializeOwned};
 use std::{error::Error, fmt::Debug, future::Future, time::Instant};
 use uuid::Uuid;
 
-use super::super::{DesiredResources, InjectionMaterialization};
+use super::super::{
+    DesiredResources, InjectionMaterialization,
+    bootstrap_refresh::{RESTRICTED_SSH, WORKSPACE_BOOTSTRAP},
+};
 use super::{
     FIELD_MANAGER, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
     memory_resize::{keep_resize_strategy, sync_offline_memory_limit},
@@ -515,7 +518,7 @@ impl KubernetesCoordinator {
     ) -> Result<(), ReconcileError> {
         match self.apply_owned(maps, name, desired, workspace_id).await {
             Ok(_) => Ok(()),
-            Err(error) if is_bootstrap_conflict(&error) => {
+            Err(error) if is_bootstrap_conflict(&error, desired, None) => {
                 // Keep the rare recovery future off the joined startup stack.
                 Box::pin(self.recover_bootstrap_field(maps, name, desired, workspace_id)).await
             }
@@ -530,22 +533,17 @@ impl KubernetesCoordinator {
         desired: &ConfigMap,
         workspace_id: Uuid,
     ) -> Result<(), ReconcileError> {
-        let Some(existing) = observe_request(
-            workspace_id,
-            "ConfigMap",
-            name,
-            "get_metadata",
-            maps.get_metadata_opt(name),
-        )
-        .await?
+        let Some(existing) =
+            observe_request(workspace_id, "ConfigMap", name, "get", maps.get_opt(name)).await?
         else {
             return Err(ReconcileError::RuntimeIdentityMismatch);
         };
         self.builder
             .verify_delete_ownership(&existing.metadata, workspace_id)?;
-        let (Some(uid), Some(version)) =
-            (existing.metadata.uid, existing.metadata.resource_version)
-        else {
+        let (Some(uid), Some(version)) = (
+            existing.metadata.uid.clone(),
+            existing.metadata.resource_version.clone(),
+        ) else {
             return Err(ReconcileError::RuntimeIdentityMismatch);
         };
 
@@ -567,7 +565,7 @@ impl KubernetesCoordinator {
         .map_err(ReconcileError::from);
         match checked {
             Ok(_) => return Ok(()),
-            Err(error) if is_bootstrap_conflict(&error) => {}
+            Err(error) if is_bootstrap_conflict(&error, &desired, Some(&existing)) => {}
             Err(error) => return Err(error),
         }
         observe_request(
@@ -984,7 +982,11 @@ impl KubernetesCoordinator {
     }
 }
 
-fn is_bootstrap_conflict(error: &ReconcileError) -> bool {
+fn is_bootstrap_conflict(
+    error: &ReconcileError,
+    desired: &ConfigMap,
+    existing: Option<&ConfigMap>,
+) -> bool {
     let ReconcileError::Kubernetes(kube::Error::Api(status)) = error else {
         return false;
     };
@@ -992,8 +994,24 @@ fn is_bootstrap_conflict(error: &ReconcileError) -> bool {
         && status.details.as_ref().is_some_and(|details| {
             !details.causes.is_empty()
                 && details.causes.iter().all(|cause| {
+                    let Some(key) = cause.field.strip_prefix(".data.") else {
+                        return false;
+                    };
                     cause.reason == "FieldManagerConflict"
-                        && cause.field == ".data.mwc-workspace-bootstrap"
+                        && [WORKSPACE_BOOTSTRAP.0, RESTRICTED_SSH.0].contains(&key)
+                        && desired
+                            .data
+                            .as_ref()
+                            .and_then(|data| data.get(key))
+                            .is_some_and(|required| {
+                                existing.is_none_or(|existing| {
+                                    existing
+                                        .data
+                                        .as_ref()
+                                        .and_then(|data| data.get(key))
+                                        .is_some_and(|current| current != required)
+                                })
+                            })
                 })
         })
 }
