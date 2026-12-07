@@ -73,6 +73,8 @@ pub(super) struct WorkspaceResponse {
     /// snapshot configures one. Opening it uses the existing mapping ticket
     /// endpoint; no direct RDP connection is exposed.
     pub desktop: Option<WorkspaceDesktopConnection>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub storage_move: Option<super::workspace_move_progress::WorkspaceStorageMoveStatus>,
 }
 
 #[derive(Debug, Serialize, ToSchema)]
@@ -260,10 +262,38 @@ pub(super) async fn list(
             actor.allowed_template_ids.as_deref(),
         )
         .await?;
+    let maintenance_ids = workspaces
+        .items
+        .iter()
+        .filter(|workspace| {
+            super::workspace_storage_shrink::authorize(&actor, workspace, false).is_ok()
+        })
+        .map(|workspace| workspace.id)
+        .collect::<Vec<_>>();
+    let storage_operations = state
+        .database
+        .recent_storage_operations(&maintenance_ids, unix_timestamp()?.saturating_sub(86_400))
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .map(|operation| (operation.workspace_id, operation))
+        .collect::<BTreeMap<_, _>>();
     let responses = futures::future::try_join_all(workspaces.items.into_iter().map(|workspace| {
         let expose_connection =
             actor.allows(Permission::ConnectWorkspace, workspace.organization_id);
-        workspace_response(&state, workspace, expose_connection)
+        let storage_move = storage_operations.get(&workspace.id).and_then(|operation| {
+            state.move_progress.workspace_status(
+                state.kubernetes_client.as_ref(),
+                workspace.runtime.namespace(),
+                operation,
+            )
+        });
+        let state = &state;
+        async move {
+            let mut response = workspace_response(state, workspace, expose_connection).await?;
+            response.storage_move = storage_move;
+            Ok::<_, ApiError>(response)
+        }
     }))
     .await?;
     Ok(Json(WorkspaceResponsePage {

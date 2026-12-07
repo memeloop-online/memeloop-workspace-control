@@ -1,7 +1,7 @@
 use std::{collections::BTreeMap, net::IpAddr};
 
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Postgres, QueryBuilder, Row, Sqlite};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
@@ -161,6 +161,21 @@ impl StorageShrinkPhase {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum StorageMoveProgressStage {
+    Home,
+    Temporary,
+    Verifying,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub(crate) struct StorageMoveProgress {
+    pub stage: StorageMoveProgressStage,
+    pub archive_bytes: u64,
+    pub observed_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub struct StorageShrinkVolume {
     pub target_gib: Option<u64>,
@@ -221,6 +236,8 @@ pub struct StorageShrinkOperation {
     pub sources_retained: bool,
     pub reclaimable: bool,
     pub helper_pod_uids: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) move_progress: Option<StorageMoveProgress>,
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     move_placement: Option<WorkspacePlacement>,
@@ -564,6 +581,47 @@ impl Database {
         };
         json.map(|value| serde_json::from_str(&value).map_err(StorageError::from))
             .transpose()
+    }
+
+    pub(crate) async fn recent_storage_operations(
+        &self,
+        workspace_ids: &[Uuid],
+        since: i64,
+    ) -> Result<Vec<StorageShrinkOperation>, StorageError> {
+        if workspace_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        macro_rules! read {
+            ($db:ty, $pool:expr, $installation:expr) => {{
+                let mut query = QueryBuilder::<$db>::new(
+                    "SELECT operation_json FROM (SELECT operation_json, \
+                     ROW_NUMBER() OVER (PARTITION BY workspace_id ORDER BY active DESC, created_at DESC, id DESC) AS latest \
+                     FROM workspace_storage_shrinks WHERE installation_id = ",
+                );
+                query.push_bind($installation.as_str());
+                query.push(" AND (active = 1 OR updated_at >= ").push_bind(since);
+                query.push(") AND workspace_id IN (");
+                let mut ids = query.separated(", ");
+                for workspace_id in workspace_ids {
+                    ids.push_bind(workspace_id.to_string());
+                }
+                ids.push_unseparated(")) AS maintenance WHERE latest = 1");
+                query.build_query_scalar::<String>().fetch_all($pool).await?
+            }};
+        }
+        let rows = match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => read!(Sqlite, pool, installation_id),
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => read!(Postgres, pool, installation_id),
+        };
+        rows.iter()
+            .map(|row| serde_json::from_str(row).map_err(StorageError::from))
+            .collect()
     }
 
     pub async fn storage_shrink_active(&self, workspace_id: Uuid) -> Result<bool, StorageError> {
@@ -1078,6 +1136,7 @@ impl StorageShrinkOperation {
             sources_retained: true,
             reclaimable: false,
             helper_pod_uids: Default::default(),
+            move_progress: None,
             move_placement: None,
             move_node_selector: Default::default(),
             move_source_node_ip: None,

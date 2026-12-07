@@ -342,6 +342,7 @@ export interface WorkspaceResponse {
   workspace_host_key: { algorithm: string; public_key: string; fingerprint: string } | null;
   jump_host_key: { algorithm: string; public_key: string; fingerprint: string } | null;
   desktop?: WorkspaceDesktopConnection | null;
+  storage_move?: WorkspaceStorageMoveStatus | null;
 }
 
 /** A browser desktop endpoint returned with a workspace response. */
@@ -500,6 +501,7 @@ export interface StorageShrinkRequest {
   temporary_storage_gib?: number | null;
   expected_generation: number;
   reclaim_source?: boolean;
+  move_to?: { node_name: string; node_pool: string } | null;
 }
 
 export type StorageShrinkPhase =
@@ -515,6 +517,18 @@ export type StorageShrinkPhase =
   | "failed"
   | "reclaiming"
   | "reclaimed";
+
+export interface StorageMoveProgress {
+  stage: "home" | "temporary" | "verifying";
+  archive_bytes: number;
+  observed_at: number;
+}
+
+export interface WorkspaceStorageMoveStatus {
+  phase: StorageShrinkPhase;
+  target_node: string;
+  progress: StorageMoveProgress | null;
+}
 
 export interface WorkspaceHomeVolumeBinding {
   namespace: string;
@@ -562,6 +576,7 @@ export interface StorageShrinkOperation {
   sources_retained: boolean;
   reclaimable: boolean;
   helper_pod_uids: Record<string, string>;
+  move_progress?: StorageMoveProgress | null;
 }
 
 export interface WorkspaceRuntimeEntry {

@@ -27,7 +27,11 @@ use crate::{
     workspaces::Workspace,
 };
 
-fn authorize(actor: &Principal, workspace: &Workspace, write: bool) -> Result<(), ApiError> {
+pub(super) fn authorize(
+    actor: &Principal,
+    workspace: &Workspace,
+    write: bool,
+) -> Result<(), ApiError> {
     let permission = if write {
         Permission::ChangeWorkspaceState
     } else {
@@ -323,13 +327,15 @@ pub(super) async fn get(
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
     authorize(&actor, &workspace, false)?;
-    Ok(Json(
-        state
-            .database
-            .latest_storage_shrink(workspace_id)
-            .await?
-            .map(StorageShrinkOperation::public_status),
-    ))
+    let operation = state.database.latest_storage_shrink(workspace_id).await?;
+    Ok(Json(operation.map(|mut operation| {
+        operation.move_progress = state.kubernetes_client.as_ref().and_then(|client| {
+            state
+                .move_progress
+                .observe(client, workspace.runtime.namespace(), &operation)
+        });
+        operation.public_status()
+    })))
 }
 
 #[cfg(test)]

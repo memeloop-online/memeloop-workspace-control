@@ -13,6 +13,7 @@ import { reserveWebShellWindow } from "./workspaceShell";
 import { formatBytes, ResourceMeter, WorkspaceStatusCard } from "./shared";
 import { aggregateRuntimeUsage, formatCpuMillis, formatMemoryMiB, parseCpuMillis, parseMemoryMiB, usagePercent } from "./workspaceMetrics";
 import { StorageMeter } from "./workspaces/StorageMeter";
+import { WorkspaceMoveProgress } from "./workspaces/WorkspaceMoveProgress";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { containerNameLabelKey, containerStateLabelKey, formatDurationSeconds, startupStageLabelKey } from "./workspaceStartup";
 import { eventPresentationKeys, eventSchedulingPresentationKeys } from "./workspaceEvents";
@@ -93,6 +94,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
           <dd>{actualNode}</dd>
         </div>}
       </dl>
+      {item.storage_move && <WorkspaceMoveProgress move={item.storage_move} ready={running && runtime?.ssh_endpoint_health === "available"} expandable />}
       <details className={styles.workspaceEnvironmentDetails}>
         <summary>{t("workspaceEnvironmentDetails")}</summary>
         <dl className={styles.workspaceFacts}>
@@ -115,7 +117,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
           {canChangeState && (workspace.state === "stopped" || workspace.state === "failed") && <Button appearance="primary" icon={<PlayRegular />} onClick={() => onAction(item, "start")}>{t("start")}</Button>}
           {canChangeState && (running || stopped) && <Button appearance="subtle" icon={<EditRegular />} onClick={() => onEditSettings(item)}>{t("editParameters")}</Button>}
           {canChangePlacement && stopped && <Button appearance="subtle" icon={<LocationRegular />} onClick={() => onChangePlacement(item)}>{t("changeLocation")}</Button>}
-          {canShrinkStorage && (running || stopped) && <Button appearance="subtle" icon={<SaveRegular />} onClick={() => onShrinkStorage(item)}>{t("shrinkStorage")}</Button>}
+          {canShrinkStorage && (running || stopped) && <Button appearance="subtle" icon={item.storage_move ? <LocationRegular /> : <SaveRegular />} onClick={() => onShrinkStorage(item)}>{t(item.storage_move ? "workspaceMoveDetails" : "shrinkStorage")}</Button>}
         </>}
       </div>
       <div className={styles.toolbarGroupEnd}>
