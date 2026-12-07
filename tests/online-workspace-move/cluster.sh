@@ -80,6 +80,29 @@ done
 helm install topolvm "$dir/chart.tgz" -n topolvm-system --create-namespace \
   -f tests/runtime-product-vm/topolvm-values.yaml --set lvmd.managed=false \
   --set-string node.nodeSelector.mwc-ci-storage=true,node.lvmdSocket=/tmp/topolvm/lvmd.sock --wait --timeout=6m
+if [[ ${MWC_CI_STARTUP:-false} == true ]]; then
+  controller_profile=${MWC_CI_STARTUP_STORAGE_CONTROLLER:-released}
+  controller_image=$image
+  controller_version=0.41.1
+  case $controller_profile in
+    released)
+      # The published controller replaces only this binary. Keep the node driver,
+      # lvmd and CSI sidecars from the same upstream fixture in both profiles.
+      controller_image=ghcr.io/memeloop-online/memeloop-workspace-control-topolvm-controller@sha256:78da459df4061ddc7c0c39cd7681233d3d9728599f997f62a33ae1a413afa497
+      controller_version=0.41.1-mwc250ms-lv-metadata
+      kubectl -n topolvm-system set image deployment/topolvm-controller "topolvm-controller=$controller_image"
+      kubectl -n topolvm-system rollout status deployment/topolvm-controller --timeout=4m
+      ;;
+    upstream) ;;
+    *) printf 'Unknown startup storage controller: %s\n' "$controller_profile" >&2; exit 2 ;;
+  esac
+  version=$(kubectl -n topolvm-system exec deployment/topolvm-controller -c topolvm-controller -- /topolvm-controller --version)
+  test "$version" = "topolvm-controller version $controller_version"
+  mkdir -p "$dir/evidence/startup"
+  jq -nc --arg profile "$controller_profile" --arg controller_image "$controller_image" --arg version "$controller_version" \
+    --arg fixture_image "$image" '{event:"storage_controller",profile:$profile,controller_image:$controller_image,
+      controller_version:$version,node_and_sidecar_image:$fixture_image}' > "$dir/evidence/startup/storage-controller.jsonl"
+fi
 kubectl get node -o wide > "$dir/evidence/nodes.txt"
 sudo lvs -o vg_name,vg_uuid,lv_name,lv_uuid > "$dir/evidence/lvm.txt"
 for n in move-worker move-worker2; do

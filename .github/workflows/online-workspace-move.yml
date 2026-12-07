@@ -13,6 +13,11 @@ on:
         type: choice
         options: [baseline, '8', '16', poll-ab, poll-ba, node-workers-ab]
         default: baseline
+      startup_storage_controller:
+        description: Startup only — use the released TopoLVM controller or reproduce the upstream baseline
+        type: choice
+        options: [released, upstream]
+        default: released
   pull_request:
     paths:
       - '.github/workflows/online-workspace-move.yml'
@@ -64,6 +69,7 @@ jobs:
       - name: Create an isolated two-worker TopoLVM cluster
         env:
           MWC_CI_STARTUP: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' }}
+          MWC_CI_STARTUP_STORAGE_CONTROLLER: ${{ inputs.startup_storage_controller }}
         run: bash tests/online-workspace-move/cluster.sh
       - name: Exercise failed and successful moves through the product
         if: github.event_name != 'workflow_dispatch' || inputs.mode != 'startup'
