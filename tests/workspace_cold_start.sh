@@ -110,6 +110,9 @@ EOF
     # A real, pinned SSH connection must work before starting the sidecar.
     buildkit_mount=(-v "$root/scratch/build-cache:/run/mwc-buildkit")
   elif [ -n "${MWC_CODEX_PRESSURE_PACKAGE:-}" ]; then
+    # Reserve just the version-pinned daemon socket path, on its own bounded mount.
+    # Create the mount point while TMP still has inodes, as on a fresh workspace.
+    sudo install -d -m 0700 -o 1000 -g 1000 "$root/scratch/tmp/codex-daemon-1000"
     codex_mount=(-v "$MWC_CODEX_PRESSURE_PACKAGE:/opt/mwc-ci-codex:ro")
   fi
 
@@ -240,6 +243,9 @@ EOF
   original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
+  if [ "${#codex_mount[@]}" -ne 0 ]; then
+    codex_mount+=(--tmpfs /tmp/codex-daemon-1000:rw,nosuid,nodev,noexec,size=1m,mode=0700,uid=1000,gid=1000)
+  fi
   start_workspace
   test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
   ready=false
@@ -261,8 +267,21 @@ EOF
   test "$ready" = true
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
   if [ "${#codex_mount[@]}" -ne 0 ]; then
+    docker exec --user 1000:1000 "$workspace_container" sh -ec '
+      test "$(stat -c "%u:%a" /tmp/codex-daemon-1000)" = 1000:700
+      test "$(stat -c %d /tmp/codex-daemon-1000)" != "$(stat -c %d /tmp)"
+      test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
+    '
     node tests/workspace_codex_handshake.mjs "$workspace_container" \
-      /etc/workspace-platform/known_hosts.before retained-full
+      /etc/workspace-platform/known_hosts.before retained-full-socket-tmpfs
+    docker exec --user 1000:1000 "$workspace_container" sh -ec '
+      control="$HOME/.codex/app-server-control/app-server-control.sock"
+      case "$(readlink "$control")" in
+        /tmp/codex-daemon-1000/*) test -S "$control" ;;
+        *) exit 1 ;;
+      esac
+      test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
+    '
   fi
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then
