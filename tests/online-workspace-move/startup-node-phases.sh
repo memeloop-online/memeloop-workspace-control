@@ -21,17 +21,21 @@ startup_node_phase_begin() {
   startup_node_psi_before=$(startup_psi_totals)
 }
 
+startup_node_phase_end() {
+  startup_node_finished_ms=$(now_ms)
+  startup_node_finished_wall=$EPOCHREALTIME
+  startup_node_psi_after=$(startup_psi_totals) || startup_node_psi_after='{}'
+}
+
 startup_node_phase_finish() {
-  local count=$1 report="$evidence/node-phases.jsonl" finished_ms finished_wall psi_after since
+  local wave=$1 count=$2 report="$evidence/node-phases-$1.jsonl" since
   local i claim_rows pv_names volumes driver pods fixture_node pod events coverage
   local -a rows=() names=()
+  if [[ $wave == 16 ]]; then report="$evidence/node-phases.jsonl"; fi
   [[ -n ${startup_node_psi_before:-} ]] || return 1
-  finished_ms=$(now_ms) || return 1
-  finished_wall=$EPOCHREALTIME
-  psi_after=$(startup_psi_totals) || psi_after='{}'
-  jq -nc --argjson before "$startup_node_psi_before" --argjson after "$psi_after" \
-    --argjson start_ms "$startup_node_started_ms" --argjson end_ms "$finished_ms" \
-    --argjson start_wall "$startup_node_started_wall" --argjson end_wall "$finished_wall" '
+  jq -nc --argjson before "$startup_node_psi_before" --argjson after "$startup_node_psi_after" \
+    --argjson start_ms "$startup_node_started_ms" --argjson end_ms "$startup_node_finished_ms" \
+    --argjson start_wall "$startup_node_started_wall" --argjson end_wall "$startup_node_finished_wall" '
     {event:"runner_psi",wave:16,scope:"runner_vm",start_monotonic_ms:$start_ms,end_monotonic_ms:$end_ms,
       duration_ms:($end_ms-$start_ms),start_wall_epoch_s:$start_wall,end_wall_epoch_s:$end_wall,
       before_total_us:$before,after_total_us:$after,delta_us:(reduce ($after|keys[]) as $resource ({};
@@ -41,7 +45,7 @@ startup_node_phase_finish() {
   ' >> "$report" || return 1
 
   for ((i=1; i<=count; i++)); do
-    if [[ -s $evidence/16-$i.jsonl ]]; then rows+=("$evidence/16-$i.jsonl"); fi
+    if [[ -s $evidence/$wave-$i.jsonl ]]; then rows+=("$evidence/$wave-$i.jsonl"); fi
   done
   ((${#rows[@]})) || return 1
   claim_rows=$(jq -nc '[inputs|select(.phase=="observed_objects")|
