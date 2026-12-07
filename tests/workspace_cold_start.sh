@@ -39,6 +39,31 @@ start_workspace() {
     "$image" serve >/dev/null
 }
 
+refill_retained_tmp() {
+  local phase=$1
+  # Container teardown and bootstrap can release blocks and inodes. Keep the
+  # same synthetic files and restore the pressure at both test boundaries.
+  if sudo env LC_ALL=C dd if=/dev/zero of="$root/scratch/$lock_sub_path/capacity-fill" \
+    oflag=append conv=notrunc bs=1M count=256 2>"$root/tmp-refill.stderr"; then
+    echo "retained TMP did not fill (buildkit=$enabled, phase=$phase)" >&2
+    exit 1
+  fi
+  if ! grep -q 'No space left on device' "$root/tmp-refill.stderr"; then
+    cat "$root/tmp-refill.stderr" >&2
+    exit 1
+  fi
+  sudo sh -eu -c '
+    tmp=$1 phase=$2 enabled=$3
+    i=0
+    while ( : > "$tmp/inode-fill/$phase-$i" ) 2>/dev/null; do i=$((i + 1)); done
+    blocks=$(df -Pk "$tmp" | awk "NR == 2 {print \$4}")
+    inodes=$(df -Pi "$tmp" | awk "NR == 2 {print \$4}")
+    printf "retained TMP (buildkit=%s, phase=%s): available KiB=%s, free inodes=%s, refilled=%s\n" \
+      "$enabled" "$phase" "$blocks" "$inodes" "$i"
+    test "$blocks:$inodes" = 0:0
+  ' sh "$root/scratch/tmp" "$phase" "$enabled"
+}
+
 for enabled in false true; do
   fixture="$fixtures/buildkit-$enabled.json"
   root="$fixture_root/$enabled"
@@ -109,7 +134,8 @@ EOF
     # Start the workspace with the prepared mount but no BuildKit daemon or client.
     # A real, pinned SSH connection must work before starting the sidecar.
     buildkit_mount=(-v "$root/scratch/build-cache:/run/mwc-buildkit")
-  elif [ -n "${MWC_CODEX_PRESSURE_PACKAGE:-}" ]; then
+  fi
+  if [ -n "${MWC_CODEX_PRESSURE_PACKAGE:-}" ]; then
     # Reserve just the version-pinned daemon socket path, on its own bounded mount.
     # Create the mount point while TMP still has inodes, as on a fresh workspace.
     sudo install -d -m 0700 -o 1000 -g 1000 "$root/scratch/tmp/codex-daemon-1000"
@@ -136,7 +162,7 @@ EOF
   done
   test "$ready" = true
   if [ "${#codex_mount[@]}" -ne 0 ]; then
-    node tests/workspace_codex_handshake.mjs "$workspace_container" /run/mwc-ssh/known_hosts fresh
+    node tests/workspace_codex_handshake.mjs "$workspace_container" /run/mwc-ssh/known_hosts "fresh buildkit=$enabled"
     docker exec --user 1000:1000 "$workspace_container" \
       timeout 20 /opt/mwc-ci-codex/bin/codex app-server daemon stop
   fi
@@ -243,17 +269,8 @@ EOF
   original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
+  refill_retained_tmp post-teardown
   if [ "${#codex_mount[@]}" -ne 0 ]; then
-    # Teardown releases inodes held by the old container. Preserve zero free
-    # inodes at the replacement boundary, after all those references are gone.
-    sudo sh -eu -c '
-      parent=$1
-      before=$(df -Pi "$parent" | awk "NR == 2 {print \$4}")
-      i=0
-      while ( : > "$parent/inode-fill/post-teardown-$i" ) 2>/dev/null; do i=$((i + 1)); done
-      printf "retained TMP after old container exit: free inodes=%s, refilled=%s\n" "$before" "$i"
-      test "$(df -Pi "$parent" | awk "NR == 2 {print \$4}")" = 0
-    ' sh "$root/scratch/tmp"
     # Match the K3s fixture: bind an independently mounted tmpfs at the existing
     # target. Keep both parent and child in Docker's destination-ordered bind list.
     mkdir "$root/socket"
@@ -262,61 +279,81 @@ EOF
     codex_mount+=(-v "$root/socket:/tmp/codex-daemon-1000")
   fi
   start_workspace
-  test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
+  test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id" || {
+    echo "workspace container was not replaced (buildkit=$enabled)" >&2
+    exit 1
+  }
+  replacement_ssh=(docker exec "$workspace_container" ssh -p 2222
+    -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes
+    -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before
+    -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1)
   ready=false
   for _attempt in $(seq 1 30); do
-    if docker exec "$workspace_container" ssh -p 2222 \
-      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
-      -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
-      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 \
-      'test -s /run/lock/capacity-fill &&
-        test ! -d /var/lib/mwc/build-scratch/cargo-target &&
-        test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp &&
-        test "$(cat "$HOME/tmp-capacity-home")" = home-still-writable &&
-        test "$(cat "$HOME/.codex/sessions/keep")" = keep-session'; then
+    if "${replacement_ssh[@]}" true; then
       ready=true
       break
     fi
     sleep 1
   done
-  test "$ready" = true
-  docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
+  test "$ready" = true || { echo "strict SSH did not recover (buildkit=$enabled)" >&2; exit 1; }
+  printf 'replacement accepted strict SSH (buildkit=%s)\n' "$enabled"
+  # shellcheck disable=SC2016 # Expand HOME in the remote SSH session.
+  "${replacement_ssh[@]}" '
+    test -s /run/lock/capacity-fill || { echo "TMP fill file was lost" >&2; exit 1; }
+    test ! -d /var/lib/mwc/build-scratch/cargo-target || { echo "bootstrap recreated cargo-target during inode exhaustion" >&2; exit 1; }
+    test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp || { echo "Codex TMP link was lost" >&2; exit 1; }
+    test "$(cat "$HOME/tmp-capacity-home")" = home-still-writable || { echo "Home write did not survive replacement" >&2; exit 1; }
+    test "$(cat "$HOME/.codex/sessions/keep")" = keep-session || { echo "Codex Home marker did not survive replacement" >&2; exit 1; }
+  '
+  docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded || {
+    echo "bootstrap degraded Home under TMP pressure (buildkit=$enabled)" >&2
+    exit 1
+  }
+  refill_retained_tmp post-start
   if [ "${#codex_mount[@]}" -ne 0 ]; then
     docker exec --user 1000:1000 "$workspace_container" sh -ec '
       socket_dir=/tmp/codex-daemon-1000
       owner_mode=$(stat -c "%u:%a" "$socket_dir")
       socket_device=$(stat -c %d "$socket_dir")
       tmp_device=$(stat -c %d /tmp)
+      tmp_free_blocks=$(df -Pk /tmp | awk "NR == 2 {print \$4}")
       tmp_free_inodes=$(df -Pi /tmp | awk "NR == 2 {print \$4}")
-      printf "native replacement: socket owner:mode=%s socket device=%s TMP device=%s TMP free inodes=%s\n" \
-        "$owner_mode" "$socket_device" "$tmp_device" "$tmp_free_inodes"
+      printf "native replacement: socket owner:mode=%s socket device=%s TMP device=%s TMP free KiB:inodes=%s:%s\n" \
+        "$owner_mode" "$socket_device" "$tmp_device" "$tmp_free_blocks" "$tmp_free_inodes"
+      test "$tmp_free_blocks:$tmp_free_inodes" = 0:0 || {
+        echo "ordinary TMP pressure changed before the Codex handshake" >&2; exit 1;
+      }
       test "$owner_mode" = 1000:700 || { echo "socket UID or mode mismatch" >&2; exit 1; }
       test "$socket_device" != "$tmp_device" || { echo "socket mount did not reach the container" >&2; exit 1; }
-      # Bootstrap can clear Codex temporary files after the full-volume restart.
-      # Recreate user pressure before the native client starts, as an ordinary user.
-      i=0
-      while ( : > "/tmp/inode-fill/post-start-$i" ) 2>/dev/null; do i=$((i + 1)); done
-      test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
-      printf "native handshake preflight: refilled=%s, ordinary TMP free inodes=0\n" "$i"
       : > "$socket_dir/synthetic-writable"
       rm "$socket_dir/synthetic-writable"
     '
     node tests/workspace_codex_handshake.mjs "$workspace_container" \
-      /etc/workspace-platform/known_hosts.before retained-full-socket-tmpfs
+      /etc/workspace-platform/known_hosts.before "retained-full-socket-tmpfs buildkit=$enabled"
     docker exec --user 1000:1000 "$workspace_container" sh -ec '
       control="$HOME/.codex/app-server-control/app-server-control.sock"
       case "$(readlink "$control")" in
-        /tmp/codex-daemon-1000/*) test -S "$control" ;;
-        *) exit 1 ;;
+        /tmp/codex-daemon-1000/*)
+          test -S "$control" || { echo "Codex control socket is missing" >&2; exit 1; } ;;
+        *) echo "Codex control socket was not published on the independent mount" >&2; exit 1 ;;
       esac
-      test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
+      blocks=$(df -Pk /tmp | awk "NR == 2 {print \$4}")
+      inodes=$(df -Pi /tmp | awk "NR == 2 {print \$4}")
+      test "$blocks:$inodes" = 0:0 || {
+        echo "ordinary TMP pressure changed during the Codex handshake" >&2; exit 1;
+      }
     '
   fi
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
-    if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then
+    export LC_ALL=C
+    if error=$( (printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full) 2>&1); then
       echo "temporary storage is no longer full after container replacement" >&2
       exit 1
     fi
+    case "$error" in
+      *"No space left on device"*) ;;
+      *) printf "expected ENOSPC for an ordinary TMP write, got: %s\n" "$error" >&2; exit 1 ;;
+    esac
     rm -rf /tmp/inode-fill
     rm /run/lock/capacity-fill
     printf "%s\n" recovered > /tmp/tmp-capacity-recovered
