@@ -4,6 +4,7 @@ on:
   push:
     branches:
       - '**'
+      - '!test/codex-socket-k3s-mount-dec07'
     tags:
       - 'v*'
   pull_request:

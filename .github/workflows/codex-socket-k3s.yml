@@ -1,0 +1,19 @@
+name: Codex socket mount on K3s
+
+on:
+  push:
+    branches: [test/codex-socket-k3s-mount-dec07]
+
+permissions:
+  contents: read
+
+jobs:
+  nested-tmp-mount:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Diagnose an independent socket directory over inode-full retained /tmp
+        run: bash tests/codex_socket_k3s.sh "$RUNNER_TEMP/mwc-codex-socket"
