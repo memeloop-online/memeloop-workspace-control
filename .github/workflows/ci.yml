@@ -13,6 +13,10 @@ on:
         description: Verify the Restricted Rust workspace API lifecycle and SSH on disposable K3s
         type: boolean
         default: false
+      codex_full_tmp:
+        description: Verify the native Codex desktop handshake against a retained full TMP
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -209,6 +213,23 @@ jobs:
             --tmpfs /var/lib/mwc/codex-scratch:size=4m,mode=0770 \
             -v "$PWD/tests/workspace_bootstrap_enospc.sh:/test-enospc:ro" \
             mwc-workspace-enospc /test-enospc
+      - name: Stage the pinned Codex platform package for the optional native handshake
+        if: github.event_name == 'workflow_dispatch' && inputs.codex_full_tmp
+        run: |
+          asset=codex-package-x86_64-unknown-linux-musl.tar.gz
+          fixture="$RUNNER_TEMP/mwc-codex-pressure"
+          mkdir "$fixture"
+          curl --fail --location --silent --show-error --retry 2 \
+            "https://github.com/openai/codex/releases/download/rust-v0.171.0/$asset" \
+            --output "$fixture/$asset"
+          printf '%s  %s\n' 8391d67757496bfd14893eca6cbf0c96994bf2627566ff1f018f70600c9ef6b3 "$fixture/$asset" |
+            sha256sum --check
+          tar -xzf "$fixture/$asset" -C "$fixture"
+          manifest="$(find "$fixture" -name codex-package.json -type f -print -quit)"
+          test -n "$manifest"
+          package="$(dirname "$manifest")"
+          test -x "$package/bin/codex"
+          printf 'MWC_CODEX_PRESSURE_PACKAGE=%s\n' "$package" >> "$GITHUB_ENV"
       - name: Verify cold workspace serve without a layout init container
         timeout-minutes: 10
         run: |

@@ -35,7 +35,7 @@ start_workspace() {
     -v "$root/injections/secret:/var/run/workspace-injections/secret:ro" \
     -v "$root/scratch/workspace-cache:/var/lib/mwc/build-scratch" \
     -v "$root/scratch/codex-session-scratch:/var/lib/mwc/codex-scratch" \
-    "${buildkit_mount[@]}" --entrypoint /etc/workspace-platform/mwc-workspace-bootstrap \
+    "${buildkit_mount[@]}" "${codex_mount[@]}" --entrypoint /etc/workspace-platform/mwc-workspace-bootstrap \
     "$image" serve >/dev/null
 }
 
@@ -88,7 +88,8 @@ EOF
   docker run --rm --network none --entrypoint sh \
     -v "$root/home:/workspace" -v "$root/identity:/etc/ssh/platform" \
     "$image" -ec '
-      install -d -m 0700 -o workspace -g workspace /workspace/.codex/sessions /workspace/.cache /workspace/.cargo
+      install -d -m 0700 -o workspace -g workspace \
+        /workspace/.codex /workspace/.codex/sessions /workspace/.cache /workspace/.cargo
       printf "%s\n" keep-session > /workspace/.codex/sessions/keep
       printf "%s\n" keep-sqlite > /workspace/.codex/state.sqlite
       printf "%s\n" keep-cache > /workspace/.cache/keep
@@ -103,10 +104,13 @@ EOF
     '
 
   buildkit_mount=()
+  codex_mount=()
   if [ "$enabled" = true ]; then
     # Start the workspace with the prepared mount but no BuildKit daemon or client.
     # A real, pinned SSH connection must work before starting the sidecar.
     buildkit_mount=(-v "$root/scratch/build-cache:/run/mwc-buildkit")
+  elif [ -n "${MWC_CODEX_PRESSURE_PACKAGE:-}" ]; then
+    codex_mount=(-v "$MWC_CODEX_PRESSURE_PACKAGE:/opt/mwc-ci-codex:ro")
   fi
 
   mapfile -t workspace_env < <(jq -r '.pod.containers[] | select(.name == "workspace") | .env[] | select(has("value")) | "-e", (.name + "=" + .value)' "$fixture")
@@ -128,6 +132,9 @@ EOF
     sleep 1
   done
   test "$ready" = true
+  if [ "${#codex_mount[@]}" -ne 0 ]; then
+    node tests/workspace_codex_handshake.mjs "$workspace_container" /run/mwc-ssh/known_hosts fresh
+  fi
   docker exec "$workspace_container" sh -ec '
     test "$(stat -c %U:%G /workspace)" = workspace:workspace
     test "$(stat -c %a /workspace)" = 750
@@ -220,7 +227,7 @@ EOF
     while ( : > "/tmp/inode-fill/$i" ) 2>/dev/null; do i=$((i + 1)); done
     test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
   '
-  docker cp "$workspace_container:/run/mwc-ssh/known_hosts" "$root/config/known_hosts.before"
+  docker exec "$workspace_container" cat /run/mwc-ssh/known_hosts > "$root/config/known_hosts.before"
   original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
   if [ "$enabled" = true ]; then docker rm --force "$buildkit_container" >/dev/null; fi
   docker rm --force "$workspace_container" >/dev/null
@@ -244,6 +251,10 @@ EOF
   done
   test "$ready" = true
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
+  if [ "${#codex_mount[@]}" -ne 0 ]; then
+    node tests/workspace_codex_handshake.mjs "$workspace_container" \
+      /etc/workspace-platform/known_hosts.before retained-full
+  fi
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then
       echo "temporary storage is no longer full after container replacement" >&2
