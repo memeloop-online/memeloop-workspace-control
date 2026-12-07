@@ -1526,6 +1526,7 @@ fn workspace_main_prepares_cold_layout_without_bootstrap_init() {
     for buildkit in [false, true] {
         let mut workspace = workspace(WorkspaceState::Ready);
         workspace.template.buildkit = buildkit;
+        workspace.template.codex_daemon_uid = Some(1000);
         assert_eq!(workspace.template.workspace_user, "workspace");
         assert_eq!(workspace.template.workspace_home, "/workspace");
         let resources = builder().build(&workspace).unwrap();

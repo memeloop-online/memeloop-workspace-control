@@ -12,6 +12,10 @@ case "$1" in
         scratch=/var/lib/mwc/workspace-scratch
         mkdir -p "$scratch/tmp" "$scratch/run-lock" "$scratch/workspace-cache" \
             "$scratch/codex-session-scratch"
+        if [ -d /run/mwc-codex ]; then
+            install -d -m 0700 /run/mwc-codex/socket
+            chmod g-s /run/mwc-codex/socket
+        fi
 
         # Each server mounts only its own runtime directory. The shared input
         # to both servers contains public keys and is read-only after this init.

@@ -5,8 +5,13 @@ use k8s_openapi::api::core::v1::{
     SecurityContext, Volume,
 };
 
+use crate::templates::RESTRICTED_SSH_UID;
+
 use super::{
-    super::{bootstrap_refresh::RESTRICTED_SSH, workspace_pod::WorkspacePod},
+    super::{
+        bootstrap_refresh::RESTRICTED_SSH,
+        workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod, codex_daemon_mount},
+    },
     bounded_empty_dir, mount,
 };
 
@@ -34,7 +39,7 @@ fn script_args(mode: &str) -> Option<Vec<String>> {
 
 pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) {
     spec.security_context = Some(PodSecurityContext {
-        run_as_user: Some(1000),
+        run_as_user: Some(i64::from(RESTRICTED_SSH_UID)),
         run_as_group: Some(1000),
         run_as_non_root: Some(true),
         fs_group: Some(1000),
@@ -68,6 +73,11 @@ pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) 
         )
     });
     mounts.push(mount(PEER_KEYS, PEERS, true));
+    if pod.has_codex_daemon_mount() {
+        let mut socket_mount = codex_daemon_mount(RESTRICTED_SSH_UID);
+        socket_mount.sub_path = Some("socket".to_owned());
+        mounts.push(socket_mount);
+    }
 
     let mut init = pod.workspace_scratch_init_container(image);
     init.command = Some(vec!["/bin/sh".to_owned()]);
@@ -79,6 +89,13 @@ pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) 
         mount(GATEWAY_RUNTIME, "/run/mwc-ssh-gateway", false),
         mount(PEER_KEYS, PEERS, false),
     ]);
+    if pod.has_codex_daemon_mount() {
+        init.volume_mounts.get_or_insert_default().push(mount(
+            CODEX_DAEMON_VOLUME,
+            "/run/mwc-codex",
+            false,
+        ));
+    }
     let gateway_resources = init.resources.clone();
     spec.init_containers = Some(vec![init]);
 

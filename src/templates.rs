@@ -41,6 +41,10 @@ pub struct WorkspaceTemplateSpec {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub automatic_excluded_hosts: Vec<String>,
     pub workspace_user: String,
+    /// Login account UID declared by the image, for the private Codex socket mount.
+    /// For Restricted SSH this must match the UID fixed by its Pod security context.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub codex_daemon_uid: Option<u32>,
     pub workspace_home: String,
     #[serde(default)]
     pub buildkit: bool,
@@ -67,6 +71,8 @@ pub struct WorkspaceTemplateSpec {
     #[serde(default)]
     pub desktop: Option<DesktopEndpoint>,
 }
+
+pub(crate) const RESTRICTED_SSH_UID: u32 = 1000;
 
 /// The HTTP endpoint served by an image-provided browser desktop (for example,
 /// a noVNC or KasmVNC gateway). The workspace controller owns the matching
@@ -281,6 +287,9 @@ impl WorkspaceTemplateSpec {
                 || self.desktop.is_some()
                 || self.runtime_class_name.is_some()
                 || self.workspace_user != "workspace"
+                || self
+                    .codex_daemon_uid
+                    .is_some_and(|uid| uid != RESTRICTED_SSH_UID)
                 || self.workspace_home != "/workspace")
         {
             return Err(TemplateError::RestrictedSsh);
@@ -322,6 +331,7 @@ impl WorkspaceTemplateSpec {
             cpu_overcommit_ratio: None,
             automatic_excluded_hosts: Vec::new(),
             workspace_user: "workspace".to_owned(),
+            codex_daemon_uid: None,
             workspace_home: "/workspace".to_owned(),
             buildkit: false,
             restricted_ssh: false,

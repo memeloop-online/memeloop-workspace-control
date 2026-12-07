@@ -59,6 +59,7 @@ Templates define a class of workspaces. Key fields of `spec`:
 | `access_mode` | How users reach the workspace. |
 | `resources` / `pod_requests` | CPU, memory, GPU, and disk allocation. |
 | `workspace_user` / `workspace_home` | In-container user and home path. |
+| `codex_daemon_uid` | Optional numeric UID of `workspace_user` in the image. Gives Codex a private 1 MiB socket mount independent of ordinary temporary storage. For Restricted SSH use its fixed UID `1000`. |
 | `buildkit` | Enable an in-workspace BuildKit daemon for image builds. It starts alongside SSH and reports its own health. |
 | `storage_policy.temporary_storage_gib` | Total temporary-storage capacity. |
 | `cluster_access` | Whether the workspace receives Kubernetes API credentials. |

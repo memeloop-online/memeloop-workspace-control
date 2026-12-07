@@ -30,6 +30,7 @@ export interface TemplateDraft {
   /** Optional YAML policy retained when switching between the form and YAML. */
   cpuOvercommitRatio?: number;
   user: string;
+  codexDaemonUid?: number;
   home: string;
   buildkit: boolean;
   storagePolicy: TemplateStoragePolicyDraft;
@@ -64,6 +65,7 @@ const TEMPLATE_FIELD_SCHEMA: TemplateFieldSchema = {
     },
     cpu_overcommit_ratio: null,
     workspace_user: null,
+    codex_daemon_uid: null,
     workspace_home: null,
     buildkit: null,
     storage_policy: {
@@ -159,6 +161,7 @@ export function templateDraftToYaml(draft: TemplateDraft): string {
     },
   };
   if (draft.cpuOvercommitRatio !== undefined) spec.cpu_overcommit_ratio = parseCpuOvercommitRatio(draft.cpuOvercommitRatio);
+  if (draft.codexDaemonUid !== undefined) spec.codex_daemon_uid = draft.codexDaemonUid;
   if (draft.runtimeClassName.trim()) spec.runtime_class_name = draft.runtimeClassName.trim();
   if (desktopPort !== null) {
     spec.desktop = {
@@ -202,6 +205,10 @@ export function templateDraftFromYaml(yaml: string): TemplateDraft {
     ? DEFAULT_PLACEMENT
     : parsePlacement(spec.placement);
   const desktop = spec.desktop === undefined ? null : parseDesktop(spec.desktop);
+  const codexDaemonUid = spec.codex_daemon_uid;
+  if (codexDaemonUid != null && (typeof codexDaemonUid !== "number" || !Number.isInteger(codexDaemonUid) || codexDaemonUid < 0 || codexDaemonUid > 0xffff_ffff)) {
+    throw new TemplateDraftError("invalid_template_number");
+  }
   if (!metadata.name) throw new Error("Invalid WorkspaceTemplate YAML");
   return {
     name: String(metadata.name),
@@ -215,6 +222,7 @@ export function templateDraftFromYaml(yaml: string): TemplateDraft {
     requestMemory: numberText(podRequests.memory_mib),
     ...(spec.cpu_overcommit_ratio === undefined || spec.cpu_overcommit_ratio === null ? {} : { cpuOvercommitRatio: parseCpuOvercommitRatio(spec.cpu_overcommit_ratio) }),
     user: String(spec.workspace_user ?? ""),
+    ...(codexDaemonUid == null ? {} : { codexDaemonUid }),
     home: String(spec.workspace_home ?? ""),
     buildkit: Boolean(spec.buildkit),
     storagePolicy: storagePolicyDraft(storagePolicy),
