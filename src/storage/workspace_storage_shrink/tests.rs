@@ -437,7 +437,13 @@ async fn authorize_move_target(
         .push(target.node_pool.clone());
     document.spec.image = REPLACEMENT_IMAGE.to_owned();
     database
-        .replace_workspace_template(template_id, &document.to_yaml().unwrap(), true, 7)
+        .replace_workspace_template(
+            template_id,
+            &template.yaml,
+            &document.to_yaml().unwrap(),
+            true,
+            7,
+        )
         .await
         .unwrap();
     (target, pool, document.spec.placement)

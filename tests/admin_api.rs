@@ -312,23 +312,64 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         .await
         .unwrap();
     assert_eq!(templates.status(), StatusCode::OK);
-    assert_eq!(body_json(templates).await[0]["name"], "Standard");
+    let templates = body_json(templates).await;
+    assert_eq!(templates[0]["name"], "Standard");
+    let initial_yaml = templates[0]["yaml"].as_str().unwrap();
+    let replacement = WorkspaceTemplateDocument::new("Updated Standard", template_spec.clone())
+        .to_yaml()
+        .unwrap();
+    let update_request = |key: &str, operator: &str, yaml: &str| {
+        authenticated(
+            Request::put(format!("/api/v1/templates/{template_id}")),
+            operator,
+        )
+        .header("content-type", "application/json")
+        .header("idempotency-key", key)
+        .body(Body::from(
+            json!({"expected_yaml": initial_yaml, "yaml": yaml}).to_string(),
+        ))
+        .unwrap()
+    };
 
     let organization_admin_update = app
         .clone()
-        .oneshot(
-            authenticated(
-                Request::put(format!("/api/v1/templates/{template_id}")),
-                CREATED_TOKEN,
-            )
-            .header("content-type", "application/json")
-            .header("idempotency-key", "organization-admin-template-update")
-            .body(Body::from(json!({"yaml": template_yaml}).to_string()))
-            .unwrap(),
-        )
+        .oneshot(update_request(
+            "organization-admin-template-update",
+            CREATED_TOKEN,
+            &replacement,
+        ))
         .await
         .unwrap();
     assert_eq!(organization_admin_update.status(), StatusCode::OK);
+    let saved = body_json(organization_admin_update).await;
+    assert_eq!(saved["name"], "Updated Standard");
+
+    let stale_update = app
+        .clone()
+        .oneshot(update_request(
+            "stale-template-update",
+            ADMIN_TOKEN,
+            &template_yaml,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(stale_update.status(), StatusCode::CONFLICT);
+    assert_eq!(
+        body_json(stale_update).await["error"]["code"],
+        "template_update_conflict"
+    );
+
+    let replay = app
+        .clone()
+        .oneshot(update_request(
+            "organization-admin-template-update",
+            CREATED_TOKEN,
+            &replacement,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(replay.status(), StatusCode::OK);
+    assert_eq!(body_json(replay).await, saved);
 
     let mut privileged_spec = template_spec;
     privileged_spec.cluster_access = true;
@@ -337,16 +378,11 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         .unwrap();
     let forbidden_privilege_escalation = app
         .clone()
-        .oneshot(
-            authenticated(
-                Request::put(format!("/api/v1/templates/{template_id}")),
-                CREATED_TOKEN,
-            )
-            .header("content-type", "application/json")
-            .header("idempotency-key", "organization-admin-cluster-access")
-            .body(Body::from(json!({"yaml": privileged_yaml}).to_string()))
-            .unwrap(),
-        )
+        .oneshot(update_request(
+            "organization-admin-cluster-access",
+            CREATED_TOKEN,
+            &privileged_yaml,
+        ))
         .await
         .unwrap();
     assert_eq!(
@@ -369,7 +405,9 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         .await
         .unwrap();
     assert_eq!(disabled.status(), StatusCode::OK);
-    assert_eq!(body_json(disabled).await["enabled"], false);
+    let disabled = body_json(disabled).await;
+    assert_eq!(disabled["enabled"], false);
+    assert_eq!(disabled["yaml"], saved["yaml"]);
 
     let deleted_template = app
         .clone()

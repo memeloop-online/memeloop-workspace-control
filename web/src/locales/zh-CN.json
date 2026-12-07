@@ -450,6 +450,7 @@
   "deleteTemplate": "删除模板",
   "deleteTemplateConfirm": "永久删除此模板？",
   "templateInUse": "有工作区正在使用此模板，不能删除。",
+  "templateUpdateConflict": "编辑期间模板已更新。请复制要保留的修改，再点一次模板加载最新版。",
   "userDisplayNamePrompt": "用户显示名",
   "initialTokenPrompt": "初始登录密钥（至少 32 个字符）",
   "requestFailed": "请求失败",

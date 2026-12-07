@@ -450,6 +450,7 @@
   "deleteTemplate": "Delete template",
   "deleteTemplateConfirm": "Permanently delete this template?",
   "templateInUse": "This template is used by a workspace and can't be deleted.",
+  "templateUpdateConflict": "The template changed while you were editing. Copy any changes you want to keep, then select the template again to load the latest version.",
   "userDisplayNamePrompt": "User display name",
   "initialTokenPrompt": "Initial login key (at least 32 characters)",
   "requestFailed": "Request failed",

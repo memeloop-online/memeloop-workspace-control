@@ -44,7 +44,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
   const [mode, setMode] = useState<"form" | "yaml">("form");
   const [draft, setDraft] = useState<TemplateDraft>(emptyTemplateDraft);
   const [yamlText, setYamlText] = useState(() => templateDraftToYaml(emptyTemplateDraft()));
-  const [baseline, setBaseline] = useState(() => ({ draft, yaml: yamlText }));
+  const [baseline, setBaseline] = useState(() => ({ draft, yaml: yamlText, originalYaml: "" }));
   const [saving, setSaving] = useState(false);
   const [managingInjections, setManagingInjections] = useState(false);
   const [pendingSave, setPendingSave] = useState<{ candidate: TemplateDraft; yaml: string } | null>(null);
@@ -70,7 +70,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
     setDraft(next);
     const yaml = templateDraftToYaml(next);
     setYamlText(yaml);
-    setBaseline({ draft: next, yaml });
+    setBaseline({ draft: next, yaml, originalYaml: "" });
     setMode("form");
     setManagingInjections(false);
   }
@@ -82,7 +82,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
       setDraft(next);
       const yaml = templateDraftToYaml(next);
       setYamlText(yaml);
-      setBaseline({ draft: next, yaml });
+      setBaseline({ draft: next, yaml, originalYaml: template.yaml });
       setMode("form");
       setManagingInjections(false);
     } catch (error) {
@@ -136,17 +136,25 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
   async function persist(candidate: TemplateDraft, yaml: string) {
     setSaving(true);
     try {
-      const saved = selectedId ? await api.replaceTemplate(selectedId, yaml) : await api.createTemplate({ organization_id: organizationId, yaml });
+      const saved = selectedId
+        ? await api.replaceTemplate(selectedId, baseline.originalYaml, yaml)
+        : await api.createTemplate({ organization_id: organizationId, yaml });
       const savedDraft = templateDraftFromTemplate(saved);
       setSelectedId(saved.id);
       setDraft(savedDraft);
       const savedYaml = templateDraftToYaml(savedDraft);
       setYamlText(savedYaml);
-      setBaseline({ draft: savedDraft, yaml: savedYaml });
+      setBaseline({ draft: savedDraft, yaml: savedYaml, originalYaml: saved.yaml });
       setPendingSave(null);
       await onRefresh();
     } catch (error) {
-      onError(errorMessage(error, t));
+      if (error instanceof Error && "code" in error && error.code === "template_update_conflict") {
+        setPendingSave(null);
+        onError(t("templateUpdateConflict"));
+        await onRefresh();
+      } else {
+        onError(errorMessage(error, t));
+      }
     } finally {
       setSaving(false);
     }
@@ -198,7 +206,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
           appearance={selectedId === template.id ? "primary" : "subtle"}
           aria-pressed={selectedId === template.id}
           className={styles.listButton}
-          onClick={() => selectedId === template.id ? requestNavigation("new") : requestNavigation(template)}
+          onClick={() => requestNavigation(template)}
         >
           <span className={styles.stack}><Text weight="semibold">{template.name}</Text><Text className={styles.code} size={200}>{template.image}</Text></span>
           <Text size={200}>{template.enabled ? t("enabled") : t("disabled")}</Text>

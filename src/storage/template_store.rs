@@ -182,6 +182,7 @@ impl Database {
     pub async fn replace_workspace_template(
         &self,
         template_id: Uuid,
+        expected_yaml: &str,
         yaml: &str,
         allow_cluster_access: bool,
         now: i64,
@@ -190,7 +191,7 @@ impl Database {
         let document = parse_catalog_document(&yaml)?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
-        let row = match self {
+        match self {
             Self::Sqlite {
                 pool,
                 installation_id,
@@ -200,23 +201,22 @@ impl Database {
                     &mut transaction,
                     installation_id.as_str(),
                     template_id,
+                    expected_yaml,
                     &document,
                     &yaml,
                     now,
                 )
                 .await?
-                .map(TemplateDatabaseRow::Sqlite);
-                if row.is_some() {
-                    super::node_pool_store::sync_template_placement_sqlite(
-                        &mut transaction,
-                        installation_id.as_str(),
-                        template_id,
-                        &document.spec.placement,
-                    )
-                    .await?;
-                }
+                .ok_or(StorageError::TemplateUpdateConflict)?;
+                super::node_pool_store::sync_template_placement_sqlite(
+                    &mut transaction,
+                    installation_id.as_str(),
+                    template_id,
+                    &document.spec.placement,
+                )
+                .await?;
                 transaction.commit().await?;
-                row
+                decode_template(row)
             }
             Self::Postgres {
                 pool,
@@ -227,26 +227,24 @@ impl Database {
                     &mut transaction,
                     installation_id.as_str(),
                     template_id,
+                    expected_yaml,
                     &document,
                     &yaml,
                     now,
                 )
                 .await?
-                .map(TemplateDatabaseRow::Postgres);
-                if row.is_some() {
-                    super::node_pool_store::sync_template_placement_postgres(
-                        &mut transaction,
-                        installation_id.as_str(),
-                        template_id,
-                        &document.spec.placement,
-                    )
-                    .await?;
-                }
+                .ok_or(StorageError::TemplateUpdateConflict)?;
+                super::node_pool_store::sync_template_placement_postgres(
+                    &mut transaction,
+                    installation_id.as_str(),
+                    template_id,
+                    &document.spec.placement,
+                )
+                .await?;
                 transaction.commit().await?;
-                row
+                decode_template(row)
             }
-        };
-        decode_optional_template(row)
+        }
     }
 
     pub async fn set_workspace_template_enabled(
@@ -384,24 +382,26 @@ async fn update_template_sqlite(
     connection: &mut SqliteConnection,
     installation_id: &str,
     id: Uuid,
+    expected_yaml: &str,
     document: &WorkspaceTemplateDocument,
     yaml: &str,
     now: i64,
 ) -> Result<Option<SqliteRow>, StorageError> {
-    Ok(sqlx::query(&format!("UPDATE workspace_templates SET name=?1,image=?2,access_mode=?3,cpu_millis=?4,memory_mib=?5,gpu_count=?6,disk_gib=?7,temporary_storage_gib=?8,template_yaml=?9,updated_at=?10 WHERE installation_id=?11 AND id=?12 RETURNING {TEMPLATE_COLUMNS}"))
-        .bind(document.metadata.name.trim()).bind(document.spec.image.trim()).bind(document.spec.access_mode.as_str()).bind(as_i64(document.spec.resources.cpu_millis)?).bind(as_i64(document.spec.resources.memory_mib)?).bind(i64::from(document.spec.resources.gpu_count)).bind(as_i64(document.spec.resources.disk_gib)?).bind(as_i64(document.spec.storage_policy.temporary_storage_gib)?).bind(yaml).bind(now).bind(installation_id).bind(id.to_string()).fetch_optional(&mut *connection).await?)
+    Ok(sqlx::query(&format!("UPDATE workspace_templates SET name=?1,image=?2,access_mode=?3,cpu_millis=?4,memory_mib=?5,gpu_count=?6,disk_gib=?7,temporary_storage_gib=?8,template_yaml=?9,updated_at=?10 WHERE installation_id=?11 AND id=?12 AND template_yaml=?13 RETURNING {TEMPLATE_COLUMNS}"))
+        .bind(document.metadata.name.trim()).bind(document.spec.image.trim()).bind(document.spec.access_mode.as_str()).bind(as_i64(document.spec.resources.cpu_millis)?).bind(as_i64(document.spec.resources.memory_mib)?).bind(i64::from(document.spec.resources.gpu_count)).bind(as_i64(document.spec.resources.disk_gib)?).bind(as_i64(document.spec.storage_policy.temporary_storage_gib)?).bind(yaml).bind(now).bind(installation_id).bind(id.to_string()).bind(expected_yaml).fetch_optional(&mut *connection).await?)
 }
 
 async fn update_template_postgres(
     connection: &mut PgConnection,
     installation_id: &str,
     id: Uuid,
+    expected_yaml: &str,
     document: &WorkspaceTemplateDocument,
     yaml: &str,
     now: i64,
 ) -> Result<Option<PgRow>, StorageError> {
-    Ok(sqlx::query(&format!("UPDATE workspace_templates SET name=$1,image=$2,access_mode=$3,cpu_millis=$4,memory_mib=$5,gpu_count=$6,disk_gib=$7,temporary_storage_gib=$8,template_yaml=$9,updated_at=$10 WHERE installation_id=$11 AND id=$12 RETURNING {TEMPLATE_COLUMNS}"))
-        .bind(document.metadata.name.trim()).bind(document.spec.image.trim()).bind(document.spec.access_mode.as_str()).bind(as_i64(document.spec.resources.cpu_millis)?).bind(as_i64(document.spec.resources.memory_mib)?).bind(i64::from(document.spec.resources.gpu_count)).bind(as_i64(document.spec.resources.disk_gib)?).bind(as_i64(document.spec.storage_policy.temporary_storage_gib)?).bind(yaml).bind(now).bind(installation_id).bind(id.to_string()).fetch_optional(&mut *connection).await?)
+    Ok(sqlx::query(&format!("UPDATE workspace_templates SET name=$1,image=$2,access_mode=$3,cpu_millis=$4,memory_mib=$5,gpu_count=$6,disk_gib=$7,temporary_storage_gib=$8,template_yaml=$9,updated_at=$10 WHERE installation_id=$11 AND id=$12 AND template_yaml=$13 RETURNING {TEMPLATE_COLUMNS}"))
+        .bind(document.metadata.name.trim()).bind(document.spec.image.trim()).bind(document.spec.access_mode.as_str()).bind(as_i64(document.spec.resources.cpu_millis)?).bind(as_i64(document.spec.resources.memory_mib)?).bind(i64::from(document.spec.resources.gpu_count)).bind(as_i64(document.spec.resources.disk_gib)?).bind(as_i64(document.spec.storage_policy.temporary_storage_gib)?).bind(yaml).bind(now).bind(installation_id).bind(id.to_string()).bind(expected_yaml).fetch_optional(&mut *connection).await?)
 }
 
 fn parse_catalog_document(yaml: &str) -> Result<WorkspaceTemplateDocument, StorageError> {

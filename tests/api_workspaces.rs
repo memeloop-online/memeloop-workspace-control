@@ -209,7 +209,7 @@ async fn disabled_installation_rejects_cluster_access_even_for_a_system_admin() 
         (
             Method::PUT,
             format!("/api/v1/templates/{}", template.id),
-            Some(json!({"yaml": yaml})),
+            Some(json!({"expected_yaml": template.yaml, "yaml": yaml})),
         ),
         (
             Method::PUT,

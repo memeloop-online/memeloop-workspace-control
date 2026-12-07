@@ -355,9 +355,9 @@ export class ApiClient {
     });
   }
 
-  replaceTemplate(templateId: string, yaml: string): Promise<WorkspaceTemplate> {
+  replaceTemplate(templateId: string, expectedYaml: string, yaml: string): Promise<WorkspaceTemplate> {
     return this.request(`/api/v1/templates/${templateId}`, {
-      method: "PUT", body: JSON.stringify({ yaml }), idempotent: true,
+      method: "PUT", body: JSON.stringify({ expected_yaml: expectedYaml, yaml }), idempotent: true,
     });
   }
 

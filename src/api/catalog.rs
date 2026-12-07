@@ -39,6 +39,8 @@ pub(super) struct SetTemplateEnabledRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub(super) struct ReplaceTemplateRequest {
+    /// Exact YAML returned by the catalog when the edit began.
+    expected_yaml: String,
     yaml: String,
 }
 
@@ -171,7 +173,7 @@ pub(super) async fn create_template(
     .await
 }
 
-#[utoipa::path(put, path = "/api/v1/templates/{template_id}", request_body = ReplaceTemplateRequest, params(("template_id" = Uuid, Path), ("Idempotency-Key" = String, Header)), responses((status = 200, body = WorkspaceTemplate), (status = 403, body = super::ErrorEnvelope), (status = 422, body = super::ErrorEnvelope)))]
+#[utoipa::path(put, path = "/api/v1/templates/{template_id}", request_body = ReplaceTemplateRequest, params(("template_id" = Uuid, Path), ("Idempotency-Key" = String, Header)), responses((status = 200, body = WorkspaceTemplate), (status = 403, body = super::ErrorEnvelope), (status = 409, body = super::ErrorEnvelope), (status = 422, body = super::ErrorEnvelope)))]
 pub(super) async fn replace_template(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -204,6 +206,7 @@ pub(super) async fn replace_template(
         .database
         .replace_workspace_template(
             template_id,
+            &request.expected_yaml,
             &request.yaml,
             actor.may_manage_system() && state.workspace_cluster_access,
             now,

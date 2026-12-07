@@ -234,6 +234,11 @@ fn workspace_storage_response(error: &StorageError) -> Option<ErrorResponse> {
             "invalid_template",
             "template or image policy is invalid",
         ),
+        StorageError::TemplateUpdateConflict => response(
+            StatusCode::CONFLICT,
+            "template_update_conflict",
+            "The template changed since you opened it. Review the latest version before saving again.",
+        ),
         StorageError::TemplateInUse => response(
             StatusCode::CONFLICT,
             "template_in_use",
