@@ -159,7 +159,7 @@ api admin/images -X PUT -H 'Idempotency-Key: restricted-ci-image' --data \
 template=$(api templates -H 'Idempotency-Key: restricted-ci-template' --data \
   "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
     metadata:{name:"Restricted Rust CI"},spec:{image:$image,access_mode:"internal",
-      restricted_ssh:true,workspace_user:"workspace",codex_daemon_uid:1000,workspace_home:"/workspace",
+      restricted_ssh:true,workspace_user:"workspace",workspace_home:"/workspace",
       resources:{cpu_millis:2000,memory_mib:4096,gpu_count:0,disk_gib:20},
       pod_requests:{cpu_millis:1000,memory_mib:1024},
       storage_policy:{temporary_storage_gib:10}}} | tojson)}')" | jq -er '.id')
@@ -279,7 +279,8 @@ k get "pod/$pod" -o json | jq -e --arg home "$home_claim" --arg tmp "$tmp_claim"
   def claim($path):
     ($mounts[] | select(.mountPath == $path) | .name) as $volume |
     $spec.volumes[] | select(.name == $volume) | .persistentVolumeClaim.claimName;
-  claim("/workspace") == $home and claim("/tmp") == $tmp and claim("/run/lock") == $tmp
+  claim("/workspace") == $home and claim("/tmp") == $tmp and claim("/run/lock") == $tmp and
+    all($mounts[]; .mountPath != "/tmp/codex-daemon-1000")
 ' >/dev/null
 pod_before=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
 # The variables in this command belong to the remote workspace.
@@ -293,14 +294,6 @@ strict client known_hosts -T -- "$login" '
   test ! -e /etc/ssh/platform/ssh_host_ed25519_key
   test ! -e /run/mwc-ssh/workspace_client
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-  socket_dir=/tmp/codex-daemon-$(id -u)
-  socket_permissions=$(stat -c %u:%a "$socket_dir")
-  socket_device=$(stat -c %d "$socket_dir")
-  tmp_device=$(stat -c %d /tmp)
-  printf "Restricted Codex socket uid:mode=%s devices socket=%s tmp=%s\n" "$socket_permissions" "$socket_device" "$tmp_device"
-  test "$socket_permissions" = 1000:700
-  test "$socket_device" != "$tmp_device"
-  touch "$socket_dir/mwc-ci-write"
   touch "$TMPDIR/tmp-write"
   grep -Eq "^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /run/lock " /proc/self/mountinfo
   printf temporary-lock > /run/lock/mwc-ci-write
@@ -359,6 +352,13 @@ remaining=$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)
 test -z "$remaining"
 test "$(claim_identity "$home_claim")" = "$home_before"
 
+generation=$(jq -er '.workspace.generation' "$dir/state.json")
+api "workspaces/$id/image" -X PUT -H 'Idempotency-Key: restricted-ci-codex-socket' --data \
+  "$(jq -nc --arg image "$image" --argjson generation "$generation" \
+    '{image:$image,expected_generation:$generation,codex_daemon_uid:1000}')" \
+  | jq -e '.workspace.state == "stopped" and .workspace.codex_daemon_uid == 1000' >/dev/null
+test -z "$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)"
+
 request_at=$(date -u +%FT%T.%3NZ)
 intent_ms=$(now_ms)
 action start
@@ -376,9 +376,17 @@ jq -e --argjson before "$tmp_before" \
 record_storage start "$tmp_claim" "$(jq -r '.[1]' <<< "$tmp_after")"
 # shellcheck disable=SC2016
 strict client known_hosts -T -- "$login" '
-  test "$(cat "$HOME/home-write")" = persistent-home &&
-    test ! -e "$TMPDIR/tmp-write" && test ! -e /run/lock/mwc-ci-write &&
-    test "$(stat -c %u:%a "/tmp/codex-daemon-$(id -u)")" = 1000:700 &&
-    test ! -e "/tmp/codex-daemon-$(id -u)/mwc-ci-write"
+  set -eu
+  test "$(cat "$HOME/home-write")" = persistent-home
+  test ! -e "$TMPDIR/tmp-write"
+  test ! -e /run/lock/mwc-ci-write
+  socket_dir=/tmp/codex-daemon-$(id -u)
+  socket_permissions=$(stat -c %u:%a "$socket_dir")
+  socket_device=$(stat -c %d "$socket_dir")
+  tmp_device=$(stat -c %d /tmp)
+  printf "Restricted Codex socket uid:mode=%s devices socket=%s tmp=%s\n" "$socket_permissions" "$socket_device" "$tmp_device"
+  test "$socket_permissions" = 1000:700
+  test "$socket_device" != "$tmp_device"
+  touch "$socket_dir/mwc-ci-write"
 '
 echo 'Restricted API lifecycle retained Home and its SSH pin, and recreated temporary storage.'

@@ -2,6 +2,7 @@ use memeloop_workspace_control::{
     quota::Resources,
     storage::{
         CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, StorageError,
+        WorkspaceImageUpdate,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::{AccessMode, WorkspaceAction, WorkspaceObservation, WorkspaceState},
@@ -139,15 +140,19 @@ async fn postgres_updates_a_locked_workspace_image_and_can_restart_it() {
     let updated = database
         .update_workspace_image(
             stopped.id,
-            NEW_IMAGE,
-            stopped.generation,
-            false,
+            WorkspaceImageUpdate {
+                image: NEW_IMAGE,
+                expected_generation: stopped.generation,
+                restart: false,
+                codex_daemon_uid: Some(Some(1000)),
+            },
             admin.user_id,
             7,
         )
         .await
         .unwrap();
     assert_eq!(updated.template.image, NEW_IMAGE);
+    assert_eq!(updated.template.codex_daemon_uid, Some(1000));
     assert_eq!(updated.state, WorkspaceState::Stopped);
     assert_eq!(
         updated.template.storage_policy,
@@ -158,9 +163,12 @@ async fn postgres_updates_a_locked_workspace_image_and_can_restart_it() {
         database
             .update_workspace_image(
                 stopped.id,
-                NEW_IMAGE,
-                stopped.generation,
-                false,
+                WorkspaceImageUpdate {
+                    image: NEW_IMAGE,
+                    expected_generation: stopped.generation,
+                    restart: false,
+                    codex_daemon_uid: None
+                },
                 admin.user_id,
                 8
             )
@@ -185,9 +193,12 @@ async fn postgres_updates_a_locked_workspace_image_and_can_restart_it() {
     let restarted = database
         .update_workspace_image(
             ready.id,
-            OLD_IMAGE,
-            ready.generation,
-            true,
+            WorkspaceImageUpdate {
+                image: OLD_IMAGE,
+                expected_generation: ready.generation,
+                restart: true,
+                codex_daemon_uid: None,
+            },
             admin.user_id,
             11,
         )
@@ -198,6 +209,7 @@ async fn postgres_updates_a_locked_workspace_image_and_can_restart_it() {
     assert_eq!(persisted.state, WorkspaceState::Restarting);
     assert_eq!(persisted.generation, ready.generation + 1);
     assert_eq!(persisted.template.image, OLD_IMAGE);
+    assert_eq!(persisted.template.codex_daemon_uid, None);
     assert_eq!(
         persisted.template.storage_policy,
         ready.template.storage_policy

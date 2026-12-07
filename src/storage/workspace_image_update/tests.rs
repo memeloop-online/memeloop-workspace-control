@@ -118,7 +118,17 @@ async fn stopped_workspace() -> (Database, Workspace, Uuid) {
 async fn updates_both_image_copies_and_records_image_specific_side_effects() {
     let (database, stopped, admin) = stopped_workspace().await;
     let updated = database
-        .update_workspace_image(stopped.id, NEW_IMAGE, stopped.generation, false, admin, 7)
+        .update_workspace_image(
+            stopped.id,
+            WorkspaceImageUpdate {
+                image: NEW_IMAGE,
+                expected_generation: stopped.generation,
+                restart: false,
+                codex_daemon_uid: None,
+            },
+            admin,
+            7,
+        )
         .await
         .unwrap();
     assert_eq!(updated.template.image, NEW_IMAGE);
@@ -194,14 +204,25 @@ async fn ready_image_update_persists_a_restart_and_one_reconcile_job() {
         .unwrap()
         .unwrap();
     let updated = database
-        .update_workspace_image(ready.id, NEW_IMAGE, ready.generation, true, admin, 6)
+        .update_workspace_image(
+            ready.id,
+            WorkspaceImageUpdate {
+                image: OLD_IMAGE,
+                expected_generation: ready.generation,
+                restart: true,
+                codex_daemon_uid: Some(Some(1000)),
+            },
+            admin,
+            6,
+        )
         .await
         .unwrap();
     assert_eq!(updated.state, WorkspaceState::Restarting);
     let persisted = database.get_workspace(ready.id).await.unwrap();
     assert_eq!(persisted.state, WorkspaceState::Restarting);
     assert_eq!(persisted.generation, ready.generation + 1);
-    assert_eq!(persisted.template.image, NEW_IMAGE);
+    assert_eq!(persisted.template.image, OLD_IMAGE);
+    assert_eq!(persisted.template.codex_daemon_uid, Some(1000));
     assert_eq!(
         persisted.template.storage_policy,
         ready.template.storage_policy
@@ -234,9 +255,12 @@ async fn rejects_unpinned_nonhex_or_stale_updates_without_writing() {
         database
             .update_workspace_image(
                 stopped.id,
-                "registry.example/workspace:next",
-                stopped.generation,
-                false,
+                WorkspaceImageUpdate {
+                    image: "registry.example/workspace:next",
+                    expected_generation: stopped.generation,
+                    restart: false,
+                    codex_daemon_uid: None
+                },
                 admin,
                 7
             )
@@ -248,9 +272,12 @@ async fn rejects_unpinned_nonhex_or_stale_updates_without_writing() {
         database
             .update_workspace_image(
                 stopped.id,
-                &nonhex_digest,
-                stopped.generation,
-                false,
+                WorkspaceImageUpdate {
+                    image: &nonhex_digest,
+                    expected_generation: stopped.generation,
+                    restart: false,
+                    codex_daemon_uid: None
+                },
                 admin,
                 7
             )
@@ -261,9 +288,12 @@ async fn rejects_unpinned_nonhex_or_stale_updates_without_writing() {
         database
             .update_workspace_image(
                 stopped.id,
-                NEW_IMAGE,
-                stopped.generation + 1,
-                false,
+                WorkspaceImageUpdate {
+                    image: NEW_IMAGE,
+                    expected_generation: stopped.generation + 1,
+                    restart: false,
+                    codex_daemon_uid: None
+                },
                 admin,
                 7
             )

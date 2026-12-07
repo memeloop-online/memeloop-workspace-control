@@ -1,6 +1,9 @@
 use crate::{
     quota::Resources,
-    storage::{CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, PutNodePool},
+    storage::{
+        CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, PutNodePool,
+        WorkspaceImageUpdate,
+    },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::{AccessMode, ResolvedPlacement, WorkspaceAction, WorkspaceObservation},
 };
@@ -232,9 +235,12 @@ async fn growth_reserves_home_and_commits_the_applied_size_without_a_new_revisio
         database
             .update_workspace_image(
                 ready.id,
-                REPLACEMENT_IMAGE,
-                ready.generation,
-                true,
+                WorkspaceImageUpdate {
+                    image: REPLACEMENT_IMAGE,
+                    expected_generation: ready.generation,
+                    restart: true,
+                    codex_daemon_uid: None
+                },
                 admin,
                 10
             )
@@ -1552,9 +1558,12 @@ async fn active_operation_blocks_lifecycle_and_all_storage_mutations() {
         database
             .update_workspace_image(
                 stopped.id,
-                REPLACEMENT_IMAGE,
-                current.generation,
-                false,
+                WorkspaceImageUpdate {
+                    image: REPLACEMENT_IMAGE,
+                    expected_generation: current.generation,
+                    restart: false,
+                    codex_daemon_uid: None
+                },
                 actor,
                 8
             )
