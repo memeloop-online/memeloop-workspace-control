@@ -26,7 +26,7 @@ case "$1" in
         ;;
     workspace)
         mkdir -p "$MWC_BUILD_SCRATCH/tmp" "$MWC_BUILD_SCRATCH/cache" \
-            "$MWC_BUILD_SCRATCH/cargo-target"
+            "$MWC_BUILD_SCRATCH/cargo-target" || :
         exec /usr/sbin/sshd -D -e -f "$platform/restricted_workspace_sshd"
         ;;
     gateway)
