@@ -60,6 +60,114 @@ async fn create_template(
         .id
 }
 
+async fn assert_conditional_template_save(database: Database) {
+    database.migrate().await.unwrap();
+    let spec = WorkspaceTemplateSpec::standard(
+        "registry.example/workspace:1",
+        AccessMode::Internal,
+        Resources {
+            cpu_millis: 1_000,
+            memory_mib: 2_048,
+            gpu_count: 0,
+            disk_gib: 20,
+        },
+    );
+    let yaml = |name| {
+        WorkspaceTemplateDocument::new(name, spec.clone())
+            .to_yaml()
+            .unwrap()
+    };
+    let baseline = database
+        .create_workspace_template(
+            CreateWorkspaceTemplate {
+                organization_id: None,
+                yaml: yaml("Original"),
+            },
+            true,
+            100,
+        )
+        .await
+        .unwrap();
+    let first = yaml("First edit");
+    let second = yaml("Second edit");
+    assert!(matches!(
+        database
+            .replace_workspace_template(
+                baseline.id,
+                baseline.yaml.trim_end_matches('\n'),
+                &first,
+                true,
+                101,
+            )
+            .await,
+        Err(StorageError::TemplateUpdateConflict)
+    ));
+
+    // Both writers save against the same original text and timestamp.
+    let (first_result, second_result) = tokio::join!(
+        database.replace_workspace_template(baseline.id, &baseline.yaml, &first, true, 101),
+        database.replace_workspace_template(baseline.id, &baseline.yaml, &second, true, 101),
+    );
+    let winning_yaml = match (first_result, second_result) {
+        (Ok(saved), Err(StorageError::TemplateUpdateConflict)) => {
+            assert_eq!(saved.yaml, first);
+            first
+        }
+        (Err(StorageError::TemplateUpdateConflict), Ok(saved)) => {
+            assert_eq!(saved.yaml, second);
+            second
+        }
+        results => panic!("expected exactly one template save and one conflict, got {results:?}"),
+    };
+    assert_eq!(
+        database
+            .get_workspace_template(baseline.id)
+            .await
+            .unwrap()
+            .yaml,
+        winning_yaml
+    );
+}
+
+#[tokio::test]
+async fn sqlite_template_save_rejects_a_stale_baseline() {
+    let database = Database::connect("sqlite::memory:", "templates-sqlite".parse().unwrap())
+        .await
+        .unwrap();
+    assert_conditional_template_save(database).await;
+}
+
+#[tokio::test]
+async fn postgres_template_save_rejects_a_stale_baseline() {
+    let Ok(url) = std::env::var("MWC_TEST_POSTGRES_URL") else {
+        eprintln!("skipping PostgreSQL template save test: MWC_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let schema = format!("mwc_templates_{}", Uuid::now_v7().simple());
+    let administration = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&administration)
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(&url).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-c search_path={schema}"));
+    let database = Database::connect(scoped.as_str(), "templates-pg".parse().unwrap())
+        .await
+        .unwrap();
+    let result = tokio::spawn(assert_conditional_template_save(database)).await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&administration)
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
 #[tokio::test]
 async fn unconfigured_image_allowlist_defaults_to_deny() {
     let database = Database::connect("sqlite::memory:", "default-deny".parse().unwrap())
@@ -259,6 +367,7 @@ async fn admitted_template_must_match_the_transactional_workspace_snapshot() {
     database
         .replace_workspace_template(
             template_id,
+            &admitted_yaml,
             &WorkspaceTemplateDocument::new(
                 "Changed",
                 WorkspaceTemplateSpec::standard(
@@ -778,6 +887,7 @@ async fn image_allowlist_and_template_contract_are_admitted_atomically() {
     database
         .replace_workspace_template(
             template.id,
+            &template.yaml,
             &WorkspaceTemplateDocument::new("Rust expanded", changed_template_spec)
                 .to_yaml()
                 .unwrap(),
@@ -1452,6 +1562,7 @@ async fn cpu_overcommit_is_frozen_for_all_creation_paths_and_existing_snapshots_
     database
         .replace_workspace_template(
             template_id,
+            &template.yaml,
             &WorkspaceTemplateDocument::new("Explicit no overcommit", explicit)
                 .to_yaml()
                 .unwrap(),

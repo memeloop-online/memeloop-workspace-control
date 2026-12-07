@@ -158,6 +158,8 @@ pub enum StorageError {
     WorkspacePlacementUpdateConflict,
     #[error("workspace template was not found or is disabled")]
     TemplateNotFound,
+    #[error("workspace template changed since it was read")]
+    TemplateUpdateConflict,
     #[error("workspace template is invalid")]
     InvalidTemplate,
     #[error("plugin configuration is invalid")]

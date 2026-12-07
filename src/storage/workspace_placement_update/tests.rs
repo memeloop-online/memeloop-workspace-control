@@ -163,7 +163,13 @@ async fn allow_new_pool(database: &Database, workspace: &Workspace) {
     document.spec.image = NEW_IMAGE.to_owned();
     document.spec.resources.disk_gib = 40;
     database
-        .replace_workspace_template(template.id, &document.to_yaml().unwrap(), true, 7)
+        .replace_workspace_template(
+            template.id,
+            &template.yaml,
+            &document.to_yaml().unwrap(),
+            true,
+            7,
+        )
         .await
         .unwrap();
 }

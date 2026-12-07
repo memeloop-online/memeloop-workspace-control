@@ -78,6 +78,11 @@ server-generated and returned verbatim by clients — no offset arithmetic:
 | Events | `GET /api/v1/events` (SSE) |
 | System | `GET /api/v1/system/info`, `GET /api/v1/openapi.json`, `GET /livez`, `GET /readyz` |
 
+To replace a template, send `yaml` with the edited document and `expected_yaml`
+with the exact `yaml` returned by the catalog before editing. If someone has
+changed the document, the API returns `409 template_update_conflict`. Read the
+latest document and review the changes before saving again.
+
 ## Events and webhooks
 
 - **Server-sent events** — `GET /api/v1/events` streams workspace state
