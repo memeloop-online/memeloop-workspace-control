@@ -31,7 +31,15 @@ not_started() {
 case ${MWC_CI_STARTUP_WAVE:-baseline} in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
-  16) waves=(warmup-1 warmup-2 16); max_wave=8; nodes+=(move-worker2) ;;
+  16)
+    waves=(warmup-1 warmup-2 16)
+    max_wave=8
+    nodes+=(move-worker2)
+    # shellcheck source=tests/online-workspace-move/startup-node-phases.sh
+    source tests/online-workspace-move/startup-node-phases.sh
+    # shellcheck source=tests/online-workspace-move/startup-ssh-phases.sh
+    source tests/online-workspace-move/startup-ssh-phases.sh
+    ;;
   node-workers-ab)
     # shellcheck source=tests/online-workspace-move/benchmark-node-workers.sh
     source tests/online-workspace-move/benchmark-node-workers.sh
@@ -195,6 +203,9 @@ sample() {
   local wall_us wall_ms read_started api_state last_not_ready_started last_not_ready_finished=''
   local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
   local ssh_started ssh_finished ssh_status ssh_result
+  local ssh_details ssh_stage k_poll_started k_poll_finished k_decode_finished
+  local -a ssh_debug=()
+  if [[ $wave == 16 ]]; then ssh_debug=(-v); fi
   local -a pvs
   local -A seen=()
   forward=''
@@ -240,8 +251,10 @@ sample() {
   printf '%s\t%s\t%s\t%s\n' "$id" "$wave" "$index" "$wall_ms" > "$sample_dir/observation-clock"
 
   while ((SECONDS < deadline)); do
+    if [[ $wave == 16 ]]; then k_poll_started=$(now_ms); fi
     if ! resources=$(k get "pod/$pod" "pvc/$home" "pvc/$tmp" --ignore-not-found -o json); then failure=kubernetes_read; break; fi
     observed=$(now_ms)
+    k_poll_finished=$observed
     state=$(jq -c --arg home "$home" --arg tmp "$tmp" '
       ([.items[]?|select(.kind=="Pod")][0]) as $pod |
       {pod:{uid:$pod.metadata.uid,created_at:$pod.metadata.creationTimestamp,
@@ -255,6 +268,7 @@ sample() {
         {role:(if .metadata.name==$home then "home" else "tmp" end),size:.spec.resources.requests.storage,
         phase:.status.phase,class:.spec.storageClassName,uid:.metadata.uid,created_at:.metadata.creationTimestamp,pv:.spec.volumeName}]}
     ' <<< "$resources")
+    if [[ $wave == 16 ]]; then k_decode_finished=$(now_ms); fi
     observed_uid=$(jq -r '.pod.uid//empty' <<< "$state")
     if [[ -n $observed_uid ]]; then
       if [[ -n $pod_uid && $pod_uid != "$observed_uid" ]]; then failure=pod_replaced; break; fi
@@ -327,7 +341,7 @@ sample() {
         forward_seen=$(now_ms)
         ssh_started=$(now_ms)
         ssh_status=0
-        shell_result=$(timeout 5 ssh -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o IdentitiesOnly=yes \
+        shell_result=$(timeout 5 ssh "${ssh_debug[@]}" -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o IdentitiesOnly=yes \
           -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$sample_dir/known_hosts" \
           -o "HostKeyAlias=$host_alias" -i "$data/client" -p "$port" "$login@127.0.0.1" 'id -u' 2> "$sample_dir/ssh.err") || ssh_status=$?
         ssh_finished=$(now_ms)
@@ -341,7 +355,12 @@ sample() {
           ssh_result=success
           first strict_ssh "$ssh_finished"
         fi
-        mark ssh_attempt "$ssh_finished" "{\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status,\"forward_attempt\":$forward_attempt,\"forward_listening_ms\":$((forward_listened - start))}"
+        ssh_details="\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status,\"forward_attempt\":$forward_attempt,\"forward_listening_ms\":$((forward_listened - start))"
+        if [[ $wave == 16 ]]; then
+          ssh_stage=$(startup_ssh_stage "$sample_dir/ssh.err" "$ssh_result")
+          ssh_details+=",\"ssh_stage\":\"$ssh_stage\",\"k_poll_started_ms\":$((k_poll_started - start)),\"k_poll_finished_ms\":$((k_poll_finished - start)),\"k_decode_finished_ms\":$((k_decode_finished - start))"
+        fi
+        mark ssh_attempt "$ssh_finished" "{$ssh_details}"
       fi
     fi
     if [[ ${seen[strict_ssh]+x} && ${seen[mwc_ready]+x} && ${seen[PodScheduled]+x} && ${seen[PodReadyToStartContainers]+x} &&
@@ -506,12 +525,16 @@ run_startup_wave() {
       exit 1
     fi
   done
+  if [[ $wave == 16 ]]; then
+    startup_node_phase_begin || printf '%s\n' '{"event":"node_phases_unavailable","point":"before_wave"}' >> "$evidence/profile.jsonl"
+  fi
   now_ms > "$barrier.pending"
   mv "$barrier.pending" "$barrier"
   failed=0
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
   if [[ -n $arm ]]; then worker_wave_evidence "$arm" "$wave" "$count" || true; fi
   if [[ $wave == 16 ]]; then
+    startup_node_phase_finish "$count" || printf '%s\n' '{"event":"node_phases_unavailable","point":"after_wave"}' >> "$evidence/profile.jsonl"
     runner_resources before_cleanup || printf '%s\n' '{"event":"runner_resources_unavailable","wave":16,"point":"before_cleanup"}' >> "$evidence/profile.jsonl"
   fi
   # Keep every sample alive until all wave probes have reached a terminal state.
