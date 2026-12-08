@@ -4,12 +4,7 @@ use axum::{
 };
 use serde::Serialize;
 
-use super::super::super::{
-    ApiError, AppState,
-    auth::principal,
-    idempotency::{IDEMPOTENCY_TTL_SECONDS, json_response, replay_response},
-};
-use crate::storage::IdempotencyDecision;
+use super::super::super::{ApiError, AppState, auth::principal, idempotency::json_response};
 
 pub(super) async fn system_admin(
     state: &AppState,
@@ -20,26 +15,6 @@ pub(super) async fn system_admin(
         return Err(ApiError::Forbidden);
     }
     Ok(actor)
-}
-pub(super) async fn reserve(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-    request_hash: &str,
-    now: i64,
-) -> Result<Option<Response>, ApiError> {
-    Ok(
-        match state
-            .database
-            .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-            .await?
-        {
-            IdempotencyDecision::Replay(value) => Some(replay_response(value)?),
-            IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-            IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-            IdempotencyDecision::Reserved => None,
-        },
-    )
 }
 pub(super) async fn abandon(
     state: &AppState,

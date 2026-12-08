@@ -115,31 +115,9 @@ impl AppState {
     }
 
     pub fn with_cipher(config: AppConfig, database: Database, cipher: EnvelopeCipher) -> Self {
-        let plugins = PluginRuntime::disabled(database.clone());
         Self {
-            storage_metrics: runtime::storage_metrics::StorageMetricsCache::new(
-                config.prometheus_url.is_some(),
-            ),
-            config,
-            database,
-            oidc: None,
             cipher: Some(cipher),
-            internal_auth_token_hash: None,
-            trusted_internal_network: false,
-            observability: Observability::default(),
-            diagnostics_enabled: false,
-            workspace_live_memory_resize: false,
-            workspace_cluster_access: true,
-            kubernetes_client: None,
-            manual_only_workspace_nodes: Arc::default(),
-            ssh_node_hosts: None,
-            jump_host_public_key: None,
-            plugins,
-            job_wakeup: None,
-            organization_metrics: Default::default(),
-            pod_metrics: Default::default(),
-            ssh_endpoint_health: None,
-            move_progress: Default::default(),
+            ..Self::new(config, database)
         }
     }
 

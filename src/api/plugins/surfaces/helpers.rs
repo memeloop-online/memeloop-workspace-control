@@ -7,11 +7,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
-use super::super::super::{
-    ApiError, AppState,
-    idempotency::{IDEMPOTENCY_TTL_SECONDS, json_response, replay_response},
-};
-use crate::storage::{IdempotencyDecision, PluginUiSession};
+use super::super::super::{ApiError, AppState, idempotency::json_response};
+use crate::storage::PluginUiSession;
 
 pub(super) async fn validate_session_package(
     state: &AppState,
@@ -75,26 +72,6 @@ pub(super) fn safe_path(value: &str) -> bool {
         && value.split('/').all(|part| {
             !part.is_empty() && part != "." && part != ".." && !part.chars().any(char::is_control)
         })
-}
-pub(super) async fn reserve(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-    request_hash: &str,
-    now: i64,
-) -> Result<Option<Response>, ApiError> {
-    Ok(
-        match state
-            .database
-            .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-            .await?
-        {
-            IdempotencyDecision::Replay(value) => Some(replay_response(value)?),
-            IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-            IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-            IdempotencyDecision::Reserved => None,
-        },
-    )
 }
 pub(super) async fn finish<T: Serialize>(
     state: &AppState,

@@ -7,12 +7,12 @@ use axum::{
     response::Response,
 };
 
-use crate::storage::{IdempotencyDecision, NodePool, PutNodePool};
+use crate::storage::{NodePool, PutNodePool};
 
 use super::super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{hash, idempotency_key, json_response, unix_timestamp},
+    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
 };
 
 #[utoipa::path(get, path = "/api/v1/admin/node-pools", responses((status = 200, body = [NodePool]), (status = 403, body = super::ErrorEnvelope)))]
@@ -42,17 +42,8 @@ pub(crate) async fn put(
     let request_hash = hash(&(name.as_str(), &command))?;
     let scope = format!("{}:put-node-pool", actor.user_id);
     let now = unix_timestamp()?;
-    match state
-        .database
-        .begin_idempotency(&scope, key, &request_hash, now, now + 86_400)
-        .await?
-    {
-        IdempotencyDecision::Replay(replay) => {
-            return super::super::idempotency::replay_response(replay);
-        }
-        IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-        IdempotencyDecision::Reserved => {}
+    if let Some(response) = reserve(&state, &scope, key, &request_hash, now).await? {
+        return Ok(response);
     }
     let pool = match state.database.put_node_pool(&name, &command, now).await {
         Ok(pool) => pool,
