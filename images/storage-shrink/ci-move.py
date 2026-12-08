@@ -1,4 +1,5 @@
 import importlib.util
+from io import BytesIO
 import json
 import os
 from pathlib import Path
@@ -6,7 +7,9 @@ import random
 import socket
 import stat
 import struct
+import subprocess
 import sys
+import tempfile
 
 HOME = Path("/home-volume")
 TEMPORARY = Path("/temporary-volume")
@@ -137,6 +140,8 @@ def verify_time32_tmp_mismatch(move, before, after, original, copy):
     assert original["proof_categories"]["paths"] == copy["proof_categories"]["paths"]
     assert original["proof_categories"]["content"] == copy["proof_categories"]["content"]
     assert original["proof_categories"]["metadata"] != copy["proof_categories"]["metadata"]
+    assert {key for key in original["proof_categories"] if
+            original["proof_categories"][key] != copy["proof_categories"][key]} == {"metadata", "mtime"}
     assert (before / BUILD_CACHE_DB).stat().st_mtime_ns == FUTURE_XFS_MTIME
     assert (after / BUILD_CACHE_DB).stat().st_mtime_ns // 1_000_000_000 == (1 << 31) - 1
     assert synthetic_proof_differences(move, before, after) == ["mtime"]
@@ -165,7 +170,9 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp, *, time3
             volume, original["entries"], copy["entries"], synthetic_proof_differences(move, before, after)
         )
         assert original["proof_categories"] == copy["proof_categories"]
-        assert set(copy["proof_categories"]) == {"paths", "metadata", "content"}
+        assert set(copy["proof_categories"]) == {
+            "paths", "metadata", "content", "mode", "ownership", "mtime", "xattrs", "links", "root"
+        }
     if time32_tmp:
         return
     for path, expected in fixture_times().items():
@@ -215,11 +222,52 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp, *, time3
     os.utime(copied, ns=(tmp_stat.st_atime_ns, tmp_stat.st_mtime_ns))
     assert move.canonical_proof(str(TEMPORARY), target_tmp) == original
     copied.chmod(0o600)
-    assert changed_categories() == {"metadata"}
+    assert changed_categories() == {"metadata", "mode"}
 
 
-time32_tmp = sys.argv[2] == "--xfs-time32-tmp"
-if sys.argv[1] == "seed":
-    seed(time32_tmp)
+def archive_error():
+    spec = importlib.util.spec_from_file_location(
+        "storage_move", "/usr/local/lib/mwc/storage_move.py"
+    )
+    move = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(move)
+    archive = subprocess.check_output(["tar", "--create", "--zstd", "--file=-",
+                                       f"--directory={HOME}",
+                                       "--transform=s,^compiled-data$,readonly/compiled-data,",
+                                       "compiled-data"])
+
+    class Frames(BytesIO):
+        recv_into = BytesIO.readinto
+
+    wire = bytearray()
+    for offset in range(0, len(archive), move.BLOCK):
+        chunk = archive[offset:offset + move.BLOCK]
+        wire += struct.pack("!I", len(chunk)) + chunk
+    wire += struct.pack("!I", 0)
+    try:
+        move.receive_archive(Frames(wire), str(TEMPORARY), lambda _: None)
+    except move.ArchiveExtractionError as error:
+        assert move.failure_reason(error) == "archive-read-only", error.reason
+        assert error.details["archive_exit_code"] != 0
+        assert set(error.details) == {"archive_exit_code", "available_bytes", "available_inodes"}
+    else:
+        raise AssertionError("tar unexpectedly wrote to the read-only destination")
+
+    # One frame reaches tar, then the transport ends partway through the next.
+    with tempfile.TemporaryDirectory() as target:
+        truncated = (struct.pack("!I", move.BLOCK) + archive[:move.BLOCK]
+                     + struct.pack("!I", move.BLOCK) + archive[move.BLOCK:move.BLOCK + 10])
+        try:
+            move.receive_archive(Frames(truncated), target, lambda _: None)
+        except EOFError:
+            pass
+        else:
+            raise AssertionError("an interrupted transfer unexpectedly succeeded")
+
+
+if sys.argv[1] == "archive-error":
+    archive_error()
+elif sys.argv[1] == "seed":
+    seed(sys.argv[2] == "--xfs-time32-tmp")
 else:
-    verify(*sys.argv[3:], time32_tmp=time32_tmp)
+    verify(*sys.argv[3:], time32_tmp=sys.argv[2] == "--xfs-time32-tmp")

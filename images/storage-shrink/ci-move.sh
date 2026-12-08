@@ -98,6 +98,11 @@ if [[ $mode != --xfs-delta ]]; then
   docker run --rm --network none "${caps[@]}" --entrypoint python3 \
     -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
     -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed "$mode"
+  if [[ -z $mode ]]; then
+    timeout 30s docker run --rm --network none "${caps[@]}" --entrypoint python3 \
+      -v "$temp/source-home:/home-volume:ro" -v "$temp/target-tmp:/temporary-volume/readonly:ro" \
+      -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py archive-error
+  fi
   # A new ext4 target may already contain this filesystem-created empty directory.
   sudo mkdir -m 0700 -- "$temp/target-home/lost+found"
 fi
