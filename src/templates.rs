@@ -167,7 +167,6 @@ impl Default for WorkspacePlacement {
 impl WorkspacePlacement {
     fn validate(&self) -> Result<(), TemplateError> {
         if self.allowed_node_pools.is_empty()
-            || self.allowed_node_pools.len() > 32
             || !valid_node_pool_name(&self.default_node_pool)
             || !self
                 .allowed_node_pools

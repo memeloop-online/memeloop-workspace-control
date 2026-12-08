@@ -22,13 +22,6 @@ import type { NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
 import { useWorkspaceStyles } from "./workspaceStyles";
 import { WorkspaceStorageSettings } from "./WorkspaceStorageSettings";
 
-/** Matches the backend's 120 Unicode code point workspace-name limit. */
-export const WORKSPACE_NAME_MAX_CODE_POINTS = 120;
-
-export function codePointLength(value: string): number {
-  return Array.from(value).length;
-}
-
 interface Props {
   api: ApiClient;
   item: WorkspaceResponse | null;
@@ -123,9 +116,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
   const settingsBusy = savingSettings || reloading;
   const busy = settingsBusy || savingStorage;
   const stale = draftGeneration !== settingsGeneration || saveConflict;
-  const nameLength = codePointLength(draft.name.trim());
-  const nameTooLong = nameLength > WORKSPACE_NAME_MAX_CODE_POINTS;
-  const nameInvalid = draft.name.trim().length === 0 || nameTooLong;
+  const nameInvalid = !draft.name.trim();
   const cpu = Number(draft.cpu);
   const memory = Number(draft.memory);
   const gpu = Number(draft.gpu);
@@ -192,10 +183,9 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
           <DialogContent className={styles.dialogBody}>
             {!canChangeState && <Text role="status">{t("workspaceSettingsPermissionRequired")}</Text>}
             <section className={styles.dialogSection} aria-label={t("workspaceGeneralSettings")}>
-              <Field label={t("workspaceName")} required validationState={nameInvalid ? "error" : undefined} validationMessage={nameTooLong ? t("workspaceSettingsNameTooLong") : draft.name.trim() ? undefined : t("workspaceNameRequired")}>
+              <Field label={t("workspaceName")} required validationState={nameInvalid ? "error" : undefined} validationMessage={nameInvalid ? t("workspaceNameRequired") : undefined}>
                 <Input aria-label={t("workspaceName")} value={draft.name} disabled={!canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, name: data.value }))} />
               </Field>
-              <Caption1 className={styles.summaryLabel} aria-live="polite">{t("workspaceSettingsNameCounter", { count: nameLength, max: WORKSPACE_NAME_MAX_CODE_POINTS })}</Caption1>
             </section>
             <section className={styles.dialogSection} aria-label={t("workspaceComputeSettings")}>
               <Text weight="semibold">{t("workspaceComputeSettings")}</Text>
