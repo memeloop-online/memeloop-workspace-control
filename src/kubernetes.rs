@@ -32,7 +32,7 @@ pub use client::{
     workspace_ssh_node_port,
 };
 pub(crate) use client::{
-    ScratchFallbackPlan, ScratchFallbackStart, ScratchFallbackStep, ShrinkPodStage, ShrinkUsage,
+    ScratchFallbackPlan, ScratchFallbackStart, ScratchFallbackStep, ShrinkPodProof, ShrinkPodStage,
 };
 pub use egress_refresh::{
     DynamicEgressRefresh, DynamicEgressRefreshConfig, DynamicEgressRefreshError,

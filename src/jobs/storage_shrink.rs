@@ -1,6 +1,6 @@
 use crate::{
     jobs::JobHandlerError,
-    kubernetes::ShrinkPodStage,
+    kubernetes::{ShrinkPodProof, ShrinkPodStage},
     storage::{
         ClaimedJob, NewJob, ShrinkWorkspaceUpdate, StorageError, StorageShrinkOperation,
         StorageShrinkPhase, StorageShrinkVolume,
@@ -94,7 +94,9 @@ impl WorkspaceReconcileHandler {
     ) -> Result<(), JobHandlerError> {
         let phase = operation.phase;
         let moving = operation.request.move_to.is_some();
-        if moving && phase != StorageShrinkPhase::Reclaiming {
+        if (moving || operation.scratch_layout_token.is_some())
+            && phase != StorageShrinkPhase::Reclaiming
+        {
             // A failed DB response does not prove a phase update failed to commit.
             let Some(recorded) = self
                 .database
@@ -108,7 +110,7 @@ impl WorkspaceReconcileHandler {
                 return Ok(());
             }
             if recorded.switched != operation.switched || recorded.phase != phase {
-                return pending("reloading the durable storage move phase after interruption");
+                return pending("reloading the durable storage phase after interruption");
             }
         }
 
@@ -186,11 +188,12 @@ impl WorkspaceReconcileHandler {
         operation: &mut StorageShrinkOperation,
         now: i64,
     ) -> Result<(), JobHandlerError> {
-        self.coordinator
+        let reuse_layout = self
+            .coordinator
             .prepare_scratch_runtime_upgrade(workspace, operation)
             .await
             .map_err(job_error)?;
-        if operation.resume {
+        if operation.resume || operation.temporary.source.is_some() {
             let placement = self
                 .database
                 .resolve_workspace_placement(&workspace.node_pool)
@@ -200,6 +203,8 @@ impl WorkspaceReconcileHandler {
                 .check_scratch_runtime_upgrade_source(workspace, operation, &placement)
                 .await
                 .map_err(job_error)?;
+        }
+        if operation.resume {
             if !self
                 .coordinator
                 .retain_shrink_sources(workspace, operation)
@@ -209,6 +214,9 @@ impl WorkspaceReconcileHandler {
                 return pending("waiting for the original temporary volume to be retained");
             }
             let mut stopping = operation.clone();
+            if reuse_layout {
+                stopping.enable_scratch_layout_reuse().map_err(job_error)?;
+            }
             stopping.phase = StorageShrinkPhase::Stopping;
             stopping.updated_at = now;
             self.database
@@ -225,14 +233,18 @@ impl WorkspaceReconcileHandler {
         {
             return pending("waiting for stopped workspace Pods to release the temporary volume");
         }
-        operation.phase = if operation.temporary.source.is_some() {
+        let mut next = operation.clone();
+        if reuse_layout {
+            next.enable_scratch_layout_reuse().map_err(job_error)?;
+        }
+        next.phase = if operation.temporary.source.is_some() {
             StorageShrinkPhase::Measuring
         } else {
             StorageShrinkPhase::Switching
         };
-        operation.updated_at = now;
+        next.updated_at = now;
         self.database
-            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+            .save_storage_shrink(&next, ShrinkWorkspaceUpdate::None)
             .await
             .map_err(job_error)?;
         pending("temporary storage upgrade advanced to its next durable phase")
@@ -312,13 +324,16 @@ impl WorkspaceReconcileHandler {
         operation: &mut StorageShrinkOperation,
         now: i64,
     ) -> Result<(), JobHandlerError> {
+        if operation.scratch_layout_token.is_some() {
+            return self.advance_scratch_layout(workspace, operation, now).await;
+        }
         for role in ["home", "temporary"] {
             if volume(operation, role).target_gib.is_none()
                 || volume(operation, role).used_bytes.is_some()
             {
                 continue;
             }
-            let Some(usage) = self
+            let Some(ShrinkPodProof::Usage(usage)) = self
                 .run_shrink_pod(workspace, operation, role, ShrinkPodStage::Measure, now)
                 .await?
             else {
@@ -369,6 +384,49 @@ impl WorkspaceReconcileHandler {
         pending("storage migration advanced to its next durable phase")
     }
 
+    async fn advance_scratch_layout(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        now: i64,
+    ) -> Result<(), JobHandlerError> {
+        if !self
+            .coordinator
+            .scratch_runtime_upgrade_offline(workspace, operation)
+            .await
+            .map_err(job_error)?
+        {
+            return pending("waiting for the original temporary volume to be released");
+        }
+        if !matches!(
+            self.run_shrink_pod(
+                workspace,
+                operation,
+                "temporary",
+                ShrinkPodStage::PrepareLayout,
+                now
+            )
+            .await?,
+            Some(ShrinkPodProof::Layout)
+        ) {
+            return pending("converting the layout of the original temporary volume");
+        }
+        let mut next = operation.clone();
+        let temporary = &mut next.temporary;
+        temporary.destination.clone_from(&temporary.source);
+        temporary
+            .destination_volume
+            .clone_from(&temporary.source_volume);
+        temporary.verified = true;
+        next.phase = StorageShrinkPhase::Switching;
+        next.updated_at = now;
+        self.database
+            .save_storage_shrink(&next, ShrinkWorkspaceUpdate::None)
+            .await
+            .map_err(job_error)?;
+        pending("the original temporary volume is ready for the managed runtime")
+    }
+
     async fn advance_copying_or_verifying(
         &self,
         workspace: &Workspace,
@@ -384,7 +442,7 @@ impl WorkspaceReconcileHandler {
             if volume(operation, role).target_gib.is_none() {
                 continue;
             }
-            let Some(usage) = self
+            let Some(ShrinkPodProof::Usage(usage)) = self
                 .run_shrink_pod(workspace, operation, role, stage, now)
                 .await?
             else {
@@ -581,6 +639,12 @@ impl WorkspaceReconcileHandler {
                 .map_err(job_error)?;
             return Ok(());
         }
+        let restore_layout = operation.scratch_layout_token.is_some()
+            && !operation.switched
+            && !operation.scratch_layout_restored;
+        if restore_layout {
+            return self.restore_scratch_layout(workspace, operation, now).await;
+        }
         if !self
             .coordinator
             .remove_shrink_helpers(workspace, operation)
@@ -609,7 +673,8 @@ impl WorkspaceReconcileHandler {
                 "waiting for offline recovery; source and destination claims are retained",
             );
         }
-        if (upgrade || operation.request.move_to.is_some())
+        if (upgrade && operation.scratch_layout_token.is_none()
+            || operation.request.move_to.is_some())
             && !operation.switched
             && !self
                 .clean_failed_move_destinations(workspace, operation)
@@ -633,6 +698,59 @@ impl WorkspaceReconcileHandler {
             .await
             .map_err(job_error)?;
         Ok(())
+    }
+
+    async fn restore_scratch_layout(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        now: i64,
+    ) -> Result<(), JobHandlerError> {
+        if !self
+            .coordinator
+            .remove_helpers_before_layout_restore(workspace, operation)
+            .await
+            .map_err(job_error)?
+        {
+            return pending(
+                "unmounting the layout conversion helper before restoring the original layout",
+            );
+        }
+        let offline = if operation.resume {
+            self.coordinator
+                .stop_for_storage_shrink(workspace, operation)
+                .await
+        } else {
+            self.coordinator
+                .scratch_runtime_upgrade_offline(workspace, operation)
+                .await
+        }
+        .map_err(job_error)?;
+        if !offline {
+            return pending(
+                "waiting for exclusive access to restore the original temporary layout",
+            );
+        }
+        if !matches!(
+            self.run_shrink_pod(
+                workspace,
+                operation,
+                "temporary",
+                ShrinkPodStage::RestoreLayout,
+                now
+            )
+            .await?,
+            Some(ShrinkPodProof::Layout)
+        ) {
+            return pending("restoring the original temporary layout before restart");
+        }
+        operation.scratch_layout_restored = true;
+        operation.updated_at = now;
+        self.database
+            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+            .await
+            .map_err(job_error)?;
+        pending("original temporary layout restored; removing its helper")
     }
 
     async fn advance_reclaiming(
@@ -707,7 +825,7 @@ impl WorkspaceReconcileHandler {
         role: &str,
         stage: ShrinkPodStage,
         now: i64,
-    ) -> Result<Option<crate::kubernetes::ShrinkUsage>, JobHandlerError> {
+    ) -> Result<Option<ShrinkPodProof>, JobHandlerError> {
         let previous = operation.helper_pod_uids.clone();
         let result = self
             .coordinator

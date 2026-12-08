@@ -256,6 +256,12 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_cutover_deadline: Option<i64>,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) scratch_layout_token: Option<String>,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) scratch_layout_restored: bool,
     // Generation fence shared by node moves and offline runtime upgrades.
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -878,6 +884,20 @@ impl Database {
 }
 
 impl StorageShrinkOperation {
+    pub(crate) fn enable_scratch_layout_reuse(&mut self) -> Result<(), StorageError> {
+        if self.scratch_layout_token.is_none() {
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(|_| StorageError::RandomSource)?;
+            self.scratch_layout_token = Some(
+                uuid::Builder::from_random_bytes(bytes)
+                    .into_uuid()
+                    .simple()
+                    .to_string(),
+            );
+        }
+        Ok(())
+    }
+
     pub(crate) fn move_cutover_expired(&self, now: i64) -> bool {
         self.move_cutover_deadline
             .is_some_and(|deadline| now >= deadline)
@@ -972,10 +992,10 @@ impl StorageShrinkOperation {
         previous: &Self,
         update: ShrinkWorkspaceUpdate,
     ) -> Result<Self, StorageError> {
-        use StorageShrinkPhase as Phase;
         let conflict = StorageError::WorkspaceStorageShrinkConflict;
         let switching = matches!(update, ShrinkWorkspaceUpdate::Switch);
         if self.request != previous.request
+            || !self.scratch_layout_transition_allowed(previous, update)
             || previous.move_generation != Some(workspace.generation)
             || self.home != previous.home
             || self.home.source != workspace.home_volume_binding
@@ -992,7 +1012,25 @@ impl StorageShrinkOperation {
         {
             return Err(conflict);
         }
+        self.validate_scratch_runtime_workspace_update(workspace, previous, update)?;
         let mut recorded = self.clone();
+        recorded.move_generation = previous
+            .move_generation
+            .filter(|_| self.phase.active())
+            .map(|generation| {
+                generation + u64::from(!matches!(update, ShrinkWorkspaceUpdate::None))
+            });
+        Ok(recorded)
+    }
+
+    fn validate_scratch_runtime_workspace_update(
+        &self,
+        workspace: &Workspace,
+        previous: &Self,
+        update: ShrinkWorkspaceUpdate,
+    ) -> Result<(), StorageError> {
+        use StorageShrinkPhase as Phase;
+        let reusing_scratch = self.scratch_layout_token.is_some();
         let state = workspace.state;
         let initially = if self.resume {
             WorkspaceState::Ready
@@ -1011,7 +1049,14 @@ impl StorageShrinkOperation {
                 ShrinkWorkspaceUpdate::None,
                 _,
                 Phase::Measuring | Phase::Copying | Phase::Verifying | Phase::Switching,
-            ) if !self.switched && state == WorkspaceState::Stopped => {}
+            ) if !reusing_scratch && !self.switched && state == WorkspaceState::Stopped => {}
+            (ShrinkWorkspaceUpdate::None, Phase::Queued | Phase::Measuring, Phase::Measuring)
+                if reusing_scratch && !self.switched && state == WorkspaceState::Stopped => {}
+            (ShrinkWorkspaceUpdate::None, Phase::Measuring, Phase::Switching)
+                if reusing_scratch && !self.switched && state == WorkspaceState::Stopped =>
+            {
+                validate_scratch_runtime_reuse(workspace, self)?;
+            }
             (ShrinkWorkspaceUpdate::None, _, Phase::RollingBack | Phase::Failed)
                 if !self.resume && !self.switched && state == WorkspaceState::Stopped => {}
             (ShrinkWorkspaceUpdate::None, Phase::RollingBack, Phase::RollingBack)
@@ -1040,7 +1085,11 @@ impl StorageShrinkOperation {
                     && state == WorkspaceState::Stopped
                     && self.temporary == previous.temporary =>
             {
-                validate_scratch_runtime_replacement(workspace, self)?;
+                if reusing_scratch {
+                    validate_scratch_runtime_reuse(workspace, self)?;
+                } else {
+                    validate_scratch_runtime_replacement(workspace, self)?;
+                }
             }
             (ShrinkWorkspaceUpdate::Resume, Phase::Resuming, Phase::Resuming)
                 if self.switched && self.resume && state == WorkspaceState::Stopped => {}
@@ -1057,15 +1106,42 @@ impl StorageShrinkOperation {
                 if self.resume && !self.switched && state == WorkspaceState::Stopping => {}
             (ShrinkWorkspaceUpdate::Stopped, Phase::RollingBack, Phase::Failed)
                 if self.resume && self.switched && state == WorkspaceState::Stopping => {}
-            _ => return Err(conflict),
+            _ => return Err(StorageError::WorkspaceStorageShrinkConflict),
         }
-        recorded.move_generation = previous
-            .move_generation
-            .filter(|_| self.phase.active())
-            .map(|generation| {
-                generation + u64::from(!matches!(update, ShrinkWorkspaceUpdate::None))
-            });
-        Ok(recorded)
+        Ok(())
+    }
+
+    fn scratch_layout_transition_allowed(
+        &self,
+        previous: &Self,
+        update: ShrinkWorkspaceUpdate,
+    ) -> bool {
+        use StorageShrinkPhase as Phase;
+        if self.scratch_layout_token != previous.scratch_layout_token
+            && !(previous.scratch_layout_token.is_none()
+                && self.scratch_layout_token.is_some()
+                && previous.phase == Phase::Queued
+                && matches!(
+                    self.phase,
+                    Phase::Queued | Phase::Stopping | Phase::Measuring
+                )
+                && self.temporary.source.is_some()
+                && self.temporary.source_volume.is_some())
+        {
+            return false;
+        }
+        if self.scratch_layout_restored != previous.scratch_layout_restored {
+            return self.scratch_layout_restored
+                && self.scratch_layout_token.is_some()
+                && !previous.switched
+                && previous.phase == Phase::RollingBack
+                && self.phase == Phase::RollingBack
+                && matches!(update, ShrinkWorkspaceUpdate::None);
+        }
+        self.phase != Phase::Failed
+            || self.switched
+            || self.scratch_layout_token.is_none()
+            || self.scratch_layout_restored
     }
 
     fn record_move_placement(
@@ -1132,6 +1208,8 @@ impl StorageShrinkOperation {
         self.move_seeds.clear();
         self.move_seed_complete = false;
         self.move_cutover_deadline = None;
+        self.scratch_layout_token = None;
+        self.scratch_layout_restored = false;
         self.move_generation = None;
         self
     }
@@ -1167,6 +1245,8 @@ impl StorageShrinkOperation {
             move_seeds: BTreeMap::new(),
             move_seed_complete: false,
             move_cutover_deadline: None,
+            scratch_layout_token: None,
+            scratch_layout_restored: false,
             move_generation: None,
         }
     }
@@ -1316,6 +1396,19 @@ fn validate_move_switch(
     validate_move_pair(operation)
 }
 
+fn scratch_runtime_source_matches(
+    workspace: &Workspace,
+    source: &WorkspaceHomeVolumeBinding,
+) -> bool {
+    workspace.scratch_volume_binding.as_ref().map_or_else(
+        || {
+            let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", workspace.short_id));
+            source.claim_name == names.scratch_pvc()
+        },
+        |binding| source == binding,
+    )
+}
+
 fn validate_scratch_runtime_replacement(
     workspace: &Workspace,
     operation: &StorageShrinkOperation,
@@ -1331,12 +1424,7 @@ fn validate_scratch_runtime_replacement(
             Err(invalid)
         };
     };
-    let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", workspace.short_id));
-    let source_matches = workspace.scratch_volume_binding.as_ref().map_or_else(
-        || source.claim_name == names.scratch_pvc(),
-        |binding| source == binding,
-    );
-    if !source_matches
+    if !scratch_runtime_source_matches(workspace, source)
         || volume.target_gib != Some(source.capacity_gib)
         || !volume.destination.as_ref().is_some_and(|destination| {
             destination.claim_name == format!("shrink-{}-temporary", operation.id.simple())
@@ -1352,6 +1440,31 @@ fn validate_scratch_runtime_replacement(
                     && destination.csi_driver == "topolvm.io"
                     && source.pv_name != destination.pv_name
             })
+    {
+        return Err(invalid);
+    }
+    Ok(())
+}
+
+fn validate_scratch_runtime_reuse(
+    workspace: &Workspace,
+    operation: &StorageShrinkOperation,
+) -> Result<(), StorageError> {
+    let volume = &operation.temporary;
+    let invalid = StorageError::InvalidWorkspaceScratchRuntimeUpgrade;
+    let source = volume
+        .source
+        .as_ref()
+        .ok_or(StorageError::InvalidWorkspaceScratchRuntimeUpgrade)?;
+    if !scratch_runtime_source_matches(workspace, source)
+        || !source.is_valid()
+        || volume.target_gib != Some(source.capacity_gib)
+        || volume.destination.as_ref() != Some(source)
+        || !volume.verified
+        || !volume.source_volume.as_ref().is_some_and(|identity| {
+            identity.csi_driver == "topolvm.io"
+                && volume.destination_volume.as_ref() == Some(identity)
+        })
     {
         return Err(invalid);
     }

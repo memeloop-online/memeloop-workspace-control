@@ -72,6 +72,11 @@ if [[ -n $mode ]]; then
   echo 'Source and replacement Home and TMP use four distinct XFS devices.'
 fi
 if [[ $mode == --xfs-delta ]]; then
+  layout="$(dirname "$fixture")/../../src/kubernetes/storage_shrink"
+  docker run --rm --entrypoint /usr/bin/python3 "${caps[@]}" --network none \
+    -v "$layout:/test:ro" -v "$temp/source-tmp:/xfs" \
+    -e MWC_SCRATCH_LAYOUT_TEST_DIR=/xfs \
+    "$image" -B /test/scratch_layout_regression.py
   # Like the production helper, don't give the proof reader access to XFS's
   # trusted aliases for the same POSIX ACLs it reads through system.*.
   sudo setpriv --bounding-set=-sys_admin python3 -B "${fixture%/*}/ci-delta.py" "$temp"

@@ -125,6 +125,8 @@ pub(crate) enum ShrinkPodStage {
     Measure,
     Copy,
     Verify,
+    PrepareLayout,
+    RestoreLayout,
 }
 
 impl ShrinkPodStage {
@@ -134,6 +136,8 @@ impl ShrinkPodStage {
             Self::Measure => "measure",
             Self::Copy => "copy",
             Self::Verify => "verify",
+            Self::PrepareLayout => "prepare-layout",
+            Self::RestoreLayout => "restore-layout",
         }
     }
     fn script(self) -> &'static str {
@@ -142,7 +146,22 @@ impl ShrinkPodStage {
             Self::Measure => include_str!("storage_shrink/measure.sh"),
             Self::Copy => include_str!("storage_shrink/copy.sh"),
             Self::Verify => include_str!("storage_shrink/verify.sh"),
+            Self::PrepareLayout | Self::RestoreLayout => {
+                include_str!("storage_shrink/scratch_layout.py")
+            }
         }
+    }
+
+    fn layout_action(self) -> Option<&'static str> {
+        match self {
+            Self::PrepareLayout => Some("prepare"),
+            Self::RestoreLayout => Some("restore"),
+            _ => None,
+        }
+    }
+
+    fn pod_name(self, operation: &StorageShrinkOperation, role: &str) -> String {
+        format!("shrink-{}-{role}-{}", operation.id.simple(), self.name())
     }
 }
 
@@ -150,6 +169,11 @@ impl ShrinkPodStage {
 pub(crate) struct ShrinkUsage {
     pub used_bytes: u64,
     pub used_inodes: u64,
+}
+
+pub(crate) enum ShrinkPodProof {
+    Usage(ShrinkUsage),
+    Layout,
 }
 
 impl KubernetesCoordinator {
@@ -1187,7 +1211,7 @@ impl KubernetesCoordinator {
         operation: &mut StorageShrinkOperation,
         role: &str,
         stage: ShrinkPodStage,
-    ) -> Result<Option<ShrinkUsage>, String> {
+    ) -> Result<Option<ShrinkPodProof>, String> {
         let volume = if role == "home" {
             operation.home.clone()
         } else {
@@ -1198,41 +1222,85 @@ impl KubernetesCoordinator {
             .as_ref()
             .ok_or("migration source is missing")?;
         let image = storage_shrink_image().map_err(safe_error)?;
-        self.shrink_claim(workspace, source, true).await?;
-        if !matches!(stage, ShrinkPodStage::Preflight)
-            && let Some(destination) = volume.destination.as_ref()
-        {
-            self.shrink_claim(workspace, destination, false).await?;
+        if stage.layout_action().is_some() {
+            if role != "temporary"
+                || volume.source_volume.as_ref()
+                    != Some(&self.shrink_volume_identity(workspace, source).await?)
+            {
+                return Err(
+                    "original temporary volume identity changed before layout conversion"
+                        .to_owned(),
+                );
+            }
+        } else {
+            self.shrink_claim(workspace, source, true).await?;
+            if !matches!(stage, ShrinkPodStage::Preflight)
+                && let Some(destination) = volume.destination.as_ref()
+            {
+                self.shrink_claim(workspace, destination, false).await?;
+            }
         }
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
-        let name = format!("shrink-{}-{role}-{}", operation.id.simple(), stage.name());
+        let name = stage.pod_name(operation, role);
         let mut labels = self.builder.labels(workspace.id);
         labels.insert(COMPONENT_LABEL.to_owned(), "storage-shrink".to_owned());
         labels.insert(OPERATION_LABEL.to_owned(), operation.id.to_string());
-        let pod = match pods.get_opt(&name).await.map_err(safe_error)? {
-            Some(pod) => pod,
-            None => {
-                self.ensure_helper_policy(workspace, operation, &labels)
-                    .await?;
-                let metadata = ObjectMeta {
-                    name: Some(name.clone()),
-                    namespace: Some(workspace.runtime.namespace().to_owned()),
-                    labels: Some(labels),
-                    ..Default::default()
-                };
-                let desired = migration_pod(
-                    operation,
-                    metadata,
-                    stage,
-                    source,
-                    volume.destination.as_ref(),
-                    &image,
-                )?;
-                pods.create(&PostParams::default(), &desired)
-                    .await
-                    .map_err(safe_error)?
-            }
-        };
+        let desired = migration_pod(
+            operation,
+            ObjectMeta {
+                name: Some(name.clone()),
+                namespace: Some(workspace.runtime.namespace().to_owned()),
+                labels: Some(labels.clone()),
+                ..Default::default()
+            },
+            stage,
+            source,
+            volume.destination.as_ref(),
+            &image,
+        )?;
+        let restoring = matches!(stage, ShrinkPodStage::RestoreLayout);
+        let pod =
+            match pods.get_opt(&name).await.map_err(safe_error)? {
+                Some(pod)
+                    if restoring
+                        && pod.metadata.deletion_timestamp.is_some()
+                        && pod.metadata.uid.as_ref().is_some_and(|uid| {
+                            operation.helper_pod_uids.get(&name) == Some(uid)
+                        }) =>
+                {
+                    return Ok(None);
+                }
+                Some(pod) => pod,
+                None if restoring && operation.helper_pod_uids.remove(&name).is_some() => {
+                    // Persist retirement of the last UID before creating its replacement.
+                    return Ok(None);
+                }
+                None => {
+                    self.ensure_helper_policy(workspace, operation, &labels)
+                        .await?;
+                    pods.create(&PostParams::default(), &desired)
+                        .await
+                        .map_err(safe_error)?
+                }
+            };
+        self.validate_shrink_helper_pod(workspace, operation, &pod, &desired)
+            .await?;
+        let result = self
+            .helper_pod_result(workspace, operation, role, stage, &pod, &volume)
+            .await;
+        if restoring {
+            retire_failed_restore_pod(&pods, operation, &name, &pod).await?;
+        }
+        result
+    }
+
+    async fn validate_shrink_helper_pod(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        pod: &Pod,
+        desired: &Pod,
+    ) -> Result<(), String> {
         self.shrink_owned(&pod.metadata, workspace)?;
         if pod
             .metadata
@@ -1251,23 +1319,7 @@ impl KubernetesCoordinator {
             .map_err(safe_error)?;
         self.shrink_owned(&policy.metadata, workspace)?;
         validate_helper_policy(&policy, operation)?;
-        let metadata = ObjectMeta {
-            name: Some(name.clone()),
-            namespace: Some(workspace.runtime.namespace().to_owned()),
-            labels: Some(pod.metadata.labels.clone().unwrap_or_default()),
-            ..Default::default()
-        };
-        let desired = migration_pod(
-            operation,
-            metadata,
-            stage,
-            source,
-            volume.destination.as_ref(),
-            &image,
-        )?;
-        validate_helper_spec(&pod, &desired)?;
-        self.helper_pod_result(workspace, operation, role, stage, &pod, &volume)
-            .await
+        validate_helper_spec(pod, desired)
     }
 
     async fn helper_pod_result(
@@ -1278,7 +1330,7 @@ impl KubernetesCoordinator {
         stage: ShrinkPodStage,
         pod: &Pod,
         volume: &StorageShrinkVolume,
-    ) -> Result<Option<ShrinkUsage>, String> {
+    ) -> Result<Option<ShrinkPodProof>, String> {
         let name = pod
             .metadata
             .name
@@ -1301,6 +1353,9 @@ impl KubernetesCoordinator {
             .as_ref()
             .and_then(|status| status.phase.as_deref())
         {
+            Some("Succeeded") if stage.layout_action().is_some() => {
+                Ok(Some(ShrinkPodProof::Layout))
+            }
             Some("Succeeded") => {
                 let usage = parse_usage_evidence(pod.status.as_ref())?;
                 if !matches!(stage, ShrinkPodStage::Preflight)
@@ -1308,7 +1363,10 @@ impl KubernetesCoordinator {
                 {
                     self.shrink_claim(workspace, destination, true).await?;
                 }
-                Ok(Some(usage))
+                Ok(Some(ShrinkPodProof::Usage(usage)))
+            }
+            Some("Failed") if stage.layout_action().is_some() => {
+                Err(format!("temporary volume {} helper failed", stage.name()))
             }
             Some("Failed") => Err(format!(
                 "{role} {} helper failed; check approved image tools, source readability and destination capacity",
@@ -1354,42 +1412,70 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<bool, String> {
+        self.remove_shrink_helpers_except(workspace, operation, None)
+            .await
+    }
+
+    pub(crate) async fn remove_helpers_before_layout_restore(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, String> {
+        let restore = ShrinkPodStage::RestoreLayout.pod_name(operation, "temporary");
+        self.remove_shrink_helpers_except(workspace, operation, Some(&restore))
+            .await
+    }
+
+    async fn remove_shrink_helpers_except(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        keep: Option<&str>,
+    ) -> Result<bool, String> {
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let selector = format!("{OPERATION_LABEL}={}", operation.id);
         let list = pods
             .list(&ListParams::default().labels(&selector))
             .await
             .map_err(safe_error)?;
-        if !list.items.is_empty() {
-            for pod in list.items {
-                let mut metadata = pod.metadata.clone();
-                metadata.deletion_timestamp = None;
-                self.shrink_owned(&metadata, workspace)?;
-                let name = pod
-                    .metadata
-                    .name
-                    .as_deref()
-                    .ok_or("helper Pod name is missing")?;
-                if operation
-                    .helper_pod_uids
-                    .get(name)
-                    .is_some_and(|expected| pod.metadata.uid.as_ref() != Some(expected))
-                {
-                    return Err("helper Pod UID changed before cleanup".to_owned());
-                }
-                if pod.metadata.deletion_timestamp.is_some() {
-                    continue;
-                }
-                let parameters = DeleteParams {
-                    preconditions: Some(Preconditions {
-                        uid: pod.metadata.uid.clone(),
-                        resource_version: pod.metadata.resource_version.clone(),
-                    }),
-                    ..DeleteParams::default()
-                };
-                pods.delete(name, &parameters).await.map_err(safe_error)?;
+        let mut removed = false;
+        for pod in list.items {
+            if keep.is_some_and(|name| pod.metadata.name.as_deref() == Some(name)) {
+                continue;
             }
+            let mut metadata = pod.metadata.clone();
+            metadata.deletion_timestamp = None;
+            self.shrink_owned(&metadata, workspace)?;
+            let name = pod
+                .metadata
+                .name
+                .as_deref()
+                .ok_or("helper Pod name is missing")?;
+            if operation
+                .helper_pod_uids
+                .get(name)
+                .is_some_and(|expected| pod.metadata.uid.as_ref() != Some(expected))
+            {
+                return Err("helper Pod UID changed before cleanup".to_owned());
+            }
+            removed = true;
+            if pod.metadata.deletion_timestamp.is_some() {
+                continue;
+            }
+            let parameters = DeleteParams {
+                preconditions: Some(Preconditions {
+                    uid: pod.metadata.uid.clone(),
+                    resource_version: pod.metadata.resource_version.clone(),
+                }),
+                ..DeleteParams::default()
+            };
+            pods.delete(name, &parameters).await.map_err(safe_error)?;
+        }
+        if removed {
             return Ok(false);
+        }
+        if keep.is_some() {
+            return Ok(true);
         }
         if operation.request.move_to.is_some() {
             if operation.move_cutover_deadline.is_some()
@@ -1458,6 +1544,36 @@ fn mount_root_mtime_policy(
     }
 }
 
+async fn retire_failed_restore_pod(
+    pods: &Api<Pod>,
+    operation: &StorageShrinkOperation,
+    name: &str,
+    pod: &Pod,
+) -> Result<(), String> {
+    let Some(uid) = pod.metadata.uid.as_ref() else {
+        return Ok(());
+    };
+    if pod
+        .status
+        .as_ref()
+        .and_then(|status| status.phase.as_deref())
+        == Some("Failed")
+        && operation.helper_pod_uids.get(name) == Some(uid)
+    {
+        // Restore is idempotent. Retire only the failed Pod whose manifest
+        // and UID we just proved, never replace a live writer.
+        let delete = DeleteParams {
+            preconditions: Some(Preconditions {
+                uid: Some(uid.clone()),
+                resource_version: pod.metadata.resource_version.clone(),
+            }),
+            ..Default::default()
+        };
+        pods.delete(name, &delete).await.map_err(safe_error)?;
+    }
+    Ok(())
+}
+
 fn migration_pod(
     operation: &StorageShrinkOperation,
     metadata: ObjectMeta,
@@ -1466,6 +1582,7 @@ fn migration_pod(
     destination: Option<&WorkspaceHomeVolumeBinding>,
     image: &str,
 ) -> Result<Pod, String> {
+    let layout_action = stage.layout_action();
     let root_mtime_policy = if matches!(stage, ShrinkPodStage::Verify) {
         mount_root_mtime_policy(operation, source)
     } else {
@@ -1481,23 +1598,36 @@ fn migration_pod(
     {
         env.push(json!({"name":"MWC_STORAGE_DESTINATION_LAYOUT","value":"scratch-data"}));
     }
+    let source_read_only = layout_action.is_none().then_some(true);
     let mut volumes = vec![
-        json!({"name":"source","persistentVolumeClaim":{"claimName":source.claim_name,"readOnly":true}}),
+        json!({"name":"source","persistentVolumeClaim":{"claimName":source.claim_name,"readOnly":source_read_only}}),
         json!({"name":"tmp","emptyDir":{"medium":"Memory","sizeLimit":"128Mi"}}),
     ];
     let mut mounts = vec![
-        json!({"name":"source","mountPath":"/source","readOnly":true}),
+        json!({"name":"source","mountPath":"/source","readOnly":source_read_only}),
         json!({"name":"tmp","mountPath":"/tmp"}),
     ];
     if matches!(stage, ShrinkPodStage::Preflight) {
         volumes.remove(0);
         mounts.remove(0);
     }
-    if let Some(destination) = destination {
+    if let Some(destination) = destination.filter(|_| layout_action.is_none()) {
         volumes.push(json!({"name":"destination","persistentVolumeClaim":{"claimName":destination.claim_name,"readOnly":matches!(stage, ShrinkPodStage::Verify).then_some(true)}}));
         mounts.push(json!({"name":"destination","mountPath":"/destination","readOnly":matches!(stage, ShrinkPodStage::Verify).then_some(true)}));
     }
-    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{"restartPolicy":"Never","activeDeadlineSeconds":86400,"automountServiceAccountToken":false,"enableServiceLinks":false,"securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"migrate","image":image,"command":["/bin/bash","-c"],"args":[stage.script()],"env":env,"securityContext":{"allowPrivilegeEscalation":false,"privileged":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},"terminationMessagePolicy":"File","volumeMounts":mounts}],"volumes":volumes}})).map_err(safe_error)
+    let (command, args) = if let Some(action) = layout_action {
+        let token = operation
+            .scratch_layout_token
+            .as_deref()
+            .ok_or("temporary layout token is missing")?;
+        (
+            vec!["/usr/bin/python3", "-I", "-c"],
+            vec![stage.script(), action, token],
+        )
+    } else {
+        (vec!["/bin/bash", "-c"], vec![stage.script()])
+    };
+    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{"restartPolicy":"Never","activeDeadlineSeconds":86400,"automountServiceAccountToken":false,"enableServiceLinks":false,"securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},"containers":[{"name":"migrate","image":image,"command":command,"args":args,"env":env,"securityContext":{"allowPrivilegeEscalation":false,"privileged":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},"resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},"terminationMessagePolicy":"File","volumeMounts":mounts}],"volumes":volumes}})).map_err(safe_error)
 }
 
 fn parse_usage_evidence(status: Option<&PodStatus>) -> Result<ShrinkUsage, String> {
