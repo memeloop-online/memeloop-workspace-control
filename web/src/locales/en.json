@@ -446,7 +446,6 @@
   "discardChanges": "Discard changes",
   "webhookUrlPrompt": "Public HTTPS Webhook URL",
   "webhookSecretPrompt": "Signing credential (at least 32 bytes)",
-  "disableTemplateConfirm": "Disable this template? Existing workspaces are kept.",
   "deleteTemplate": "Delete template",
   "deleteTemplateConfirm": "Permanently delete this template?",
   "templateInUse": "This template is used by a workspace and can't be deleted.",

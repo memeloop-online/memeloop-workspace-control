@@ -48,7 +48,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
   const [saving, setSaving] = useState(false);
   const [managingInjections, setManagingInjections] = useState(false);
   const [pendingSave, setPendingSave] = useState<{ candidate: TemplateDraft; yaml: string } | null>(null);
-  const [pendingAction, setPendingAction] = useState<{ kind: "disable" | "delete"; template: WorkspaceTemplate } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<WorkspaceTemplate | null>(null);
   const [pendingNavigation, setPendingNavigation] = useState<WorkspaceTemplate | "new" | null>(null);
   const [nodePools, setNodePools] = useState<AvailableNodePool[]>([]);
   const [nodePoolsError, setNodePoolsError] = useState(false);
@@ -160,33 +160,12 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
     }
   }
 
-  async function toggle(template: WorkspaceTemplate) {
-    if (template.enabled) {
-      setPendingAction({ kind: "disable", template });
-      return;
-    }
-    await setTemplateEnabled(template, true);
-  }
-
-  async function setTemplateEnabled(template: WorkspaceTemplate, enabled: boolean) {
-    setSaving(true);
-    try {
-      await api.setTemplateEnabled(template.id, enabled);
-      setPendingAction(null);
-      await onRefresh();
-    } catch (error) {
-      onError(errorMessage(error, t));
-    } finally {
-      setSaving(false);
-    }
-  }
-
   async function remove(template: WorkspaceTemplate) {
     setSaving(true);
     try {
       await api.deleteTemplate(template.id);
       startNew();
-      setPendingAction(null);
+      setPendingDelete(null);
       await onRefresh();
     } catch (error) {
       onError(errorMessage(error, t));
@@ -209,7 +188,6 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
           onClick={() => requestNavigation(template)}
         >
           <span className={styles.stack}><Text weight="semibold">{template.name}</Text><Text className={styles.code} size={200}>{template.image}</Text></span>
-          <Text size={200}>{template.enabled ? t("enabled") : t("disabled")}</Text>
         </Button>)}
         {templates.length === 0 && <Text className={styles.empty}>{t("noTemplates")}</Text>}
       </Card>
@@ -226,8 +204,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
             <Button ref={manageButtonRef} type="button" disabled={!selected || saving} onClick={() => setManagingInjections(true)}>{t("manageTemplateInjections")}</Button>
             {selected && <Button type="button" appearance="secondary" disabled={saving} onClick={startNew}>{t("cancel")}</Button>}
             <SaveButton type="submit" icon={<SaveRegular />} disabled={saving}>{saving ? t("saving") : selectedId ? t("saveChanges") : t("createTemplate")}</SaveButton>
-            {selected && <Button type="button" appearance="secondary" disabled={saving} onClick={() => void toggle(selected)}>{selected.enabled ? t("disable") : t("enable")}</Button>}
-            {selected && <Button type="button" appearance="subtle" icon={<DeleteRegular />} disabled={saving} onClick={() => setPendingAction({ kind: "delete", template: selected })}>{t("deleteTemplate")}</Button>}
+            {selected && <Button type="button" appearance="subtle" icon={<DeleteRegular />} disabled={saving} onClick={() => setPendingDelete(selected)}>{t("deleteTemplate")}</Button>}
           </div>}>
             {!selected && <Text size={200} className={styles.muted}>{t("saveTemplateBeforeInjections")}</Text>}
           </AdminToolbar>
@@ -236,7 +213,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
     </div>
     {selected && <TemplateInjectionsDialog api={api} organizationId={organizationId} template={selected} open={managingInjections} returnFocusRef={manageButtonRef} onClose={() => setManagingInjections(false)} onError={onError} />}
     <ConfirmDialog open={pendingSave !== null} title={selectedId ? t("saveChanges") : t("createTemplate")} description={t("templateHighRiskConfirm")} confirmLabel={selectedId ? t("saveChanges") : t("createTemplate")} cancelLabel={t("cancel")} busy={saving} danger details={<strong>{pendingSave?.candidate.name}</strong>} onClose={() => setPendingSave(null)} onConfirm={() => pendingSave && void persist(pendingSave.candidate, pendingSave.yaml)} />
-    <ConfirmDialog open={pendingAction !== null} title={pendingAction?.kind === "delete" ? t("deleteTemplate") : t("disable")} description={pendingAction?.kind === "delete" ? t("deleteTemplateConfirm") : t("disableTemplateConfirm")} confirmLabel={pendingAction?.kind === "delete" ? t("deleteTemplate") : t("disable")} cancelLabel={t("cancel")} busy={saving} danger details={<strong>{pendingAction?.template.name}</strong>} onClose={() => setPendingAction(null)} onConfirm={() => pendingAction && void (pendingAction.kind === "delete" ? remove(pendingAction.template) : setTemplateEnabled(pendingAction.template, false))} />
+    <ConfirmDialog open={pendingDelete !== null} title={t("deleteTemplate")} description={t("deleteTemplateConfirm")} confirmLabel={t("deleteTemplate")} cancelLabel={t("cancel")} busy={saving} danger details={<strong>{pendingDelete?.name}</strong>} onClose={() => setPendingDelete(null)} onConfirm={() => pendingDelete && void remove(pendingDelete)} />
     <ConfirmDialog open={pendingNavigation !== null} title={t("unsavedChanges")} description={t("unsavedChangesConfirm")} confirmLabel={t("discardChanges")} cancelLabel={t("cancel")} danger onClose={() => setPendingNavigation(null)} onConfirm={discardAndNavigate} />
   </div>;
 }

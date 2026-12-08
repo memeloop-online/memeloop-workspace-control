@@ -63,7 +63,7 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 | 身份 | `GET /api/v1/me`、`GET`/`PUT /api/v1/me/profile` |
 | API 密钥 | `GET`/`POST /api/v1/me/api-keys`、`GET .../api-keys/{key_id}/token`、`DELETE .../api-keys/{key_id}` |
 | 工作区 | `GET`/`POST /api/v1/workspaces`、`GET /api/v1/workspaces/{id}`、`POST .../actions/{action}` |
-| 模板 | `GET`/`POST /api/v1/templates`、`PUT`/`DELETE .../{id}`、`PUT .../enabled` |
+| 模板 | `GET`/`POST /api/v1/templates`、`PUT`/`DELETE .../{id}` |
 | 注入 | `GET`/`PUT`/`DELETE /api/v1/injections/{scope}/{scope_id}[/{key}]`、`POST .../batch-delete`、`POST /api/v1/injections/preview` |
 | 访问 | `POST .../web-shell-tickets`、`GET`/`POST`/`DELETE .../port-mappings[/{id}]`、`POST .../open` |
 | 组织 | `GET`/`POST /api/v1/organizations`、`PUT`/`DELETE .../{id}`、成员、配额、usage-summary |

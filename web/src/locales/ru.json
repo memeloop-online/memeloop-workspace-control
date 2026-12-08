@@ -446,7 +446,6 @@
   "discardChanges": "Отменить изменения",
   "webhookUrlPrompt": "Публичный HTTPS URL Webhook",
   "webhookSecretPrompt": "Ключ подписи (не менее 32 байт)",
-  "disableTemplateConfirm": "Отключить шаблон? Существующие пространства сохранятся.",
   "deleteTemplate": "Удалить шаблон",
   "deleteTemplateConfirm": "Удалить этот шаблон навсегда?",
   "templateInUse": "Этот шаблон используется рабочим пространством, поэтому удалить его нельзя.",

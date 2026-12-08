@@ -48,8 +48,7 @@ sidebar_position: 3
 | `placement` | `allowed_node_pools` 与 `default_node_pool` 调度约束。 |
 | `desktop` | 可选的浏览器桌面端点。 |
 
-模板可以在不删除的情况下启用或停用，并通过
-`PUT /api/v1/templates/{template_id}` 更新。
+通过 `PUT /api/v1/templates/{template_id}` 更新模板。没有工作区引用的模板可以直接删除。
 
 ## 存储
 

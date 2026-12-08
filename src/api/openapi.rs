@@ -64,7 +64,6 @@ use super::{
         catalog::create_template,
         catalog::replace_template,
         catalog::delete_template,
-        catalog::set_template_enabled,
         workspaces::create,
         workspaces::list,
         workspaces::get,
@@ -216,7 +215,6 @@ use super::{
         plugins::DeletePluginConfigurationRequest,
         catalog::PutImageRequest,
         catalog::ReplaceTemplateRequest,
-        catalog::SetTemplateEnabledRequest,
         ErrorEnvelope,
         ErrorBody
     )),
