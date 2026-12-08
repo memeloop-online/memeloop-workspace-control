@@ -263,7 +263,7 @@ fn port_mapping_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidPortMappingPort => response(
             StatusCode::BAD_REQUEST,
             "invalid_port_mapping_port",
-            "choose port 80, 443, or an application port from 1024 through 65535",
+            "choose an application port from 1 through 65535 that is not reserved by the platform",
         ),
         StorageError::PortMappingPortConflict => response(
             StatusCode::CONFLICT,
