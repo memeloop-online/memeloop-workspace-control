@@ -12,17 +12,14 @@ use uuid::Uuid;
 
 use crate::{
     auth::Permission,
-    storage::{CreateWorkspaceTemplate, IdempotencyDecision, ImagePolicy, WorkspaceTemplate},
+    storage::{CreateWorkspaceTemplate, ImagePolicy, WorkspaceTemplate},
     templates::WorkspaceTemplateDocument,
 };
 
 use super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{
-        IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, replay_response,
-        unix_timestamp,
-    },
+    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -338,25 +335,6 @@ pub(super) async fn delete_template(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn reserve(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-    request_hash: &str,
-    now: i64,
-) -> Result<Option<Response>, ApiError> {
-    match state
-        .database
-        .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-        .await?
-    {
-        IdempotencyDecision::Reserved => Ok(None),
-        IdempotencyDecision::Replay(replay) => replay_response(replay).map(Some),
-        IdempotencyDecision::Conflict => Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => Err(ApiError::IdempotencyInProgress),
-    }
 }
 
 async fn finish<T: Serialize>(

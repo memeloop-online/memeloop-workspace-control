@@ -8,9 +8,30 @@ use axum::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use super::ApiError;
+use crate::storage::IdempotencyDecision;
+
+use super::{ApiError, AppState};
 
 pub(super) const IDEMPOTENCY_TTL_SECONDS: i64 = 86_400;
+
+pub(super) async fn reserve(
+    state: &AppState,
+    scope: &str,
+    key: &str,
+    request_hash: &str,
+    now: i64,
+) -> Result<Option<Response>, ApiError> {
+    match state
+        .database
+        .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
+        .await?
+    {
+        IdempotencyDecision::Reserved => Ok(None),
+        IdempotencyDecision::Replay(replay) => replay_response(replay).map(Some),
+        IdempotencyDecision::Conflict => Err(ApiError::IdempotencyConflict),
+        IdempotencyDecision::InProgress => Err(ApiError::IdempotencyInProgress),
+    }
+}
 
 pub(super) fn replay_response(
     replay: crate::storage::IdempotencyReplay,

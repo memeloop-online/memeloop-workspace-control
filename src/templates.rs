@@ -370,7 +370,7 @@ fn valid_workspace_home(value: &str) -> bool {
             .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
 }
 
-fn valid_node_pool_name(value: &str) -> bool {
+pub(crate) fn valid_node_pool_name(value: &str) -> bool {
     value.len() <= 63
         && !value.is_empty()
         && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)

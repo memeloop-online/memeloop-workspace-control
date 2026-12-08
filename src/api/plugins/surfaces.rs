@@ -14,16 +14,14 @@ use crate::storage::CreatePluginUiSession;
 use super::super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{hash, idempotency_key, unix_timestamp},
+    idempotency::{hash, idempotency_key, reserve, unix_timestamp},
 };
 
 const SESSION_TTL_SECONDS: i64 = 5 * 60;
 mod bridge;
 mod helpers;
 pub(crate) use bridge::bridge;
-use helpers::{
-    cookie_name, cookie_value, digest, finish, random_token, reserve, validate_session_package,
-};
+use helpers::{cookie_name, cookie_value, digest, finish, random_token, validate_session_package};
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(crate) struct PluginUiSessionView {
