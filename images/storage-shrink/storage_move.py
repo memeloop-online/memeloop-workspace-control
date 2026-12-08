@@ -109,10 +109,13 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def canonical_proof(root, claim_uid):
+def canonical_proof(root, claim_uid, *, seed=False):
     digest = hashlib.sha256()
     fields = ("mode", "ownership", "mtime", "xattrs", "links")
     categories = {name: hashlib.sha256() for name in ("paths", "metadata", "content", "root", *fields)}
+    if seed:
+        del categories["content"]
+        categories["sizes"] = hashlib.sha256()
     links = {}
     count = 0
     for relative, path, meta in entries(root):
@@ -138,13 +141,18 @@ def canonical_proof(root, claim_uid):
         for field, value in zip(fields, (mode, [meta.st_uid, meta.st_gid], meta.st_mtime_ns, xattrs, special)):
             categories[field].update(encoded(value) + b"\n")
         if stat.S_ISREG(mode) and first_link == relative:
-            content = [meta.st_size, file_digest(path)]
-            row.extend(content)
-            categories["content"].update(encoded(content) + b"\n")
+            if seed:
+                row.append(meta.st_size)
+                categories["sizes"].update(encoded(meta.st_size) + b"\n")
+            else:
+                content = [meta.st_size, file_digest(path)]
+                row.extend(content)
+                categories["content"].update(encoded(content) + b"\n")
         digest.update(encoded(row) + b"\n")
         count += 1
+    digest_field = "seed_metadata_sha256" if seed else "sha256"
     return {
-        "claim_uid": claim_uid, "sha256": digest.hexdigest(), "entries": count,
+        "claim_uid": claim_uid, digest_field: digest.hexdigest(), "entries": count,
         "proof_categories": {name: value.hexdigest() for name, value in categories.items()},
     }
 
@@ -327,11 +335,13 @@ def receive_sockets(stream, root):
 
 
 class Move:
-    def __init__(self, role, operation, claims):
+    def __init__(self, role, operation, claims, *, seed=False):
         self.role = role
         self.operation = operation
         self.claims = dict(zip(ROOTS, claims))
-        self.handshake = MAGIC + uuid.UUID(operation).bytes + bytes([len(claims)])
+        self.seed = seed
+        magic = b"MWCSEED\x01" if seed else MAGIC
+        self.handshake = magic + uuid.UUID(operation).bytes + bytes([len(claims)])
         self.stage = "tls-setup"
         self.archive_bytes = 0
         self.next_report = 0
@@ -428,8 +438,11 @@ class Move:
             root = ROOTS[volume]
             if self.role == "import":
                 subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
-            result[volume] = canonical_proof(root, claim_uid)
-        return {"operation_id": self.operation, "role": self.role, "volumes": result}
+            result[volume] = canonical_proof(root, claim_uid, seed=self.seed)
+        proof = {"operation_id": self.operation, "role": self.role, "volumes": result}
+        if self.seed:
+            proof["proof_kind"] = "seed_metadata"
+        return proof
 
 
 def failure_reason(error):
@@ -460,7 +473,8 @@ def main():
         if role not in ("import", "export") or len(arguments) not in (1 + take_peer, 2 + take_peer):
             raise ValueError("invalid helper arguments")
         peer_ip = arguments.pop(0) if take_peer else None
-        move = Move(role, str(uuid.UUID(operation)), arguments)
+        move = Move(role, str(uuid.UUID(operation)), arguments,
+                    seed=os.environ.get("MWC_MOVE_SEED") == "1")
         move.transfer(peer_ip)
         TERMINATION.write_bytes(encoded(move.proof()))
         move.report_progress("complete")

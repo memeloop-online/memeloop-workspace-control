@@ -98,6 +98,7 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
                     node,
                     peer_ip: (side == Side::Export).then_some(peer),
                     image,
+                    seed: false,
                 },
             )
             .unwrap();

@@ -52,6 +52,7 @@ fn topology_move_mounts_exact_claims_and_scopes_transfer_to_its_peer() {
             node,
             peer_ip: (!importing).then_some("10.10.0.11".parse().unwrap()),
             image: "pin",
+            seed: false,
         };
         let pod = move_pod(&operation, ObjectMeta::default(), &plan).unwrap();
         let spec = pod.spec.unwrap();
@@ -107,17 +108,19 @@ fn evidence(
         operation_id: operation.id,
         role: side.name().to_owned(),
         message: "",
+        proof_kind: ProofKind::Full,
         volumes: selected_volumes(operation)
             .map(|(role, volume)| {
                 (
                     role.to_owned(),
                     VolumeEvidence {
                         claim_uid: side_binding(side, volume).unwrap().claim_uid.clone(),
-                        sha256: if role == "home" {
+                        sha256: Some(if role == "home" {
                             "a".repeat(64)
                         } else {
                             scratch_hash.to_owned()
-                        },
+                        }),
+                        seed_metadata_sha256: None,
                         entries: 1,
                     },
                 )
@@ -163,6 +166,44 @@ fn source_node_compatibility_adds_only_a_single_import_peer() {
         serde_json::from_value(serde_json::to_value(&operation).unwrap()).unwrap();
     assert_eq!(recorded.move_source_node_ip, operation.move_source_node_ip);
     assert!(recorded.public_status().move_source_node_ip.is_none());
+}
+
+#[test]
+fn seed_evidence_cannot_record_final_verification() {
+    let mut operation = operation(false);
+    let seed_message = |side: Side, digest: &str| {
+        let binding = side_binding(side, &operation.home).unwrap();
+        json!({
+            "operation_id": operation.id,
+            "role": side.name(),
+            "proof_kind": "seed_metadata",
+            "volumes": {"home": {
+                "claim_uid": binding.claim_uid,
+                "seed_metadata_sha256": digest.repeat(64),
+                "entries": 1,
+                "proof_categories": {
+                    "paths": "a".repeat(64),
+                    "metadata": digest.repeat(64),
+                    "mtime": digest.repeat(64),
+                    "sizes": "a".repeat(64),
+                },
+            }},
+        })
+        .to_string()
+    };
+    let import_message = seed_message(Side::Import, "a");
+    let export_message = seed_message(Side::Export, "a");
+    let different_mtime = seed_message(Side::Import, "b");
+    let import = MoveEvidence::parse(&import_message).unwrap();
+    let export = MoveEvidence::parse(&export_message).unwrap();
+    compare_move_evidence(&operation, &import, &export, ProofKind::SeedMetadata).unwrap();
+    assert!(record_move_evidence(&mut operation, &import, &export).is_err());
+    assert!(!operation.home.verified && operation.home.digest.is_none());
+    let import = MoveEvidence::parse(&different_mtime).unwrap();
+    assert_eq!(
+        compare_move_evidence(&operation, &import, &export, ProofKind::SeedMetadata).unwrap_err(),
+        "home storage move seed checksums differ (file metadata: modification times)"
+    );
 }
 
 #[test]
@@ -316,6 +357,7 @@ fn completed_importer_does_not_need_to_keep_its_pod_ip() {
             node: "westlake",
             image: "pin",
             peer_ip: Some(peer_ip),
+            seed: false,
         },
     )
     .unwrap();
@@ -337,6 +379,7 @@ fn no_tmp_on_stopped_workspace_means_home_only() {
             node: "chenhouse",
             image: "pin",
             peer_ip: None,
+            seed: false,
         },
     )
     .unwrap();
