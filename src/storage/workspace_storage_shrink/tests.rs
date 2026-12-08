@@ -454,23 +454,96 @@ async fn assert_atomic_node_move(database: Database) -> Database {
     let (database, stopped, actor) =
         stopped_workspace_with_manual_nodes(database, &manual_nodes).await;
     let (target, mut pool, target_placement) = authorize_move_target(&database, &stopped).await;
-    let mut operation = database
-        .enqueue_storage_shrink(
-            stopped.id,
-            StorageShrinkRequest {
-                home_gib: None,
-                temporary_storage_gib: None,
-                expected_generation: stopped.generation,
-                reclaim_source: false,
-                move_to: Some(target.clone()),
-                upgrade_scratch_runtime: false,
-            },
-            actor,
+    let home_target = stopped.template.resources.disk_gib - 1;
+    let temporary_source_gib = stopped.template.storage_policy.temporary_storage_gib + 1;
+    let move_request = StorageShrinkRequest {
+        home_gib: Some(home_target),
+        temporary_storage_gib: None,
+        expected_generation: stopped.generation,
+        reclaim_source: false,
+        move_to: Some(target.clone()),
+        upgrade_scratch_runtime: false,
+    };
+    let mut outside_directory = move_request.clone();
+    outside_directory.move_to.as_mut().unwrap().node_name = "outside".to_owned();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, outside_directory, actor, 8)
+            .await,
+        Err(StorageError::WorkspaceNodeNotAllowed)
+    ));
+    let mut unlisted_pool = move_request.clone();
+    unlisted_pool.move_to.as_mut().unwrap().node_pool = "unlisted".to_owned();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, unlisted_pool, actor, 8)
+            .await,
+        Err(StorageError::NodePoolNotAllowed)
+    ));
+    pool.enabled = false;
+    database
+        .put_node_pool(&target.node_pool, &pool, 8)
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, move_request.clone(), actor, 8)
+            .await,
+        Err(StorageError::NodePoolUnavailable)
+    ));
+    pool.enabled = true;
+    database
+        .put_node_pool(&target.node_pool, &pool, 8)
+        .await
+        .unwrap();
+    database
+        .set_organization_quota(
+            stopped.organization_id,
+            crate::quota::QuotaResources::for_workspace(stopped.template.resources, 0),
             8,
         )
         .await
         .unwrap();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(
+                stopped.id,
+                StorageShrinkRequest {
+                    home_gib: Some(stopped.template.resources.disk_gib + 1),
+                    ..move_request.clone()
+                },
+                actor,
+                8,
+            )
+            .await,
+        Err(StorageError::Quota(crate::quota::QuotaError::Exceeded {
+            resource: "disk_gib",
+            ..
+        }))
+    ));
+    assert!(
+        database
+            .latest_storage_shrink(stopped.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut operation = database
+        .enqueue_storage_shrink(stopped.id, move_request, actor, 8)
+        .await
+        .unwrap();
     move_volume_bindings(&stopped, &mut operation);
+    operation.home.target_gib = Some(home_target);
+    operation.home.destination.as_mut().unwrap().capacity_gib = home_target;
+    operation.temporary.source.as_mut().unwrap().capacity_gib = temporary_source_gib;
+    operation.original_temporary_storage_gib = temporary_source_gib;
+    operation.temporary.target_gib = Some(temporary_source_gib);
+    operation
+        .temporary
+        .destination
+        .as_mut()
+        .unwrap()
+        .capacity_gib = temporary_source_gib;
     operation.home.verified = true;
     operation.home.digest = Some("a".repeat(64));
     operation.phase = StorageShrinkPhase::Stopping;
@@ -584,13 +657,10 @@ async fn assert_atomic_node_move(database: Database) -> Database {
     assert_eq!(moved.template.placement, target_placement);
     assert_eq!(moved.template.automatic_excluded_hosts, manual_nodes);
     assert_eq!(moved.template.image, stopped.template.image);
-    assert_eq!(
-        moved.template.resources.disk_gib,
-        stopped.template.resources.disk_gib
-    );
+    assert_eq!(moved.template.resources.disk_gib, home_target);
     assert_eq!(
         moved.template.storage_policy.temporary_storage_gib,
-        stopped.template.storage_policy.temporary_storage_gib
+        temporary_source_gib
     );
     assert_eq!(moved.generation, source_workspace.generation + 1);
     assert_eq!(moved.state, WorkspaceState::Stopped);
@@ -601,6 +671,12 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         .unwrap();
     assert!(recorded.sources_retained && recorded.switched);
     assert_eq!(recorded.phase, StorageShrinkPhase::Resuming);
+    assert_eq!(recorded.request.home_gib, Some(home_target));
+    assert_eq!(recorded.request.temporary_storage_gib, None);
+    assert_eq!(
+        recorded.home.source.as_ref().unwrap().capacity_gib,
+        stopped.template.resources.disk_gib
+    );
     assert_eq!(recorded.home.source, operation.home.source);
     assert_eq!(recorded.temporary.source, operation.temporary.source);
     assert!(

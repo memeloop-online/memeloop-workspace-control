@@ -13,14 +13,14 @@ import {
   Spinner,
   Text,
 } from "@fluentui/react-components";
-import { DismissRegular, EditRegular, LocationRegular, SaveRegular } from "@fluentui/react-icons";
+import { DismissRegular, SaveRegular } from "@fluentui/react-icons";
 
 import type { ApiClient } from "../api";
 import { useI18n } from "../i18n";
-import type { WorkspaceResponse } from "../types";
+import type { AvailableNodePool, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView } from "../types";
+import type { NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
 import { useWorkspaceStyles } from "./workspaceStyles";
-import { StorageGrowthControl } from "./StorageGrowthControl";
-import { formatBytesAsGiB } from "./usageSummaryPresentation";
+import { WorkspaceStorageSettings } from "./WorkspaceStorageSettings";
 
 /** Matches the backend's 120 Unicode code point workspace-name limit. */
 export const WORKSPACE_NAME_MAX_CODE_POINTS = 120;
@@ -33,11 +33,15 @@ interface Props {
   api: ApiClient;
   item: WorkspaceResponse | null;
   canChangeState: boolean;
-  canManageTemporaryStorage: boolean;
-  canChangePlacement: boolean;
+  canManageStorage: boolean;
+  canMoveStorage: boolean;
   canShrinkStorage: boolean;
-  onChangePlacement: (item: WorkspaceResponse) => void;
-  onShrinkStorage: (item: WorkspaceResponse) => void;
+  runtime?: WorkspaceRuntimeView;
+  templatePlacement?: WorkspacePlacement;
+  nodePools: AvailableNodePool[];
+  nodePoolsStatus: NodePoolCatalogStatus;
+  onNodePoolsRetry: () => void;
+  onStorageSettled: () => Promise<void>;
   /** Receives the server's authoritative response so the card can update in place. */
   onUpdated: (updated: WorkspaceResponse) => void;
   onClose: () => void;
@@ -48,7 +52,6 @@ interface Draft {
   cpu: string;
   memory: string;
   gpu: string;
-  temporaryStorage: string;
 }
 
 function draftFor(item: WorkspaceResponse): Draft {
@@ -58,7 +61,6 @@ function draftFor(item: WorkspaceResponse): Draft {
     cpu: String(workspace.resources.cpu_millis),
     memory: String(workspace.resources.memory_mib),
     gpu: String(workspace.resources.gpu_count),
-    temporaryStorage: String(workspace.storage_policy.temporary_storage_gib),
   };
 }
 
@@ -67,18 +69,18 @@ function draftFor(item: WorkspaceResponse): Draft {
  * running. The draft keeps the generation it was based on. Only reloading
  * the draft or saving one of its sections can advance that generation.
  */
-export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTemporaryStorage, canChangePlacement, canShrinkStorage, onChangePlacement, onShrinkStorage, onUpdated, onClose }: Props) {
+export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageStorage, canMoveStorage, canShrinkStorage, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry, onStorageSettled, onUpdated, onClose }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const workspaceId = item?.workspace.id ?? null;
   const [draftGeneration, setDraftGeneration] = useState(item?.workspace.generation ?? 0);
-  const [draft, setDraft] = useState<Draft>(() => item ? draftFor(item) : { name: "", cpu: "", memory: "", gpu: "", temporaryStorage: "" });
+  const [draft, setDraft] = useState<Draft>(() => item ? draftFor(item) : { name: "", cpu: "", memory: "", gpu: "" });
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingStorage, setSavingStorage] = useState(false);
+  const [storageFormRevision, setStorageFormRevision] = useState(0);
   const [reloading, setReloading] = useState(false);
   const [saveConflict, setSaveConflict] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [storageNotice, setStorageNotice] = useState<string | null>(null);
   const [memoryObservation, setMemoryObservation] = useState<{ id: string; generation: number; applied: number | null; failed: boolean } | null>(null);
   const liveResizeEligible = item?.workspace.state === "ready" && item.live_memory_resize_supported === true;
   const requestedMemory = item?.workspace.resources.memory_mib ?? 0;
@@ -90,7 +92,6 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
     setDraft(draftFor(item));
     setSaveConflict(false);
     setError(null);
-    setStorageNotice(null);
   }, [workspaceId]);
 
   useEffect(() => {
@@ -119,7 +120,8 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
   if (!item) return null;
   const workspace = item.workspace;
   const stopped = workspace.state === "stopped";
-  const busy = savingSettings || savingStorage || reloading;
+  const settingsBusy = savingSettings || reloading;
+  const busy = settingsBusy || savingStorage;
   const stale = draftGeneration !== settingsGeneration || saveConflict;
   const nameLength = codePointLength(draft.name.trim());
   const nameTooLong = nameLength > WORKSPACE_NAME_MAX_CODE_POINTS;
@@ -140,15 +142,9 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
     || (liveResizeEligible && !stopped && memoryValid && memory !== requestedMemory);
   const settingsValid = (stopped || workspace.state === "ready") && !nameInvalid
     && (stopped ? cpuValid && memoryValid && gpuValid : !liveResizeEligible || memoryValid);
-  const currentTemporary = workspace.storage_policy.temporary_storage_gib;
-  const temporary = Number(draft.temporaryStorage);
-  const temporaryValid = Number.isInteger(temporary) && temporary >= 1 && temporary <= 2048;
-  const temporaryChanged = temporary !== currentTemporary;
-  const temporaryEditable = stopped && canManageTemporaryStorage && !workspace.scratch_volume_binding;
-
   async function saveSettings() {
     if (!canChangeState || !settingsValid || !settingsChanged || busy || stale) return;
-    setSavingSettings(true); setError(null); setStorageNotice(null);
+    setSavingSettings(true); setError(null);
     try {
       const updated = await api.updateWorkspaceSettings(workspace.id, {
         name: draft.name.trim(),
@@ -158,28 +154,11 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
         expected_generation: draftGeneration,
       });
       setDraftGeneration(updated.workspace.generation);
-      setDraft((current) => ({ ...draftFor(updated), temporaryStorage: current.temporaryStorage }));
+      setDraft(draftFor(updated));
       onUpdated(updated);
     } catch (errorValue) {
       handleSaveError(errorValue);
     } finally { setSavingSettings(false); }
-  }
-
-  async function saveTemporaryStorage() {
-    if (!temporaryEditable || !temporaryValid || !temporaryChanged || busy || stale) return;
-    setSavingStorage(true); setError(null); setStorageNotice(null);
-    try {
-      const updated = await api.updateWorkspaceTemporaryStorage(workspace.id, {
-        temporary_storage_gib: temporary,
-        expected_generation: draftGeneration,
-      });
-      setDraftGeneration(updated.workspace.generation);
-      setDraft((current) => ({ ...current, temporaryStorage: String(updated.workspace.storage_policy.temporary_storage_gib) }));
-      onUpdated(updated);
-      setStorageNotice(t("settingsStorageSaved"));
-    } catch (errorValue) {
-      handleSaveError(errorValue);
-    } finally { setSavingStorage(false); }
   }
 
   function handleSaveError(failure: unknown) {
@@ -197,8 +176,8 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
       const updated = await api.workspaceDetail(workspace.id);
       setDraft(draftFor(updated));
       setDraftGeneration(updated.workspace.generation);
+      setStorageFormRevision((revision) => revision + 1);
       setSaveConflict(false);
-      setStorageNotice(null);
       onUpdated(updated);
     } catch (failure) {
       setError(messageOf(failure, t));
@@ -244,39 +223,17 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageTe
               </Caption1>}
               <Caption1 className={styles.summaryLabel}>{t("workspaceSettingsComputeHelp", { cpu: workspace.pod_requests.cpu_millis, memory: workspace.pod_requests.memory_mib })}</Caption1>
             </section>
-            <section className={styles.dialogSection} aria-label={t("workspaceStorageSettings")}>
-              <Text weight="semibold">{t("workspaceStorageSettings")}</Text>
-              <dl className={styles.dialogFacts}>
-                <div className={styles.dialogFact}>
-                  <Text>{t("homeStorage")}</Text>
-                  <Text>{formatBytesAsGiB(workspace.resources.disk_gib * 1024 ** 3)} GiB · {t("workspaceHomeStorageHelp")}</Text>
-                </div>
-                <div className={styles.dialogFact}>
-                  <Text>{t("temporaryStorage")}</Text>
-                  <Text>{currentTemporary} GiB · {t("workspaceTemporaryStorageHelp")}</Text>
-                </div>
-              </dl>
-              {workspace.state === "ready" && canManageTemporaryStorage ? <StorageGrowthControl key={workspace.id} api={api} item={item} disabled={busy} onUpdated={onUpdated} /> : temporaryEditable ? <div className={styles.formGrid}>
-                <Field label={t("workspaceTemporaryStorageGiB")} validationState={!temporaryValid ? "error" : undefined} validationMessage={!temporaryValid ? t("workspaceSettingsTemporaryStorageInvalid") : undefined}>
-                  <Input type="number" value={draft.temporaryStorage} disabled={busy} onChange={(_, data) => setDraft((current) => ({ ...current, temporaryStorage: data.value }))} />
-                </Field>
-                <div className={`${styles.formActions} ${styles.formWide}`}>
-                  <Button appearance="secondary" icon={<SaveRegular />} disabled={!temporaryValid || !temporaryChanged || busy || stale} onClick={() => void saveTemporaryStorage()}>{savingStorage ? t("saving") : t("saveTemporaryStorage")}</Button>
-                </div>
-              </div> : <Caption1 className={styles.summaryLabel}>{!stopped ? t("workspaceTemporaryStorageNeedsStop") : workspace.scratch_volume_binding ? t("workspaceTemporaryStorageBoundVolume") : t("workspaceTemporaryStorageAdminOnly")}</Caption1>}
-              <Caption1 className={styles.summaryLabel}>{t("workspaceShrinkStorageHint")}</Caption1>
-              <div className={styles.formActions}>
-                {canShrinkStorage && <Button appearance="subtle" icon={<EditRegular />} disabled={busy} onClick={() => onShrinkStorage(item)}>{t("shrinkStorage")}</Button>}
-                {stopped && canChangePlacement && <Button appearance="subtle" icon={<LocationRegular />} disabled={busy} onClick={() => onChangePlacement(item)}>{t("changeLocation")}</Button>}
-              </div>
-              <Caption1 className={styles.summaryLabel}>{t("workspaceLocationChangeHelp")}</Caption1>
-            </section>
+            <WorkspaceStorageSettings key={`${workspace.id}:${storageFormRevision}`} api={api} item={item} runtime={runtime}
+              templatePlacement={templatePlacement} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus}
+              onNodePoolsRetry={onNodePoolsRetry} canShrink={canShrinkStorage} canMove={canMoveStorage} canManage={canManageStorage}
+              disabled={settingsBusy} stale={stale} expectedGeneration={draftGeneration}
+              onUpdated={(updated) => { setDraftGeneration(updated.workspace.generation); onUpdated(updated); }}
+              onSettled={onStorageSettled} onBusyChange={setSavingStorage} onConflict={() => setSaveConflict(true)} />
             {stale && <div>
               <Text role="alert">{t("workspaceSettingsDraftStale")}</Text>{" "}
               <Button appearance="subtle" disabled={busy} onClick={() => void reloadSettings()}>{t("workspaceSettingsReload")}</Button>
             </div>}
             {error && <Text role="alert">{error}</Text>}
-            {storageNotice && <Text role="status">{storageNotice}</Text>}
             {savingSettings && <Spinner size="tiny" label={t("saving")} />}
           </DialogContent>
           <DialogActions className={styles.dialogActions}>

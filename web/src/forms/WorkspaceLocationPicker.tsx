@@ -24,9 +24,10 @@ interface Props {
   onChange: (value: WorkspaceLocationChoice) => void;
   onRetry: () => void;
   disabled?: boolean;
+  nodesOnly?: boolean;
 }
 
-export function WorkspaceLocationPicker({ pools, status, placement, value, onChange, onRetry, disabled }: Props) {
+export function WorkspaceLocationPicker({ pools, status, placement, value, onChange, onRetry, disabled, nodesOnly }: Props) {
   const { t } = useI18n();
   const styles = useStyles();
   const [open, setOpen] = useState(false);
@@ -51,11 +52,11 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
   const visible = locations.flatMap((pool) => {
     const poolMatches = matches(pool.display_name) || matches(pool.name);
     const nodes = poolMatches ? pool.nodes : pool.nodes.filter((node) => matches(node.name));
-    return (pool.selectable && poolMatches) || nodes.length ? [{ pool, nodes }] : [];
+    return (!nodesOnly && pool.selectable && poolMatches) || nodes.length ? [{ pool, nodes }] : [];
   });
-  const showAuto = !needle || matches(auto) || (defaultPool && (matches(defaultPool.name) || matches(defaultPool.display_name)));
+  const showAuto = !nodesOnly && (!needle || matches(auto) || (defaultPool && (matches(defaultPool.name) || matches(defaultPool.display_name))));
   const statusText = status === "loading" ? t("loading") : status === "failed" ? t("workspaceRunLocationCatalogFailed")
-    : !value.node_pool && !defaultPool?.selectable ? t("workspaceRunLocationDefaultUnavailable") : undefined;
+    : !nodesOnly && !value.node_pool && !defaultPool?.selectable ? t("workspaceRunLocationDefaultUnavailable") : undefined;
 
   function choose(choice: WorkspaceLocationChoice) {
     onChange(choice);
@@ -66,7 +67,7 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
     trigger.current?.focus();
   }
 
-  return <Field label={<InfoLabel info={t("workspaceRunLocationHelp")}>{label}</InfoLabel>}>
+  return <Field label={<InfoLabel info={t(nodesOnly ? "workspaceRunLocationMoveHelp" : "workspaceRunLocationHelp")}>{label}</InfoLabel>}>
     <Popover
       inline
       open={open}
@@ -106,10 +107,11 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
               <TreeItemLayout iconAfter={!value.node_pool ? <CheckmarkRegular aria-hidden="true" /> : undefined}>{auto}</TreeItemLayout>
             </TreeItem>}
             {visible.map(({ pool, nodes }) => {
-              const selected = value.node_pool === pool.name && !value.node_name;
+              const selectable = !nodesOnly && pool.selectable;
+              const selected = selectable && value.node_pool === pool.name && !value.node_name;
               return <TreeItem key={pool.name} value={pool.name} itemType={nodes.length ? "branch" : "leaf"} aria-label={pool.display_name}
-                aria-selected={pool.selectable ? selected : undefined}
-                onClick={pool.selectable ? (event) => { event.preventDefault(); choose({ node_pool: pool.name }); } : undefined}>
+                aria-selected={selectable ? selected : undefined}
+                onClick={selectable ? (event) => { event.preventDefault(); choose({ node_pool: pool.name }); } : undefined}>
                 <TreeItemLayout iconAfter={selected ? <CheckmarkRegular aria-hidden="true" /> : undefined}>{pool.display_name}</TreeItemLayout>
                 {nodes.length > 0 && <Tree>{nodes.map((node) => {
                   const pinned = value.node_pool === pool.name && value.node_name === node.name;

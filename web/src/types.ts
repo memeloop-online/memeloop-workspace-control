@@ -502,6 +502,7 @@ export interface StorageShrinkRequest {
   expected_generation: number;
   reclaim_source?: boolean;
   move_to?: { node_name: string; node_pool: string } | null;
+  upgrade_scratch_runtime?: boolean;
 }
 
 export type StorageShrinkPhase =

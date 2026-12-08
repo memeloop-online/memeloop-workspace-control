@@ -1062,7 +1062,8 @@ impl KubernetesCoordinator {
         }
         let moving = operation.request.move_to.is_some();
         if moving {
-            operation.home.target_gib = Some(home.capacity_gib);
+            operation.home.target_gib =
+                Some(operation.request.home_gib.unwrap_or(home.capacity_gib));
         } else if operation
             .home
             .target_gib
@@ -1081,7 +1082,12 @@ impl KubernetesCoordinator {
                     Some(self.shrink_volume_identity(workspace, scratch).await?);
             }
             if moving {
-                operation.temporary.target_gib = Some(scratch.capacity_gib);
+                operation.temporary.target_gib = Some(
+                    operation
+                        .request
+                        .temporary_storage_gib
+                        .unwrap_or(scratch.capacity_gib),
+                );
             } else if operation
                 .temporary
                 .target_gib
@@ -1126,7 +1132,7 @@ impl KubernetesCoordinator {
             }
             if operation.temporary.target_gib.is_some() {
                 return Err(
-                    "workspace has no scratch claim; start it before requesting a scratch shrink"
+                    "workspace has no scratch claim; start it before requesting a temporary storage resize"
                         .to_owned(),
                 );
             }

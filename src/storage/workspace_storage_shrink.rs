@@ -11,6 +11,7 @@ use super::{
         WorkspacePlacementChoice, select_node_pool_postgres, select_node_pool_sqlite,
     },
     workspace_placement_update::{current_placement_postgres, current_placement_sqlite},
+    workspace_settings::{admit_postgres, admit_sqlite},
     workspace_store::{decode_postgres, decode_sqlite, select_workspace_sql},
 };
 use crate::{
@@ -39,7 +40,9 @@ impl StorageMoveRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageShrinkRequest {
+    /// Target Home capacity. With a node move, omission preserves the source PVC capacity.
     pub home_gib: Option<u64>,
+    /// Target temporary storage capacity. With a node move, omission preserves the source PVC capacity.
     pub temporary_storage_gib: Option<u64>,
     pub expected_generation: u64,
     #[serde(default)]
@@ -72,9 +75,16 @@ impl StorageShrinkRequest {
             };
         }
         if self.move_to.is_some() {
-            if self.home_gib.is_some()
-                || self.temporary_storage_gib.is_some()
-                || self.reclaim_source
+            if self.reclaim_source
+                || self.home_gib.is_some_and(|target| {
+                    target == 0
+                        || target
+                            .checked_mul(1 << 30)
+                            .is_none_or(|bytes| bytes > i64::MAX as u64)
+                })
+                || self
+                    .temporary_storage_gib
+                    .is_some_and(|target| !(1..=2048).contains(&target))
             {
                 return Err(StorageError::InvalidWorkspaceStorageMove);
             }
@@ -276,6 +286,14 @@ impl StorageMaintenanceAccess {
             self.shrink
         }
     }
+
+    pub(crate) fn allows_retry(self, operation: &StorageShrinkOperation) -> bool {
+        self.allows(operation)
+            || self.shrink
+                && operation.switched
+                && operation.request.move_to.is_some()
+                && !operation.request.upgrade_scratch_runtime
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -302,6 +320,82 @@ macro_rules! storage_backend {
         let workspace = $decode(row, $installation)?;
         (transaction, workspace, yaml)
     }};
+}
+
+macro_rules! save_storage_shrink_backend {
+    ($name:ident, $update_workspace:ident, $backend:ty, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident, $admit:ident) => {
+        async fn $name(
+            pool: &sqlx::Pool<$backend>,
+            installation: &crate::config::InstallationId,
+            operation: &StorageShrinkOperation,
+            update: ShrinkWorkspaceUpdate,
+        ) -> Result<(), StorageError> {
+            let (mut transaction, mut workspace, yaml) = storage_backend!(pool, installation, $decode, $suffix, operation);
+            let previous: String = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND id = $2 AND workspace_id = $3 AND active = 1")
+                .bind(installation.as_str()).bind(operation.id.to_string()).bind(workspace.id.to_string()).fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
+            let target = operation.move_cutover_target(update);
+            let mut recorded = operation.prepare_save(&workspace, &previous, update)?;
+            if let Some(target) = target {
+                let placement = $current_placement(&mut transaction, installation.as_str(), &workspace).await?;
+                let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
+                recorded.record_move_placement(&mut workspace, target, placement, selected.selector)?;
+            }
+            if !matches!(update, ShrinkWorkspaceUpdate::None) {
+                $update_workspace(&mut transaction, installation, &mut workspace, &yaml, &recorded, update).await?;
+            }
+            if (operation.request.upgrade_scratch_runtime
+                || (operation.request.move_to.is_some() && operation.resume && !recorded.phase.active()))
+                && matches!(update, ShrinkWorkspaceUpdate::Rollback) {
+                sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'reconcile_workspace',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
+                    .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(workspace.id.to_string()).bind(serde_json::json!({"generation": workspace.generation + 1}).to_string()).bind(operation.updated_at).execute(&mut *transaction).await?;
+            }
+            let json = serde_json::to_string(&recorded)?;
+            sqlx::query("UPDATE workspace_storage_shrinks SET operation_json = $1, active = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5")
+                .bind(&json).bind(i64::from(operation.phase.active())).bind(operation.updated_at).bind(installation.as_str()).bind(operation.id.to_string()).execute(&mut *transaction).await?;
+            if target.is_some() || !operation.phase.active() {
+                sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+                    .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
+                    .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
+            }
+            if target.is_some() { operation.ensure_cutover_window_open()?; }
+            transaction.commit().await?;
+            Ok(())
+        }
+
+        async fn $update_workspace(
+            transaction: &mut sqlx::Transaction<'_, $backend>,
+            installation: &crate::config::InstallationId,
+            workspace: &mut Workspace,
+            yaml: &str,
+            operation: &StorageShrinkOperation,
+            update: ShrinkWorkspaceUpdate,
+        ) -> Result<(), StorageError> {
+            let document = operation.apply_workspace_update(workspace, yaml, update)?;
+            if operation.move_cutover_target(update).is_some()
+                && document.spec.resources.disk_gib > workspace.template.resources.disk_gib
+            {
+                workspace.template.resources.disk_gib = document.spec.resources.disk_gib;
+                $admit(transaction, installation.as_str(), workspace).await?;
+            }
+            let snapshot = serde_yaml_ng::to_string(&document).map_err(|_| StorageError::InvalidWorkspace)?;
+            let scratch = workspace.scratch_volume_binding.as_ref().map(serde_json::to_string).transpose()?;
+            let affected = if operation.request.upgrade_scratch_runtime {
+                sqlx::query("UPDATE workspaces SET state = $1, scratch_volume_binding_json = $2, template_snapshot_yaml = $3, generation = generation + 1, updated_at = $4 WHERE installation_id = $5 AND id = $6 AND generation = $7")
+                    .bind(workspace.state.as_str()).bind(scratch).bind(snapshot).bind(operation.updated_at).bind(installation.as_str()).bind(workspace.id.to_string()).bind(workspace.generation as i64)
+                    .execute(&mut **transaction).await?.rows_affected()
+            } else {
+                let home = workspace.home_volume_binding.as_ref();
+                sqlx::query("UPDATE workspaces SET state = $1, home_pvc_namespace = $2, home_pvc_name = $3, home_pvc_uid = $4, home_pvc_capacity_gib = $5, scratch_volume_binding_json = $6, disk_gib = $7, temporary_storage_gib = $8, template_snapshot_yaml = $9, generation = generation + 1, updated_at = $10, node_pool = $11, node_name = $12 WHERE installation_id = $13 AND id = $14 AND generation = $15")
+                    .bind(workspace.state.as_str()).bind(home.map(|binding| binding.namespace.as_str())).bind(home.map(|binding| binding.claim_name.as_str())).bind(home.map(|binding| binding.claim_uid.as_str())).bind(home.map(|binding| binding.capacity_gib as i64))
+                    .bind(scratch).bind(document.spec.resources.disk_gib as i64).bind(document.spec.storage_policy.temporary_storage_gib as i64)
+                    .bind(snapshot).bind(operation.updated_at).bind(&workspace.node_pool).bind(workspace.node_name.as_deref())
+                    .bind(installation.as_str()).bind(workspace.id.to_string()).bind(workspace.generation as i64)
+                    .execute(&mut **transaction).await?.rows_affected()
+            };
+            if affected != 1 { return Err(StorageError::WorkspaceStorageShrinkConflict); }
+            Ok(())
+        }
+    };
 }
 
 impl Database {
@@ -486,7 +580,7 @@ impl Database {
                 let json: String = row.try_get("operation_json")?;
                 let mut operation: StorageShrinkOperation = serde_json::from_str(&json)?;
                 validate_retry_operation(&stored_id, operation_id, &operation, &workspace)?;
-                if !access.allows(&operation) { return Err(StorageError::WorkspaceStorageMaintenanceForbidden); }
+                if !access.allows_retry(&operation) { return Err(StorageError::WorkspaceStorageMaintenanceForbidden); }
                 if let Some(target) = operation.request.move_to.as_ref() {
                     let placement = $current_placement(&mut transaction, installation.as_str(), &workspace).await?;
                     let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
@@ -496,7 +590,11 @@ impl Database {
                         || workspace.home_volume_binding != operation.home.destination
                         || workspace.scratch_volume_binding != operation.temporary.destination
                     { return Err(StorageError::WorkspaceStorageShrinkConflict); }
-                    validate_move_pair(&workspace, &operation)?;
+                    validate_move_pair(&operation)?;
+                    if operation.home.target_gib != Some(workspace.template.resources.disk_gib)
+                        || workspace.template.storage_policy.temporary_storage_gib
+                            != operation.temporary.target_gib.unwrap_or(operation.original_temporary_storage_gib)
+                    { return Err(StorageError::WorkspaceStorageShrinkConflict); }
                 } else {
                     validate_retry_volume(&operation.home, operation.request.home_gib, workspace.home_volume_binding.as_ref(), workspace.template.resources.disk_gib, operation.original_home_gib, workspace.runtime.namespace())?;
                     validate_retry_volume(&operation.temporary, operation.request.temporary_storage_gib, workspace.scratch_volume_binding.as_ref(), workspace.template.storage_policy.temporary_storage_gib, operation.original_temporary_storage_gib, workspace.runtime.namespace())?;
@@ -669,7 +767,7 @@ impl Database {
         now: i64,
     ) -> Result<StorageShrinkOperation, StorageError> {
         macro_rules! enqueue {
-            ($name:ident, $backend:ty, $decode:ident, $suffix:expr, $growth_guard:ident, $current_placement:ident, $select_pool:ident) => {
+            ($name:ident, $backend:ty, $decode:ident, $suffix:expr, $growth_guard:ident, $current_placement:ident, $select_pool:ident, $admit:ident) => {
                 async fn $name(
                     pool: &sqlx::Pool<$backend>,
                     installation: &crate::config::InstallationId,
@@ -695,6 +793,13 @@ impl Database {
                         let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
                         operation.move_placement = Some(placement);
                         operation.move_node_selector = selected.selector;
+                        if let Some(home_gib) = operation.request.home_gib
+                            && home_gib > workspace.template.resources.disk_gib
+                        {
+                            let mut proposed = workspace.clone();
+                            proposed.template.resources.disk_gib = home_gib;
+                            $admit(&mut transaction, installation.as_str(), &proposed).await?;
+                        }
                     }
                     let organization_id = workspace.organization_id;
                     operation.record_source_workspace(workspace);
@@ -718,7 +823,8 @@ impl Database {
             "",
             guard_sqlite,
             current_placement_sqlite,
-            select_node_pool_sqlite
+            select_node_pool_sqlite,
+            admit_sqlite
         );
         enqueue!(
             enqueue_postgres,
@@ -727,7 +833,8 @@ impl Database {
             " FOR UPDATE",
             guard_postgres,
             current_placement_postgres,
-            select_node_pool_postgres
+            select_node_pool_postgres,
+            admit_postgres
         );
         let placeholder = StorageShrinkOperation::new(workspace_id, request, actor_user_id, now);
         match self {
@@ -747,92 +854,25 @@ impl Database {
         operation: &StorageShrinkOperation,
         update: ShrinkWorkspaceUpdate,
     ) -> Result<(), StorageError> {
-        macro_rules! save {
-            ($name:ident, $update_workspace:ident, $backend:ty, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident) => {
-                async fn $name(
-                    pool: &sqlx::Pool<$backend>,
-                    installation: &crate::config::InstallationId,
-                    operation: &StorageShrinkOperation,
-                    update: ShrinkWorkspaceUpdate,
-                ) -> Result<(), StorageError> {
-                    let (mut transaction, mut workspace, yaml) = storage_backend!(pool, installation, $decode, $suffix, operation);
-                    let previous: String = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND id = $2 AND workspace_id = $3 AND active = 1")
-                        .bind(installation.as_str()).bind(operation.id.to_string()).bind(workspace.id.to_string()).fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
-                    let target = operation.move_cutover_target(update);
-                    let mut recorded = operation.prepare_save(&workspace, &previous, update)?;
-                    if let Some(target) = target {
-                        let placement = $current_placement(&mut transaction, installation.as_str(), &workspace).await?;
-                        let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
-                        recorded.record_move_placement(&mut workspace, target, placement, selected.selector)?;
-                    }
-                    if !matches!(update, ShrinkWorkspaceUpdate::None) {
-                        $update_workspace(&mut transaction, installation, &mut workspace, &yaml, &recorded, update).await?;
-                    }
-                    if (operation.request.upgrade_scratch_runtime
-                        || (operation.request.move_to.is_some() && operation.resume && !recorded.phase.active()))
-                        && matches!(update, ShrinkWorkspaceUpdate::Rollback) {
-                        sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'reconcile_workspace',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
-                            .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(workspace.id.to_string()).bind(serde_json::json!({"generation": workspace.generation + 1}).to_string()).bind(operation.updated_at).execute(&mut *transaction).await?;
-                    }
-                    let json = serde_json::to_string(&recorded)?;
-                    sqlx::query("UPDATE workspace_storage_shrinks SET operation_json = $1, active = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5")
-                        .bind(&json).bind(i64::from(operation.phase.active())).bind(operation.updated_at).bind(installation.as_str()).bind(operation.id.to_string()).execute(&mut *transaction).await?;
-                    if target.is_some() || !operation.phase.active() {
-                        sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                            .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
-                            .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
-                    }
-                    if target.is_some() { operation.ensure_cutover_window_open()?; }
-                    transaction.commit().await?;
-                    Ok(())
-                }
-
-                async fn $update_workspace(
-                    transaction: &mut sqlx::Transaction<'_, $backend>,
-                    installation: &crate::config::InstallationId,
-                    workspace: &mut Workspace,
-                    yaml: &str,
-                    operation: &StorageShrinkOperation,
-                    update: ShrinkWorkspaceUpdate,
-                ) -> Result<(), StorageError> {
-                    let document = operation.apply_workspace_update(workspace, yaml, update)?;
-                    let snapshot = serde_yaml_ng::to_string(&document).map_err(|_| StorageError::InvalidWorkspace)?;
-                    let scratch = workspace.scratch_volume_binding.as_ref().map(serde_json::to_string).transpose()?;
-                    let affected = if operation.request.upgrade_scratch_runtime {
-                        sqlx::query("UPDATE workspaces SET state = $1, scratch_volume_binding_json = $2, template_snapshot_yaml = $3, generation = generation + 1, updated_at = $4 WHERE installation_id = $5 AND id = $6 AND generation = $7")
-                            .bind(workspace.state.as_str()).bind(scratch).bind(snapshot).bind(operation.updated_at).bind(installation.as_str()).bind(workspace.id.to_string()).bind(workspace.generation as i64)
-                            .execute(&mut **transaction).await?.rows_affected()
-                    } else {
-                        let home = workspace.home_volume_binding.as_ref();
-                        sqlx::query("UPDATE workspaces SET state = $1, home_pvc_namespace = $2, home_pvc_name = $3, home_pvc_uid = $4, home_pvc_capacity_gib = $5, scratch_volume_binding_json = $6, disk_gib = $7, temporary_storage_gib = $8, template_snapshot_yaml = $9, generation = generation + 1, updated_at = $10, node_pool = $11, node_name = $12 WHERE installation_id = $13 AND id = $14 AND generation = $15")
-                            .bind(workspace.state.as_str()).bind(home.map(|binding| binding.namespace.as_str())).bind(home.map(|binding| binding.claim_name.as_str())).bind(home.map(|binding| binding.claim_uid.as_str())).bind(home.map(|binding| binding.capacity_gib as i64))
-                            .bind(scratch).bind(document.spec.resources.disk_gib as i64).bind(document.spec.storage_policy.temporary_storage_gib as i64)
-                            .bind(snapshot).bind(operation.updated_at).bind(&workspace.node_pool).bind(workspace.node_name.as_deref())
-                            .bind(installation.as_str()).bind(workspace.id.to_string()).bind(workspace.generation as i64)
-                            .execute(&mut **transaction).await?.rows_affected()
-                    };
-                    if affected != 1 { return Err(StorageError::WorkspaceStorageShrinkConflict); }
-                    Ok(())
-                }
-            };
-        }
-        save!(
+        save_storage_shrink_backend!(
             save_sqlite,
             update_sqlite_workspace,
             sqlx::Sqlite,
             decode_sqlite,
             "",
             current_placement_sqlite,
-            select_node_pool_sqlite
+            select_node_pool_sqlite,
+            admit_sqlite
         );
-        save!(
+        save_storage_shrink_backend!(
             save_postgres,
             update_postgres_workspace,
             sqlx::Postgres,
             decode_postgres,
             " FOR UPDATE",
             current_placement_postgres,
-            select_node_pool_postgres
+            select_node_pool_postgres,
+            admit_postgres
         );
         match self {
             Self::Sqlite {
@@ -869,19 +909,13 @@ impl StorageShrinkOperation {
         self.temporary.source = workspace.scratch_volume_binding;
         if self.request.move_to.is_some() || self.request.upgrade_scratch_runtime {
             self.move_generation = Some(workspace.generation + 1);
+        }
+        if self.request.upgrade_scratch_runtime {
             self.temporary.target_gib = self
                 .temporary
                 .source
                 .as_ref()
                 .map(|binding| binding.capacity_gib);
-        }
-        if self.request.move_to.is_some() {
-            self.home.target_gib = Some(
-                self.home
-                    .source
-                    .as_ref()
-                    .map_or(self.original_home_gib, |binding| binding.capacity_gib),
-            );
         }
     }
 
@@ -1092,7 +1126,7 @@ impl StorageShrinkOperation {
         }
         apply_shrink_workspace_update(workspace, &mut document, self, update)?;
         if self.move_cutover_target(update).is_some() {
-            // Only placement changes; the workspace retains its template settings.
+            // Keep the workspace snapshot and update its placement from the selected template.
             document.spec.placement = self
                 .move_placement
                 .clone()
@@ -1225,7 +1259,15 @@ fn apply_shrink_workspace_update(
             } else {
                 operation.temporary.source.clone()
             };
-            if !moving {
+            if moving && switching {
+                document.spec.resources.disk_gib = operation
+                    .home
+                    .target_gib
+                    .ok_or(StorageError::InvalidWorkspaceStorageMove)?;
+                if let Some(target) = operation.temporary.target_gib {
+                    document.spec.storage_policy.temporary_storage_gib = target;
+                }
+            } else if !moving {
                 document.spec.resources.disk_gib = if switching {
                     operation
                         .home
@@ -1281,7 +1323,7 @@ fn validate_move_switch(
     {
         return Err(StorageError::WorkspaceStorageShrinkConflict);
     }
-    validate_move_pair(workspace, operation)
+    validate_move_pair(operation)
 }
 
 fn validate_scratch_runtime_replacement(
@@ -1326,27 +1368,21 @@ fn validate_scratch_runtime_replacement(
     Ok(())
 }
 
-fn validate_move_pair(
-    workspace: &Workspace,
-    operation: &StorageShrinkOperation,
-) -> Result<(), StorageError> {
+fn validate_move_pair(operation: &StorageShrinkOperation) -> Result<(), StorageError> {
     let invalid = || StorageError::InvalidWorkspaceStorageMove;
     let mut claim_uids = std::collections::BTreeSet::new();
     let mut pv_uids = std::collections::BTreeSet::new();
     let mut handles = std::collections::BTreeSet::new();
-    for (role, volume, configured_gib) in [
-        (
-            "home",
-            &operation.home,
-            workspace.template.resources.disk_gib,
-        ),
+    for (role, volume, requested_gib) in [
+        ("home", &operation.home, operation.request.home_gib),
         (
             "temporary",
             &operation.temporary,
-            workspace.template.storage_policy.temporary_storage_gib,
+            operation.request.temporary_storage_gib,
         ),
     ] {
         if role == "temporary"
+            && requested_gib.is_none()
             && volume.source.is_none()
             && volume.target_gib.is_none()
             && volume.destination.is_none()
@@ -1359,9 +1395,8 @@ fn validate_move_pair(
         let destination_pv = volume.destination_volume.as_ref().ok_or_else(invalid)?;
         if !source.is_valid()
             || !destination.is_valid()
-            || destination.capacity_gib != configured_gib
-            || Some(source.capacity_gib) != volume.target_gib
-            || source.capacity_gib != destination.capacity_gib
+            || Some(requested_gib.unwrap_or(source.capacity_gib)) != volume.target_gib
+            || Some(destination.capacity_gib) != volume.target_gib
             || destination.claim_name != format!("shrink-{}-{role}", operation.id.simple())
             || source_pv.storage_class_name != destination_pv.storage_class_name
             || !volume.verified
