@@ -76,65 +76,70 @@ impl WorkspaceReconcileHandler {
         };
         match result {
             Err(JobHandlerError::Failed(error))
-                if operation.phase == StorageShrinkPhase::Reclaiming =>
-            {
-                operation.error = Some(error);
-                operation.phase = StorageShrinkPhase::Completed;
-                operation.updated_at = now;
-                self.database
-                    .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
-                    .await
-                    .map_err(job_error)?;
-                Ok(())
-            }
-            Err(JobHandlerError::Failed(error))
                 if operation.phase != StorageShrinkPhase::RollingBack =>
             {
-                let moving = operation.request.move_to.is_some();
-                if moving {
-                    // A failed DB response does not prove a phase update failed to commit.
-                    let Some(recorded) = self
-                        .database
-                        .latest_storage_shrink(workspace.id)
-                        .await
-                        .map_err(job_error)?
-                    else {
-                        return Ok(());
-                    };
-                    if recorded.id != operation.id || !recorded.phase.active() {
-                        return Ok(());
-                    }
-                    if recorded.switched != operation.switched || recorded.phase != operation.phase
-                    {
-                        return pending(
-                            "reloading the durable storage move phase after interruption",
-                        );
-                    }
-                }
-                operation.error = Some(error);
-                operation.updated_at = now;
-                if operation.phase == StorageShrinkPhase::Queued {
-                    self.database
-                        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
-                        .await
-                        .map_err(job_error)?;
-                    return self
-                        .finish_preflight_failure(&workspace, &mut operation, now)
-                        .await;
-                }
-                operation.phase = StorageShrinkPhase::RollingBack;
-                let update = if moving {
-                    ShrinkWorkspaceUpdate::Stopping
-                } else {
-                    rollback_begin(&operation)
-                };
-                self.database
-                    .save_storage_shrink(&operation, update)
+                self.recover_storage_failure(&workspace, &mut operation, error, now)
                     .await
-                    .map_err(job_error)?;
-                pending("migration failed; stopping and preserving recovery volumes")
             }
             result => result,
+        }
+    }
+
+    async fn recover_storage_failure(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        error: String,
+        now: i64,
+    ) -> Result<(), JobHandlerError> {
+        let phase = operation.phase;
+        let moving = operation.request.move_to.is_some();
+        if moving && phase != StorageShrinkPhase::Reclaiming {
+            // A failed DB response does not prove a phase update failed to commit.
+            let Some(recorded) = self
+                .database
+                .latest_storage_shrink(workspace.id)
+                .await
+                .map_err(job_error)?
+            else {
+                return Ok(());
+            };
+            if recorded.id != operation.id || !recorded.phase.active() {
+                return Ok(());
+            }
+            if recorded.switched != operation.switched || recorded.phase != phase {
+                return pending("reloading the durable storage move phase after interruption");
+            }
+        }
+
+        operation.error = Some(error);
+        operation.updated_at = now;
+        let update = match phase {
+            StorageShrinkPhase::Reclaiming => {
+                operation.phase = StorageShrinkPhase::Completed;
+                ShrinkWorkspaceUpdate::None
+            }
+            StorageShrinkPhase::Queued => ShrinkWorkspaceUpdate::None,
+            _ => {
+                operation.phase = StorageShrinkPhase::RollingBack;
+                if moving {
+                    ShrinkWorkspaceUpdate::Stopping
+                } else {
+                    rollback_begin(operation)
+                }
+            }
+        };
+        self.database
+            .save_storage_shrink(operation, update)
+            .await
+            .map_err(job_error)?;
+        match phase {
+            StorageShrinkPhase::Reclaiming => Ok(()),
+            StorageShrinkPhase::Queued => {
+                self.finish_preflight_failure(workspace, operation, now)
+                    .await
+            }
+            _ => pending("migration failed; stopping and preserving recovery volumes"),
         }
     }
 
