@@ -38,11 +38,14 @@ fn pvc_observation_uses_explicit_storage_role() {
         ..PersistentVolumeClaim::default()
     };
 
-    let observed = index_storage_pvcs(vec![
-        pvc("workspace-data-w-example-0", STORAGE_ROLE_HOME),
-        pvc("w-example-0-workspace-scratch", STORAGE_ROLE_TEMPORARY),
-        pvc("unclassified", "other"),
-    ]);
+    let observed = index_storage_pvcs(
+        &[
+            pvc("workspace-data-w-example-0", STORAGE_ROLE_HOME),
+            pvc("w-example-0-workspace-scratch", STORAGE_ROLE_TEMPORARY),
+            pvc("unclassified", "other"),
+        ],
+        &[],
+    );
     let storage = observed.get(&workspace_id).unwrap();
     assert_eq!(
         storage.persistent,
@@ -55,6 +58,56 @@ fn pvc_observation_uses_explicit_storage_role() {
             STORAGE_ROLE_TEMPORARY
         ))
     );
+
+    let mut active = pvc("current-scratch", STORAGE_ROLE_TEMPORARY);
+    active.metadata.uid = Some("current-uid".into());
+    active.status = Some(k8s_openapi::api::core::v1::PersistentVolumeClaimStatus {
+        phase: Some("Bound".into()),
+        ..Default::default()
+    });
+    let mut retained = pvc("retained-scratch", STORAGE_ROLE_TEMPORARY);
+    retained.metadata.uid = Some("retained-uid".into());
+    retained.status.clone_from(&active.status);
+    let mut workspace = Workspace {
+        id: workspace_id,
+        short_id: crate::workspace_runtime::workspace_short_id_for(workspace_id),
+        organization_id: Uuid::now_v7(),
+        owner_id: Uuid::now_v7(),
+        name: "Runtime storage".into(),
+        template_id: None,
+        node_pool: "default".into(),
+        node_name: None,
+        runtime: Default::default(),
+        home_volume_binding: None,
+        scratch_volume_binding: Some(crate::workspaces::WorkspaceHomeVolumeBinding {
+            namespace: "workspaces".into(),
+            claim_name: "current-scratch".into(),
+            claim_uid: "current-uid".into(),
+            capacity_gib: 10,
+        }),
+        template: crate::templates::WorkspaceTemplateSpec::standard(
+            "registry.example/dev:latest",
+            crate::workspaces::AccessMode::Internal,
+            Resources::default(),
+        ),
+        state: crate::workspaces::WorkspaceState::Stopped,
+        generation: 1,
+        created_at: 1,
+        updated_at: 1,
+    };
+    for claims in [
+        [active.clone(), retained.clone()],
+        [retained.clone(), active.clone()],
+    ] {
+        let indexed = index_storage_pvcs(&claims, std::slice::from_ref(&workspace));
+        assert_eq!(
+            indexed[&workspace_id].temporary,
+            StorageIdentity::from_claim(&active)
+        );
+    }
+    workspace.scratch_volume_binding.as_mut().unwrap().claim_uid = "mismatched-uid".into();
+    let indexed = index_storage_pvcs(&[active, retained], &[workspace]);
+    assert!(indexed[&workspace_id].temporary.is_none());
 }
 
 #[test]

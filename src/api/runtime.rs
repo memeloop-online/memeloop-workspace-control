@@ -246,7 +246,7 @@ async fn fetch_kubernetes_runtime(
             })
     }))
     .await?;
-    let mut storage_pvcs = index_storage_pvcs(pvc_list.items);
+    let mut storage_pvcs = index_storage_pvcs(&pvc_list.items, workspaces);
     for (id, identity) in bound_homes {
         storage_pvcs.entry(id).or_default().persistent = identity;
     }
@@ -313,7 +313,10 @@ fn index_pods(pods: &[Pod]) -> (PodRuntimeMap, WorkspaceNodeNameMap, ScratchBack
     (runtimes, node_names, scratch_backings)
 }
 
-fn index_storage_pvcs(pvcs: Vec<PersistentVolumeClaim>) -> WorkspaceStoragePvcMap {
+fn index_storage_pvcs(
+    pvcs: &[PersistentVolumeClaim],
+    workspaces: &[Workspace],
+) -> WorkspaceStoragePvcMap {
     let mut identities = WorkspaceStoragePvcMap::new();
     for pvc in pvcs {
         let Some(workspace_id) = object_workspace_id(&pvc.metadata.labels) else {
@@ -327,9 +330,15 @@ fn index_storage_pvcs(pvcs: Vec<PersistentVolumeClaim>) -> WorkspaceStoragePvcMa
             .map(String::as_str);
         let entry = identities.entry(workspace_id).or_default();
         match role {
-            Some(STORAGE_ROLE_HOME) => entry.persistent = StorageIdentity::from_claim(&pvc),
-            Some(STORAGE_ROLE_TEMPORARY) => entry.temporary = StorageIdentity::from_claim(&pvc),
+            Some(STORAGE_ROLE_HOME) => entry.persistent = StorageIdentity::from_claim(pvc),
+            Some(STORAGE_ROLE_TEMPORARY) => entry.temporary = StorageIdentity::from_claim(pvc),
             _ => {}
+        }
+    }
+    for workspace in workspaces {
+        if let Some(binding) = workspace.scratch_volume_binding.as_ref() {
+            identities.entry(workspace.id).or_default().temporary =
+                details::listed_bound_claim_identity(pvcs, binding);
         }
     }
     identities

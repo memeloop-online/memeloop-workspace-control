@@ -116,12 +116,12 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
         {canEditWorkspace && (running || stopped || item.storage_move) && <Button appearance="subtle" icon={<EditRegular />} onClick={() => onEditSettings(item)}>{t("editParameters")}</Button>}
       </div>
       <div className={styles.toolbarGroupEnd}>
-        {runtime && workspace.state !== "stopped" && <Button appearance={detailView === "status" ? "secondary" : "subtle"} icon={detailView === "status" ? <ChevronUpRegular /> : <ChevronDownRegular />} aria-expanded={detailView === "status"} aria-controls={statusId} onClick={() => toggleDetail("status")}>{t("runtimeStatus")}</Button>}
+        {runtime && !stopped && <Button appearance={detailView === "status" ? "secondary" : "subtle"} icon={detailView === "status" ? <ChevronUpRegular /> : <ChevronDownRegular />} aria-expanded={detailView === "status"} aria-controls={statusId} onClick={() => toggleDetail("status")}>{t("runtimeStatus")}</Button>}
         {runtime && <Button appearance={detailView === "events" ? "secondary" : "subtle"} icon={detailView === "events" ? <ChevronUpRegular /> : <ChevronDownRegular />} aria-expanded={detailView === "events"} aria-controls={eventsId} onClick={() => toggleDetail("events")}>{t("eventLog")}</Button>}
         {canDelete && !transition && !(workspace.state === "deleting" || workspace.state === "deleted") && <Button appearance="subtle" className={styles.dangerButton} icon={<DeleteRegular />} onClick={() => onAction(item, "delete")}>{t("delete")}</Button>}
       </div>
     </div>
-    {runtime && workspace.state !== "stopped" && detailView === "status" && <RuntimeStatus id={statusId} runtime={runtime} />}
+    {runtime && !stopped && detailView === "status" && <RuntimeStatus id={statusId} runtime={runtime} />}
     {detailView === "events" && <EventLog id={eventsId} runtime={runtime} loading={eventsLoading} locale={locale} />}
   </WorkspaceStatusCard>;
 }
@@ -141,17 +141,32 @@ async function openDesktop(api: ApiClient, workspaceId: string, mappingId: strin
 function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; runtime?: WorkspaceRuntimeStatus; locale: Locale }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
-  const isStopped = item.workspace.state === "stopped";
-  const usage = useMemo(() => runtime && !isStopped ? aggregateRuntimeUsage(runtime) : { cpuMillis: null, memoryMiB: null }, [isStopped, runtime]);
-  const resources = item.workspace.resources;
-  const persistent = isStopped ? undefined : runtime?.persistent_storage;
-  const temporary = isStopped ? undefined : runtime?.temporary_storage;
+  const { workspace } = item;
+  const stopped = workspace.state === "stopped";
+  const usage = useMemo(() => runtime && !stopped ? aggregateRuntimeUsage(runtime) : { cpuMillis: null, memoryMiB: null }, [stopped, runtime]);
+  const { resources } = workspace;
+  const cpuLimit = `${resources.cpu_millis}m`;
+  const memoryLimit = formatMemoryMiB(resources.memory_mib);
+  const configured = t("configuredAllocation");
+  const scratchReleased = stopped && !workspace.scratch_volume_binding;
+  const configuredResource = (label: string, value: string, caption: string) => <div className={styles.meter}>
+    <div className={styles.meterHeader}><Text>{label}</Text><Text className={styles.meterValue}>{value}</Text></div>
+    <Caption1 className={styles.meterHint}>{caption}</Caption1>
+  </div>;
   return <>
-    <ResourceMeter label="CPU" actual={formatCpuMillis(usage.cpuMillis)} requested={`${resources.cpu_millis}m`} percent={usagePercent(usage.cpuMillis, resources.cpu_millis)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
-    <ResourceMeter label={t("memory")} actual={formatMemoryMiB(usage.memoryMiB)} requested={`${formatMemoryMiB(resources.memory_mib)}`} percent={usagePercent(usage.memoryMiB, resources.memory_mib)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
-    <StorageMeter label={t("persistentDisk")} telemetry={persistent} configuredGiB={resources.disk_gib} locale={locale} />
-    <StorageMeter label={t("temporaryStorage")} telemetry={temporary} configuredGiB={item.workspace.storage_policy.temporary_storage_gib} locale={locale} statusOverride={isStopped ? t("temporaryStorageReleased") : undefined} />
-    {resources.gpu_count > 0 && <div className={styles.meter}><div className={styles.meterHeader}><Text>GPU</Text><Text className={styles.meterValue}>{resources.gpu_count} GPU</Text></div><Caption1 className={styles.meterHint}>{t("configuredAllocation")} · {t("gpuTelemetryUnavailable")}</Caption1></div>}
+    {stopped ? <>
+      {configuredResource("CPU", cpuLimit, configured)}
+      {configuredResource(t("memory"), memoryLimit, configured)}
+    </> : <>
+      <ResourceMeter label="CPU" actual={formatCpuMillis(usage.cpuMillis)} requested={cpuLimit} percent={usagePercent(usage.cpuMillis, resources.cpu_millis)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
+      <ResourceMeter label={t("memory")} actual={formatMemoryMiB(usage.memoryMiB)} requested={memoryLimit} percent={usagePercent(usage.memoryMiB, resources.memory_mib)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
+    </>}
+    <StorageMeter label={t("persistentDisk")} telemetry={runtime?.persistent_storage} configuredGiB={resources.disk_gib} locale={locale}
+      configuredCaption={stopped ? t("configuredCapacity") : undefined} />
+    <StorageMeter label={t("temporaryStorage")} telemetry={scratchReleased ? undefined : runtime?.temporary_storage}
+      configuredGiB={workspace.storage_policy.temporary_storage_gib} locale={locale}
+      configuredCaption={scratchReleased ? t("temporaryStorageReleased") : stopped ? t("configuredCapacity") : undefined} />
+    {resources.gpu_count > 0 && configuredResource("GPU", `${resources.gpu_count} GPU`, stopped ? configured : `${configured} · ${t("gpuTelemetryUnavailable")}`)}
   </>;
 }
 
