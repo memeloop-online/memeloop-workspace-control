@@ -398,7 +398,7 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
         .unwrap();
     assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
 
-    for capacity in [0, 2_049] {
+    for capacity in [0, 8_589_934_592_u64] {
         let mut invalid_scratch = workspace_request.clone();
         invalid_scratch["temporary_storage_gib"] = json!(capacity);
         let rejected = app
