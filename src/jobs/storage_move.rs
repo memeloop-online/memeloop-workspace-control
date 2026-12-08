@@ -3,47 +3,6 @@ use super::*;
 const LIVE_CUTOVER_SECONDS: i64 = 10 * 60;
 
 impl WorkspaceReconcileHandler {
-    pub(super) async fn recover_failed_storage_move(
-        &self,
-        workspace: &Workspace,
-        operation: &mut StorageShrinkOperation,
-        error: String,
-        now: i64,
-    ) -> Result<(), JobHandlerError> {
-        // A failed DB response does not prove a phase update failed to commit.
-        let Some(recorded) = self
-            .database
-            .latest_storage_shrink(workspace.id)
-            .await
-            .map_err(job_error)?
-        else {
-            return Ok(());
-        };
-        if recorded.id != operation.id || !recorded.phase.active() {
-            return Ok(());
-        }
-        if recorded.switched != operation.switched || recorded.phase != operation.phase {
-            return pending("reloading the durable storage move phase after interruption");
-        }
-        operation.error = Some(error);
-        operation.updated_at = now;
-        if operation.phase == StorageShrinkPhase::Queued {
-            self.database
-                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
-                .await
-                .map_err(job_error)?;
-            return self
-                .finish_preflight_failure(workspace, operation, now)
-                .await;
-        }
-        operation.phase = StorageShrinkPhase::RollingBack;
-        self.database
-            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::Stopping)
-            .await
-            .map_err(job_error)?;
-        pending("migration failed; stopping and preserving recovery volumes")
-    }
-
     pub(super) async fn prepare_storage_move(
         &self,
         workspace: &Workspace,
