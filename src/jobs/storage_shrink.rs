@@ -90,10 +90,26 @@ impl WorkspaceReconcileHandler {
             Err(JobHandlerError::Failed(error))
                 if operation.phase != StorageShrinkPhase::RollingBack =>
             {
-                if operation.request.move_to.is_some() {
-                    return self
-                        .recover_failed_storage_move(&workspace, &mut operation, error, now)
-                        .await;
+                let moving = operation.request.move_to.is_some();
+                if moving {
+                    // A failed DB response does not prove a phase update failed to commit.
+                    let Some(recorded) = self
+                        .database
+                        .latest_storage_shrink(workspace.id)
+                        .await
+                        .map_err(job_error)?
+                    else {
+                        return Ok(());
+                    };
+                    if recorded.id != operation.id || !recorded.phase.active() {
+                        return Ok(());
+                    }
+                    if recorded.switched != operation.switched || recorded.phase != operation.phase
+                    {
+                        return pending(
+                            "reloading the durable storage move phase after interruption",
+                        );
+                    }
                 }
                 operation.error = Some(error);
                 operation.updated_at = now;
@@ -107,8 +123,13 @@ impl WorkspaceReconcileHandler {
                         .await;
                 }
                 operation.phase = StorageShrinkPhase::RollingBack;
+                let update = if moving {
+                    ShrinkWorkspaceUpdate::Stopping
+                } else {
+                    rollback_begin(&operation)
+                };
                 self.database
-                    .save_storage_shrink(&operation, rollback_begin(&operation))
+                    .save_storage_shrink(&operation, update)
                     .await
                     .map_err(job_error)?;
                 pending("migration failed; stopping and preserving recovery volumes")
