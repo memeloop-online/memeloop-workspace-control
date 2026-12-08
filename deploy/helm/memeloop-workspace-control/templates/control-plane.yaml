@@ -61,6 +61,16 @@ spec:
                   fieldPath: metadata.name
             - name: MWC_REPLICA_COUNT
               value: {{ ternary "1" (.Values.replicaCount | toString) (eq .Values.mode "sqlite") | quote }}
+            {{- with .Values.runtimeSettings }}
+            {{- if ne .initialJobWorkerConcurrency nil }}
+            - name: MWC_INITIAL_JOB_WORKER_CONCURRENCY
+              value: {{ .initialJobWorkerConcurrency | toString | quote }}
+            {{- end }}
+            {{- if ne .initialCpuOvercommitRatio nil }}
+            - name: MWC_INITIAL_CPU_OVERCOMMIT_RATIO
+              value: {{ .initialCpuOvercommitRatio | toString | quote }}
+            {{- end }}
+            {{- end }}
             - name: MWC_KUBERNETES_ENABLED
               value: "true"
             - name: MWC_WORKSPACE_CLUSTER_ACCESS

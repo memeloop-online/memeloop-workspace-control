@@ -257,7 +257,7 @@ fn cpu_overcommit_is_optional_bounded_and_rounds_up_to_one_millicore() {
     let old = WorkspaceTemplateDocument::parse(&old_yaml).unwrap();
     assert_eq!(old.spec.cpu_overcommit_ratio, None);
     assert_eq!(old.spec.cpu_request_millis(1_000), 1_000);
-    for ratio in [1, 10, 1_000] {
+    for ratio in [1, 10, 1_001, u16::MAX] {
         spec.cpu_overcommit_ratio = Some(ratio);
         let document = WorkspaceTemplateDocument::new("overcommit", spec.clone());
         assert_eq!(
@@ -270,8 +270,6 @@ fn cpu_overcommit_is_optional_bounded_and_rounds_up_to_one_millicore() {
     assert_eq!(spec.cpu_request_millis(1), 1);
     assert_eq!(spec.cpu_request_millis(0), 1);
     assert_eq!(spec.cpu_request_millis(u64::MAX), u64::MAX.div_ceil(10));
-    for ratio in [0, 1_001] {
-        spec.cpu_overcommit_ratio = Some(ratio);
-        assert_eq!(spec.validate(), Err(TemplateError::CpuOvercommitRatio));
-    }
+    spec.cpu_overcommit_ratio = Some(0);
+    assert_eq!(spec.validate(), Err(TemplateError::CpuOvercommitRatio));
 }

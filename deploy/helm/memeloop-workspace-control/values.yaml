@@ -35,6 +35,12 @@ controlPlane:
   # is provisioned from node-local storage.
   nodeSelector: {}
 
+# Seeds the installation settings only if none have been saved. Unset fields use
+# the application defaults. Once initialized, edit settings in the MWC UI.
+runtimeSettings:
+  initialJobWorkerConcurrency: null
+  initialCpuOvercommitRatio: null
+
 # Optional OpenID Connect for the browser. Register the exact callback
 # `<origin>/api/v1/auth/oidc/callback` on the confidential IdP client.
 oidc:

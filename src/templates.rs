@@ -272,10 +272,7 @@ impl WorkspaceTemplateSpec {
         {
             return Err(TemplateError::PodResources);
         }
-        if self
-            .cpu_overcommit_ratio
-            .is_some_and(|ratio| !(1..=1_000).contains(&ratio))
-        {
+        if self.cpu_overcommit_ratio == Some(0) {
             return Err(TemplateError::CpuOvercommitRatio);
         }
         if !valid_workspace_user(&self.workspace_user)
@@ -413,7 +410,7 @@ pub enum TemplateError {
     Resources,
     #[error("Pod requests exceed workspace resource limits")]
     PodResources,
-    #[error("CPU overcommit ratio must be between 1 and 1000")]
+    #[error("CPU overcommit ratio must be positive")]
     CpuOvercommitRatio,
     #[error("workspace user or home path is invalid")]
     WorkspaceIdentity,

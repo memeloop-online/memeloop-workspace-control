@@ -30,7 +30,7 @@ async fn migrate_sqlite(pool: &SqlitePool, applied_at: i64) -> Result<(), Storag
         .fetch_one(&mut *transaction)
         .await?;
     match version {
-        Some(schema::SCHEMA_VERSION) | Some(32 | 33) => {}
+        Some(schema::SCHEMA_VERSION) | Some(32..=34) => {}
         Some(31) => {
             sqlx::query(
                 "ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT NOT NULL DEFAULT ''",
@@ -63,6 +63,17 @@ async fn migrate_sqlite(pool: &SqlitePool, applied_at: i64) -> Result<(), Storag
         sqlx::query("ALTER TABLE workspaces ADD COLUMN node_name TEXT")
             .execute(&mut *transaction)
             .await?;
+    }
+    if matches!(version, Some(31..=34)) {
+        for statement in [
+            "ALTER TABLE installation_runtime_settings RENAME TO installation_runtime_settings_v34",
+            schema::RUNTIME_SETTINGS_TABLE,
+            "INSERT INTO installation_runtime_settings (installation_id, job_worker_concurrency, updated_at, cpu_overcommit_ratio) \
+             SELECT installation_id, job_worker_concurrency, updated_at, cpu_overcommit_ratio FROM installation_runtime_settings_v34",
+            "DROP TABLE installation_runtime_settings_v34",
+        ] {
+            sqlx::query(statement).execute(&mut *transaction).await?;
+        }
     }
     if version != Some(schema::SCHEMA_VERSION) {
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES (?1, ?2)")
@@ -112,6 +123,17 @@ async fn migrate_postgres(
             .execute(&mut *transaction)
             .await?;
     }
+    if matches!(version, Some(31..=34)) {
+        sqlx::query(
+            "ALTER TABLE installation_runtime_settings \
+             DROP CONSTRAINT installation_runtime_settings_job_worker_concurrency_check, \
+             DROP CONSTRAINT installation_runtime_settings_cpu_overcommit_ratio_check, \
+             ADD CONSTRAINT installation_runtime_settings_job_worker_concurrency_check CHECK (job_worker_concurrency BETWEEN 1 AND 65535), \
+             ADD CONSTRAINT installation_runtime_settings_cpu_overcommit_ratio_check CHECK (cpu_overcommit_ratio BETWEEN 1 AND 65535)",
+        )
+        .execute(&mut *transaction)
+        .await?;
+    }
     if version != Some(schema::SCHEMA_VERSION) {
         sqlx::query("INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)")
             .bind(schema::SCHEMA_VERSION)
@@ -132,7 +154,7 @@ async fn prepare_postgres_schema(
     has_application_tables: i64,
 ) -> Result<(), StorageError> {
     match version {
-        Some(schema::SCHEMA_VERSION) | Some(32 | 33) => {}
+        Some(schema::SCHEMA_VERSION) | Some(32..=34) => {}
         Some(31) => {
             sqlx::query("ALTER TABLE workspace_port_mappings ADD COLUMN subdomain TEXT")
                 .execute(&mut *connection)

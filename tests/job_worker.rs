@@ -1138,12 +1138,10 @@ async fn worker_pool_admits_more_jobs_when_persisted_concurrency_changes() {
     handler.barrier.wait().await;
     task.await.unwrap().unwrap();
     assert_eq!(database.job_counts().await.unwrap().completed, 2);
-    for invalid in [0, 257] {
-        assert!(matches!(
-            database.set_job_worker_concurrency(invalid, 102).await,
-            Err(StorageError::InvalidJobWorkerConcurrency)
-        ));
-    }
+    assert!(matches!(
+        database.set_job_worker_concurrency(0, 102).await,
+        Err(StorageError::InvalidJobWorkerConcurrency)
+    ));
     assert_eq!(database.job_worker_concurrency().await.unwrap(), 2);
 }
 

@@ -1,4 +1,5 @@
 import { parse, stringify } from "yaml";
+import { MAX_U16 } from "../shared/integerRange.ts";
 import { MAX_VOLUME_GIB } from "../shared/volumeSize.ts";
 
 import type { AccessMode, EgressPolicy, WorkspacePlacement, WorkspaceStoragePolicy, WorkspaceTemplate } from "../types";
@@ -268,7 +269,7 @@ function parseDesktop(value: unknown): { internal_port: number; display_name?: s
 }
 
 function parseCpuOvercommitRatio(value: unknown): number {
-  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > 1000) {
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 1 || value > MAX_U16) {
     throw new TemplateDraftError("invalid_template_number");
   }
   return value;

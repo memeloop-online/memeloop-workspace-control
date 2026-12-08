@@ -505,14 +505,15 @@ async fn management_api_enforces_system_and_organization_boundaries() {
     let scaling: Value = body_json(scaling).await;
     assert_eq!(scaling["database_mode"], "sqlite");
     assert_eq!(scaling["configured_replicas"], 1);
-    assert_eq!(scaling["schema_version"], 34);
+    assert_eq!(scaling["schema_version"], 35);
     assert_eq!(scaling["job_worker_concurrency"], 32);
     assert_eq!(scaling["cpu_overcommit_ratio"], 10);
     let jobs_before = scaling["jobs"].clone();
     for (token, concurrency, expected) in [
         (MEMBER_TOKEN, 64, StatusCode::FORBIDDEN),
         (ADMIN_TOKEN, 0, StatusCode::BAD_REQUEST),
-        (ADMIN_TOKEN, 257, StatusCode::BAD_REQUEST),
+        (ADMIN_TOKEN, 65_536, StatusCode::UNPROCESSABLE_ENTITY),
+        (ADMIN_TOKEN, 257, StatusCode::OK),
         (ADMIN_TOKEN, 64, StatusCode::OK),
     ] {
         let response = app
@@ -529,7 +530,10 @@ async fn management_api_enforces_system_and_organization_boundaries() {
             .unwrap();
         assert_eq!(response.status(), expected);
         if expected == StatusCode::OK {
-            assert_eq!(body_json(response).await["job_worker_concurrency"], 64);
+            assert_eq!(
+                body_json(response).await["job_worker_concurrency"],
+                concurrency
+            );
         }
     }
     for (token, patch, expected, concurrency, ratio) in [
@@ -549,8 +553,8 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         ),
         (
             ADMIN_TOKEN,
-            json!({"cpu_overcommit_ratio": 1001}),
-            StatusCode::BAD_REQUEST,
+            json!({"cpu_overcommit_ratio": 65_536}),
+            StatusCode::UNPROCESSABLE_ENTITY,
             64,
             10,
         ),
@@ -570,19 +574,19 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         ),
         (
             ADMIN_TOKEN,
-            json!({"cpu_overcommit_ratio": 1000}),
+            json!({"cpu_overcommit_ratio": 1001}),
             StatusCode::OK,
             64,
-            1000,
+            1001,
         ),
         (
             ADMIN_TOKEN,
             json!({"job_worker_concurrency": 48}),
             StatusCode::OK,
             48,
-            1000,
+            1001,
         ),
-        (ADMIN_TOKEN, json!({}), StatusCode::BAD_REQUEST, 48, 1000),
+        (ADMIN_TOKEN, json!({}), StatusCode::BAD_REQUEST, 48, 1001),
     ] {
         let response = app
             .clone()

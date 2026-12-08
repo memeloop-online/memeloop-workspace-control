@@ -273,7 +273,7 @@ export interface ScalingStatus {
   configured_replicas: number;
   schema_version: number;
   job_worker_concurrency: number;
-  cpu_overcommit_ratio?: number;
+  cpu_overcommit_ratio: number;
   jobs: { pending: number; running: number; completed: number; failed: number };
 }
 
