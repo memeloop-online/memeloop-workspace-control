@@ -41,7 +41,7 @@ export function WorkspaceCreationForm(props: Props) {
   const styles = useWorkspaceStyles();
   const selectedTemplate = props.templates.find((template) => template.id === props.templateId);
   const [attempted, setAttempted] = useState(false);
-  const nameError = Array.from(props.name.trim()).length > 120 ? t("workspaceNameInvalid") : attempted && !props.name.trim() ? t("workspaceNameRequired") : undefined;
+  const nameError = attempted && !props.name.trim() ? t("workspaceNameRequired") : undefined;
   return <Card className={styles.createCard} appearance="filled-alternative">
     <form className={styles.formGrid} onSubmit={(event) => { setAttempted(true); props.onSubmit(event); }}>
     <Field label={t("name")} required validationState={nameError ? "error" : undefined} validationMessage={nameError}><Input value={props.name} onChange={(_, data) => props.onNameChange(data.value)} /></Field>

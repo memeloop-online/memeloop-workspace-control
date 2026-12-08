@@ -261,7 +261,7 @@ export function WorkspacePanel(props: Props) {
     event.preventDefault();
     if (!templateId) return props.onError(t("chooseTemplateError"));
     const trimmedName = name.trim();
-    if (!trimmedName || [...trimmedName].length > 120) return props.onError(t("workspaceNameInvalid"));
+    if (!trimmedName) return props.onError(t("workspaceNameRequired"));
     const resources = resourceDraft && {
       cpu_millis: Number(resourceDraft.cpu_millis),
       memory_mib: Number(resourceDraft.memory_mib),

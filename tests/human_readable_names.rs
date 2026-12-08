@@ -44,7 +44,7 @@ fn template_name_limit_does_not_limit_desktop_labels() {
 }
 
 #[tokio::test]
-async fn stored_display_names_accept_character_limits_and_reject_one_extra() {
+async fn stored_display_names_follow_their_field_rules() {
     let database = Database::connect("sqlite::memory:", "unicode-names".parse().unwrap())
         .await
         .unwrap();
@@ -129,7 +129,7 @@ async fn stored_display_names_accept_character_limits_and_reject_one_extra() {
             name
         );
         let pool = PutNodePool {
-            display_name: character.repeat(80),
+            display_name: character.repeat(121),
             placement: Default::default(),
             enabled: true,
         };
@@ -141,18 +141,10 @@ async fn stored_display_names_accept_character_limits_and_reject_one_extra() {
                 .display_name,
             pool.display_name
         );
-        let invalid_pool = PutNodePool {
-            display_name: character.repeat(81),
-            ..pool.clone()
-        };
-        assert!(matches!(
-            database.put_node_pool("unicode", &invalid_pool, 104).await,
-            Err(StorageError::InvalidNodePool)
-        ));
         let command = CreateWorkspace {
             organization_id: organization.id,
             owner_id: user.user_id,
-            name: format!("  {name}  "),
+            name: format!("  {too_long}  "),
             template_id: stored_template.id,
             resources: None,
             temporary_storage_gib: None,
@@ -162,25 +154,11 @@ async fn stored_display_names_accept_character_limits_and_reject_one_extra() {
         };
         assert_eq!(
             database
-                .create_workspace(command.clone(), true, user.user_id, 105)
+                .create_workspace(command, true, user.user_id, 105)
                 .await
                 .unwrap()
                 .name,
-            name
+            too_long
         );
-        assert!(matches!(
-            database
-                .create_workspace(
-                    CreateWorkspace {
-                        name: too_long,
-                        ..command
-                    },
-                    true,
-                    user.user_id,
-                    106,
-                )
-                .await,
-            Err(StorageError::InvalidWorkspace)
-        ));
     }
 }

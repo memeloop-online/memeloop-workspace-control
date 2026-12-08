@@ -190,7 +190,7 @@ fn apply(
         return Err(StorageError::WorkspaceSettingsUpdateConflict);
     }
     let name = update.name.trim();
-    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+    if name.is_empty() || name.chars().any(char::is_control) {
         return Err(StorageError::InvalidWorkspace);
     }
     let mut resources = workspace.template.resources;

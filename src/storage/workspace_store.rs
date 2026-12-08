@@ -260,7 +260,8 @@ impl Database {
         command: CreateWorkspace,
         options: WorkspaceCreationOptions<'_>,
     ) -> Result<Workspace, StorageError> {
-        if command.name.trim().is_empty() || command.name.trim().chars().count() > 120 {
+        let name = command.name.trim();
+        if name.is_empty() || name.chars().any(char::is_control) {
             return Err(StorageError::InvalidWorkspace);
         }
         let injection_refs = WorkspaceInjectionRefs {

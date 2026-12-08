@@ -259,8 +259,6 @@ const NAME_PATTERN = /^[a-z][a-z0-9-]{0,62}$/;
 const HOST_PATTERN = /^[A-Za-z0-9._-]{1,63}$/;
 const LABEL_KEY_PATTERN = /^[A-Za-z0-9/_\.-]{1,253}$/;
 const LABEL_VALUE_PATTERN = /^[A-Za-z0-9._-]{0,63}$/;
-// The backend caps display names at 80 characters and rejects control characters.
-const DISPLAY_NAME_MAX_CHARACTERS = 80;
 const CONTROL_CHARACTER = /\p{Cc}/u;
 
 function validLocationName(value: string): boolean {
@@ -284,25 +282,25 @@ export function parseSelectorLines(value: string): Record<string, string> | null
     if (!LABEL_KEY_PATTERN.test(key) || !LABEL_VALUE_PATTERN.test(label) || Object.hasOwn(selector, key)) return null;
     selector[key] = label;
   }
-  return Object.keys(selector).length <= 32 ? selector : null;
+  return selector;
 }
 
 export function parseHostLines(value: string): string[] | null {
-  const hosts: string[] = [];
+  const hosts = new Set<string>();
   for (const line of value.split("\n")) {
     const trimmed = line.trim();
     if (!trimmed) continue;
-    if (!HOST_PATTERN.test(trimmed) || hosts.includes(trimmed)) return null;
-    hosts.push(trimmed);
+    if (!HOST_PATTERN.test(trimmed) || hosts.has(trimmed)) return null;
+    hosts.add(trimmed);
   }
-  return hosts.length <= 128 ? hosts : null;
+  return [...hosts];
 }
 
 function parseDraft(draft: LocationDraft): { input: PutNodePoolInput } | { errors: Partial<Record<"name" | "displayName" | "hosts" | "selector", MessageKey>> } {
   const errors: Partial<Record<"name" | "displayName" | "hosts" | "selector", MessageKey>> = {};
   if (draft.creating && !validLocationName(draft.name)) errors.name = "runLocationNameInvalid";
   const displayName = draft.displayName;
-  if (!displayName.trim() || displayName !== displayName.trim() || Array.from(displayName).length > DISPLAY_NAME_MAX_CHARACTERS || CONTROL_CHARACTER.test(displayName)) errors.displayName = "runLocationDisplayNameInvalid";
+  if (!displayName.trim() || displayName !== displayName.trim() || CONTROL_CHARACTER.test(displayName)) errors.displayName = "runLocationDisplayNameInvalid";
   const requiredHosts = parseHostLines(draft.requiredHosts);
   const preferredHosts = parseHostLines(draft.preferredHosts);
   if (requiredHosts === null || preferredHosts === null) errors.hosts = "runLocationHostsInvalid";
