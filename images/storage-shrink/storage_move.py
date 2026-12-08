@@ -11,6 +11,7 @@ import stat
 import struct
 import subprocess
 import sys
+from threading import Thread
 import time
 import uuid
 from contextlib import ExitStack
@@ -110,24 +111,32 @@ def file_digest(path):
 
 def canonical_proof(root, claim_uid):
     digest = hashlib.sha256()
-    categories = {name: hashlib.sha256() for name in ("paths", "metadata", "content")}
+    fields = ("mode", "ownership", "mtime", "xattrs", "links")
+    categories = {name: hashlib.sha256() for name in ("paths", "metadata", "content", "root", *fields)}
     links = {}
     count = 0
     for relative, path, meta in entries(root):
         mode = meta.st_mode
-        row = [relative, mode, meta.st_uid, meta.st_gid, meta.st_mtime_ns, attributes(path)]
+        xattrs = attributes(path)
+        special = []
         first_link = relative
         if not stat.S_ISDIR(mode):
-            row.append(meta.st_nlink)
+            special.append(meta.st_nlink)
             if meta.st_nlink > 1:
                 first_link = links.setdefault((meta.st_dev, meta.st_ino), relative)
-                row.append(first_link)
+                special.append(first_link)
         if stat.S_ISLNK(mode):
-            row.append(os.readlink(path))
+            special.append(os.readlink(path))
         elif stat.S_ISCHR(mode) or stat.S_ISBLK(mode):
-            row.append(meta.st_rdev)
+            special.append(meta.st_rdev)
+        row = [relative, mode, meta.st_uid, meta.st_gid, meta.st_mtime_ns, xattrs, *special]
         categories["paths"].update(encoded([relative, stat.S_IFMT(mode)]) + b"\n")
-        categories["metadata"].update(encoded(row[1:]) + b"\n")
+        metadata_record = encoded(row[1:]) + b"\n"
+        categories["metadata"].update(metadata_record)
+        if not relative:
+            categories["root"].update(metadata_record)
+        for field, value in zip(fields, (mode, [meta.st_uid, meta.st_gid], meta.st_mtime_ns, xattrs, special)):
+            categories[field].update(encoded(value) + b"\n")
         if stat.S_ISREG(mode) and first_link == relative:
             content = [meta.st_size, file_digest(path)]
             row.extend(content)
@@ -141,7 +150,8 @@ def canonical_proof(root, claim_uid):
 
 
 def tar_process(arguments, **streams):
-    return subprocess.Popen(["tar", *arguments], stderr=subprocess.DEVNULL, **streams)
+    streams.setdefault("stderr", subprocess.DEVNULL)
+    return subprocess.Popen(["tar", *arguments], **streams)
 
 
 def send_archive(stream, root, progress):
@@ -161,6 +171,33 @@ def send_archive(stream, root, progress):
     send_frame(stream, b"")
 
 
+class ArchiveExtractionError(Exception):
+    def __init__(self, root, code, reason):
+        usage = os.statvfs(root)
+        self.details = {
+            "archive_exit_code": code,
+            "available_bytes": usage.f_bavail * usage.f_frsize,
+            "available_inodes": usage.f_favail,
+        }
+        self.reason = reason
+
+
+def tar_failure(pipe, category):
+    # Keep only a fixed category. Tar diagnostics contain workspace file names.
+    reasons = {
+        b"No space left on device": "archive-no-space",
+        b"Disk quota exceeded": "archive-quota",
+        b"Read-only file system": "archive-read-only",
+        b"Operation not permitted": "archive-permission",
+        b"Permission denied": "archive-permission",
+    }
+    for line in iter(lambda: pipe.readline(4096), b""):
+        message = line.rstrip(b"\n").rsplit(b": ", 1)[-1]
+        reason = reasons.get(message)
+        if reason and category[0] == "archive-extraction":
+            category[0] = reason
+
+
 def receive_archive(stream, root, progress):
     # A fresh ext4 volume can have an empty lost+found directory before the copy.
     try:
@@ -170,25 +207,44 @@ def receive_archive(stream, root, progress):
     with tar_process(
         ["--extract", "--zstd", "--file=-", f"--directory={root}", *TAR_METADATA, "--same-owner",
          "--same-permissions", "--delay-directory-restore"], stdin=subprocess.PIPE,
+        stderr=subprocess.PIPE, env={**os.environ, "LC_ALL": "C"},
     ) as archiver:
+        category = ["archive-extraction"]
+        diagnostics = Thread(target=tar_failure, args=(archiver.stderr, category))
+        diagnostics.start()
+
+        def close_input():
+            try:
+                archiver.stdin.close()
+            except BrokenPipeError:
+                pass
+
+        def finish():
+            close_input()
+            code = archiver.wait()
+            diagnostics.join()
+            if code:
+                raise ArchiveExtractionError(root, code, category[0])
+
         try:
             for block in frames(stream):
                 progress(len(block))
+                if archiver.stdin.closed:
+                    continue
                 # GNU tar may exit at the zero end-of-archive records before the
                 # decoder passes through the remaining end-of-archive padding.
                 try:
                     archiver.stdin.write(block)
                 except BrokenPipeError:
-                    continue
-            try:
-                archiver.stdin.close()
-            except BrokenPipeError:
-                pass
-            if archiver.wait() != 0:
-                raise ValueError("archive extraction failed")
+                    # Only clean tar completion allows draining end padding.
+                    finish()
+            finish()
         finally:
             if archiver.poll() is None:
                 archiver.kill()
+            # zstd may still hold stderr open until its input reaches EOF.
+            close_input()
+            diagnostics.join()
 
 
 def send_sockets(stream, root):
@@ -377,6 +433,8 @@ class Move:
 
 
 def failure_reason(error):
+    if isinstance(error, ArchiveExtractionError):
+        return error.reason
     if isinstance(error, ssl.SSLCertVerificationError):
         return "certificate-rejected"
     if isinstance(error, ssl.SSLError):
@@ -412,6 +470,7 @@ def main():
             "role": role if role in ("import", "export") else "unknown",
             "stage": move.stage if move else "configuration",
             "reason": failure_reason(error),
+            **(error.details if isinstance(error, ArchiveExtractionError) else {}),
         })
         TERMINATION.write_bytes(evidence)
         print(evidence.decode("ascii"), file=sys.stderr, flush=True)

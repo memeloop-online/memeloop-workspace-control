@@ -853,6 +853,11 @@ fn move_helper_failure(side: Side, pod: &Pod) -> String {
             Some("ECONNRESET") => "connection reset (ECONNRESET)",
             Some("EHOSTUNREACH") => "destination host unreachable",
             Some("ENETUNREACH") => "destination network unreachable",
+            Some("archive-no-space") => "destination filesystem ran out of space",
+            Some("archive-quota") => "destination filesystem quota was reached",
+            Some("archive-read-only") => "destination filesystem was read-only",
+            Some("archive-permission") => "destination filesystem denied an archive operation",
+            Some("archive-extraction") => "archive extraction failed",
             _ => return Some(format!(" while {stage}")),
         };
         Some(format!(" while {stage}: {reason}"))
@@ -916,6 +921,19 @@ fn record_move_evidence(
             ["paths", "metadata", "content"].map(|category| {
                 proof_category_differs(source_categories, replacement_categories, category)
             });
+        let metadata_fields = [
+            ("mode", "permissions"),
+            ("ownership", "ownership"),
+            ("mtime", "modification times"),
+            ("xattrs", "ACLs or extended attributes"),
+            ("links", "links or device metadata"),
+        ]
+        .into_iter()
+        .filter_map(|(field, label)| {
+            (proof_category_differs(source_categories, replacement_categories, field) == Some(true))
+                .then_some(label)
+        })
+        .collect::<Vec<_>>();
         tracing::warn!(
             operation_id = %operation.id,
             volume_role = role.as_str(),
@@ -924,6 +942,8 @@ fn record_move_evidence(
             paths_differ,
             metadata_differ,
             content_differ,
+            root_metadata_differs = proof_category_differs(source_categories, replacement_categories, "root"),
+            metadata_fields = ?metadata_fields,
             "storage move volume proofs differ"
         );
         mismatch.get_or_insert_with(|| {
@@ -937,9 +957,14 @@ fn record_move_evidence(
             if let [Some(paths), Some(metadata), Some(content)] = differences
                 && (paths || metadata || content)
             {
+                let metadata_label = if !paths && !metadata_fields.is_empty() {
+                    format!("file metadata: {}", metadata_fields.join(", "))
+                } else {
+                    "file metadata".into()
+                };
                 let categories = [
                     paths.then_some("file paths or types"),
-                    metadata.then_some("file metadata"),
+                    metadata.then_some(metadata_label.as_str()),
                     content.then_some("file content"),
                 ]
                 .into_iter()

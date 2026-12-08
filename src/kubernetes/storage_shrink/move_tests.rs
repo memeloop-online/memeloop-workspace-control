@@ -208,8 +208,8 @@ fn failed_move_reports_the_mismatch_category_without_verifying_either_volume() {
         }
         json!({"operation_id": operation.id, "role": side.name(), "volumes": volumes}).to_string()
     };
-    let source =
-        json!({"paths": "a".repeat(64), "metadata": "b".repeat(64), "content": "c".repeat(64)});
+    let source = json!({"paths": "a".repeat(64), "metadata": "b".repeat(64),
+        "content": "c".repeat(64), "mtime": "e".repeat(64)});
     let export_message = receipt(Side::Export, &"e".repeat(64), &source);
     let changed = |key: &str| {
         let mut categories = source.clone();
@@ -218,6 +218,8 @@ fn failed_move_reports_the_mismatch_category_without_verifying_either_volume() {
     };
     let mut malformed = changed("metadata");
     malformed["content"] = json!(1);
+    let mut changed_mtime = changed("metadata");
+    changed_mtime["mtime"] = json!("d".repeat(64));
     let unspecified =
         "temporary storage move metadata or content checksums differ with matching entry counts";
     let cases = [
@@ -228,6 +230,10 @@ fn failed_move_reports_the_mismatch_category_without_verifying_either_volume() {
         (
             changed("metadata"),
             "temporary storage move checksums differ (file metadata)",
+        ),
+        (
+            changed_mtime,
+            "temporary storage move checksums differ (file metadata: modification times)",
         ),
         (
             changed("content"),
