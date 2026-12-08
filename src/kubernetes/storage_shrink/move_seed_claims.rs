@@ -89,30 +89,7 @@ impl KubernetesCoordinator {
         if spec.access_modes != source_spec.access_modes {
             return Err("move seed access modes differ from the source PVC".into());
         }
-        seed_binding(source, name, claim.metadata)
-    }
-
-    pub(crate) async fn find_move_seed_claim(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-        role: &str,
-    ) -> Result<Option<WorkspaceHomeVolumeBinding>, MoveError> {
-        let volume = seed_volume(workspace, operation, role)?;
-        let name = seed_claim_name(operation, role);
-        let claims = Api::<PersistentVolumeClaim>::namespaced(
-            self.client.clone(),
-            workspace.runtime.namespace(),
-        );
-        let Some(claim) = claims.get_opt(&name).await.map_err(MoveError::Observe)? else {
-            return Ok(None);
-        };
-        self.validate_seed_claim(workspace, operation, role, &claim)?;
-        let source = volume
-            .source
-            .as_ref()
-            .ok_or("move seed source is missing")?;
-        Ok(Some(seed_binding(source, name, claim.metadata)?))
+        seed_binding(source, name, &claim.metadata)
     }
 
     pub(crate) async fn remove_move_seed_claim(
@@ -120,49 +97,66 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
         role: &str,
-        seed: &WorkspaceHomeVolumeBinding,
     ) -> Result<bool, MoveError> {
-        let volume = seed_volume(workspace, operation, role)?;
-        let source = volume
+        let source = seed_volume(workspace, operation, role)?
             .source
             .as_ref()
             .ok_or("move seed source is missing")?;
-        if !seed.is_valid()
-            || seed.namespace != workspace.runtime.namespace()
-            || seed.claim_name != seed_claim_name(operation, role)
-            || seed.capacity_gib != source.capacity_gib
-            || [
-                operation.home.source.as_ref(),
-                operation.home.destination.as_ref(),
-                operation.temporary.source.as_ref(),
-                operation.temporary.destination.as_ref(),
-                workspace.home_volume_binding.as_ref(),
-                workspace.scratch_volume_binding.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|binding| {
-                binding.claim_name == seed.claim_name || binding.claim_uid == seed.claim_uid
-            })
-        {
-            return Err("refusing to remove a claim other than this operation's move seed".into());
+        let name = seed_claim_name(operation, role);
+        let recorded = operation.move_seeds.get(role);
+        let wrong_seed = "refusing to remove a claim other than this operation's move seed";
+        let valid_binding = |seed: &WorkspaceHomeVolumeBinding| {
+            seed.is_valid()
+                && seed.namespace == workspace.runtime.namespace()
+                && seed.claim_name == name
+                && seed.capacity_gib == source.capacity_gib
+                && ![
+                    operation.home.source.as_ref(),
+                    operation.home.destination.as_ref(),
+                    operation.temporary.source.as_ref(),
+                    operation.temporary.destination.as_ref(),
+                    workspace.home_volume_binding.as_ref(),
+                    workspace.scratch_volume_binding.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|binding| {
+                    binding.claim_name == seed.claim_name || binding.claim_uid == seed.claim_uid
+                })
+        };
+        if recorded.is_some_and(|seed| !valid_binding(seed)) {
+            return Err(wrong_seed.into());
         }
 
-        let claims = Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &seed.namespace);
-        let Some(claim) = claims
-            .get_opt(&seed.claim_name)
-            .await
-            .map_err(MoveError::Observe)?
-        else {
+        let claims = Api::<PersistentVolumeClaim>::namespaced(
+            self.client.clone(),
+            workspace.runtime.namespace(),
+        );
+        let Some(claim) = claims.get_opt(&name).await.map_err(MoveError::Observe)? else {
             return Ok(true);
         };
-        if claim.metadata.uid.as_ref() != Some(&seed.claim_uid) {
+        let deleting = claim.metadata.deletion_timestamp.is_some();
+        if recorded.is_some_and(|seed| claim.metadata.uid.as_ref() != Some(&seed.claim_uid)) {
             return Err("move seed claim UID changed; refusing removal".into());
         }
-        if claim.metadata.deletion_timestamp.is_some() {
+        if deleting && recorded.is_some() {
             return Ok(false);
         }
         let spec = self.validate_seed_claim(workspace, operation, role, &claim)?;
+        let discovered;
+        let seed = if let Some(seed) = recorded {
+            seed
+        } else {
+            // A crash between PVC creation and recording its UID leaves a discoverable seed.
+            discovered = seed_binding(source, name.clone(), &claim.metadata)?;
+            if !valid_binding(&discovered) {
+                return Err(wrong_seed.into());
+            }
+            &discovered
+        };
+        if deleting {
+            return Ok(false);
+        }
         if spec.volume_name.is_some() {
             let identity = self.shrink_volume_identity(workspace, seed).await?;
             if identity.csi_driver != "topolvm.io" {
@@ -272,12 +266,15 @@ impl KubernetesCoordinator {
 fn seed_binding(
     source: &WorkspaceHomeVolumeBinding,
     name: String,
-    metadata: ObjectMeta,
+    metadata: &ObjectMeta,
 ) -> Result<WorkspaceHomeVolumeBinding, MoveError> {
     Ok(WorkspaceHomeVolumeBinding {
         namespace: source.namespace.clone(),
         claim_name: name,
-        claim_uid: metadata.uid.ok_or("move seed claim UID is missing")?,
+        claim_uid: metadata
+            .uid
+            .clone()
+            .ok_or("move seed claim UID is missing")?,
         capacity_gib: source.capacity_gib,
     })
 }

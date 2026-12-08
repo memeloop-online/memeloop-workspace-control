@@ -179,21 +179,11 @@ impl WorkspaceReconcileHandler {
                 if volume(operation, role).source.is_none() {
                     continue;
                 }
-                let seed = match operation.move_seeds.get(role) {
-                    Some(recorded) => Some(recorded.clone()),
-                    None => self
-                        .coordinator
-                        .find_move_seed_claim(workspace, operation, role)
-                        .await
-                        .map_err(job_error)?,
-                };
-                if let Some(seed) = seed {
-                    gone &= self
-                        .coordinator
-                        .remove_move_seed_claim(workspace, operation, role, &seed)
-                        .await
-                        .map_err(job_error)?;
-                }
+                gone &= self
+                    .coordinator
+                    .remove_move_seed_claim(workspace, operation, role)
+                    .await
+                    .map_err(job_error)?;
             }
         }
         Ok(gone)
