@@ -426,9 +426,9 @@ async fn deleting_port_mapping_revokes_its_tickets_and_sessions() {
 }
 
 #[tokio::test]
-async fn port_mapping_creation_rejects_forbidden_and_invalid_ports() {
+async fn port_mapping_creation_accepts_low_ports_and_rejects_reserved_or_zero_ports() {
     let (database, organization_id, workspace_id, user_id) = seeded_database().await;
-    for port in [22, 2222, 8080, 8443] {
+    for port in [0, 22, 2222, 3389, 7681, 8080, 8081, 8443] {
         assert!(matches!(
             database
                 .create_port_mapping(
@@ -444,12 +444,11 @@ async fn port_mapping_creation_rejects_forbidden_and_invalid_ports() {
             Err(StorageError::InvalidPortMappingPort)
         ));
     }
-    assert!(matches!(
-        database
-            .create_port_mapping(organization_id, workspace_id, 1, None, None, user_id, 110)
-            .await,
-        Err(StorageError::InvalidPortMappingPort)
-    ));
+    let mapping = database
+        .create_port_mapping(organization_id, workspace_id, 1, None, None, user_id, 110)
+        .await
+        .unwrap();
+    assert_eq!(mapping.internal_port, 1);
 }
 
 #[tokio::test]
