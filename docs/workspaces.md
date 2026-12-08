@@ -68,8 +68,7 @@ Templates define a class of workspaces. Key fields of `spec`:
 | `placement` | `allowed_node_pools` and `default_node_pool` scheduling constraints. |
 | `desktop` | Optional browser desktop endpoint. |
 
-Templates can be enabled or disabled without deletion, and updated through
-`PUT /api/v1/templates/{template_id}`.
+Update a template with `PUT /api/v1/templates/{template_id}`. Delete it when no workspace references it.
 
 ## Storage
 

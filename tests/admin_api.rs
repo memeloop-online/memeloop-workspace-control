@@ -390,25 +390,6 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         StatusCode::FORBIDDEN
     );
 
-    let disabled = app
-        .clone()
-        .oneshot(
-            authenticated(
-                Request::put(format!("/api/v1/templates/{template_id}/enabled")),
-                ADMIN_TOKEN,
-            )
-            .header("content-type", "application/json")
-            .header("idempotency-key", "disable-standard-template")
-            .body(Body::from(json!({"enabled": false}).to_string()))
-            .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(disabled.status(), StatusCode::OK);
-    let disabled = body_json(disabled).await;
-    assert_eq!(disabled["enabled"], false);
-    assert_eq!(disabled["yaml"], saved["yaml"]);
-
     let deleted_template = app
         .clone()
         .oneshot(

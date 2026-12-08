@@ -284,8 +284,12 @@ async fn rejects_not_allowed_disabled_and_stale_without_snapshot_change() {
     ));
     allow_new_pool(&database, &stopped).await;
     let template_id = stopped.template_id.unwrap();
-    database
-        .set_workspace_template_enabled(template_id, false, true, 8)
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!("SQLite test fixture");
+    };
+    sqlx::query("UPDATE workspace_templates SET enabled = 0 WHERE id = ?1")
+        .bind(template_id.to_string())
+        .execute(pool)
         .await
         .unwrap();
     assert!(matches!(
@@ -294,8 +298,9 @@ async fn rejects_not_allowed_disabled_and_stale_without_snapshot_change() {
             .await,
         Err(StorageError::TemplateNotFound)
     ));
-    database
-        .set_workspace_template_enabled(template_id, true, true, 10)
+    sqlx::query("UPDATE workspace_templates SET enabled = 1 WHERE id = ?1")
+        .bind(template_id.to_string())
+        .execute(pool)
         .await
         .unwrap();
     assert!(matches!(

@@ -215,10 +215,30 @@ async fn creation_preview_rejects_disabled_foreign_and_token_restricted_template
         .await
         .unwrap();
     assert_eq!(foreign.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    database
-        .set_workspace_template_enabled(templates[1].id, false, true, 6)
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!("SQLite test fixture");
+    };
+    sqlx::query("UPDATE workspace_templates SET enabled = 0 WHERE id = ?1")
+        .bind(templates[1].id.to_string())
+        .execute(pool)
         .await
         .unwrap();
+    let catalog = app
+        .clone()
+        .oneshot(request(
+            Method::GET,
+            &format!("/api/v1/templates?organization_id={organization}"),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (status, body) = response_body(catalog).await;
+    assert_eq!(status, StatusCode::OK);
+    let catalog: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let catalog = catalog.as_array().unwrap();
+    assert_eq!(catalog.len(), 1);
+    assert_eq!(catalog[0]["id"], templates[0].id.to_string());
     let disabled = app
         .clone()
         .oneshot(request(

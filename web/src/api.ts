@@ -361,12 +361,6 @@ export class ApiClient {
     });
   }
 
-  setTemplateEnabled(templateId: string, enabled: boolean): Promise<WorkspaceTemplate> {
-    return this.request(`/api/v1/templates/${templateId}/enabled`, {
-      method: "PUT", body: JSON.stringify({ enabled }), idempotent: true,
-    });
-  }
-
   deleteTemplate(templateId: string): Promise<void> {
     return this.request(`/api/v1/templates/${templateId}`, { method: "DELETE" });
   }

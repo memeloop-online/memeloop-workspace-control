@@ -40,12 +40,10 @@ from referencing it.
 ## Templates
 
 Templates are the unit users create workspaces from (see
-[Workspaces](./workspaces.md)). Administrators create, update, enable,
-disable, and delete them:
+[Workspaces](./workspaces.md)). Administrators can create, update, and delete templates. A template can be deleted when no workspace references it:
 
 - `GET /api/v1/templates` / `POST /api/v1/templates`
 - `PUT /api/v1/templates/{template_id}` / `DELETE /api/v1/templates/{template_id}`
-- `PUT /api/v1/templates/{template_id}/enabled`
 
 ## Users and organizations
 
