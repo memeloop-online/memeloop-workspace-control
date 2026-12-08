@@ -36,7 +36,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         let storage = Api::<StorageClass>::all(self.client.clone())
             .get(&self.builder.scratch_storage_class_name)
             .await
@@ -68,7 +68,19 @@ impl KubernetesCoordinator {
         } else if operation.resume {
             return Err("running workspace has no temporary volume to preserve".to_owned());
         }
-        Ok(())
+        Ok(operation
+            .temporary
+            .source_volume
+            .as_ref()
+            .is_some_and(|volume| {
+                volume.csi_driver == "topolvm.io"
+                    && volume.storage_class_name == self.builder.scratch_storage_class_name
+                    && storage.parameters.as_ref().and_then(|parameters| {
+                        parameters
+                            .get("csi.storage.k8s.io/fstype")
+                            .map(String::as_str)
+                    }) == Some("xfs")
+            }))
     }
 
     pub(crate) async fn check_scratch_runtime_upgrade_source(
@@ -205,6 +217,12 @@ impl KubernetesCoordinator {
         let node = self
             .move_volume_node(workspace, source, original, None)
             .await?;
+        if operation.scratch_layout_token.is_some() {
+            if source != destination || original != replacement {
+                return Err("temporary volume identity changed during layout conversion".to_owned());
+            }
+            return Ok(Some(node));
+        }
         if self
             .move_volume_node(workspace, destination, replacement, None)
             .await?

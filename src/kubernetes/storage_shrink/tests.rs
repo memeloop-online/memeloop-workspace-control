@@ -356,6 +356,50 @@ fn helper_manifests_survive_api_server_scalar_omission() {
 }
 
 #[test]
+fn layout_helpers_mount_only_the_original_claim_read_write() {
+    let workspace = workspace();
+    let mut operation = operation(&workspace);
+    operation.enable_scratch_layout_reuse().unwrap();
+    let source = binding("original-tmp", 11);
+    for (stage, action) in [
+        (ShrinkPodStage::PrepareLayout, "prepare"),
+        (ShrinkPodStage::RestoreLayout, "restore"),
+    ] {
+        let desired = migration_pod(
+            &operation,
+            metadata(stage.name()),
+            stage,
+            &source,
+            Some(&source),
+            "approved-image",
+        )
+        .unwrap();
+        let defaulted = server_defaulted_helper(desired.clone());
+        validate_helper_spec(&defaulted, &desired).unwrap();
+        let spec = defaulted.spec.unwrap();
+        let claims: Vec<_> = spec
+            .volumes
+            .unwrap()
+            .into_iter()
+            .filter_map(|volume| volume.persistent_volume_claim)
+            .collect();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].claim_name, source.claim_name);
+        assert_ne!(claims[0].read_only, Some(true));
+        let container = &spec.containers[0];
+        assert_eq!(container.args.as_ref().unwrap()[1], action);
+        assert_eq!(
+            container.volume_mounts.as_ref().unwrap()[0].mount_path,
+            "/source"
+        );
+        assert_ne!(
+            container.volume_mounts.as_ref().unwrap()[0].read_only,
+            Some(true)
+        );
+    }
+}
+
+#[test]
 fn canonical_helper_validation_rejects_command_env_and_security_drift() {
     let workspace = workspace();
     let operation = operation(&workspace);

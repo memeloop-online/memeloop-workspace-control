@@ -1120,7 +1120,7 @@ async fn ready_scratch_upgrade() -> (Database, Workspace, StorageShrinkOperation
     let names = WorkspaceResourceNames::for_prefix(&format!("w-{}", ready.short_id));
     let claim = names.scratch_pvc();
     let configured = ready.template.storage_policy.temporary_storage_gib;
-    operation.temporary.source_volume = Some(scratch_identity(&claim, "old-scratch"));
+    operation.temporary.source_volume = Some(scratch_identity(&claim, "managed-scratch"));
     operation.temporary.source = Some(binding(&claim, configured + 2));
     operation.temporary.target_gib = Some(configured + 2);
     assert!(matches!(
@@ -1134,6 +1134,7 @@ async fn ready_scratch_upgrade() -> (Database, Workspace, StorageShrinkOperation
     assert!(untouched.scratch_volume_binding.is_none());
     operation.temporary.source = Some(binding(&claim, configured));
     operation.temporary.target_gib = Some(configured);
+    operation.enable_scratch_layout_reuse().unwrap();
     database
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
         .await
@@ -1151,20 +1152,81 @@ async fn ready_scratch_upgrade() -> (Database, Workspace, StorageShrinkOperation
 }
 
 #[tokio::test]
-async fn ready_scratch_runtime_upgrade_resumes_on_verified_same_size_scratch() {
+async fn ready_scratch_runtime_upgrade_resumes_on_verified_original_scratch() {
     use StorageShrinkPhase as Phase;
     let (database, ready, mut operation) = ready_scratch_upgrade().await;
-    let destination = format!("shrink-{}-temporary", operation.id.simple());
-    operation.temporary.destination = Some(binding(
-        &destination,
-        operation.temporary.target_gib.unwrap(),
+    let recorded = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let token = operation.scratch_layout_token.as_deref().unwrap();
+    assert_eq!(token.len(), 32);
+    assert!(
+        token
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    );
+    assert_eq!(Uuid::parse_str(token).unwrap().get_version_num(), 4);
+    assert_eq!(recorded.scratch_layout_token.as_deref(), Some(token));
+    assert!(
+        serde_json::to_value(recorded.public_status())
+            .unwrap()
+            .get("scratch_layout_token")
+            .is_none()
+    );
+
+    let mut changed_token = operation.clone();
+    changed_token.scratch_layout_token = None;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&changed_token, ShrinkWorkspaceUpdate::None)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
     ));
-    operation.temporary.destination_volume =
-        Some(scratch_identity(&destination, "managed-scratch"));
-    operation.temporary.used_bytes = Some(2 << 30);
-    operation.temporary.used_inodes = Some(500);
-    operation.temporary.verified = true;
+
+    operation.temporary.destination = operation.temporary.source.clone();
+    operation.temporary.destination_volume = operation.temporary.source_volume.clone();
     operation.phase = Phase::Switching;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+            .await,
+        Err(StorageError::InvalidWorkspaceScratchRuntimeUpgrade)
+    ));
+    operation.temporary.verified = true;
+    let mut wrong_claim = operation.clone();
+    wrong_claim
+        .temporary
+        .destination
+        .as_mut()
+        .unwrap()
+        .claim_uid
+        .push_str("-wrong");
+    let mut wrong_pv = operation.clone();
+    wrong_pv
+        .temporary
+        .destination_volume
+        .as_mut()
+        .unwrap()
+        .pv_uid
+        .push_str("-wrong");
+    let mut wrong_handle = operation.clone();
+    wrong_handle
+        .temporary
+        .destination_volume
+        .as_mut()
+        .unwrap()
+        .csi_volume_handle
+        .push_str("-wrong");
+    for wrong in [wrong_claim, wrong_pv, wrong_handle] {
+        assert!(matches!(
+            database
+                .save_storage_shrink(&wrong, ShrinkWorkspaceUpdate::None)
+                .await,
+            Err(StorageError::InvalidWorkspaceScratchRuntimeUpgrade)
+        ));
+    }
     database
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
         .await
@@ -1230,6 +1292,31 @@ async fn failed_ready_scratch_runtime_upgrade_restarts_the_original_runtime_and_
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
         .await
         .unwrap();
+    let mut failed = operation.clone();
+    failed.phase = StorageShrinkPhase::Failed;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&failed, ShrinkWorkspaceUpdate::Rollback)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    operation.scratch_layout_restored = true;
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let recorded = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(recorded.scratch_layout_restored);
+    assert!(
+        serde_json::to_value(recorded.public_status())
+            .unwrap()
+            .get("scratch_layout_restored")
+            .is_none()
+    );
     operation.phase = StorageShrinkPhase::Failed;
     database
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Rollback)
@@ -1248,6 +1335,58 @@ async fn failed_ready_scratch_runtime_upgrade_restarts_the_original_runtime_and_
                 .unwrap()["generation"]
                 == recovery.generation
     }));
+    assert!(!database.storage_shrink_active(ready.id).await.unwrap());
+}
+
+#[tokio::test]
+async fn failed_resume_keeps_the_managed_runtime_and_original_scratch_stopped() {
+    use ShrinkWorkspaceUpdate as Update;
+    use StorageShrinkPhase as Phase;
+
+    let (database, ready, mut operation) = ready_scratch_upgrade().await;
+    operation.temporary.destination = operation.temporary.source.clone();
+    operation.temporary.destination_volume = operation.temporary.source_volume.clone();
+    operation.temporary.verified = true;
+    operation.phase = Phase::Switching;
+    database
+        .save_storage_shrink(&operation, Update::None)
+        .await
+        .unwrap();
+    operation.switched = true;
+    operation.phase = Phase::Resuming;
+    database
+        .save_storage_shrink(&operation, Update::Switch)
+        .await
+        .unwrap();
+    database
+        .save_storage_shrink(&operation, Update::Resume)
+        .await
+        .unwrap();
+    operation.phase = Phase::RollingBack;
+    database
+        .save_storage_shrink(&operation, Update::Stopping)
+        .await
+        .unwrap();
+    operation.phase = Phase::Failed;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&operation, Update::Rollback)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    database
+        .save_storage_shrink(&operation, Update::Stopped)
+        .await
+        .unwrap();
+
+    let stopped = database.get_workspace(ready.id).await.unwrap();
+    assert_eq!(stopped.state, WorkspaceState::Stopped);
+    assert_eq!(
+        stopped.template.runtime_class_name.as_deref(),
+        Some("mwc-native")
+    );
+    assert_eq!(stopped.scratch_volume_binding, operation.temporary.source);
+    assert_eq!(stopped.home_volume_binding, ready.home_volume_binding);
     assert!(!database.storage_shrink_active(ready.id).await.unwrap());
 }
 

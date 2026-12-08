@@ -762,6 +762,52 @@ jq -e '.workers_recovered and (.previous_buildkit_still_holds_lock|not)' "$stock
 jq -e --arg id "$stock_container" 'all(.holders[]; all(.cgroup[]; endswith("/cri-containerd-"+$id+".scope")|not))' "$stock_out/lock-after.json"
 kube delete pod "$stock_pod" --wait=true --timeout=120s
 
+convert_fixture_scratch() {
+ local claim="$1" evidence="$2" old_pod=mwc-flat-scratch old_uid pv publish inode claim_uid
+ kube apply -n "$namespace" -f - <<YAML
+apiVersion: v1
+kind: Pod
+metadata: {name: $old_pod}
+spec:
+  automountServiceAccountToken: false
+  containers:
+    - name: sentinel
+      image: $workspace_image
+      imagePullPolicy: Never
+      command: ["sleep", "600"]
+      volumeMounts: [{name: scratch, mountPath: /source}]
+  volumes: [{name: scratch, persistentVolumeClaim: {claimName: $claim}}]
+YAML
+ kube wait -n "$namespace" --for=condition=Ready "pod/$old_pod" --timeout=180s
+ old_uid="$(kube get pod -n "$namespace" "$old_pod" -o jsonpath='{.metadata.uid}')"
+ claim_uid="$(kube get pvc -n "$namespace" "$claim" -o jsonpath='{.metadata.uid}')"
+ pv="$(kube get pvc -n "$namespace" "$claim" -o jsonpath='{.spec.volumeName}')"
+ publish="/var/lib/kubelet/pods/$old_uid/volumes/kubernetes.io~csi/$pv/mount"
+ test "$(findmnt -n -o FSTYPE -T "$publish")" = xfs
+ mkdir "$publish/tmp" "$publish/data"
+ printf original-flat > "$publish/tmp/mwc-layout-sentinel"
+ ln "$publish/tmp/mwc-layout-sentinel" "$publish/runtime-private"
+ chown 65533:65533 "$publish"
+ inode="$(stat -c '%i' "$publish/tmp/mwc-layout-sentinel")"
+ # The stock fixture has no writer. Invoke the shipped helper on its real
+ # CSI publish, then unpublish before launching the managed RuntimeClass.
+ python3 -I - "$GITHUB_WORKSPACE/src/kubernetes/storage_shrink/scratch_layout.py" "$publish" <<'PYTHON'
+import os, runpy, sys
+
+apply = runpy.run_path(sys.argv[1])["apply_layout"]
+path = sys.argv[2]
+token = "a" * 32
+apply(path, "prepare", token)
+apply(path, "restore", token)
+assert os.stat(path).st_uid == 65533
+apply(path, "prepare", "b" * 32)
+PYTHON
+ test "$(stat -c '%i' "$publish/data/tmp/mwc-layout-sentinel")" = "$inode"
+ kube delete pod -n "$namespace" "$old_pod" --wait=true --timeout=120s
+ jq -n --arg uid "$claim_uid" --arg pv "$pv" --arg inode "$inode" \
+  '{uid:$uid,pv:$pv,inode:$inode}' > "$evidence"
+}
+
 for runtime in mwc-native mwc-runsc; do
 for enabled in false true; do
  case_id="$runtime-buildkit-$enabled"
@@ -773,6 +819,9 @@ for enabled in false true; do
  scratch_claim="$(jq -r '.names.scratch' "$fixture")"
  # These are precisely the ResourceBuilder's real config/projections/services.
  jq '{apiVersion:"v1",kind:"List",items:([.namespace,.scratch,.service,.config]+.injections)}' "$fixture" | kube apply -f -
+ if [ "$case_id" = mwc-native-buildkit-false ]; then
+  convert_fixture_scratch "$scratch_claim" "$case_out/converted-flat-scratch.json"
+ fi
  identity="$(jq -r '.identity.metadata.name' "$fixture")"
  ssh-keygen -q -t ed25519 -N '' -f "$base/host-$case_id"
  kube create secret generic -n "$namespace" "$identity" \
@@ -824,6 +873,11 @@ for enabled in false true; do
  kube wait -n "$namespace" --for=condition=Ready "pod/$pod" --timeout=10m
  kube get pod -n "$namespace" "$pod" -o json > "$case_out/pod-initial.json"
  jq -e --arg uid "$uid" '.metadata.uid==$uid' "$case_out/pod-initial.json"
+ if [ "$case_id" = mwc-native-buildkit-false ]; then
+  jq -e --arg uid "$scratch_uid" --arg pv "$scratch_pv" '.uid==$uid and .pv==$pv' "$case_out/converted-flat-scratch.json"
+  test "$(kube exec -n "$namespace" "$pod" -c workspace -- cat /tmp/mwc-layout-sentinel)" = original-flat
+  test "$(stat -c '%i' "$publish/data/runtime-private")" = "$(jq -r .inode "$case_out/converted-flat-scratch.json")"
+ fi
  shm_capacity_json=null
  if [ "$runtime" = mwc-runsc ]; then
   sandbox_id="$(cri pods --namespace "$namespace" --name "^$pod$" --state ready --label "io.kubernetes.pod.uid=$uid" -q)"
