@@ -178,6 +178,7 @@ pub(super) struct MovePod<'a> {
     pub(super) node: &'a str,
     pub(super) peer_ip: Option<std::net::IpAddr>,
     pub(super) image: &'a str,
+    pub(super) seed: bool,
 }
 
 pub(super) fn move_pod(
@@ -277,9 +278,16 @@ fn render_pod<'a>(
         "resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},
         "terminationMessagePolicy":"File", "volumeMounts":mounts
     });
+    let mut env = Vec::new();
     if importing {
         container["readinessProbe"] = json!({"exec":{"command":["/usr/bin/test","-f","/tmp/mwc-move-ready"]}, "periodSeconds":1, "timeoutSeconds":1, "failureThreshold":3, "successThreshold":1});
-        container["env"] = json!([{"name":"POD_IP","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"status.podIP"}}}]);
+        env.push(json!({"name":"POD_IP","valueFrom":{"fieldRef":{"apiVersion":"v1","fieldPath":"status.podIP"}}}));
+    }
+    if plan.seed {
+        env.push(json!({"name":"MWC_MOVE_SEED","value":"1"}));
+    }
+    if !env.is_empty() {
+        container["env"] = json!(env);
     }
     serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{
         "restartPolicy":"Never", "activeDeadlineSeconds":86400, "terminationGracePeriodSeconds":1,

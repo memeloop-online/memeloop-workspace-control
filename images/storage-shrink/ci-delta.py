@@ -74,9 +74,6 @@ def mutate(root):
     timestamp(tree / "split")
     shutil.rmtree(root / "swap")
     (root / "swap").symlink_to("tree/renamed")
-    with (root / "same-size-and-mtime").open("r+b") as data:
-        data.seek(1 << 20)
-        data.write(b"changed without a size or timestamp change")
     opaque = root / "same-size-and-mtime"
     os.setxattr(opaque, "user.mwc-ci", b"after")
     timestamp(opaque)
@@ -88,9 +85,9 @@ def mutate(root):
     timestamp(root, TIMESTAMP + 59)
 
 
-def compare(source, target, role):
+def compare(source, target, role, *, seed=False):
     started = time.monotonic_ns()
-    a, b = (canonical_proof(str(root), role) for root in (source, target))
+    a, b = (canonical_proof(str(root), role, seed=seed) for root in (source, target))
     return a == b, (time.monotonic_ns() - started) / 1e6
 
 
@@ -120,13 +117,19 @@ def exercise(base):
         source, target = (base / f"{side}-{role}" for side in ("source", "target"))
         seed(source)
         seeded = copy(source, target)
-        seed_matches, seeded["proof_ms"] = compare(source, target, role)
+        seed_matches, seeded["proof_ms"] = compare(source, target, role, seed=True)
         assert seed_matches, f"{role} seed proof mismatch"
         print(json.dumps({"phase": "seed", "volume": role, **seeded}), flush=True)
-        mutate(source)
         s, t = (root / "same-size-and-mtime" for root in (source, target))
+        with s.open("r+b") as data:
+            data.seek(1 << 20)
+            data.write(b"changed without a size or timestamp change")
+        timestamp(s)
         assert (s.stat().st_size, s.stat().st_mtime_ns) == (t.stat().st_size, t.stat().st_mtime_ns)
         assert s.read_bytes() != t.read_bytes()
+        assert compare(source, target, role, seed=True)[0]
+        assert not compare(source, target, role)[0]
+        mutate(source)
         assert (target / "split-alias").samefile(target / "tree" / "split")
         assert not (source / "split-alias").samefile(source / "tree" / "split")
         synced = copy(source, target, delta=True)

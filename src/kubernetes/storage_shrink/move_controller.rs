@@ -122,6 +122,7 @@ impl KubernetesCoordinator {
                     node: &node,
                     peer_ip: None,
                     image: &image,
+                    seed: seeding,
                 },
                 None,
             )
@@ -253,6 +254,7 @@ impl KubernetesCoordinator {
                     node: &target,
                     peer_ip: None,
                     image,
+                    seed: seed_node.is_some(),
                 },
                 None,
             )
@@ -277,6 +279,7 @@ impl KubernetesCoordinator {
                     node: source,
                     peer_ip: Some(peer_ip),
                     image,
+                    seed: seed_node.is_some(),
                 },
                 existing_exporter,
             )
@@ -285,7 +288,16 @@ impl KubernetesCoordinator {
         let (Some(import_proof), Some(export_proof)) = (import_proof, export_proof) else {
             return Ok(false);
         };
-        record_move_evidence(operation, &import_proof, &export_proof)?;
+        if seed_node.is_some() {
+            compare_move_evidence(
+                operation,
+                &import_proof,
+                &export_proof,
+                ProofKind::SeedMetadata,
+            )?;
+        } else {
+            record_move_evidence(operation, &import_proof, &export_proof)?;
+        }
         Ok(true)
     }
 
@@ -742,10 +754,20 @@ fn validate_move_secret_pair(import: &Secret, export: &Secret) -> Result<(), Str
     Ok(())
 }
 
+#[derive(Clone, Copy, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum ProofKind {
+    #[default]
+    Full,
+    SeedMetadata,
+}
+
 #[derive(Deserialize)]
 struct MoveEvidence<'a> {
     operation_id: uuid::Uuid,
     role: String,
+    #[serde(default)]
+    proof_kind: ProofKind,
     volumes: BTreeMap<String, VolumeEvidence>,
     #[serde(skip)]
     message: &'a str,
@@ -763,8 +785,23 @@ impl<'a> MoveEvidence<'a> {
 #[derive(Deserialize)]
 struct VolumeEvidence {
     claim_uid: String,
-    sha256: String,
+    sha256: Option<String>,
+    seed_metadata_sha256: Option<String>,
     entries: u64,
+}
+
+impl VolumeEvidence {
+    fn digest(&self, kind: ProofKind) -> Option<&str> {
+        match (
+            kind,
+            self.sha256.as_deref(),
+            self.seed_metadata_sha256.as_deref(),
+        ) {
+            (ProofKind::Full, Some(digest), None)
+            | (ProofKind::SeedMetadata, None, Some(digest)) => Some(digest),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn is_sha256(value: &str) -> bool {
@@ -870,7 +907,11 @@ fn validate_move_evidence(
     operation: &StorageShrinkOperation,
     side: Side,
     evidence: &MoveEvidence<'_>,
+    kind: ProofKind,
 ) -> Result<(), String> {
+    if evidence.proof_kind != kind {
+        return Err("storage move proof does not match the expected verification phase".to_owned());
+    }
     if evidence.operation_id != operation.id
         || evidence.role != side.name()
         || evidence.volumes.len() != selected_volumes(operation).count()
@@ -885,7 +926,7 @@ fn validate_move_evidence(
             .volumes
             .get(role)
             .ok_or("storage move proof is missing a selected volume")?;
-        if proof.claim_uid != binding.claim_uid || !is_sha256(&proof.sha256) {
+        if proof.claim_uid != binding.claim_uid || !proof.digest(kind).is_some_and(is_sha256) {
             return Err(format!(
                 "{role} storage move evidence does not match its claim or SHA-256 format"
             ));
@@ -894,18 +935,19 @@ fn validate_move_evidence(
     Ok(())
 }
 
-fn record_move_evidence(
-    operation: &mut StorageShrinkOperation,
+fn compare_move_evidence(
+    operation: &StorageShrinkOperation,
     import: &MoveEvidence<'_>,
     export: &MoveEvidence<'_>,
+    kind: ProofKind,
 ) -> Result<(), String> {
-    validate_move_evidence(operation, Side::Import, import)?;
-    validate_move_evidence(operation, Side::Export, export)?;
+    validate_move_evidence(operation, Side::Import, import, kind)?;
+    validate_move_evidence(operation, Side::Export, export, kind)?;
     let mut mismatch = None;
     let mut diagnostics = None;
     for (role, received) in &import.volumes {
         let origin = &export.volumes[role];
-        if origin.entries == received.entries && origin.sha256 == received.sha256 {
+        if origin.entries == received.entries && origin.digest(kind) == received.digest(kind) {
             continue;
         }
         // Keep diagnostics in the controller log before rollback removes the helpers.
@@ -921,6 +963,8 @@ fn record_move_evidence(
             ["paths", "metadata", "content"].map(|category| {
                 proof_category_differs(source_categories, replacement_categories, category)
             });
+        let sizes_differ =
+            proof_category_differs(source_categories, replacement_categories, "sizes");
         let metadata_fields = [
             ("mode", "permissions"),
             ("ownership", "ownership"),
@@ -942,6 +986,7 @@ fn record_move_evidence(
             paths_differ,
             metadata_differ,
             content_differ,
+            sizes_differ,
             root_metadata_differs = proof_category_differs(source_categories, replacement_categories, "root"),
             metadata_fields = ?metadata_fields,
             "storage move volume proofs differ"
@@ -953,9 +998,13 @@ fn record_move_evidence(
                     origin.entries, received.entries
                 );
             }
-            let differences = [paths_differ, metadata_differ, content_differ];
-            if let [Some(paths), Some(metadata), Some(content)] = differences
-                && (paths || metadata || content)
+            let (phase, data_differ, data_label) = match kind {
+                ProofKind::Full => ("", content_differ, "file content"),
+                ProofKind::SeedMetadata => (" seed", sizes_differ, "file sizes"),
+            };
+            let differences = [paths_differ, metadata_differ, data_differ];
+            if let [Some(paths), Some(metadata), Some(data)] = differences
+                && (paths || metadata || data)
             {
                 let metadata_label = if !paths && !metadata_fields.is_empty() {
                     format!("file metadata: {}", metadata_fields.join(", "))
@@ -965,27 +1014,36 @@ fn record_move_evidence(
                 let categories = [
                     paths.then_some("file paths or types"),
                     metadata.then_some(metadata_label.as_str()),
-                    content.then_some("file content"),
+                    data.then_some(data_label),
                 ]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(", ");
-                return format!("{role} storage move checksums differ ({categories})");
+                return format!("{role} storage move{phase} checksums differ ({categories})");
             }
-            format!("{role} storage move metadata or content checksums differ with matching entry counts")
+            match kind {
+                ProofKind::Full => format!("{role} storage move metadata or content checksums differ with matching entry counts"),
+                ProofKind::SeedMetadata => format!("{role} storage move seed paths, sizes, or metadata differ with matching entry counts"),
+            }
         });
     }
-    if let Some(error) = mismatch {
-        return Err(error);
-    }
+    mismatch.map_or(Ok(()), Err)
+}
+
+fn record_move_evidence(
+    operation: &mut StorageShrinkOperation,
+    import: &MoveEvidence<'_>,
+    export: &MoveEvidence<'_>,
+) -> Result<(), String> {
+    compare_move_evidence(operation, import, export, ProofKind::Full)?;
     for (role, proof) in &import.volumes {
         let volume = if role == "home" {
             &mut operation.home
         } else {
             &mut operation.temporary
         };
-        volume.digest = Some(proof.sha256.clone());
+        volume.digest.clone_from(&proof.sha256);
         volume.verified = true;
     }
     Ok(())
