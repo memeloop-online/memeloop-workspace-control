@@ -85,8 +85,12 @@ with `oidc.clientSecretKey` if needed. Register
 `<origin>/api/v1/auth/oidc/callback` on the identity provider's confidential
 client.
 
-When OIDC is enabled, the web console signs in through the identity provider.
-Existing CLI API keys are still accepted by the API.
+When OIDC is enabled, the web console requests the `mwc-session` scope at sign-in.
+Configure the provider to include two signed ID token claims for that scope:
+`mwc_session_expires_at` (the provider session's expiry as integer UTC epoch
+seconds) and `mwc_session_browser_only` (a boolean that selects a cookie for the
+browser session only). Both claims are required for sign-in. Existing CLI API keys
+are still accepted by the API.
 
 For an authorized migration of an existing account, verify the opaque `sub`
 against the same provider configured for MWC and verify the original MWC user
