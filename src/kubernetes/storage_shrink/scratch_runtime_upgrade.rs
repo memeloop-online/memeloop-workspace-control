@@ -87,7 +87,9 @@ impl KubernetesCoordinator {
             .source_volume
             .as_ref()
             .ok_or("missing temporary source PV")?;
-        let node = self.move_volume_node(workspace, source, identity).await?;
+        let node = self
+            .move_volume_node(workspace, source, identity, None)
+            .await?;
         self.check_scratch_runtime_placement(workspace, operation, placement, Some(&node))
             .await
     }
@@ -200,9 +202,11 @@ impl KubernetesCoordinator {
                 "replacement temporary volume does not use the configured scratch class".to_owned(),
             );
         }
-        let node = self.move_volume_node(workspace, source, original).await?;
+        let node = self
+            .move_volume_node(workspace, source, original, None)
+            .await?;
         if self
-            .move_volume_node(workspace, destination, replacement)
+            .move_volume_node(workspace, destination, replacement, None)
             .await?
             != node
         {
