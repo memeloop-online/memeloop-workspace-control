@@ -7,6 +7,9 @@ use uuid::Uuid;
 
 use crate::{templates::WorkspaceTemplateSpec, workspace_runtime::WorkspaceRuntimeIdentity};
 
+/// Largest whole GiB count that fits the signed byte size used by Kubernetes volumes.
+pub(crate) const MAX_VOLUME_GIB: u64 = (i64::MAX as u64) >> 30;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum WorkspaceState {

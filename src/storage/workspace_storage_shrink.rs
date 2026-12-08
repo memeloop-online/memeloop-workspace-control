@@ -17,7 +17,7 @@ use super::{
 use crate::{
     templates::{WorkspacePlacement, WorkspaceTemplateDocument},
     workspace_runtime::WorkspaceResourceNames,
-    workspaces::{Workspace, WorkspaceHomeVolumeBinding, WorkspaceState},
+    workspaces::{MAX_VOLUME_GIB, Workspace, WorkspaceHomeVolumeBinding, WorkspaceState},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -76,15 +76,10 @@ impl StorageShrinkRequest {
         }
         if self.move_to.is_some() {
             if self.reclaim_source
-                || self.home_gib.is_some_and(|target| {
-                    target == 0
-                        || target
-                            .checked_mul(1 << 30)
-                            .is_none_or(|bytes| bytes > i64::MAX as u64)
-                })
-                || self
-                    .temporary_storage_gib
-                    .is_some_and(|target| !(1..=2048).contains(&target))
+                || [self.home_gib, self.temporary_storage_gib]
+                    .into_iter()
+                    .flatten()
+                    .any(|target| !(1..=MAX_VOLUME_GIB).contains(&target))
             {
                 return Err(StorageError::InvalidWorkspaceStorageMove);
             }
@@ -132,14 +127,9 @@ impl StorageShrinkRequest {
         if self.home_gib.is_none() && self.temporary_storage_gib.is_none()
             || self
                 .home_gib
-                .is_some_and(|target| target == 0 || target >= home)
-            || self
-                .temporary_storage_gib
-                .is_some_and(|target| target == 0 || target >= temporary || target > 2048)
-            || self.home_gib.is_some_and(|target| {
-                target
-                    .checked_mul(1 << 30)
-                    .is_none_or(|bytes| bytes > i64::MAX as u64)
+                .is_some_and(|target| target >= home || !(1..=MAX_VOLUME_GIB).contains(&target))
+            || self.temporary_storage_gib.is_some_and(|target| {
+                target >= temporary || !(1..=MAX_VOLUME_GIB).contains(&target)
             })
         {
             return Err(StorageError::InvalidWorkspaceStorageShrink);

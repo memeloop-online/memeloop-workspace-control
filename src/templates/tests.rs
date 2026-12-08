@@ -210,7 +210,7 @@ fn rejects_workspace_identity_that_could_escape_generated_ssh_configuration() {
 }
 
 #[test]
-fn storage_policy_requires_a_bounded_total_and_valid_placement() {
+fn storage_policy_requires_positive_signed_byte_capacity_and_valid_placement() {
     let mut spec = WorkspaceTemplateSpec::standard(
         "registry.example/dev:latest",
         AccessMode::Internal,
@@ -225,7 +225,9 @@ fn storage_policy_requires_a_bounded_total_and_valid_placement() {
     assert_eq!(spec.validate(), Err(TemplateError::StoragePolicy));
 
     spec.storage_policy = WorkspaceStoragePolicy::default();
-    spec.storage_policy.temporary_storage_gib = 2_049;
+    spec.storage_policy.temporary_storage_gib = 8_589_934_591;
+    assert_eq!(spec.validate(), Ok(()));
+    spec.storage_policy.temporary_storage_gib += 1;
     assert_eq!(spec.validate(), Err(TemplateError::StoragePolicy));
 
     spec.storage_policy = WorkspaceStoragePolicy::default();

@@ -725,7 +725,7 @@ async fn workspace_resource_override_is_validated_and_snapshotted() {
     assert!(matches!(invalid, Err(StorageError::InvalidWorkspace)));
 
     let jobs_before_invalid = database.job_counts().await.unwrap();
-    for capacity in [0, 2_049] {
+    for capacity in [0, 8_589_934_592_u64] {
         let invalid = database
             .create_workspace(
                 command(&format!("invalid-scratch-{capacity}"), Some(capacity)),

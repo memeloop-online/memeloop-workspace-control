@@ -24,7 +24,7 @@ use crate::{
         IdempotencyDecision, StorageError,
         workspace_storage_growth::{StorageGrowth, StorageGrowthStatus},
     },
-    workspaces::WorkspaceState,
+    workspaces::{MAX_VOLUME_GIB, WorkspaceState},
 };
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
@@ -118,11 +118,7 @@ async fn enqueue(
         return Err(StorageError::WorkspaceStorageGrowthConflict.into());
     }
     let previous_gib = request.volume.capacity(&workspace);
-    let max = match request.volume {
-        GrowthVolume::Home => (i64::MAX as u64) >> 30,
-        GrowthVolume::TemporaryStorage => 2048,
-    };
-    if request.capacity_gib <= previous_gib || request.capacity_gib > max {
+    if request.capacity_gib <= previous_gib || request.capacity_gib > MAX_VOLUME_GIB {
         return Err(StorageError::InvalidWorkspaceStorageGrowth.into());
     }
     let client = state

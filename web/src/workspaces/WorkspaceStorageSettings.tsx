@@ -4,14 +4,14 @@ import type { ApiClient } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { WorkspaceLocationPicker, type NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
 import { useI18n } from "../i18n";
+import { parseGiBTarget } from "../shared/volumeSize";
 import type {
   AvailableNodePool, StorageGrowthStatus, StorageGrowthVolume, StorageShrinkOperation,
   StorageShrinkRequest, WorkspaceLocationChoice, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView,
 } from "../types";
 import { WorkspaceMoveProgress } from "./WorkspaceMoveProgress";
 import {
-  parseGiBTarget, storageShrinkInFlight, storageShrinkPhaseLabelKey,
-  storageShrinkReclaimable, storageShrinkResumable, TEMPORARY_STORAGE_MAX_GIB,
+  storageShrinkInFlight, storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
 import { useWorkspaceStyles } from "./workspaceStyles";
@@ -36,7 +36,6 @@ interface Props {
   onConflict: () => void;
 }
 
-const HOME_MAX_GIB = 8_589_934_591;
 const GIB = 1024 ** 3;
 
 export function WorkspaceStorageSettings({
@@ -94,9 +93,8 @@ export function WorkspaceStorageSettings({
   const liveUsage = ready ? runtime : undefined;
   const exceedsUsageFloor = (used: number | null | undefined, current: number, next: number) =>
     used != null && next < current && next * GIB <= used;
-  const homeError = parsedHome === null || (homeChanged && nextHome > HOME_MAX_GIB) ? t("shrinkErrorInvalid") : undefined;
-  const temporaryError = parsedTemporary === null ? t("shrinkErrorInvalid")
-    : temporaryChanged && nextTemporary > TEMPORARY_STORAGE_MAX_GIB ? t("shrinkErrorAboveMax") : undefined;
+  const homeError = parsedHome === null ? t("shrinkErrorInvalid") : undefined;
+  const temporaryError = parsedTemporary === null ? t("shrinkErrorInvalid") : undefined;
   const homeFitWarning = !homeError && exceedsUsageFloor(liveUsage?.persistent_storage?.used_bytes, originalHome, nextHome);
   const temporaryFitWarning = !temporaryError && exceedsUsageFloor(liveUsage?.temporary_storage?.used_bytes, originalTemporary, nextTemporary);
   const valid = !homeError && !temporaryError;

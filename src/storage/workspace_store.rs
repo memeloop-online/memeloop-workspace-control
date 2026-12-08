@@ -36,10 +36,10 @@ pub struct CreateWorkspace {
     /// other setting, while these final values are copied into the immutable workspace snapshot.
     #[serde(default)]
     pub resources: Option<Resources>,
-    /// Optional temporary storage capacity in GiB (1–2048). Omitted or null uses the template
-    /// default; the chosen capacity is copied into the immutable workspace snapshot.
+    /// Temporary storage capacity in whole GiB, representable as a signed 64-bit byte count.
+    /// Omitted or null uses the template default.
     #[serde(default)]
-    #[schema(minimum = 1, maximum = 2048)]
+    #[schema(minimum = 1)]
     pub temporary_storage_gib: Option<u64>,
     /// Store the persistent Home on Longhorn with two live replicas.
     /// Defaults to local storage; temporary storage is always local.

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { MAX_VOLUME_GIB } from "../shared/volumeSize.ts";
 
 import {
   TemplateDraftError,
@@ -149,7 +150,7 @@ test("temporary storage drafts reject empty and out-of-range values", () => {
   assert.throws(() => templateDraftToYaml(belowMinimum), TemplateDraftError);
 
   const aboveMaximum = emptyTemplateDraft();
-  aboveMaximum.storagePolicy.temporary_storage_gib = "2049";
+  aboveMaximum.storagePolicy.temporary_storage_gib = String(MAX_VOLUME_GIB + 1);
   assert.throws(() => templateDraftToYaml(aboveMaximum), TemplateDraftError);
 });
 
