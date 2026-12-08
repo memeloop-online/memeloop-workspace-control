@@ -273,7 +273,7 @@ impl Database {
             Some(ratio) => ratio,
             None => self.cpu_overcommit_ratio().await?,
         };
-        if !(1..=1_000).contains(&cpu_overcommit_ratio) {
+        if cpu_overcommit_ratio == 0 {
             return Err(StorageError::InvalidWorkspace);
         }
         let creation = creation::WorkspaceCreation {

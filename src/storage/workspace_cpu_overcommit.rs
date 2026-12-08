@@ -20,7 +20,7 @@ impl Database {
         actor_user_id: Uuid,
         now: i64,
     ) -> Result<Workspace, StorageError> {
-        if !(1..=super::MAX_CPU_OVERCOMMIT_RATIO).contains(&cpu_overcommit_ratio) {
+        if cpu_overcommit_ratio == 0 {
             return Err(StorageError::InvalidCpuOvercommitRatio);
         }
         let update = CpuOvercommitUpdate {

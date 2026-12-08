@@ -164,6 +164,19 @@ async fn unversioned_nonempty_sqlite_database_is_rejected() {
     assert_eq!(tables, vec!["preserved"]);
 }
 
+// Releases through v34 used the same settings columns with smaller bounds.
+const OLD_RUNTIME_SETTINGS_TABLE: &str = "CREATE TABLE installation_runtime_settings (installation_id TEXT PRIMARY KEY, job_worker_concurrency BIGINT NOT NULL CHECK (job_worker_concurrency BETWEEN 1 AND 256), updated_at BIGINT NOT NULL, cpu_overcommit_ratio BIGINT NOT NULL DEFAULT 10 CHECK (cpu_overcommit_ratio BETWEEN 1 AND 1000))";
+
+fn version_34_baseline() -> impl Iterator<Item = &'static str> {
+    schema::BASELINE.iter().copied().map(|statement| {
+        if statement == schema::RUNTIME_SETTINGS_TABLE {
+            OLD_RUNTIME_SETTINGS_TABLE
+        } else {
+            statement
+        }
+    })
+}
+
 #[path = "migration_tests/cpu_settings.rs"]
 mod cpu_settings;
 

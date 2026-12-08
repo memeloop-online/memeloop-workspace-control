@@ -4,7 +4,7 @@ import test from "node:test";
 import type { MessageKey } from "../i18n.tsx";
 import type { Principal } from "../types.ts";
 import { matchingFields } from "./fields.ts";
-import { CPU_OVERCOMMIT_RATIO_DEFAULT, changedScalingSettings, parseCpuOvercommitRatio, JOB_WORKER_CONCURRENCY_DEFAULT, JOB_WORKER_CONCURRENCY_MAX, JOB_WORKER_CONCURRENCY_MIN, parseJobWorkerConcurrency, visibleSettingsSections } from "./schema.ts";
+import { changedScalingSettings, parseCpuOvercommitRatio, JOB_WORKER_CONCURRENCY_MIN, parseJobWorkerConcurrency, visibleSettingsSections } from "./schema.ts";
 
 const translation = (key: MessageKey) => ({ avatarUrl: "头像", displayName: "显示名称", userApiCredentials: "凭据配置", cpu: "处理器", memory: "内存", copy: "复制", jobWorkerConcurrency: "任务工作器并发数" } as Partial<Record<MessageKey, string>>)[key] ?? key;
 const russianTranslation = (key: MessageKey) => ({ jobWorkerConcurrency: "Параллелизм рабочих задач" } as Partial<Record<MessageKey, string>>)[key] ?? key;
@@ -40,11 +40,10 @@ test("administrative sections filter independently", () => {
 });
 
 test("job worker concurrency draft enforces the supported range", () => {
-  assert.equal(JOB_WORKER_CONCURRENCY_DEFAULT, 32);
-  assert.equal(parseJobWorkerConcurrency("32"), 32);
+  assert.equal(parseJobWorkerConcurrency("257"), 257);
   assert.equal(parseJobWorkerConcurrency(` ${JOB_WORKER_CONCURRENCY_MIN} `), JOB_WORKER_CONCURRENCY_MIN);
-  assert.equal(parseJobWorkerConcurrency(String(JOB_WORKER_CONCURRENCY_MAX)), JOB_WORKER_CONCURRENCY_MAX);
-  for (const value of ["", "0", "257", "-1", "1.5", "abc", "32x"]) {
+  assert.equal(parseJobWorkerConcurrency("65535"), 65535);
+  for (const value of ["", "0", "65536", "-1", "1.5", "abc", "32x"]) {
     assert.throws(() => parseJobWorkerConcurrency(value));
   }
 });
@@ -61,9 +60,8 @@ test("scaling section is searchable by the job worker concurrency keywords", () 
 
 
 test("CPU ratio accepts only decimal integers within the backend range", () => {
-  assert.equal(CPU_OVERCOMMIT_RATIO_DEFAULT, 10);
-  for (const value of ["1", " 10 ", "1000"]) assert.equal(parseCpuOvercommitRatio(value), Number(value));
-  for (const value of ["", "0", "1001", "-1", "1.5", "1e2", "0x10", "+10", "NaN", "Infinity", "9007199254740993"]) assert.throws(() => parseCpuOvercommitRatio(value));
+  for (const value of ["1", " 10 ", "1001", "65535"]) assert.equal(parseCpuOvercommitRatio(value), Number(value));
+  for (const value of ["", "0", "65536", "-1", "1.5", "1e2", "0x10", "+10", "NaN", "Infinity", "9007199254740993"]) assert.throws(() => parseCpuOvercommitRatio(value));
 });
 
 test("scaling patches include only fields changed from the captured edit baseline", () => {

@@ -13,9 +13,9 @@ pub enum StorageError {
     Json(#[from] serde_json::Error),
     #[error(transparent)]
     Uuid(#[from] uuid::Error),
-    #[error("job worker concurrency must be between 1 and 256")]
+    #[error("job worker concurrency must be positive")]
     InvalidJobWorkerConcurrency,
-    #[error("CPU overcommit ratio must be between 1 and 1000")]
+    #[error("CPU overcommit ratio must be positive")]
     InvalidCpuOvercommitRatio,
     #[error(
         "workspace must be stopped at the expected generation before CPU overcommit can change"

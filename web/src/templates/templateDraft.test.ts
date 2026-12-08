@@ -172,7 +172,7 @@ test("template form rejects unknown fields at every schema object level", () => 
 
 test("explicit CPU reservation overrides survive form edits and YAML round-trips", () => {
   const base = templateDraftToYaml({ ...emptyTemplateDraft(), name: "cpu-policy" });
-  for (const ratio of [1, 10, 1000]) {
+  for (const ratio of [1, 10, 1001, 65535]) {
     const yaml = base.replace("spec:\n", `spec:\n  cpu_overcommit_ratio: ${ratio}\n`);
     const draft = templateDraftFromYaml(yaml);
     assert.equal(draft.cpuOvercommitRatio, ratio);
@@ -188,10 +188,10 @@ test("explicit CPU reservation overrides survive form edits and YAML round-trips
 
 test("CPU reservation overrides reject malformed YAML values without dropping the policy", () => {
   const base = templateDraftToYaml({ ...emptyTemplateDraft(), name: "cpu-policy" });
-  for (const value of ["0", "1001", "-1", "1.5", '"10"', "true", "[]", "{}", "NaN"]) {
+  for (const value of ["0", "65536", "-1", "1.5", '"10"', "true", "[]", "{}", "NaN"]) {
     assert.throws(() => templateDraftFromYaml(base.replace("spec:\n", `spec:\n  cpu_overcommit_ratio: ${value}\n`)), TemplateDraftError);
   }
-  for (const cpuOvercommitRatio of [0, 1001, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
+  for (const cpuOvercommitRatio of [0, 65536, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY]) {
     assert.throws(() => templateDraftToYaml({ ...emptyTemplateDraft(), cpuOvercommitRatio }), TemplateDraftError);
   }
 });

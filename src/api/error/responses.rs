@@ -114,10 +114,15 @@ pub(super) fn storage_response(error: StorageError) -> ErrorResponse {
         return response;
     }
     match error {
+        StorageError::InvalidJobWorkerConcurrency => response(
+            StatusCode::BAD_REQUEST,
+            "invalid_job_worker_concurrency",
+            "job worker concurrency must be positive",
+        ),
         StorageError::InvalidCpuOvercommitRatio => response(
             StatusCode::BAD_REQUEST,
             "invalid_cpu_overcommit_ratio",
-            "CPU overcommit ratio must be between 1 and 1000",
+            "CPU overcommit ratio must be positive",
         ),
         StorageError::OrganizationNotFound => response(
             StatusCode::NOT_FOUND,

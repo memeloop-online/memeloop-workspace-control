@@ -1,4 +1,4 @@
-use std::{io, sync::Arc};
+use std::{io, num::NonZeroU16, sync::Arc};
 
 use clap::Parser;
 use memeloop_workspace_control::{
@@ -9,7 +9,7 @@ use memeloop_workspace_control::{
     jobs::{ControlPlaneJobHandler, JobWorker, WebhookDeliveryHandler, WorkspaceReconcileHandler},
     kubernetes::{KubernetesCoordinator, WorkspaceObservations, config as kubernetes_config},
     plugins::PluginRuntime,
-    storage::Database,
+    storage::{Database, RuntimeSettings},
 };
 use tokio::{net::TcpListener, sync::Notify};
 use tracing::info;
@@ -28,7 +28,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let database = Database::connect(&config.database_url, config.installation_id.clone()).await?;
     database.migrate().await?;
     match cli.command.unwrap_or(Command::Serve) {
-        Command::Serve => serve(config, database).await?,
+        Command::Serve => {
+            initialize_runtime_settings(&database).await?;
+            serve(config, database).await?;
+        }
         Command::Admin { command } => execute_admin(&database, command).await?,
         Command::Database { command } => execute_database(&database, command).await?,
     }
@@ -444,6 +447,39 @@ fn env_bool(name: &'static str, default: bool) -> Result<bool, io::Error> {
             format!("{name} must be true, false, 1, or 0; got {value}"),
         )),
         Err(std::env::VarError::NotPresent) => Ok(default),
+        Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
+    }
+}
+
+async fn initialize_runtime_settings(
+    database: &Database,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let concurrency = initial_setting("MWC_INITIAL_JOB_WORKER_CONCURRENCY")?;
+    let ratio = initial_setting("MWC_INITIAL_CPU_OVERCOMMIT_RATIO")?;
+    if concurrency.is_some() || ratio.is_some() {
+        let defaults = RuntimeSettings::default();
+        database
+            .initialize_runtime_settings(RuntimeSettings {
+                job_worker_concurrency: concurrency.unwrap_or(defaults.job_worker_concurrency),
+                cpu_overcommit_ratio: ratio.unwrap_or(defaults.cpu_overcommit_ratio),
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+fn initial_setting(name: &'static str) -> Result<Option<u16>, io::Error> {
+    match std::env::var(name) {
+        Ok(value) => value
+            .parse::<NonZeroU16>()
+            .map(|value| Some(value.get()))
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("{name} must be an integer from 1 to 65535"),
+                )
+            }),
+        Err(std::env::VarError::NotPresent) => Ok(None),
         Err(error) => Err(io::Error::new(io::ErrorKind::InvalidInput, error)),
     }
 }
