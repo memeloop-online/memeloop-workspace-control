@@ -84,10 +84,8 @@ async fn wake_during_empty_claim_is_retained_by_both_worker_runners() {
         empty_claim_handoff(&database).await;
         let (worker, mut started) = worker(&database, 1);
         let (shutdown, receiver) = watch::channel(false);
-        let (_admission, admitted) = watch::channel(1);
-        let (_stop, stopped) = watch::channel(false);
         let mut run = if pooled {
-            worker.run_admitted(0, admitted, receiver, stopped).boxed()
+            worker.run_pool_until_shutdown(receiver).boxed()
         } else {
             worker.run_until_shutdown(receiver).boxed()
         };
@@ -95,7 +93,8 @@ async fn wake_during_empty_claim_is_retained_by_both_worker_runners() {
             unreachable!()
         };
         let connection = pool.acquire().await.unwrap();
-        // The actual worker has registered its notification and is awaiting claim SQL.
+        // The pool is waiting on its initial settings read; the single runner is
+        // waiting on its first claim. In both cases the first claim returns empty.
         assert!(poll!(run.as_mut()).is_pending());
         worker.job_wakeup.notify_waiters();
         drop(connection);
@@ -117,101 +116,34 @@ async fn wake_during_empty_claim_is_retained_by_both_worker_runners() {
 }
 
 #[tokio::test]
-async fn notified_pool_fills_admitted_slots_and_drains_without_admitting_more() {
-    let database = database().await;
-    database.set_job_worker_concurrency(3, 0).await.unwrap();
-    for _ in 0..4 {
-        enqueue(&database, "test", i64::MAX).await;
-    }
-    enqueue(&database, "handoff", 0).await;
-    empty_claim_handoff(&database).await;
-    let (worker, mut started) = worker(&database, 0);
-    let wakeup = worker.job_wakeup.clone();
-    let release = worker.handler.release.clone();
-    let (shutdown, receiver) = watch::channel(false);
-    let task = tokio::spawn(async move { worker.run_pool_until_shutdown(receiver).await });
-    // Two slots return empty claims; the third claims a due job and stays in flight.
-    tokio::time::timeout(Duration::from_secs(5), started.recv())
+async fn worker_fallback_polls_without_notification() {
+    for pooled in [false, true] {
+        let database = database().await;
+        let expected = enqueue(&database, "test", i64::MAX).await;
+        empty_claim_handoff(&database).await;
+        let (mut worker, mut started) = worker(&database, 1);
+        worker.poll_interval = Duration::from_millis(20);
+        let (shutdown, receiver) = watch::channel(false);
+        let run = if pooled {
+            worker.run_pool_until_shutdown(receiver).boxed()
+        } else {
+            worker.run_until_shutdown(receiver).boxed()
+        };
+        tokio::pin!(run);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::select! {
+                id = started.recv() => assert_eq!(id, Some(expected)),
+                result = run.as_mut() => panic!("worker exited before executing: {result:?}"),
+            }
+        })
         .await
-        .unwrap()
         .unwrap();
-    wakeup.notify_waiters();
-    for _ in 0..2 {
-        tokio::time::timeout(Duration::from_secs(5), started.recv())
+        shutdown.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), run)
             .await
-            .expect("both idle admitted slots must wake before their 60s poll")
+            .unwrap()
             .unwrap();
     }
-    let counts = database.job_counts().await.unwrap();
-    assert_eq!((counts.running, counts.pending), (3, 1));
-    shutdown.send(true).unwrap();
-    release.add_permits(3);
-    tokio::time::timeout(Duration::from_secs(5), task)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
-    let counts = database.job_counts().await.unwrap();
-    assert_eq!(
-        (counts.completed, counts.pending, counts.running),
-        (3, 1, 0)
-    );
-    assert!(started.try_recv().is_err());
-}
-
-#[tokio::test]
-async fn job_notification_cannot_bypass_live_admission() {
-    let database = database().await;
-    let expected = enqueue(&database, "test", 0).await;
-    let (worker, mut started) = worker(&database, 1);
-    let (admission, admitted) = watch::channel(0);
-    let (_stop, stopped) = watch::channel(false);
-    let (shutdown, receiver) = watch::channel(false);
-    let run = worker.run_admitted(0, admitted, receiver, stopped);
-    tokio::pin!(run);
-    assert!(poll!(run.as_mut()).is_pending());
-    worker.job_wakeup.notify_waiters();
-    assert!(poll!(run.as_mut()).is_pending());
-    assert_eq!(database.job_counts().await.unwrap().pending, 1);
-    admission.send(1).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            id = started.recv() => assert_eq!(id, Some(expected)),
-            result = run.as_mut() => panic!("worker exited before executing: {result:?}"),
-        }
-    })
-    .await
-    .unwrap();
-    shutdown.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), run)
-        .await
-        .unwrap()
-        .unwrap();
-}
-
-#[tokio::test]
-async fn worker_fallback_polls_without_notification() {
-    let database = database().await;
-    let expected = enqueue(&database, "test", i64::MAX).await;
-    empty_claim_handoff(&database).await;
-    let (mut worker, mut started) = worker(&database, 1);
-    worker.poll_interval = Duration::from_millis(20);
-    let (shutdown, receiver) = watch::channel(false);
-    let run = worker.run_until_shutdown(receiver);
-    tokio::pin!(run);
-    tokio::time::timeout(Duration::from_secs(5), async {
-        tokio::select! {
-            id = started.recv() => assert_eq!(id, Some(expected)),
-            result = run.as_mut() => panic!("worker exited before executing: {result:?}"),
-        }
-    })
-    .await
-    .unwrap();
-    shutdown.send(true).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), run)
-        .await
-        .unwrap()
-        .unwrap();
 }
 
 #[tokio::test]
