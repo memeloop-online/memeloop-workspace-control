@@ -217,7 +217,7 @@ fn workspace_storage_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidWorkspaceTemporaryStorage => response(
             StatusCode::BAD_REQUEST,
             "invalid_workspace_temporary_storage",
-            "temporary storage must be between 1 and 2048 GiB",
+            "temporary storage must be a positive whole number of GiB supported by Kubernetes",
         ),
         StorageError::WorkspaceTemporaryStorageUpdateConflict => response(
             StatusCode::CONFLICT,

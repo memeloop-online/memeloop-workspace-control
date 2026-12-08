@@ -4,6 +4,7 @@ import { Button, Dropdown, Field, Input, MessageBar, MessageBarBody, Option, Spi
 import { AddRegular, ChevronLeftRegular, ChevronRightRegular, DismissRegular, SearchRegular } from "@fluentui/react-icons";
 import type { ApiClient } from "./api";
 import { useI18n } from "./i18n";
+import { MAX_VOLUME_GIB } from "./shared/volumeSize";
 import { canManageSystem, canShrinkWorkspaceStorage, hasApiKeyScope } from "./permissions";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { WorkspaceCard } from "./WorkspaceCard";
@@ -277,7 +278,7 @@ export function WorkspacePanel(props: Props) {
       || resources.gpu_count < 0
     )) return props.onError(t("workspaceResourcesInvalid"));
     const temporaryStorage = Number(temporaryStorageGiB);
-    if (!Number.isInteger(temporaryStorage) || temporaryStorage < 1 || temporaryStorage > 2048) return props.onError(t("workspaceTemporaryStorageInvalid"));
+    if (!Number.isInteger(temporaryStorage) || temporaryStorage < 1 || temporaryStorage > MAX_VOLUME_GIB) return props.onError(t("workspaceTemporaryStorageInvalid"));
     const command: CreateWorkspace = {
       organization_id: props.organizationId, owner_id: props.principal.user_id, name: trimmedName, template_id: templateId,
       ...location,

@@ -1,4 +1,5 @@
 import { parse, stringify } from "yaml";
+import { MAX_VOLUME_GIB } from "../shared/volumeSize.ts";
 
 import type { AccessMode, EgressPolicy, WorkspacePlacement, WorkspaceStoragePolicy, WorkspaceTemplate } from "../types";
 
@@ -135,7 +136,7 @@ export function templateDraftToYaml(draft: TemplateDraft): string {
   const requestMemory = parseRequiredNumber(draft.requestMemory);
   const desktopPort = draft.desktopEnabled ? parseDesktopPort(draft.desktopPort) : null;
   const storagePolicy: WorkspaceStoragePolicy = {
-    temporary_storage_gib: parseRequiredNumber(draft.storagePolicy.temporary_storage_gib, 1, 2_048),
+    temporary_storage_gib: parseRequiredNumber(draft.storagePolicy.temporary_storage_gib, 1, MAX_VOLUME_GIB),
     use_longhorn: draft.storagePolicy.use_longhorn,
   };
   const placement = placementFromDraft(draft);

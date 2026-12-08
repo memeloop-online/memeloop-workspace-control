@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::{
     templates::WorkspaceTemplateDocument,
-    workspaces::{Workspace, WorkspaceState},
+    workspaces::{MAX_VOLUME_GIB, Workspace, WorkspaceState},
 };
 
 use super::{
@@ -21,11 +21,7 @@ impl Database {
         now: i64,
         claim_uid: &str,
     ) -> Result<Workspace, StorageError> {
-        if disk_gib == 0
-            || disk_gib
-                .checked_mul(1 << 30)
-                .is_none_or(|bytes| bytes > i64::MAX as u64)
-        {
+        if !(1..=MAX_VOLUME_GIB).contains(&disk_gib) {
             return Err(StorageError::InvalidWorkspaceHomePvc);
         }
         let update = HomeCapacityCorrection {

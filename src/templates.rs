@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
 
-use crate::{quota::Resources, workspaces::AccessMode};
+use crate::{
+    quota::Resources,
+    workspaces::{AccessMode, MAX_VOLUME_GIB},
+};
 
 pub const TEMPLATE_API_VERSION: &str = "workspace.memeloop.dev/v1";
 pub const TEMPLATE_KIND: &str = "WorkspaceTemplate";
@@ -140,7 +143,7 @@ impl Default for WorkspaceStoragePolicy {
 
 impl WorkspaceStoragePolicy {
     fn validate(self) -> Result<(), TemplateError> {
-        if !(1..=2_048).contains(&self.temporary_storage_gib) {
+        if !(1..=MAX_VOLUME_GIB).contains(&self.temporary_storage_gib) {
             return Err(TemplateError::StoragePolicy);
         }
         Ok(())

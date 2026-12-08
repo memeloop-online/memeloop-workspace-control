@@ -132,7 +132,7 @@ pub enum StorageError {
     InvalidWorkspaceImageUpdate,
     #[error("workspace image can only be changed while stopped and at the expected generation")]
     WorkspaceImageUpdateConflict,
-    #[error("workspace temporary storage must be between 1 and 2048 GiB")]
+    #[error("workspace temporary storage is out of range")]
     InvalidWorkspaceTemporaryStorage,
     #[error(
         "workspace temporary storage can only be changed while stopped and at the expected generation"
