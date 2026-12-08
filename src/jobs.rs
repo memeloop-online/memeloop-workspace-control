@@ -77,6 +77,16 @@ impl<H: JobHandler> JobWorker<H> {
         else {
             return Ok(false);
         };
+        self.execute_claimed(job, now, started).await?;
+        Ok(true)
+    }
+
+    async fn execute_claimed(
+        &self,
+        job: ClaimedJob,
+        now: i64,
+        started: std::time::Instant,
+    ) -> Result<(), JobWorkerError> {
         if let Some(workspace_id) = job.workspace_id
             && !self
                 .database
@@ -97,7 +107,7 @@ impl<H: JobHandler> JobWorker<H> {
                     finished_at,
                 )
                 .await?;
-            return Ok(true);
+            return Ok(());
         }
 
         if job.payload.get("reconciled_generation").is_some() {
@@ -127,7 +137,7 @@ impl<H: JobHandler> JobWorker<H> {
             self.register_deferred_observation(job.id, finished_at)
                 .await;
         }
-        Ok(true)
+        Ok(())
     }
 
     async fn register_deferred_observation(&self, job_id: Uuid, now: i64) {
@@ -270,100 +280,88 @@ impl<H: JobHandler> JobWorker<H> {
         }
     }
 
-    /// The installation setting changes admission live. Idle slots only wait on watch channels;
-    /// in-flight work drains when concurrency decreases or the process shuts down.
+    /// Claim only when this process has room. Lower concurrency and shutdown
+    /// close admission while existing job and workspace leases drain normally.
     pub async fn run_pool_until_shutdown(
         &self,
         mut shutdown: watch::Receiver<bool>,
     ) -> Result<(), JobWorkerError> {
-        let initial = self.database.job_worker_concurrency().await?;
-        let (admission, receiver) = watch::channel(usize::from(initial));
-        let (stop, stopped) = watch::channel(false);
+        let notified = self.job_wakeup.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+        let mut concurrency = usize::from(self.database.job_worker_concurrency().await?);
+        let refresh = tokio::time::sleep(self.poll_interval);
+        tokio::pin!(refresh);
         let mut tasks = tokio::task::JoinSet::new();
-        for slot in 0..usize::from(crate::storage::MAX_JOB_WORKER_CONCURRENCY) {
-            let worker = Self {
-                database: self.database.clone(),
-                handler: self.handler.clone(),
-                lease_owner: format!("{}:worker-{slot}", self.lease_owner),
-                poll_interval: self.poll_interval,
-                job_lease_duration: self.job_lease_duration,
-                workspace_lease_duration: self.workspace_lease_duration,
-                job_wakeup: self.job_wakeup.clone(),
-            };
-            let concurrency = receiver.clone();
-            let shutdown = shutdown.clone();
-            let stop = stopped.clone();
-            tasks
-                .spawn(async move { worker.run_admitted(slot, concurrency, shutdown, stop).await });
-        }
-        let mut refresh = tokio::time::interval(self.poll_interval);
-        refresh.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let result = loop {
+        let mut may_have_jobs = true;
+        let mut result = loop {
             if *shutdown.borrow() {
                 break Ok(());
             }
             tokio::select! {
-                _ = refresh.tick() => {
-                    match self.database.job_worker_concurrency().await {
-                        Ok(value) => { admission.send_if_modified(|current| {
-                            let changed = *current != usize::from(value);
-                            *current = usize::from(value);
-                            changed
-                        }); }
-                        Err(error) => break Err(JobWorkerError::Storage(error)),
+                biased;
+                changed = shutdown.changed() => {
+                    if changed.is_err() || *shutdown.borrow() {
+                        break Ok(());
                     }
                 }
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() { break Ok(()); }
+                () = &mut refresh => {
+                    match self.database.job_worker_concurrency().await {
+                        Ok(value) => {
+                            concurrency = usize::from(value);
+                            may_have_jobs = true;
+                            refresh.as_mut().reset(tokio::time::Instant::now() + self.poll_interval);
+                        }
+                        Err(error) => break Err(error.into()),
+                    }
                 }
                 Some(completed) = tasks.join_next() => {
-                    break completed.map_err(JobWorkerError::Task).and_then(|result| result);
+                    if let Err(error) = completed.map_err(JobWorkerError::Task).and_then(|result| result) {
+                        break Err(error);
+                    }
+                }
+                () = std::future::ready(()), if may_have_jobs && tasks.len() < concurrency => {
+                    let now = match unix_timestamp() {
+                        Ok(now) => now,
+                        Err(error) => break Err(error),
+                    };
+                    let started = std::time::Instant::now();
+                    let owner = format!("{}:worker-{}", self.lease_owner, Uuid::now_v7());
+                    // Finish handing off a claim even if shutdown arrives during SQL.
+                    match self.database.claim_job(&owner, now, self.job_lease_duration).await {
+                        Ok(Some(job)) => {
+                            let worker = Self {
+                                database: self.database.clone(),
+                                handler: self.handler.clone(),
+                                lease_owner: owner,
+                                poll_interval: self.poll_interval,
+                                job_lease_duration: self.job_lease_duration,
+                                workspace_lease_duration: self.workspace_lease_duration,
+                                job_wakeup: self.job_wakeup.clone(),
+                            };
+                            tasks.spawn(async move { worker.execute_claimed(job, now, started).await });
+                        }
+                        Ok(None) => may_have_jobs = false,
+                        Err(error) => break Err(error.into()),
+                    }
+                }
+                () = &mut notified, if !may_have_jobs => {
+                    notified.set(self.job_wakeup.notified());
+                    notified.as_mut().enable();
+                    may_have_jobs = true;
                 }
             }
         };
-        let _ = stop.send(true);
         while let Some(completed) = tasks.join_next().await {
-            completed.map_err(JobWorkerError::Task)??;
+            if let Err(error) = completed
+                .map_err(JobWorkerError::Task)
+                .and_then(|result| result)
+                && result.is_ok()
+            {
+                result = Err(error);
+            }
         }
         result
-    }
-
-    async fn run_admitted(
-        &self,
-        slot: usize,
-        mut concurrency: watch::Receiver<usize>,
-        mut shutdown: watch::Receiver<bool>,
-        mut stop: watch::Receiver<bool>,
-    ) -> Result<(), JobWorkerError> {
-        loop {
-            if *shutdown.borrow() || *stop.borrow() {
-                return Ok(());
-            }
-            let admitted = slot < *concurrency.borrow();
-            let notified = self.job_wakeup.notified();
-            tokio::pin!(notified);
-            if admitted {
-                // Register before claiming so a wake during the SQL await is retained.
-                notified.as_mut().enable();
-            }
-            if admitted && self.run_once(unix_timestamp()?).await? {
-                continue;
-            }
-            let active = slot < *concurrency.borrow();
-            tokio::select! {
-                () = tokio::time::sleep(self.poll_interval), if active => {},
-                () = &mut notified, if active => {},
-                changed = concurrency.changed() => {
-                    if changed.is_err() { return Ok(()); }
-                },
-                changed = stop.changed() => {
-                    if changed.is_err() || *stop.borrow() { return Ok(()); }
-                },
-                changed = shutdown.changed() => {
-                    if changed.is_err() || *shutdown.borrow() { return Ok(()); }
-                }
-            }
-        }
     }
 
     pub async fn run_until_shutdown(
