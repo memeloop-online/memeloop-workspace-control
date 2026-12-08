@@ -170,6 +170,19 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     const page = await context.newPage();
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const stoppedSummary = page.getByRole("article", { name: "stopped-workspace", exact: true });
+    await stoppedSummary.getByText("2000m", { exact: true }).waitFor();
+    await stoppedSummary.getByText("4 GiB", { exact: true }).waitFor();
+    for (const resource of ["CPU", messages.memory]) {
+      assert.equal(await stoppedSummary.getByRole("progressbar", {
+        name: `${resource} ${messages.usageOfLimit}`, exact: true,
+      }).count(), 0);
+      await stoppedSummary.getByText(resource, { exact: true }).hover();
+      assert.equal(await page.getByRole("tooltip").filter({ hasText: messages.metricsUnavailable }).count(), 0);
+    }
+    await stoppedSummary.getByText(messages.persistentDisk, { exact: true }).waitFor();
+    await stoppedSummary.getByText(/20 GiB/).waitFor();
+    await stoppedSummary.getByText(messages.temporaryStorageReleased, { exact: true }).waitFor();
     const readyActions = page.getByRole("group", { name: "ready-workspace", exact: true });
     await readyActions.getByRole("button", { name: messages.editParameters, exact: true }).click();
     let dialog = page.getByRole("dialog");

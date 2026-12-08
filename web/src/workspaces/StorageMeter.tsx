@@ -7,16 +7,16 @@ export { formatBytes } from "../shared";
 
 interface Props {
   label: string;
-  /** Live telemetry; undefined while runtime data is missing (for example stopped). */
+  /** Storage telemetry can be available even when the workspace is stopped. */
   telemetry?: WorkspaceStorageTelemetry;
   /** Configured capacity from the workspace snapshot, shown when telemetry is absent. */
   configuredGiB: number;
   locale: Locale;
-  statusOverride?: string;
+  configuredCaption?: string;
 }
 
 /** Product adapter for the shared storage meter. */
-export function StorageMeter({ label, telemetry, configuredGiB, locale, statusOverride }: Props) {
+export function StorageMeter({ label, telemetry, configuredGiB, locale, configuredCaption }: Props) {
   const { t } = useI18n();
   return (
     <SharedStorageMeter
@@ -24,7 +24,7 @@ export function StorageMeter({ label, telemetry, configuredGiB, locale, statusOv
       telemetry={telemetry}
       configuredGiB={configuredGiB}
       locale={locale}
-      statusOverride={statusOverride}
+      configuredCaption={configuredCaption}
       labels={{
         telemetryStale: t("storageTelemetryStale"),
         telemetryDisabled: t("storageTelemetryDisabled"),

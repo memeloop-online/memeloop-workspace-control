@@ -40,7 +40,10 @@ pub(super) async fn fetch_workspace_runtime_details(
             Some(binding) => Some(bound_home_identity(client, &claims, binding).await?),
             None => None,
         };
-        let mut identities = storage_pvc_identities(claims, workspace.id, installation_id);
+        let mut identities = storage_pvc_identities(&claims, workspace.id, installation_id);
+        if let Some(binding) = workspace.scratch_volume_binding.as_ref() {
+            identities.temporary = listed_bound_claim_identity(&claims, binding);
+        }
         if let Some(identity) = bound_home {
             identities.persistent = identity;
         }
@@ -101,7 +104,7 @@ pub(super) async fn bound_home_identity(
         claim.metadata.namespace.as_deref() == Some(binding.namespace.as_str())
             && claim.metadata.name.as_deref() == Some(binding.claim_name.as_str())
     }) {
-        return Ok(listed_bound_home_identity(
+        return Ok(listed_bound_claim_identity(
             std::slice::from_ref(claim),
             binding,
         ));
@@ -112,10 +115,10 @@ pub(super) async fn bound_home_identity(
         .map_err(ApiError::Kubernetes)?;
     Ok(claim
         .as_ref()
-        .and_then(|claim| listed_bound_home_identity(std::slice::from_ref(claim), binding)))
+        .and_then(|claim| listed_bound_claim_identity(std::slice::from_ref(claim), binding)))
 }
 
-pub(super) fn listed_bound_home_identity(
+pub(super) fn listed_bound_claim_identity(
     claims: &[PersistentVolumeClaim],
     binding: &crate::workspaces::WorkspaceHomeVolumeBinding,
 ) -> Option<StorageIdentity> {
@@ -136,7 +139,7 @@ pub(super) fn listed_bound_home_identity(
 }
 
 fn storage_pvc_identities(
-    pvcs: Vec<PersistentVolumeClaim>,
+    pvcs: &[PersistentVolumeClaim],
     workspace_id: Uuid,
     installation_id: &str,
 ) -> WorkspaceStoragePvcIdentities {
@@ -156,10 +159,8 @@ fn storage_pvc_identities(
             .and_then(|labels| labels.get(STORAGE_ROLE_LABEL))
             .map(String::as_str)
         {
-            Some(STORAGE_ROLE_HOME) => identities.persistent = StorageIdentity::from_claim(&pvc),
-            Some(STORAGE_ROLE_TEMPORARY) => {
-                identities.temporary = StorageIdentity::from_claim(&pvc)
-            }
+            Some(STORAGE_ROLE_HOME) => identities.persistent = StorageIdentity::from_claim(pvc),
+            Some(STORAGE_ROLE_TEMPORARY) => identities.temporary = StorageIdentity::from_claim(pvc),
             _ => {}
         }
     }
@@ -336,21 +337,21 @@ mod tests {
         let mut retained = claim.clone();
         retained.metadata.name = Some("old-home".into());
         assert_eq!(
-            listed_bound_home_identity(&[retained, claim.clone()], &binding),
+            listed_bound_claim_identity(&[retained, claim.clone()], &binding),
             StorageIdentity::from_claim(&claim)
         );
         let mut replaced = claim.clone();
         replaced.metadata.uid = Some("replacement-uid".into());
-        assert_eq!(listed_bound_home_identity(&[replaced], &binding), None);
+        assert_eq!(listed_bound_claim_identity(&[replaced], &binding), None);
         let mut pending = claim.clone();
         pending.status.as_mut().unwrap().phase = Some("Pending".into());
-        assert_eq!(listed_bound_home_identity(&[pending], &binding), None);
+        assert_eq!(listed_bound_claim_identity(&[pending], &binding), None);
         let mut terminating = claim;
         terminating.metadata.deletion_timestamp =
             Some(k8s_openapi::apimachinery::pkg::apis::meta::v1::Time(
                 "2026-11-02T00:00:00Z".parse().unwrap(),
             ));
-        assert_eq!(listed_bound_home_identity(&[terminating], &binding), None);
+        assert_eq!(listed_bound_claim_identity(&[terminating], &binding), None);
     }
 
     #[tokio::test]

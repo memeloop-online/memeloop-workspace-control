@@ -19,19 +19,19 @@ export interface StorageMeterLabels {
 
 export interface StorageMeterProps {
   label: string;
-  /** Live telemetry; undefined while runtime data is missing (for example stopped). */
+  /** Storage telemetry can be available even when the workspace is stopped. */
   telemetry?: WorkspaceStorageTelemetry;
   /** Configured capacity from the workspace snapshot, shown when telemetry is absent. */
   configuredGiB: number;
   /** Locale used to format the observation timestamp. */
   locale: string;
   labels: StorageMeterLabels;
-  /** Product-owned lifecycle text, such as a released stopped-runtime volume. */
-  statusOverride?: string;
+  /** Show configured capacity without a live meter when usage is not observed. */
+  configuredCaption?: string;
 }
 
 /** Consistent capacity/usage meter for workspace storage, persistent or temporary. */
-export function StorageMeter({ label, telemetry, configuredGiB, locale, labels, statusOverride }: StorageMeterProps) {
+export function StorageMeter({ label, telemetry, configuredGiB, locale, labels, configuredCaption }: StorageMeterProps) {
   const styles = useSharedStyles();
   const coverage = telemetry?.coverage ?? "unavailable";
   const usable = coverage === "exact" || coverage === "stale";
@@ -45,14 +45,17 @@ export function StorageMeter({ label, telemetry, configuredGiB, locale, labels, 
     : telemetry
       ? formatBytes(telemetry.configured_bytes)
       : `${configuredGiB} GiB`;
-  const telemetryStatus = coverage === "stale"
+  if (percent === null && configuredCaption) return <div className={styles.meter}>
+    <div className={styles.meterHeader}><Text>{label}</Text><Text className={styles.meterValue}>{capacityText}</Text></div>
+    <Caption1 className={styles.meterHint}>{configuredCaption}</Caption1>
+  </div>;
+  const statusText = coverage === "stale"
     ? labels.telemetryStale
     : coverage === "disabled"
       ? labels.telemetryDisabled
       : coverage === "exact"
         ? labels.telemetryAvailable
         : labels.telemetryUnavailable;
-  const statusText = statusOverride ?? telemetryStatus;
   const pressureText = telemetry?.pressure === "critical"
     ? labels.pressureCritical
     : telemetry?.pressure === "warning"
