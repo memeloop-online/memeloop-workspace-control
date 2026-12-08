@@ -117,20 +117,6 @@ jobs:
           path: ${{ runner.temp }}/mwc-settings-screenshots
           if-no-files-found: warn
           retention-days: 7
-      - name: Verify administrator credential configuration against a real local backend
-        timeout-minutes: 15
-        run: |
-          cargo build --locked --release
-          E2E_LOG_DIR="$RUNNER_TEMP/mwc-real-credential-e2e-logs" \
-            bash web/e2e/ci-real-user-credentials.sh
-      - name: Upload real credential E2E logs
-        if: always()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: mwc-real-credential-e2e-logs
-          path: ${{ runner.temp }}/mwc-real-credential-e2e-logs
-          if-no-files-found: warn
-          retention-days: 7
       - name: Enforce the current data-model vocabulary
         run: |
           for prohibited in 'leg''acy' 'leg''acy_v1' 'pre''fixed_v2' 'runtime''_profile'; do
@@ -177,6 +163,20 @@ jobs:
         env:
           MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
           MWC_COLD_START_FIXTURE_DIR: ${{ runner.temp }}/mwc-cold-start-fixtures
+      - name: Verify administrator credential configuration against a real local backend
+        timeout-minutes: 15
+        run: |
+          # Cargo builds the control-plane binary for the integration tests above.
+          E2E_LOG_DIR="$RUNNER_TEMP/mwc-real-credential-e2e-logs" \
+            bash web/e2e/ci-real-user-credentials.sh target/debug/memeloop-workspace-control
+      - name: Upload real credential E2E logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: mwc-real-credential-e2e-logs
+          path: ${{ runner.temp }}/mwc-real-credential-e2e-logs
+          if-no-files-found: warn
+          retention-days: 7
       - name: Measure reconcile worker service time at 32 and 64 slots
         id: worker-sweep
         if: github.event_name == 'workflow_dispatch' || github.event_name == 'pull_request'
