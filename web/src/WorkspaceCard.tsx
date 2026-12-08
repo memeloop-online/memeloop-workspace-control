@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from "react";
 import { Badge, Button, Caption1, Divider, Spinner, Text, Title3, Tooltip } from "@fluentui/react-components";
-import { ArrowClockwiseRegular, ChevronDownRegular, ChevronUpRegular, DeleteRegular, DesktopRegular, EditRegular, LocationRegular, PlayRegular, SaveRegular, StopRegular, WindowConsoleRegular } from "@fluentui/react-icons";
+import { ArrowClockwiseRegular, ChevronDownRegular, ChevronUpRegular, DeleteRegular, DesktopRegular, EditRegular, PlayRegular, StopRegular, WindowConsoleRegular } from "@fluentui/react-icons";
 import { useI18n } from "./i18n";
 import type { Locale, MessageKey } from "./i18n";
 import type { AvailableNodePool, WorkspaceResponse, WorkspaceRuntimeEvent, WorkspaceRuntimePod, WorkspaceRuntimeStatus, WorkspaceRuntimeView } from "./types";
@@ -31,19 +31,16 @@ interface Props {
   busyAction: WorkspaceAction | null;
   onOpenShell: (id: string) => Promise<void>;
   onRequestRuntime: (id: string) => Promise<void>;
-  onChangePlacement: (item: WorkspaceResponse) => void;
-  onShrinkStorage: (item: WorkspaceResponse) => void;
   onEditSettings: (item: WorkspaceResponse) => void;
   onError: (message: string) => void;
   canConnect: boolean;
   canChangeState: boolean;
   canDelete: boolean;
-  canChangePlacement: boolean;
-  canShrinkStorage: boolean;
+  canEditWorkspace: boolean;
   templateName?: string;
 }
 
-export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAction, onOpenShell, onRequestRuntime, onChangePlacement, onShrinkStorage, onEditSettings, onError, canConnect, canChangeState, canDelete, canChangePlacement, canShrinkStorage, templateName }: Props) {
+export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAction, onOpenShell, onRequestRuntime, onEditSettings, onError, canConnect, canChangeState, canDelete, canEditWorkspace, templateName }: Props) {
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
   const [detailView, setDetailView] = useState<DetailView | null>(null);
@@ -115,10 +112,8 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
           {canChangeState && running && <Button appearance="subtle" icon={<StopRegular />} onClick={() => onAction(item, "stop")}>{t("stop")}</Button>}
           {canChangeState && running && <Button appearance="subtle" icon={<ArrowClockwiseRegular />} onClick={() => onAction(item, "restart")}>{t("restart")}</Button>}
           {canChangeState && (workspace.state === "stopped" || workspace.state === "failed") && <Button appearance="primary" icon={<PlayRegular />} onClick={() => onAction(item, "start")}>{t("start")}</Button>}
-          {canChangeState && (running || stopped) && <Button appearance="subtle" icon={<EditRegular />} onClick={() => onEditSettings(item)}>{t("editParameters")}</Button>}
-          {canChangePlacement && stopped && <Button appearance="subtle" icon={<LocationRegular />} onClick={() => onChangePlacement(item)}>{t("changeLocation")}</Button>}
-          {canShrinkStorage && (running || stopped) && <Button appearance="subtle" icon={item.storage_move ? <LocationRegular /> : <SaveRegular />} onClick={() => onShrinkStorage(item)}>{t(item.storage_move ? "workspaceMoveDetails" : "shrinkStorage")}</Button>}
         </>}
+        {canEditWorkspace && (running || stopped || item.storage_move) && <Button appearance="subtle" icon={<EditRegular />} onClick={() => onEditSettings(item)}>{t("editParameters")}</Button>}
       </div>
       <div className={styles.toolbarGroupEnd}>
         {runtime && workspace.state !== "stopped" && <Button appearance={detailView === "status" ? "secondary" : "subtle"} icon={detailView === "status" ? <ChevronUpRegular /> : <ChevronDownRegular />} aria-expanded={detailView === "status"} aria-controls={statusId} onClick={() => toggleDetail("status")}>{t("runtimeStatus")}</Button>}

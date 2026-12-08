@@ -24,24 +24,25 @@ function item(id, state) {
 test("workspace settings and mapping editing retain drafts, stable addresses and current generations", { timeout: 120_000 }, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped")];
-  const moveProgress = { stage: "home", archive_bytes: 2 * 1024 ** 3, observed_at: 1_700_000_000 };
-  workspaces[0].storage_move = { phase: "queued", target_node: "test-worker", progress: moveProgress };
   const moving = {
     id: "real-copy-during-queued-phase",
     workspace_id: "ready-workspace",
     phase: "queued",
     request: { move_to: { node_name: "test-worker", node_pool: "replacement" } },
     move_progress: { stage: "temporary", archive_bytes: 3 * 1024 ** 3, observed_at: 1_700_000_060 },
-    home: { target_gib: 20, used_bytes: null, verified: false },
+    home: { target_gib: 18, used_bytes: null, verified: false },
     temporary: { target_gib: 10, used_bytes: null, verified: false },
   };
   const currentPlacement = { allowed_node_pools: ["replacement"], default_node_pool: "replacement" };
+  workspaces[0].workspace.placement = { allowed_node_pools: ["default", "replacement"], default_node_pool: "default" };
+  workspaces[0].workspace.automatic_excluded_hosts = ["test-worker"];
   const mappings = [{ id: "mapping-one", internal_port: 3000, display_name: "Application", subdomain: "mapping-one", status: "stopped", managed: false, purpose: "user", https_url: "https://p-mapping-one.example.test" }];
   const writes = [];
   const detailReads = [];
   const unexpected = [];
   const errors = [];
   let failNextSettings = true;
+  let moveStarted = false;
   let growth = null;
   let finishGrowth = false;
   try {
@@ -71,7 +72,13 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           detailReads.push(id);
           body = workspaces.find(({ workspace }) => workspace.id === id);
         }
-        else if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") body = moving;
+        else if (/^\/api\/v1\/workspaces\/[^/]+\/storage-shrink$/.test(path)) {
+          if (path.includes("/ready-workspace/") && moveStarted) body = moving;
+          else {
+            status = 503;
+            body = { error: { code: "service_unavailable", message: "optional migration details unavailable" } };
+          }
+        }
         else if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
           if (growth && finishGrowth) {
             workspaces[0].workspace.resources.disk_gib = growth.requested_gib;
@@ -81,7 +88,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         }
         else if (path === "/api/v1/workspace-runtimes") body = [{
           workspace_id: "ready-workspace",
-          runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available", node_name: null },
+          runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available", node_name: "source-worker" },
         }];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
         else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 2, state_counts: { ready: 1, stopped: 1 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 2, eligible_workspaces: 1, template_label_coverage: "complete" } };
@@ -96,7 +103,12 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         const input = request.postDataJSON();
         writes.push({ path, input });
         assert.ok(request.headers()["idempotency-key"]);
-        if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
+        if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") {
+          moveStarted = true;
+          workspaces[0].storage_move = { phase: "queued", target_node: "test-worker", progress: moving.move_progress };
+          status = 202;
+          body = moving;
+        } else if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
           assert.equal(input.expected_generation, workspaces[0].workspace.generation);
           if (input.volume === "home") {
             assert.equal(input.capacity_gib, 24);
@@ -156,22 +168,10 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     const page = await context.newPage();
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
-    const moveSummary = page.locator("summary").filter({ hasText: messages.workspaceMoveCopyingHome });
-    await moveSummary.getByText(messages.workspaceMoveToNode.replace("{{node}}", "test-worker"), { exact: true }).waitFor();
-    await moveSummary.click();
-    const transferred = messages.workspaceMoveTransferred.replace("{{size}}", "2.0 GiB");
-    await page.getByText(transferred, { exact: false }).waitFor();
-    await page.getByText(messages.workspaceMoveAvailable, { exact: true }).waitFor();
     const readyActions = page.getByRole("group", { name: "ready-workspace", exact: true });
-    await readyActions.getByRole("button", { name: messages.workspaceMoveDetails, exact: true }).click();
-    const moveDialog = page.getByRole("dialog", {
-      name: messages.workspaceMoveTitle.replace("{{name}}", "ready-workspace"),
-    });
-    await moveDialog.getByText(messages.workspaceMoveCopyingTemporary, { exact: true }).waitFor();
-    await moveDialog.getByText(messages.workspaceMoveTransferred.replace("{{size}}", "3.0 GiB"), { exact: false }).waitFor();
-    await moveDialog.getByRole("button", { name: messages.close, exact: true }).click();
-    await page.getByRole("group", { name: "ready-workspace", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
+    await readyActions.getByRole("button", { name: messages.editParameters, exact: true }).click();
     let dialog = page.getByRole("dialog");
+    await dialog.getByText(messages.workspaceStorageOperationUnavailable, { exact: false }).waitFor();
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).isDisabled(), true);
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("支付工作区");
     await dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click();
@@ -186,26 +186,53 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("支付工作区");
     await Promise.all([page.waitForResponse((response) => response.url().endsWith("/settings") && response.status() === 200), dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click()]);
     await dialog.getByRole("heading", { name: messages.workspaceSettingsTitle.replace("{{name}}", "支付工作区") }).waitFor();
-    const disk = dialog.getByLabel(messages.storageGrowthDisk, { exact: true });
-    const growthTarget = dialog.getByLabel(messages.storageGrowthTarget, { exact: true });
-    const grow = dialog.getByRole("button", { name: messages.storageGrowthAction, exact: true });
-    await growthTarget.fill("24");
-    await grow.click();
+    const homeStorage = dialog.getByLabel(messages.workspaceHomeStorageGiB, { exact: true });
+    const temporaryStorage = dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true });
+    await homeStorage.fill("24");
+    await dialog.getByRole("button", { name: messages.workspaceGrowHome, exact: true }).click();
     await dialog.getByText(messages.storageGrowthPending.replace("{{disk}}", messages.homeStorage).replace("{{requested}}", "24"), { exact: true }).waitFor();
     assert.equal(workspaces[0].workspace.resources.disk_gib, 20);
-    assert.equal(await disk.isDisabled(), true);
+    assert.equal(await homeStorage.isDisabled(), true);
     finishGrowth = true;
     await dialog.getByText(messages.storageGrowthCompleted.replace("{{disk}}", messages.homeStorage).replace("{{requested}}", "24"), { exact: true }).waitFor();
-    assert.equal(await growthTarget.getAttribute("min"), "25");
     assert.equal(workspaces[0].workspace.storage_policy.temporary_storage_gib, 10);
     assert.equal(workspaces[0].workspace.state, "ready");
-    await disk.selectOption("temporary_storage");
-    await growthTarget.fill("12");
-    await grow.click();
-    await dialog.getByText(messages.storageGrowthUnavailable, { exact: true }).waitFor();
-    assert.equal(await growthTarget.inputValue(), "12");
+    await temporaryStorage.fill("12");
+    await dialog.getByRole("button", { name: messages.workspaceGrowTemporary, exact: true }).click();
+    await dialog.getByText("unsupported class", { exact: true }).waitFor();
+    assert.equal(await temporaryStorage.inputValue(), "12");
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
-    await page.getByRole("group", { name: "支付工作区", exact: true }).waitFor();
+    const renamedCard = page.getByRole("group", { name: "支付工作区", exact: true });
+    await renamedCard.waitFor();
+
+    await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+    await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("unsaved migration rename");
+    const expectedGeneration = workspaces[0].workspace.generation;
+    const beforeMove = writes.length;
+    const moveLocation = dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
+    await moveLocation.click();
+    await page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch }).fill("test-worker");
+    await page.getByRole("treeitem", { name: "test-worker", exact: true }).click();
+    await homeStorage.fill("18");
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/storage-shrink") && response.request().method() === "POST" && response.status() === 202),
+      dialog.getByRole("button", { name: messages.workspaceMoveSubmit.replace("{{node}}", "test-worker"), exact: true }).click(),
+    ]);
+    await dialog.getByText(messages.workspaceMoveCopyingTemporary, { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceMoveTransferred.replace("{{size}}", "3.0 GiB"), { exact: false }).waitFor();
+    await dialog.getByText(messages.workspaceMoveToNode.replace("{{node}}", "test-worker"), { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceMoveAvailable, { exact: true }).waitFor();
+    assert.equal(await page.getByRole("dialog").count(), 1);
+    assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "unsaved migration rename");
+    const moveWrites = writes.slice(beforeMove);
+    assert.equal(moveWrites.length, 1);
+    assert.equal(moveWrites[0].path, "/api/v1/workspaces/ready-workspace/storage-shrink");
+    assert.deepEqual(moveWrites[0].input, {
+      home_gib: 18,
+      expected_generation: expectedGeneration,
+      move_to: { node_pool: "replacement", node_name: "test-worker" },
+    });
+    await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     await page.getByRole("group", { name: "stopped-workspace", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
     dialog = page.getByRole("dialog");
@@ -219,12 +246,13 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).inputValue(), "2000");
     assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "unsaved rename");
     assert.equal(await dialog.getByRole("button", { name: messages.saveSettings, exact: true }).isDisabled(), true);
+    await dialog.getByRole("button", { name: messages.saveTemporaryStorage, exact: true }).waitFor();
     assert.equal(await dialog.getByRole("button", { name: messages.saveTemporaryStorage, exact: true }).isDisabled(), true);
     assert.equal(writes.length, writesBeforeRefresh);
     await dialog.getByRole("button", { name: messages.workspaceSettingsReload, exact: true }).click();
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor({ state: "hidden" });
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).inputValue(), "3000");
-    assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "10");
+    assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "");
     await dialog.getByLabel(messages.workspaceMemoryMiB, { exact: true }).fill("6144");
     await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).fill("12");
     await Promise.all([page.waitForResponse((response) => response.url().endsWith("/settings") && response.status() === 200), dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click()]);
@@ -240,46 +268,21 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     const stoppedCard = page.getByRole("group", { name: "stopped-workspace", exact: true });
-    const placementDialog = page.getByRole("dialog", { name: messages.changeLocationTitle, exact: true });
-    const openPlacement = async () => {
-      await stoppedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
-      await dialog.getByRole("button", { name: messages.changeLocation, exact: true }).click();
-      await placementDialog.waitFor();
-    };
-    await openPlacement();
-    const location = placementDialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
-    const saveLocation = placementDialog.getByRole("button", { name: messages.saveLocation, exact: true });
+    await stoppedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+    const location = dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
+    const saveLocation = dialog.getByRole("button", { name: messages.saveLocation, exact: true });
     assert.equal(await location.innerText(), "Default", "the current location stays visible even after the template changes");
     await location.click();
-    assert.equal(
-      await page.getByRole("treeitem", { name: "Replacement", exact: true }).getAttribute("aria-selected"),
-      "false",
-      "the creation policy does not prevent automatic placement when editing a workspace created before it",
-    );
     await page.getByRole("treeitem", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
     assert.equal(await saveLocation.isEnabled(), true, "Automatic now resolves to a different pool");
-    await saveLocation.click();
-    await placementDialog.waitFor({ state: "hidden" });
-    assert.equal(stopped.node_pool, "replacement");
-    await openPlacement();
-    await location.click();
-    await page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch }).fill("test-worker");
-    await page.getByRole("treeitem", { name: "test-worker", exact: true }).click();
-    await saveLocation.click();
-    await placementDialog.waitFor({ state: "hidden" });
-    await openPlacement();
-    assert.equal(await location.innerText(), "test-worker · Replacement", "a saved pin is selected when editing again");
-    await location.click();
-    await page.getByRole("treeitem", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).click();
-    await saveLocation.click();
-    await placementDialog.waitFor({ state: "hidden" });
-    assert.deepEqual(writes.filter(({ path }) => path.endsWith("/placement")).map(({ input }) => input), [
-      { expected_generation: 4 },
-      { node_pool: "replacement", node_name: "test-worker", expected_generation: 5 },
-      { expected_generation: 6 },
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/placement") && response.status() === 200),
+      saveLocation.click(),
     ]);
+    await saveLocation.waitFor({ state: "hidden" });
+    assert.deepEqual(writes.filter(({ path }) => path.endsWith("/placement")).map(({ input }) => input), [{ expected_generation: 4 }]);
+    assert.equal(stopped.node_pool, "replacement");
     assert.equal(stopped.node_name, null);
-    await openPlacement();
     assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 

@@ -67,16 +67,12 @@ impl WorkspaceReconcileHandler {
                 .map_err(job_error)?;
             for role in ["home", "temporary"] {
                 let selected = volume(operation, role);
-                if let Some(source) = selected.source.as_ref() {
+                if let (Some(source), Some(target)) =
+                    (selected.source.as_ref(), selected.target_gib)
+                {
                     let destination = self
                         .coordinator
-                        .create_shrink_destination(
-                            workspace,
-                            operation,
-                            role,
-                            source,
-                            source.capacity_gib,
-                        )
+                        .create_shrink_destination(workspace, operation, role, source, target)
                         .await
                         .map_err(job_error)?;
                     volume_mut(operation, role).destination = Some(destination);

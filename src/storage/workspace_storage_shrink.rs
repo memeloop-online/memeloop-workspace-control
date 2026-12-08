@@ -11,6 +11,7 @@ use super::{
         WorkspacePlacementChoice, select_node_pool_postgres, select_node_pool_sqlite,
     },
     workspace_placement_update::{current_placement_postgres, current_placement_sqlite},
+    workspace_settings::{admit_postgres, admit_sqlite},
     workspace_store::{decode_postgres, decode_sqlite, select_workspace_sql},
 };
 use crate::{
@@ -39,7 +40,9 @@ impl StorageMoveRequest {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub struct StorageShrinkRequest {
+    /// Target Home capacity. With a node move, omission preserves the source PVC capacity.
     pub home_gib: Option<u64>,
+    /// Target temporary storage capacity. With a node move, omission preserves the source PVC capacity.
     pub temporary_storage_gib: Option<u64>,
     pub expected_generation: u64,
     #[serde(default)]
@@ -72,9 +75,16 @@ impl StorageShrinkRequest {
             };
         }
         if self.move_to.is_some() {
-            if self.home_gib.is_some()
-                || self.temporary_storage_gib.is_some()
-                || self.reclaim_source
+            if self.reclaim_source
+                || self.home_gib.is_some_and(|target| {
+                    target == 0
+                        || target
+                            .checked_mul(1 << 30)
+                            .is_none_or(|bytes| bytes > i64::MAX as u64)
+                })
+                || self
+                    .temporary_storage_gib
+                    .is_some_and(|target| !(1..=2048).contains(&target))
             {
                 return Err(StorageError::InvalidWorkspaceStorageMove);
             }
@@ -496,7 +506,11 @@ impl Database {
                         || workspace.home_volume_binding != operation.home.destination
                         || workspace.scratch_volume_binding != operation.temporary.destination
                     { return Err(StorageError::WorkspaceStorageShrinkConflict); }
-                    validate_move_pair(&workspace, &operation)?;
+                    validate_move_pair(&operation)?;
+                    if operation.home.target_gib != Some(workspace.template.resources.disk_gib)
+                        || workspace.template.storage_policy.temporary_storage_gib
+                            != operation.temporary.target_gib.unwrap_or(operation.original_temporary_storage_gib)
+                    { return Err(StorageError::WorkspaceStorageShrinkConflict); }
                 } else {
                     validate_retry_volume(&operation.home, operation.request.home_gib, workspace.home_volume_binding.as_ref(), workspace.template.resources.disk_gib, operation.original_home_gib, workspace.runtime.namespace())?;
                     validate_retry_volume(&operation.temporary, operation.request.temporary_storage_gib, workspace.scratch_volume_binding.as_ref(), workspace.template.storage_policy.temporary_storage_gib, operation.original_temporary_storage_gib, workspace.runtime.namespace())?;
@@ -748,7 +762,7 @@ impl Database {
         update: ShrinkWorkspaceUpdate,
     ) -> Result<(), StorageError> {
         macro_rules! save {
-            ($name:ident, $update_workspace:ident, $backend:ty, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident) => {
+            ($name:ident, $update_workspace:ident, $backend:ty, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident, $admit:ident) => {
                 async fn $name(
                     pool: &sqlx::Pool<$backend>,
                     installation: &crate::config::InstallationId,
@@ -796,6 +810,12 @@ impl Database {
                     update: ShrinkWorkspaceUpdate,
                 ) -> Result<(), StorageError> {
                     let document = operation.apply_workspace_update(workspace, yaml, update)?;
+                    if operation.move_cutover_target(update).is_some()
+                        && document.spec.resources.disk_gib > workspace.template.resources.disk_gib
+                    {
+                        workspace.template.resources.disk_gib = document.spec.resources.disk_gib;
+                        $admit(transaction, installation.as_str(), workspace).await?;
+                    }
                     let snapshot = serde_yaml_ng::to_string(&document).map_err(|_| StorageError::InvalidWorkspace)?;
                     let scratch = workspace.scratch_volume_binding.as_ref().map(serde_json::to_string).transpose()?;
                     let affected = if operation.request.upgrade_scratch_runtime {
@@ -823,7 +843,8 @@ impl Database {
             decode_sqlite,
             "",
             current_placement_sqlite,
-            select_node_pool_sqlite
+            select_node_pool_sqlite,
+            admit_sqlite
         );
         save!(
             save_postgres,
@@ -832,7 +853,8 @@ impl Database {
             decode_postgres,
             " FOR UPDATE",
             current_placement_postgres,
-            select_node_pool_postgres
+            select_node_pool_postgres,
+            admit_postgres
         );
         match self {
             Self::Sqlite {
@@ -869,19 +891,13 @@ impl StorageShrinkOperation {
         self.temporary.source = workspace.scratch_volume_binding;
         if self.request.move_to.is_some() || self.request.upgrade_scratch_runtime {
             self.move_generation = Some(workspace.generation + 1);
+        }
+        if self.request.upgrade_scratch_runtime {
             self.temporary.target_gib = self
                 .temporary
                 .source
                 .as_ref()
                 .map(|binding| binding.capacity_gib);
-        }
-        if self.request.move_to.is_some() {
-            self.home.target_gib = Some(
-                self.home
-                    .source
-                    .as_ref()
-                    .map_or(self.original_home_gib, |binding| binding.capacity_gib),
-            );
         }
     }
 
@@ -1092,7 +1108,7 @@ impl StorageShrinkOperation {
         }
         apply_shrink_workspace_update(workspace, &mut document, self, update)?;
         if self.move_cutover_target(update).is_some() {
-            // Only placement changes; the workspace retains its template settings.
+            // Keep the workspace snapshot and update its placement from the selected template.
             document.spec.placement = self
                 .move_placement
                 .clone()
@@ -1225,7 +1241,15 @@ fn apply_shrink_workspace_update(
             } else {
                 operation.temporary.source.clone()
             };
-            if !moving {
+            if moving && switching {
+                document.spec.resources.disk_gib = operation
+                    .home
+                    .target_gib
+                    .ok_or(StorageError::InvalidWorkspaceStorageMove)?;
+                if let Some(target) = operation.temporary.target_gib {
+                    document.spec.storage_policy.temporary_storage_gib = target;
+                }
+            } else if !moving {
                 document.spec.resources.disk_gib = if switching {
                     operation
                         .home
@@ -1281,7 +1305,7 @@ fn validate_move_switch(
     {
         return Err(StorageError::WorkspaceStorageShrinkConflict);
     }
-    validate_move_pair(workspace, operation)
+    validate_move_pair(operation)
 }
 
 fn validate_scratch_runtime_replacement(
@@ -1326,27 +1350,21 @@ fn validate_scratch_runtime_replacement(
     Ok(())
 }
 
-fn validate_move_pair(
-    workspace: &Workspace,
-    operation: &StorageShrinkOperation,
-) -> Result<(), StorageError> {
+fn validate_move_pair(operation: &StorageShrinkOperation) -> Result<(), StorageError> {
     let invalid = || StorageError::InvalidWorkspaceStorageMove;
     let mut claim_uids = std::collections::BTreeSet::new();
     let mut pv_uids = std::collections::BTreeSet::new();
     let mut handles = std::collections::BTreeSet::new();
-    for (role, volume, configured_gib) in [
-        (
-            "home",
-            &operation.home,
-            workspace.template.resources.disk_gib,
-        ),
+    for (role, volume, requested_gib) in [
+        ("home", &operation.home, operation.request.home_gib),
         (
             "temporary",
             &operation.temporary,
-            workspace.template.storage_policy.temporary_storage_gib,
+            operation.request.temporary_storage_gib,
         ),
     ] {
         if role == "temporary"
+            && requested_gib.is_none()
             && volume.source.is_none()
             && volume.target_gib.is_none()
             && volume.destination.is_none()
@@ -1359,9 +1377,8 @@ fn validate_move_pair(
         let destination_pv = volume.destination_volume.as_ref().ok_or_else(invalid)?;
         if !source.is_valid()
             || !destination.is_valid()
-            || destination.capacity_gib != configured_gib
-            || Some(source.capacity_gib) != volume.target_gib
-            || source.capacity_gib != destination.capacity_gib
+            || Some(requested_gib.unwrap_or(source.capacity_gib)) != volume.target_gib
+            || Some(destination.capacity_gib) != volume.target_gib
             || destination.claim_name != format!("shrink-{}-{role}", operation.id.simple())
             || source_pv.storage_class_name != destination_pv.storage_class_name
             || !volume.verified

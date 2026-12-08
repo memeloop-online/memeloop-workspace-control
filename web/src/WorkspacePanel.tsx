@@ -7,8 +7,6 @@ import { useI18n } from "./i18n";
 import { canManageSystem, canShrinkWorkspaceStorage, hasApiKeyScope } from "./permissions";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { WorkspaceCard } from "./WorkspaceCard";
-import { WorkspacePlacementDialog } from "./workspaces/WorkspacePlacementDialog";
-import { StorageShrinkDialog } from "./workspaces/StorageShrinkDialog";
 import { WorkspaceSettingsDialog } from "./workspaces/WorkspaceSettingsDialog";
 import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
@@ -78,9 +76,6 @@ export function WorkspacePanel(props: Props) {
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [activeAction, setActiveAction] = useState<ActiveAction>(null);
   const [pendingCreate, setPendingCreate] = useState<CreateWorkspace | null>(null);
-  const [placementTarget, setPlacementTarget] = useState<WorkspaceResponse | null>(null);
-  const [placementBusy, setPlacementBusy] = useState(false);
-  const [shrinkTargetId, setShrinkTargetId] = useState<string | null>(null);
   const [settingsTargetId, setSettingsTargetId] = useState<string | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const generation = useRef(0);
@@ -107,14 +102,12 @@ export function WorkspacePanel(props: Props) {
   organizationRef.current = props.organizationId;
   const scopeIsCurrent = loadedScope === scope;
   const workspaces = scopeIsCurrent ? items : EMPTY_WORKSPACES;
-  const shrinkItem = shrinkTargetId ? workspaces.find((item) => item.workspace.id === shrinkTargetId) ?? null : null;
   const settingsItem = settingsTargetId ? workspaces.find((item) => item.workspace.id === settingsTargetId) ?? null : null;
   const runtimeKey = workspaces.map(({ workspace }) => `${workspace.id}:${workspace.state}`).join(",");
   activeIdsRef.current = workspaces.map(({ workspace }) => workspace.id);
   const runtimeHasData = Object.keys(runtime).length > 0;
   const selectedTemplate = templates.find((template) => template.id === templateId);
   const creationReferences = creationReferenceChoices(selectedTemplate, props.organizationId, props.principal.user_id, organizationInjections, userInjections);
-  const placementTemplate = templates.find((template) => template.id === placementTarget?.workspace.template_id);
   const canCreate = hasApiKeyScope(props.principal, "create_workspace");
   const canConnect = hasApiKeyScope(props.principal, "connect_workspace");
   const canChangeState = hasApiKeyScope(props.principal, "change_workspace_state");
@@ -359,22 +352,6 @@ export function WorkspacePanel(props: Props) {
     setTemporaryStorageGiB(template ? String(template.storage_policy.temporary_storage_gib) : "");
   }
 
-  async function submitPlacement(target: WorkspaceResponse, nextLocation: WorkspaceLocationChoice) {
-    setPlacementBusy(true);
-    try {
-      const updated = await props.api.updateWorkspacePlacement(target.workspace.id, {
-        ...nextLocation,
-        expected_generation: target.workspace.generation,
-      });
-      setPlacementTarget(null);
-      applyWorkspaceUpdate(updated);
-    } catch (error) {
-      props.onError(errorMessage(error, t("operationFailed")));
-    } finally {
-      setPlacementBusy(false);
-    }
-  }
-
   function updateResource(key: keyof Resources, value: string) {
     setResourceDraft((current) => current ? { ...current, [key]: value } : current);
   }
@@ -478,19 +455,20 @@ export function WorkspacePanel(props: Props) {
     <div ref={listAnchorRef} className={styles.list} aria-busy={props.busy || loading}>
       {workspaces.length === 0 && loading && <div className={styles.empty} role="status"><Spinner label={t("loadingWorkspaces")} /></div>}
       {workspaces.length === 0 && !loading && scopeIsCurrent && <div className={styles.empty}>{debouncedSearch.trim() ? t("noMatchingWorkspaces") : t("noWorkspaces")}</div>}
-      {workspaces.map((item) => <WorkspaceCard key={item.workspace.id} api={props.api} item={item} runtime={runtime[item.workspace.id]} nodePools={nodePools} busyAction={activeAction?.workspaceId === item.workspace.id ? activeAction.action : null} onAction={requestAction} onOpenShell={openShell} onRequestRuntime={refreshRuntime} onError={props.onError} canConnect={canConnect} canChangeState={canChangeState} canDelete={canDelete} canChangePlacement={canManagePlacementAndTemporaryStorage} canShrinkStorage={canShrinkWorkspaceStorage(props.principal, item.workspace)} onChangePlacement={setPlacementTarget} onShrinkStorage={(target) => setShrinkTargetId(target.workspace.id)} onEditSettings={(target) => setSettingsTargetId(target.workspace.id)} templateName={templates.find((template) => template.id === item.workspace.template_id)?.name} />)}
+      {workspaces.map((item) => <WorkspaceCard key={item.workspace.id} api={props.api} item={item} runtime={runtime[item.workspace.id]} nodePools={nodePools} busyAction={activeAction?.workspaceId === item.workspace.id ? activeAction.action : null} onAction={requestAction} onOpenShell={openShell} onRequestRuntime={refreshRuntime} onError={props.onError} canConnect={canConnect} canChangeState={canChangeState} canDelete={canDelete} canEditWorkspace={canChangeState || canManagePlacementAndTemporaryStorage || canShrinkWorkspaceStorage(props.principal, item.workspace)} onEditSettings={(target) => setSettingsTargetId(target.workspace.id)} templateName={templates.find((template) => template.id === item.workspace.template_id)?.name} />)}
     </div>
-    <WorkspacePlacementDialog key={placementTarget?.workspace.id} item={placementTarget} templatePlacement={placementTemplate?.placement} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} onNodePoolsRetry={retryNodePools} busy={placementBusy} onClose={() => !placementBusy && setPlacementTarget(null)} onConfirm={(nextLocation) => placementTarget && void submitPlacement(placementTarget, nextLocation)} />
-    <StorageShrinkDialog api={props.api} item={shrinkItem} runtime={shrinkItem ? runtime[shrinkItem.workspace.id] : undefined} onClose={() => setShrinkTargetId(null)} onSettled={refreshAfterShrink} />
     <WorkspaceSettingsDialog
       api={props.api}
       item={settingsItem}
       canChangeState={canChangeState}
       canShrinkStorage={settingsItem ? canShrinkWorkspaceStorage(props.principal, settingsItem.workspace) : false}
-      canManageTemporaryStorage={canManagePlacementAndTemporaryStorage}
-      canChangePlacement={canManagePlacementAndTemporaryStorage}
-      onChangePlacement={(target) => { setSettingsTargetId(null); setPlacementTarget(target); }}
-      onShrinkStorage={(target) => { setSettingsTargetId(null); setShrinkTargetId(target.workspace.id); }}
+      canManageStorage={canManagePlacementAndTemporaryStorage}
+      runtime={settingsItem ? runtime[settingsItem.workspace.id] : undefined}
+      templatePlacement={templates.find((template) => template.id === settingsItem?.workspace.template_id)?.placement}
+      nodePools={nodePools}
+      nodePoolsStatus={nodePoolsStatus}
+      onNodePoolsRetry={retryNodePools}
+      onStorageSettled={refreshAfterShrink}
       onUpdated={applyWorkspaceUpdate}
       onClose={() => setSettingsTargetId(null)}
     />

@@ -24,9 +24,10 @@ export function workspaceMovePhaseLabelKey(move: WorkspaceStorageMoveStatus): Me
   return labels[move.phase] ?? storageShrinkPhaseLabelKey(move.phase);
 }
 
-export function WorkspaceMoveProgress({ move, ready, expandable }: {
+export function WorkspaceMoveProgress({ move, ready, sourceReady, expandable }: {
   move: WorkspaceStorageMoveStatus;
   ready: boolean;
+  sourceReady?: boolean;
   expandable?: boolean;
 }) {
   const { locale, t } = useI18n();
@@ -38,7 +39,7 @@ export function WorkspaceMoveProgress({ move, ready, expandable }: {
   const destination = t("workspaceMoveToNode", { node: move.target_node });
   const progress = move.progress;
   const detail = <div className={styles.moveProgressDetails}>
-    {ready && <Text>{t("workspaceMoveAvailable")}</Text>}
+    {ready && <Text>{t(sourceReady ? "workspaceMoveSourceAvailable" : "workspaceMoveAvailable")}</Text>}
     {progress && <Caption1>
       {t("workspaceMoveTransferred", { size: formatBytes(progress.archive_bytes) })}
       {" · "}<time dateTime={new Date(progress.observed_at * 1000).toISOString()}>

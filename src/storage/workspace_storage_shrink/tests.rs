@@ -454,11 +454,13 @@ async fn assert_atomic_node_move(database: Database) -> Database {
     let (database, stopped, actor) =
         stopped_workspace_with_manual_nodes(database, &manual_nodes).await;
     let (target, mut pool, target_placement) = authorize_move_target(&database, &stopped).await;
+    let home_target = stopped.template.resources.disk_gib - 1;
+    let temporary_source_gib = stopped.template.storage_policy.temporary_storage_gib + 1;
     let mut operation = database
         .enqueue_storage_shrink(
             stopped.id,
             StorageShrinkRequest {
-                home_gib: None,
+                home_gib: Some(home_target),
                 temporary_storage_gib: None,
                 expected_generation: stopped.generation,
                 reclaim_source: false,
@@ -471,6 +473,17 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         .await
         .unwrap();
     move_volume_bindings(&stopped, &mut operation);
+    operation.home.target_gib = Some(home_target);
+    operation.home.destination.as_mut().unwrap().capacity_gib = home_target;
+    operation.temporary.source.as_mut().unwrap().capacity_gib = temporary_source_gib;
+    operation.original_temporary_storage_gib = temporary_source_gib;
+    operation.temporary.target_gib = Some(temporary_source_gib);
+    operation
+        .temporary
+        .destination
+        .as_mut()
+        .unwrap()
+        .capacity_gib = temporary_source_gib;
     operation.home.verified = true;
     operation.home.digest = Some("a".repeat(64));
     operation.phase = StorageShrinkPhase::Stopping;
@@ -584,13 +597,10 @@ async fn assert_atomic_node_move(database: Database) -> Database {
     assert_eq!(moved.template.placement, target_placement);
     assert_eq!(moved.template.automatic_excluded_hosts, manual_nodes);
     assert_eq!(moved.template.image, stopped.template.image);
-    assert_eq!(
-        moved.template.resources.disk_gib,
-        stopped.template.resources.disk_gib
-    );
+    assert_eq!(moved.template.resources.disk_gib, home_target);
     assert_eq!(
         moved.template.storage_policy.temporary_storage_gib,
-        stopped.template.storage_policy.temporary_storage_gib
+        temporary_source_gib
     );
     assert_eq!(moved.generation, source_workspace.generation + 1);
     assert_eq!(moved.state, WorkspaceState::Stopped);
@@ -601,6 +611,12 @@ async fn assert_atomic_node_move(database: Database) -> Database {
         .unwrap();
     assert!(recorded.sources_retained && recorded.switched);
     assert_eq!(recorded.phase, StorageShrinkPhase::Resuming);
+    assert_eq!(recorded.request.home_gib, Some(home_target));
+    assert_eq!(recorded.request.temporary_storage_gib, None);
+    assert_eq!(
+        recorded.home.source.as_ref().unwrap().capacity_gib,
+        stopped.template.resources.disk_gib
+    );
     assert_eq!(recorded.home.source, operation.home.source);
     assert_eq!(recorded.temporary.source, operation.temporary.source);
     assert!(
