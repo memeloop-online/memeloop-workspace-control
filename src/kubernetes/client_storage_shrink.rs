@@ -822,12 +822,13 @@ impl KubernetesCoordinator {
             .source
             .as_ref()
             .ok_or("Home source claim was not found")?;
-        self.shrink_claim(workspace, home, true).await?;
-        operation.original_home_gib = home.capacity_gib;
         if operation.home.source_volume.is_none() {
             operation.home.source_volume =
                 Some(self.shrink_volume_identity(workspace, home).await?);
+        } else {
+            self.shrink_claim(workspace, home, true).await?;
         }
+        operation.original_home_gib = home.capacity_gib;
         let moving = operation.request.move_to.is_some();
         if moving {
             operation.home.target_gib =
@@ -843,12 +844,13 @@ impl KubernetesCoordinator {
             self.discover_scratch_source(workspace, operation).await?;
         }
         if let Some(scratch) = operation.temporary.source.as_ref() {
-            self.shrink_claim(workspace, scratch, true).await?;
-            operation.original_temporary_storage_gib = scratch.capacity_gib;
             if operation.temporary.source_volume.is_none() {
                 operation.temporary.source_volume =
                     Some(self.shrink_volume_identity(workspace, scratch).await?);
+            } else {
+                self.shrink_claim(workspace, scratch, true).await?;
             }
+            operation.original_temporary_storage_gib = scratch.capacity_gib;
             if moving {
                 operation.temporary.target_gib = Some(
                     operation
@@ -1389,6 +1391,16 @@ impl KubernetesCoordinator {
             }
             return Ok(false);
         }
+        if operation.request.move_to.is_some() {
+            if operation.move_cutover_deadline.is_some()
+                && !self
+                    .remove_move_delta_policies(workspace, operation)
+                    .await?
+            {
+                return Ok(false);
+            }
+            return self.remove_move_support(workspace, operation).await;
+        }
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let name = format!("shrink-{}", operation.id.simple());
@@ -1420,16 +1432,6 @@ impl KubernetesCoordinator {
                 .await
                 .map_err(safe_error)?;
             return Ok(false);
-        }
-        if operation.request.move_to.is_some() {
-            if operation.move_cutover_deadline.is_some()
-                && !self
-                    .remove_move_delta_policies(workspace, operation)
-                    .await?
-            {
-                return Ok(false);
-            }
-            return self.remove_move_support(workspace, operation).await;
         }
         Ok(true)
     }

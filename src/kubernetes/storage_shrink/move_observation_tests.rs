@@ -29,15 +29,20 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
     let networking = format!("/apis/networking.k8s.io/v1/namespaces/{namespace}/networkpolicies");
     let import_policy = format!("{networking}/{}", Side::Import.resource_name(&operation));
     let calls = Arc::new(AtomicUsize::new(0));
+    let destination_claim_reads = Arc::new(AtomicUsize::new(0));
     let objects = Arc::new(Mutex::new(BTreeMap::<String, Value>::new()));
     let router = Router::new().fallback({
         let objects = objects.clone();
         let calls = calls.clone();
+        let destination_claim_reads = destination_claim_reads.clone();
         move |method: Method, uri: Uri| {
             assert_eq!(method, Method::GET, "must not recreate either helper");
             let path = uri.path();
             if path == import_policy {
                 calls.fetch_add(1, Ordering::Relaxed);
+            }
+            if path.contains("/persistentvolumeclaims/") && path.ends_with("-destination") {
+                destination_claim_reads.fetch_add(1, Ordering::Relaxed);
             }
             let object = objects.lock().unwrap()[path].clone();
             async move { Json(object) }
@@ -121,36 +126,52 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
             }]})).unwrap());
             responses.insert(format!("{core}/pods/{name}"), json!(pod));
         }
-        let labels = coordinator.builder.labels(workspace.id);
+        let mut labels = coordinator.builder.labels(workspace.id);
+        labels.insert(OPERATION_LABEL.to_owned(), operation.id.to_string());
         for (role, volume) in [
             ("home", &mut operation.home),
             ("temporary", &mut operation.temporary),
         ] {
-            let binding = volume.source.as_ref().unwrap();
-            let identity = StorageVolumeIdentity {
-                pv_name: format!("{role}-source-pv"),
-                pv_uid: format!("{role}-source-pv-uid"),
-                csi_driver: "topolvm.io".to_owned(),
-                csi_volume_handle: format!("{role}-source-lv"),
-                storage_class_name: "local".to_owned(),
-                longhorn_volume_uid: None,
-                longhorn_namespace: None,
-            };
-            responses.insert(format!("{core}/persistentvolumeclaims/{}", binding.claim_name), json!({
-                "metadata": {"name": binding.claim_name, "namespace": namespace, "uid": binding.claim_uid, "labels": labels},
-                "spec": {"volumeName": identity.pv_name, "resources": {"requests": {"storage": "10Gi"}}},
-                "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}}
-            }));
-            responses.insert(format!("/api/v1/persistentvolumes/{}", identity.pv_name), json!({
-                "metadata": {"name": identity.pv_name, "uid": identity.pv_uid},
-                "spec": {"storageClassName": identity.storage_class_name,
-                    "csi": {"driver": identity.csi_driver, "volumeHandle": identity.csi_volume_handle},
-                    "claimRef": {"namespace": namespace, "name": binding.claim_name, "uid": binding.claim_uid},
-                    "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{
-                        "key": "topology.topolvm.io/node", "operator": "In", "values": ["westlake"]
-                    }]}]}}}
-            }));
-            volume.source_volume = Some(identity);
+            for (binding, identity, side, node) in [
+                (
+                    &volume.source,
+                    &mut volume.source_volume,
+                    "source",
+                    "westlake",
+                ),
+                (
+                    &volume.destination,
+                    &mut volume.destination_volume,
+                    "destination",
+                    "chenhouse",
+                ),
+            ] {
+                let binding = binding.as_ref().unwrap();
+                let record = StorageVolumeIdentity {
+                    pv_name: format!("{role}-{side}-pv"),
+                    pv_uid: format!("{role}-{side}-pv-uid"),
+                    csi_driver: "topolvm.io".to_owned(),
+                    csi_volume_handle: format!("{role}-{side}-lv"),
+                    storage_class_name: "local".to_owned(),
+                    longhorn_volume_uid: None,
+                    longhorn_namespace: None,
+                };
+                responses.insert(format!("{core}/persistentvolumeclaims/{}", binding.claim_name), json!({
+                    "metadata": {"name": binding.claim_name, "namespace": namespace, "uid": binding.claim_uid, "labels": labels},
+                    "spec": {"volumeName": record.pv_name, "resources": {"requests": {"storage": "10Gi"}}},
+                    "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}}
+                }));
+                responses.insert(format!("/api/v1/persistentvolumes/{}", record.pv_name), json!({
+                    "metadata": {"name": record.pv_name, "uid": record.pv_uid},
+                    "spec": {"storageClassName": record.storage_class_name,
+                        "csi": {"driver": record.csi_driver, "volumeHandle": record.csi_volume_handle},
+                        "claimRef": {"namespace": namespace, "name": binding.claim_name, "uid": binding.claim_uid},
+                        "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [{
+                            "key": "topology.topolvm.io/node", "operator": "In", "values": [node]
+                        }]}]}}}
+                }));
+                *identity = Some(record);
+            }
         }
     }
     let helpers = operation.helper_pod_uids.clone();
@@ -176,6 +197,24 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
     assert_eq!(operation.home.digest, Some("a".repeat(64)));
     assert_eq!(operation.temporary.digest, Some("b".repeat(64)));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    coordinator
+        .verify_move_destination_bindings(&workspace, &operation)
+        .await
+        .unwrap();
+    assert_eq!(destination_claim_reads.load(Ordering::Relaxed), 2);
+    objects
+        .lock()
+        .unwrap()
+        .get_mut(&format!("{core}/persistentvolumeclaims/home-destination"))
+        .unwrap()["metadata"]["labels"][OPERATION_LABEL] = json!("another-operation");
+    assert_eq!(
+        coordinator
+            .verify_move_destination_bindings(&workspace, &operation)
+            .await
+            .unwrap_err(),
+        "replacement claim belongs to another operation"
+    );
     server.abort();
 }
 
