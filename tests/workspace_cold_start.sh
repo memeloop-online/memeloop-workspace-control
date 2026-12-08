@@ -40,6 +40,16 @@ start_workspace() {
     "$image" serve >/dev/null
 }
 
+start_buildkit() {
+  docker run --detach --name "$buildkit_container" --network "container:$workspace_container" \
+    --privileged --read-only --user 1000:1000 "${buildkit_env[@]}" \
+    -v "$root/scratch/build-cache:/var/lib/mwc-buildkit" \
+    -v "$root/scratch/build-cache:/home/user/.local/share/buildkit" \
+    -v "$root/scratch/build-cache/tmp:/tmp" \
+    -v "$root/config:$buildkit_config_mount:ro" "$@" \
+    --entrypoint sh "$buildkit_image" -c "$setup" >/dev/null
+}
+
 for enabled in false true; do
   fixture="$fixtures/buildkit-$enabled.json"
   root="$fixture_root/$enabled"
@@ -194,13 +204,7 @@ EOF
     buildkit_config_mount=$(jq -er '.pod.containers[] | select(.name == "buildkitd") |
       .volumeMounts[] | select(.name == "workspace-config" and .readOnly) | .mountPath' "$fixture")
     containers+=("$buildkit_container")
-    docker run --detach --name "$buildkit_container" --network "container:$workspace_container" \
-      --privileged --read-only --user 1000:1000 "${buildkit_env[@]}" \
-      -v "$root/scratch/build-cache:/var/lib/mwc-buildkit" \
-      -v "$root/scratch/build-cache:/home/user/.local/share/buildkit" \
-      -v "$root/scratch/build-cache/tmp:/tmp" \
-      -v "$root/config:$buildkit_config_mount:ro" \
-      --entrypoint sh "$buildkit_image" -c "$setup" >/dev/null
+    start_buildkit
     ready=false
     for _attempt in $(seq 1 30); do
       if docker exec --user 1000:1000 "$workspace_container" \
@@ -218,6 +222,10 @@ EOF
     # This phase keeps the BuildKit configuration but tests the workspace on its own.
     # End other TMP writes before filling the shared filesystem.
     docker rm --force "$buildkit_container" >/dev/null
+    docker exec --user 1000:1000 "$workspace_container" sh -ec '
+      rm /run/mwc-buildkit/bin/buildctl
+      rmdir /run/mwc-buildkit/bin
+    '
   fi
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     rmdir /var/lib/mwc/build-scratch/cargo-target
@@ -245,6 +253,21 @@ EOF
     while ( : > "/tmp/inode-fill/$i" ) 2>/dev/null; do i=$((i + 1)); done
     test "$(df -Pi /tmp | awk "NR == 2 {print \$4}")" = 0
   '
+  if [ "$enabled" = true ]; then
+    # With no free inodes, the missing client cache directory cannot be recreated.
+    # Observe the launch attempt independently of whether the real daemon can
+    # initialize on a full filesystem. The real startup was checked above.
+    cat > "$root/config/rootlesskit-probe" <<'EOF'
+#!/bin/sh
+printf '%s\n' 'BuildKit daemon launch attempted'
+EOF
+    chmod 0555 "$root/config/rootlesskit-probe"
+    start_buildkit -v "$root/config/rootlesskit-probe:/usr/bin/rootlesskit:ro"
+    test "$(docker wait "$buildkit_container")" = 0
+    docker logs "$buildkit_container" 2>&1 | grep -F 'BuildKit daemon launch attempted'
+    docker exec "$workspace_container" test ! -e /run/mwc-buildkit/bin
+    docker rm "$buildkit_container" >/dev/null
+  fi
   docker exec "$workspace_container" cat /run/mwc-ssh/known_hosts > "$root/config/known_hosts.before"
   original_id=$(docker inspect --format '{{.Id}}' "$workspace_container")
   docker rm --force "$workspace_container" >/dev/null
