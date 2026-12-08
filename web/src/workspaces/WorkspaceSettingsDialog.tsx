@@ -34,6 +34,7 @@ interface Props {
   item: WorkspaceResponse | null;
   canChangeState: boolean;
   canManageStorage: boolean;
+  canMoveStorage: boolean;
   canShrinkStorage: boolean;
   runtime?: WorkspaceRuntimeView;
   templatePlacement?: WorkspacePlacement;
@@ -68,7 +69,7 @@ function draftFor(item: WorkspaceResponse): Draft {
  * running. The draft keeps the generation it was based on. Only reloading
  * the draft or saving one of its sections can advance that generation.
  */
-export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageStorage, canShrinkStorage, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry, onStorageSettled, onUpdated, onClose }: Props) {
+export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageStorage, canMoveStorage, canShrinkStorage, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry, onStorageSettled, onUpdated, onClose }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const workspaceId = item?.workspace.id ?? null;
@@ -224,7 +225,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
             </section>
             <WorkspaceStorageSettings key={`${workspace.id}:${storageFormRevision}`} api={api} item={item} runtime={runtime}
               templatePlacement={templatePlacement} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus}
-              onNodePoolsRetry={onNodePoolsRetry} canShrink={canShrinkStorage} canManage={canManageStorage}
+              onNodePoolsRetry={onNodePoolsRetry} canShrink={canShrinkStorage} canMove={canMoveStorage} canManage={canManageStorage}
               disabled={settingsBusy} stale={stale} expectedGeneration={draftGeneration}
               onUpdated={(updated) => { setDraftGeneration(updated.workspace.generation); onUpdated(updated); }}
               onSettled={onStorageSettled} onBusyChange={setSavingStorage} onConflict={() => setSaveConflict(true)} />

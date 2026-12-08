@@ -43,6 +43,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   const errors = [];
   let failNextSettings = true;
   let moveStarted = false;
+  let systemAdmin = true;
   let growth = null;
   let finishGrowth = false;
   try {
@@ -63,7 +64,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
       let body;
       let status = 200;
       if (request.method() === "GET") {
-        if (path === "/api/v1/me") body = { user_id: "fixture-user", display_name: "Fixture", system_admin: true, memberships: [{ organization_id: organizationId, role: "organization_admin" }], api_key_scopes: ["read_workspace", "connect_workspace", "change_workspace_state", "manage_system"], api_key_expires_at: 2_100_000_000, allowed_template_ids: null };
+        if (path === "/api/v1/me") body = { user_id: "fixture-user", display_name: "Fixture", system_admin: systemAdmin, memberships: [{ organization_id: organizationId, role: "organization_admin" }], api_key_scopes: ["read_workspace", "connect_workspace", "change_workspace_state", ...(systemAdmin ? ["manage_system"] : [])], api_key_expires_at: 2_100_000_000, allowed_template_ids: null };
         else if (path === "/api/v1/me/profile") body = { display_name: "Fixture", avatar_url: null };
         else if (path === "/api/v1/organizations") body = { items: [{ id: organizationId, name: "Editing", created_at: 1_700_000_000 }], next_cursor: null };
         else if (path === "/api/v1/workspaces") body = { items: workspaces, next_cursor: null };
@@ -104,6 +105,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         writes.push({ path, input });
         assert.ok(request.headers()["idempotency-key"]);
         if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") {
+          assert.equal(systemAdmin, false, "the migration is submitted as an organization administrator");
           moveStarted = true;
           workspaces[0].storage_move = { phase: "queued", target_node: "test-worker", progress: moving.move_progress };
           status = 202;
@@ -202,37 +204,6 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByText("unsupported class", { exact: true }).waitFor();
     assert.equal(await temporaryStorage.inputValue(), "12");
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
-    const renamedCard = page.getByRole("group", { name: "支付工作区", exact: true });
-    await renamedCard.waitFor();
-
-    await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
-    await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("unsaved migration rename");
-    const expectedGeneration = workspaces[0].workspace.generation;
-    const beforeMove = writes.length;
-    const moveLocation = dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
-    await moveLocation.click();
-    await page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch }).fill("test-worker");
-    await page.getByRole("treeitem", { name: "test-worker", exact: true }).click();
-    await homeStorage.fill("18");
-    await Promise.all([
-      page.waitForResponse((response) => response.url().endsWith("/storage-shrink") && response.request().method() === "POST" && response.status() === 202),
-      dialog.getByRole("button", { name: messages.workspaceMoveSubmit.replace("{{node}}", "test-worker"), exact: true }).click(),
-    ]);
-    await dialog.getByText(messages.workspaceMoveCopyingTemporary, { exact: true }).waitFor();
-    await dialog.getByText(messages.workspaceMoveTransferred.replace("{{size}}", "3.0 GiB"), { exact: false }).waitFor();
-    await dialog.getByText(messages.workspaceMoveToNode.replace("{{node}}", "test-worker"), { exact: true }).waitFor();
-    await dialog.getByText(messages.workspaceMoveAvailable, { exact: true }).waitFor();
-    assert.equal(await page.getByRole("dialog").count(), 1);
-    assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "unsaved migration rename");
-    const moveWrites = writes.slice(beforeMove);
-    assert.equal(moveWrites.length, 1);
-    assert.equal(moveWrites[0].path, "/api/v1/workspaces/ready-workspace/storage-shrink");
-    assert.deepEqual(moveWrites[0].input, {
-      home_gib: 18,
-      expected_generation: expectedGeneration,
-      move_to: { node_pool: "replacement", node_name: "test-worker" },
-    });
-    await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     await page.getByRole("group", { name: "stopped-workspace", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
     dialog = page.getByRole("dialog");
@@ -252,7 +223,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByRole("button", { name: messages.workspaceSettingsReload, exact: true }).click();
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor({ state: "hidden" });
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).inputValue(), "3000");
-    assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "");
+    assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "10");
     await dialog.getByLabel(messages.workspaceMemoryMiB, { exact: true }).fill("6144");
     await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).fill("12");
     await Promise.all([page.waitForResponse((response) => response.url().endsWith("/settings") && response.status() === 200), dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click()]);
@@ -368,6 +339,63 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(createWrite.input.internal_port, 5000);
     assert.equal("subdomain" in createWrite.input, false);
     assert.equal("display_name" in createWrite.input, false);
+    await dialog.getByRole("button", { name: messages.close, exact: true }).click();
+    // Refetch the principal at the same entry point with an organization administrator identity.
+    systemAdmin = false;
+    const [actorResponse] = await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/me" && response.ok()),
+      page.reload({ waitUntil: "domcontentloaded" }),
+    ]);
+    const actor = await actorResponse.json();
+    assert.equal(actor.system_admin, false);
+    assert.deepEqual(actor.memberships, [{ organization_id: organizationId, role: "organization_admin" }]);
+    assert.ok(actor.api_key_scopes.includes("change_workspace_state"));
+    assert.ok(!actor.api_key_scopes.includes("manage_system"));
+    const renamedCard = page.getByRole("group", { name: "支付工作区", exact: true });
+    await renamedCard.waitFor();
+
+    await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+    await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("unsaved migration rename");
+    await homeStorage.fill("25");
+    assert.equal(await dialog.getByRole("button", { name: messages.workspaceGrowHome, exact: true }).count(), 0);
+    const expectedGeneration = workspaces[0].workspace.generation;
+    const beforeMove = writes.length;
+    const moveLocation = dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
+    await moveLocation.click();
+    const nodeSearch = page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch });
+    await nodeSearch.waitFor();
+    assert.equal(await page.getByRole("treeitem", { name: messages.workspaceRunLocationTemplateDefault, exact: true }).count(), 0);
+    await nodeSearch.fill("test-worker");
+    await page.getByRole("treeitem", { name: messages.workspaceRunLocationManualNode.replace("{{name}}", "test-worker"), exact: true }).click();
+    await homeStorage.fill("18");
+    await Promise.all([
+      page.waitForResponse((response) => response.url().endsWith("/storage-shrink") && response.request().method() === "POST" && response.status() === 202),
+      dialog.getByRole("button", { name: messages.workspaceMoveSubmit.replace("{{node}}", "test-worker"), exact: true }).click(),
+    ]);
+    await dialog.getByText(messages.workspaceMoveCopyingTemporary, { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceMoveTransferred.replace("{{size}}", "3.0 GiB"), { exact: false }).waitFor();
+    await dialog.getByText(messages.workspaceMoveToNode.replace("{{node}}", "test-worker"), { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceMoveAvailable, { exact: true }).waitFor();
+    assert.equal(await page.getByRole("dialog").count(), 1);
+    assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "unsaved migration rename");
+    const moveWrites = writes.slice(beforeMove);
+    assert.equal(moveWrites.length, 1);
+    assert.equal(moveWrites[0].path, "/api/v1/workspaces/ready-workspace/storage-shrink");
+    assert.deepEqual(moveWrites[0].input, {
+      home_gib: 18,
+      expected_generation: expectedGeneration,
+      move_to: { node_pool: "replacement", node_name: "test-worker" },
+    });
+    // Even when the operation becomes eligible for source cleanup, it remains an admin action.
+    Object.assign(moving, { phase: "completed", switched: true, sources_retained: true, reclaimable: true });
+    workspaces[0].storage_move.phase = "completed";
+    workspaces[0].workspace.resources.disk_gib = 18;
+    workspaces[0].workspace.node_pool = "replacement";
+    workspaces[0].workspace.node_name = "test-worker";
+    await dialog.getByText(messages.shrinkStorageRetained, { exact: true }).waitFor();
+    assert.equal(await dialog.getByRole("button", { name: messages.shrinkStorageReclaim, exact: true }).count(), 0);
+    await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);
     const stoppedSettingsWrites = writes.filter(({ path }) => /^\/api\/v1\/workspaces\/stopped-workspace\/(settings|temporary-storage)$/.test(path));

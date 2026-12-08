@@ -286,6 +286,14 @@ impl StorageMaintenanceAccess {
             self.shrink
         }
     }
+
+    pub(crate) fn allows_retry(self, operation: &StorageShrinkOperation) -> bool {
+        self.allows(operation)
+            || self.shrink
+                && operation.switched
+                && operation.request.move_to.is_some()
+                && !operation.request.upgrade_scratch_runtime
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -496,7 +504,7 @@ impl Database {
                 let json: String = row.try_get("operation_json")?;
                 let mut operation: StorageShrinkOperation = serde_json::from_str(&json)?;
                 validate_retry_operation(&stored_id, operation_id, &operation, &workspace)?;
-                if !access.allows(&operation) { return Err(StorageError::WorkspaceStorageMaintenanceForbidden); }
+                if !access.allows_retry(&operation) { return Err(StorageError::WorkspaceStorageMaintenanceForbidden); }
                 if let Some(target) = operation.request.move_to.as_ref() {
                     let placement = $current_placement(&mut transaction, installation.as_str(), &workspace).await?;
                     let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
@@ -683,7 +691,7 @@ impl Database {
         now: i64,
     ) -> Result<StorageShrinkOperation, StorageError> {
         macro_rules! enqueue {
-            ($name:ident, $backend:ty, $decode:ident, $suffix:expr, $growth_guard:ident, $current_placement:ident, $select_pool:ident) => {
+            ($name:ident, $backend:ty, $decode:ident, $suffix:expr, $growth_guard:ident, $current_placement:ident, $select_pool:ident, $admit:ident) => {
                 async fn $name(
                     pool: &sqlx::Pool<$backend>,
                     installation: &crate::config::InstallationId,
@@ -709,6 +717,13 @@ impl Database {
                         let (_, selected) = $select_pool(&mut transaction, installation.as_str(), &placement, target.choice()).await?;
                         operation.move_placement = Some(placement);
                         operation.move_node_selector = selected.selector;
+                        if let Some(home_gib) = operation.request.home_gib
+                            && home_gib > workspace.template.resources.disk_gib
+                        {
+                            let mut proposed = workspace.clone();
+                            proposed.template.resources.disk_gib = home_gib;
+                            $admit(&mut transaction, installation.as_str(), &proposed).await?;
+                        }
                     }
                     let organization_id = workspace.organization_id;
                     operation.record_source_workspace(workspace);
@@ -732,7 +747,8 @@ impl Database {
             "",
             guard_sqlite,
             current_placement_sqlite,
-            select_node_pool_sqlite
+            select_node_pool_sqlite,
+            admit_sqlite
         );
         enqueue!(
             enqueue_postgres,
@@ -741,7 +757,8 @@ impl Database {
             " FOR UPDATE",
             guard_postgres,
             current_placement_postgres,
-            select_node_pool_postgres
+            select_node_pool_postgres,
+            admit_postgres
         );
         let placeholder = StorageShrinkOperation::new(workspace_id, request, actor_user_id, now);
         match self {

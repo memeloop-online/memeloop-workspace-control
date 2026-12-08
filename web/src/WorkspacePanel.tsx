@@ -113,6 +113,11 @@ export function WorkspacePanel(props: Props) {
   const canChangeState = hasApiKeyScope(props.principal, "change_workspace_state");
   const canDelete = hasApiKeyScope(props.principal, "delete_workspace");
   const canManagePlacementAndTemporaryStorage = canManageSystem(props.principal) && props.principal.allowed_template_ids === null;
+  const settingsTemplateId = settingsItem?.workspace.template_id;
+  const canShrinkSelectedStorage = settingsItem ? canShrinkWorkspaceStorage(props.principal, settingsItem.workspace) : false;
+  const canMoveSelectedStorage = canManagePlacementAndTemporaryStorage || (canShrinkSelectedStorage
+    && (props.principal.allowed_template_ids === null
+      || (settingsTemplateId != null && props.principal.allowed_template_ids.includes(settingsTemplateId))));
 
   useEffect(() => {
     const timer = window.setTimeout(() => setDebouncedSearch(search), 250);
@@ -461,7 +466,8 @@ export function WorkspacePanel(props: Props) {
       api={props.api}
       item={settingsItem}
       canChangeState={canChangeState}
-      canShrinkStorage={settingsItem ? canShrinkWorkspaceStorage(props.principal, settingsItem.workspace) : false}
+      canShrinkStorage={canShrinkSelectedStorage}
+      canMoveStorage={canMoveSelectedStorage}
       canManageStorage={canManagePlacementAndTemporaryStorage}
       runtime={settingsItem ? runtime[settingsItem.workspace.id] : undefined}
       templatePlacement={templates.find((template) => template.id === settingsItem?.workspace.template_id)?.placement}

@@ -25,6 +25,7 @@ interface Props {
   nodePoolsStatus: NodePoolCatalogStatus;
   onNodePoolsRetry: () => void;
   canShrink: boolean;
+  canMove: boolean;
   canManage: boolean;
   disabled: boolean;
   stale: boolean;
@@ -40,7 +41,7 @@ const GIB = 1024 ** 3;
 
 export function WorkspaceStorageSettings({
   api, item, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry,
-  canShrink, canManage, disabled, stale, expectedGeneration, onUpdated, onSettled, onBusyChange, onConflict,
+  canShrink, canMove, canManage, disabled, stale, expectedGeneration, onUpdated, onSettled, onBusyChange, onConflict,
 }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
@@ -79,7 +80,7 @@ export function WorkspaceStorageSettings({
   const locationDraft = location ?? currentLocation;
   const locationChanged = (locationDraft.node_pool ?? placement.default_node_pool) !== workspace.node_pool
     || locationDraft.node_name !== (workspace.node_name ?? undefined);
-  const moveTo = locationChanged && locationDraft.node_pool && locationDraft.node_name && locationDraft.node_name !== source
+  const moveTo = canMove && locationChanged && locationDraft.node_pool && locationDraft.node_name && locationDraft.node_name !== source
     ? { node_pool: locationDraft.node_pool, node_name: locationDraft.node_name }
     : null;
   const originalHome = workspace.resources.disk_gib;
@@ -210,11 +211,12 @@ export function WorkspaceStorageSettings({
     progress: operation.move_progress ?? null,
   } : !operation ? item.storage_move : null;
   const runtimeUpgrade = operation?.request.upgrade_scratch_runtime === true;
-  const mayManageOperation = operation?.request.move_to || runtimeUpgrade ? canManage : canShrink;
+  const mayManageOperation = operation?.request.move_to ? canMove : runtimeUpgrade ? canManage : canShrink;
   const mayResume = operation && mayManageOperation && (operation.request.move_to
     ? recovering && operation.resume && operation.sources_retained && !operation.reclaimable && eligible
     : storageShrinkResumable(operation, workspace));
-  const mayReclaim = operation && mayManageOperation && storageShrinkReclaimable(operation);
+  const mayReclaim = operation && (operation.request.move_to || runtimeUpgrade ? canManage : canShrink)
+    && storageShrinkReclaimable(operation);
   const volumeDetails = operation ? [
     { label: t("homeStorage"), volume: operation.home },
     { label: t("temporaryStorage"), volume: operation.temporary },
@@ -223,14 +225,15 @@ export function WorkspaceStorageSettings({
   const temporaryFieldDisabled = busy || recovering || !eligible || (!canShrink && !canManage);
   const manualHosts = new Set(workspace.automatic_excluded_hosts);
   const workspacePools = nodePools.map((pool) => {
-    const nodes = pool.nodes.map((node) => ({ ...node, manual_only: manualHosts.has(node.name) }));
+    const nodes = pool.nodes.filter((node) => canManage || node.name !== source)
+      .map((node) => ({ ...node, manual_only: node.manual_only || manualHosts.has(node.name) }));
     return { ...pool, nodes, selectable: nodes.length ? nodes.some((node) => !node.manual_only) : pool.selectable };
   });
   const growthDisk = t(growth?.volume === "home" ? "homeStorage" : "temporaryStorage");
 
   return <section className={styles.dialogSection} aria-label={t("workspaceStorageSettings")}>
     <Text weight="semibold">{t("workspaceStorageSettings")}</Text>
-    {canManage && <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus}
+    {canMove && <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus} nodesOnly={!canManage}
       placement={placement} value={locationDraft} disabled={busy || recovering || !eligible}
       onChange={setLocation} onRetry={onNodePoolsRetry} />}
     <div className={styles.formGrid}>
@@ -261,8 +264,11 @@ export function WorkspaceStorageSettings({
       {reclaimSource && <MessageBar intent="warning"><MessageBarBody>{t("shrinkStorageAutoReclaimWarning")}</MessageBarBody></MessageBar>}
     </>}
     {eligible && !recovering && <div className={styles.formActions}>
-      {canManage && moveTo && <Button appearance="primary" disabled={changeDisabled || !valid}
+      {moveTo && <Button appearance="primary" disabled={changeDisabled || !valid}
         onClick={() => void perform(() => startMoveOrShrink(moveTo))}>{t("workspaceMoveSubmit", { node: moveTo.node_name })}</Button>}
+      {moveTo && !canManage && <Button appearance="subtle" disabled={busy} onClick={() => setLocation(undefined)}>
+        {t("workspaceMoveClearTarget")}
+      </Button>}
       {!moveTo && <>
         {canManage && stopped && locationChanged && <Button disabled={changeDisabled} onClick={() => void perform(async () => {
           const updated = await api.updateWorkspacePlacement(workspace.id, { ...locationDraft, expected_generation: expectedGeneration });
@@ -310,7 +316,9 @@ export function WorkspaceStorageSettings({
     {mayResume && operation && <Button disabled={busy} onClick={() => void perform(async () => {
       setOperation(await api.retryStorageShrinkResume(workspace.id, operation.id));
     })}>{t("workspaceStorageContinueRecovery")}</Button>}
-    {operation?.phase === "completed" && operation.sources_retained && <Caption1>{t("shrinkStorageRetained")}</Caption1>}
+    {operation?.phase === "completed" && operation.sources_retained && <Caption1>
+      {t(mayReclaim ? "shrinkStorageRetained" : "workspaceStorageSourcesRetained")}
+    </Caption1>}
     {mayReclaim && <Button appearance="subtle" disabled={busy} onClick={() => setConfirmReclaim(true)}>{t("shrinkStorageReclaim")}</Button>}
     {growth && <Text role={growth.status === "failed" ? "alert" : "status"}>{growthActive
       ? t("storageGrowthPending", { disk: growthDisk, requested: growth.requested_gib })

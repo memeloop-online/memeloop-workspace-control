@@ -51,7 +51,7 @@ pub(super) fn authorize(
     Ok(())
 }
 
-fn may_move(actor: &Principal) -> bool {
+fn may_operate_storage(actor: &Principal) -> bool {
     actor.may_manage_system() && !actor.has_template_restriction()
 }
 
@@ -61,7 +61,7 @@ fn maintenance_access(
 ) -> Result<StorageMaintenanceAccess, ApiError> {
     let access = StorageMaintenanceAccess {
         shrink: authorize(actor, workspace, true).is_ok(),
-        move_node: may_move(actor),
+        move_node: may_operate_storage(actor),
     };
     if !access.shrink && !access.move_node {
         return Err(ApiError::Forbidden);
@@ -72,9 +72,10 @@ fn maintenance_access(
 fn replay_maintenance(
     replay: IdempotencyReplay,
     access: StorageMaintenanceAccess,
+    allows: fn(StorageMaintenanceAccess, &StorageShrinkOperation) -> bool,
 ) -> Result<Response, ApiError> {
     if !serde_json::from_str::<StorageShrinkOperation>(&replay.response_json)
-        .is_ok_and(|operation| access.allows(&operation))
+        .is_ok_and(|operation| allows(access, &operation))
     {
         return Err(ApiError::Forbidden);
     }
@@ -122,7 +123,9 @@ pub(super) async fn retry(
         )
         .await?
     {
-        IdempotencyDecision::Replay(replay) => return replay_maintenance(replay, access),
+        IdempotencyDecision::Replay(replay) => {
+            return replay_maintenance(replay, access, StorageMaintenanceAccess::allows_retry);
+        }
         IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
@@ -197,7 +200,9 @@ pub(super) async fn confirm(
         )
         .await?
     {
-        IdempotencyDecision::Replay(replay) => return replay_maintenance(replay, access),
+        IdempotencyDecision::Replay(replay) => {
+            return replay_maintenance(replay, access, StorageMaintenanceAccess::allows);
+        }
         IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
@@ -237,6 +242,22 @@ pub(super) async fn confirm(
     json_response(StatusCode::ACCEPTED, json)
 }
 
+fn authorize_create(
+    actor: &Principal,
+    workspace: &Workspace,
+    request: &StorageShrinkRequest,
+) -> Result<(), ApiError> {
+    if request.upgrade_scratch_runtime {
+        return may_operate_storage(actor)
+            .then_some(())
+            .ok_or(ApiError::Forbidden);
+    }
+    if request.move_to.is_some() && may_operate_storage(actor) {
+        return Ok(());
+    }
+    authorize(actor, workspace, true)
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/storage-shrink",
@@ -252,13 +273,7 @@ pub(super) async fn create(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
-    if request.move_to.is_some() || request.upgrade_scratch_runtime {
-        if !may_move(&actor) {
-            return Err(ApiError::Forbidden);
-        }
-    } else {
-        authorize(&actor, &workspace, true)?;
-    }
+    authorize_create(&actor, &workspace, &request)?;
     state.check_workspace_cluster_access(workspace.template.cluster_access)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
@@ -341,6 +356,104 @@ pub(super) async fn get(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workspace_move_authority_is_scoped_and_does_not_allow_source_reclaim() {
+        use crate::{
+            auth::ApiKeyScope,
+            quota::Resources,
+            storage::{Membership, StorageMoveRequest},
+            templates::WorkspaceTemplateSpec,
+            workspaces::{AccessMode, WorkspaceState},
+        };
+        let organization_id = Uuid::now_v7();
+        let workspace = Workspace {
+            id: Uuid::now_v7(),
+            short_id: "auth-test".into(),
+            organization_id,
+            owner_id: Uuid::now_v7(),
+            name: "Workspace".into(),
+            template_id: Some(Uuid::now_v7()),
+            node_pool: "west".into(),
+            node_name: None,
+            runtime: Default::default(),
+            home_volume_binding: None,
+            scratch_volume_binding: None,
+            template: WorkspaceTemplateSpec::standard(
+                "workspace",
+                AccessMode::Internal,
+                Resources::default(),
+            ),
+            state: WorkspaceState::Stopped,
+            generation: 1,
+            created_at: 0,
+            updated_at: 0,
+        };
+        let mut actor = Principal {
+            user_id: Uuid::now_v7(),
+            display_name: "Organization administrator".into(),
+            system_admin: false,
+            memberships: vec![Membership {
+                organization_id,
+                role: Role::OrganizationAdmin,
+            }],
+            api_key_scopes: vec![ApiKeyScope::ChangeWorkspaceState],
+            api_key_expires_at: None,
+            allowed_template_ids: None,
+        };
+        let request = StorageShrinkRequest {
+            home_gib: Some(20),
+            temporary_storage_gib: None,
+            expected_generation: 1,
+            reclaim_source: false,
+            move_to: Some(StorageMoveRequest {
+                node_pool: "east".into(),
+                node_name: "east-one".into(),
+            }),
+            upgrade_scratch_runtime: false,
+        };
+        assert!(authorize_create(&actor, &workspace, &request).is_ok());
+        let mut operation =
+            StorageShrinkOperation::new(workspace.id, request.clone(), actor.user_id, 1);
+        let access = maintenance_access(&actor, &workspace).unwrap();
+        assert!(!access.allows_retry(&operation));
+        operation.switched = true;
+        assert!(access.allows_retry(&operation));
+        assert!(!access.allows(&operation));
+        let upgrade = StorageShrinkRequest {
+            upgrade_scratch_runtime: true,
+            move_to: None,
+            home_gib: None,
+            ..request.clone()
+        };
+        assert!(matches!(
+            authorize_create(&actor, &workspace, &upgrade),
+            Err(ApiError::Forbidden)
+        ));
+
+        actor.allowed_template_ids = Some(vec![Uuid::now_v7()]);
+        assert!(matches!(
+            authorize_create(&actor, &workspace, &request),
+            Err(ApiError::Forbidden)
+        ));
+        actor.allowed_template_ids = None;
+        actor.memberships[0].organization_id = Uuid::now_v7();
+        assert!(matches!(
+            authorize_create(&actor, &workspace, &request),
+            Err(ApiError::Forbidden)
+        ));
+        assert!(matches!(
+            maintenance_access(&actor, &workspace),
+            Err(ApiError::Forbidden)
+        ));
+
+        actor.user_id = workspace.owner_id;
+        actor.memberships[0] = Membership {
+            organization_id,
+            role: Role::Member,
+        };
+        assert!(authorize_create(&actor, &workspace, &request).is_ok());
+    }
 
     #[test]
     fn request_rejects_unknown_fields() {

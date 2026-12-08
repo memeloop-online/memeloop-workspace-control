@@ -456,20 +456,80 @@ async fn assert_atomic_node_move(database: Database) -> Database {
     let (target, mut pool, target_placement) = authorize_move_target(&database, &stopped).await;
     let home_target = stopped.template.resources.disk_gib - 1;
     let temporary_source_gib = stopped.template.storage_policy.temporary_storage_gib + 1;
-    let mut operation = database
-        .enqueue_storage_shrink(
-            stopped.id,
-            StorageShrinkRequest {
-                home_gib: Some(home_target),
-                temporary_storage_gib: None,
-                expected_generation: stopped.generation,
-                reclaim_source: false,
-                move_to: Some(target.clone()),
-                upgrade_scratch_runtime: false,
-            },
-            actor,
+    let move_request = StorageShrinkRequest {
+        home_gib: Some(home_target),
+        temporary_storage_gib: None,
+        expected_generation: stopped.generation,
+        reclaim_source: false,
+        move_to: Some(target.clone()),
+        upgrade_scratch_runtime: false,
+    };
+    let mut outside_directory = move_request.clone();
+    outside_directory.move_to.as_mut().unwrap().node_name = "outside".to_owned();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, outside_directory, actor, 8)
+            .await,
+        Err(StorageError::WorkspaceNodeNotAllowed)
+    ));
+    let mut unlisted_pool = move_request.clone();
+    unlisted_pool.move_to.as_mut().unwrap().node_pool = "unlisted".to_owned();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, unlisted_pool, actor, 8)
+            .await,
+        Err(StorageError::NodePoolNotAllowed)
+    ));
+    pool.enabled = false;
+    database
+        .put_node_pool(&target.node_pool, &pool, 8)
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, move_request.clone(), actor, 8)
+            .await,
+        Err(StorageError::NodePoolUnavailable)
+    ));
+    pool.enabled = true;
+    database
+        .put_node_pool(&target.node_pool, &pool, 8)
+        .await
+        .unwrap();
+    database
+        .set_organization_quota(
+            stopped.organization_id,
+            crate::quota::QuotaResources::for_workspace(stopped.template.resources, 0),
             8,
         )
+        .await
+        .unwrap();
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(
+                stopped.id,
+                StorageShrinkRequest {
+                    home_gib: Some(stopped.template.resources.disk_gib + 1),
+                    ..move_request.clone()
+                },
+                actor,
+                8,
+            )
+            .await,
+        Err(StorageError::Quota(crate::quota::QuotaError::Exceeded {
+            resource: "disk_gib",
+            ..
+        }))
+    ));
+    assert!(
+        database
+            .latest_storage_shrink(stopped.id)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut operation = database
+        .enqueue_storage_shrink(stopped.id, move_request, actor, 8)
         .await
         .unwrap();
     move_volume_bindings(&stopped, &mut operation);
