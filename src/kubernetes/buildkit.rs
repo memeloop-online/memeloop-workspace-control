@@ -146,21 +146,25 @@ fn security_context() -> SecurityContext {
 
 fn start_script() -> &'static str {
     r#"set -eu
-mkdir -p /var/lib/mwc-buildkit/bin \
-  /var/lib/mwc-buildkit/runtime /var/lib/mwc-buildkit/state /var/lib/mwc-buildkit/tmp
+mkdir -p /var/lib/mwc-buildkit/runtime /var/lib/mwc-buildkit/state /var/lib/mwc-buildkit/tmp
 chmod 0700 /var/lib/mwc-buildkit/runtime
 installed=/var/lib/mwc-buildkit/bin/buildctl
-client=
-trap 'rm -f -- "$client"' EXIT
 # Reuse the installed client on restart. When it changes, publish it in one
 # rename so a workspace session can keep using the previous executable.
 if [ -L "$installed" ] || [ ! -f "$installed" ] ||
    [ "$(stat -c '%a' -- "$installed")" != 555 ] ||
    ! cmp -s /usr/bin/buildctl "$installed"; then
-  client=$(mktemp /var/lib/mwc-buildkit/bin/.buildctl.XXXXXX)
-  cp /usr/bin/buildctl "$client"
-  chmod 0555 "$client"
-  mv -fT -- "$client" "$installed"
+  client=
+  if ! { mkdir -p /var/lib/mwc-buildkit/bin &&
+         client=$(mktemp /var/lib/mwc-buildkit/bin/.buildctl.XXXXXX) &&
+         cp /usr/bin/buildctl "$client" &&
+         chmod 0555 "$client" &&
+         mv -fT -- "$client" "$installed"; } 2>/dev/null; then
+    if [ -n "$client" ]; then
+      rm -f -- "$client" 2>/dev/null || :
+    fi
+    printf '%s\n' 'BuildKit: could not refresh the shared buildctl client; check scratch space and permissions. Starting the daemon.' >&2
+  fi
 fi
 exec /usr/bin/rootlesskit /usr/bin/buildkitd --config /etc/workspace-platform/buildkitd.toml
 "#
