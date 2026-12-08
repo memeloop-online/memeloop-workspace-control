@@ -392,7 +392,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     workspaces[0].workspace.resources.disk_gib = 18;
     workspaces[0].workspace.node_pool = "replacement";
     workspaces[0].workspace.node_name = "test-worker";
-    await dialog.getByText(messages.shrinkStorageRetained, { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceStorageSourcesRetained, { exact: true }).waitFor();
     assert.equal(await dialog.getByRole("button", { name: messages.shrinkStorageReclaim, exact: true }).count(), 0);
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
