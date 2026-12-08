@@ -1,10 +1,12 @@
-use super::*;
+use k8s_openapi::api::core::v1::Node;
+
+use super::{scratch_runtime_upgrade::upgrade_runtime_node_matches, *};
 use crate::{
     quota::Resources,
     storage::{StorageShrinkOperation, StorageShrinkRequest},
     templates::WorkspaceTemplateSpec,
     workspace_runtime::{WorkspaceRuntimeIdentity, workspace_short_id_for},
-    workspaces::{AccessMode, WorkspaceState},
+    workspaces::{AccessMode, ResolvedPlacement, WorkspaceState},
 };
 use uuid::Uuid;
 
