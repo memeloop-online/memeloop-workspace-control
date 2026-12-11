@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+binary=${1:?control-plane binary path is required}
 log_dir=${E2E_LOG_DIR:?E2E_LOG_DIR is required}
 mkdir -p "$log_dir"
 chmod 700 "$log_dir"
@@ -16,7 +17,6 @@ cleanup() {
 }
 trap cleanup EXIT
 
-binary=target/release/memeloop-workspace-control
 database_url="sqlite://${fixture_dir}/control-plane.sqlite?mode=rwc"
 admin_token=$(openssl rand -hex 32)
 organization_admin_token=$(openssl rand -hex 32)
