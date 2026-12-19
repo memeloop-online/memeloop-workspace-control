@@ -97,7 +97,11 @@ pub(super) fn event_details(event: &Event) -> RuntimeEventDetails {
             .and_then(|uid| uid.parse().ok()),
         reason: safe_reason(event.reason.as_deref()).map(str::to_owned),
         container,
-        scheduling_blockers: if event.reason.as_deref() == Some("FailedScheduling") {
+        scheduling_blockers: if event
+            .reason
+            .as_deref()
+            .is_some_and(|reason| reason.eq_ignore_ascii_case("FailedScheduling"))
+        {
             scheduling_blockers(event.message.as_deref())
         } else {
             Vec::new()

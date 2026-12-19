@@ -17,6 +17,16 @@ fn event(message: &str) -> Event {
     })).unwrap()
 }
 
+// Exercise scheduler fixtures through the same normalization as collected warnings.
+pub(super) fn runtime_event_category(
+    reason: Option<&str>,
+    message: Option<&str>,
+) -> RuntimeEventCategory {
+    let mut source = event(message.unwrap_or_default());
+    source.reason = reason.map(str::to_owned);
+    normalized_incident(&source).unwrap().category
+}
+
 #[test]
 fn only_this_pods_missing_startup_marker_is_expected_waiting() {
     let expected = "MountVolume.SetUp failed for volume \"workspace-startup-gate\" : configmap \"w-8000000000000001-startup-gate\" not found";
@@ -48,8 +58,20 @@ fn eviction_resource_causes_take_precedence_over_generic_evicted() {
             RuntimeEventCategory::EphemeralStorage,
         ),
         (
+            "Pod ephemeral local storage usage exceeds the total limit of containers 2Gi. ",
+            RuntimeEventCategory::EphemeralStorage,
+        ),
+        (
             "The node was low on resource: memory.",
             RuntimeEventCategory::MemoryPressure,
+        ),
+        (
+            "The node was low on resource: memory. secret-node ephemeral-storage",
+            RuntimeEventCategory::MemoryPressure,
+        ),
+        (
+            "The node was low on resource: pids. secret-node memory pressure",
+            RuntimeEventCategory::PidPressure,
         ),
         ("MemoryPressure", RuntimeEventCategory::MemoryPressure),
         ("node had DiskPressure", RuntimeEventCategory::DiskPressure),
@@ -269,6 +291,19 @@ fn startup_failures_are_actionable_and_unknown_warnings_are_not_stored() {
     let mut unknown = event("private arbitrary message");
     unknown.reason = Some("UnknownWarning".into());
     assert!(normalized_incident(&unknown).is_none());
+}
+
+#[test]
+fn mixed_case_scheduling_reason_preserves_the_blocker_without_copying_the_reason() {
+    let mut source = event("1 node(s) had volume node affinity conflict");
+    source.reason = Some("failedScheduling".into());
+    let incident = normalized_incident(&source).unwrap();
+    assert_eq!(incident.category, RuntimeEventCategory::Scheduling);
+    assert_eq!(
+        incident.details.scheduling_blockers,
+        vec![SchedulingBlocker::VolumeAffinity]
+    );
+    assert!(incident.details.reason.is_none());
 }
 
 #[test]
