@@ -104,6 +104,16 @@ if [[ $mode != --xfs-delta ]]; then
     -v "$temp/source-home:/home-volume" -v "$temp/source-tmp:/temporary-volume" \
     -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py seed "$mode"
   if [[ -z $mode ]]; then
+    docker run --rm --network none --entrypoint python3 "$image" -I -c '
+import sys
+from unittest.mock import patch
+sys.path.insert(0, "/usr/local/lib/mwc")
+from storage_move import connect_export
+connected = object()
+with patch("socket.create_connection", side_effect=[ConnectionRefusedError(), connected]) as dial:
+    assert connect_export("127.0.0.1") is connected
+    assert dial.call_count == 2
+'
     timeout 30s docker run --rm --network none "${caps[@]}" --entrypoint python3 \
       -v "$temp/source-home:/home-volume:ro" -v "$temp/target-tmp:/temporary-volume/readonly:ro" \
       -v "$fixture:/ci-move.py:ro" "$image" -I /ci-move.py archive-error
