@@ -16,6 +16,7 @@ cleanup() {
   if [[ -s $KUBECONFIG ]]; then
     kubectl get pods,pvc -o wide || true
     kubectl get events --field-selector type=Warning || true
+    kubectl exec tenant-101 -- cat /sys/fs/cgroup/memory.events || true
   fi
   "$dir/kind" delete cluster --name quota
   sudo umount "$dir/volumes"
@@ -57,7 +58,7 @@ spec:
     imagePullPolicy: Never
     command: ["sleep", "600"]
     securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false}
-    resources: {limits: {ephemeral-storage: 16Mi, memory: 64Mi}}
+    resources: {limits: {ephemeral-storage: 16Mi, memory: 256Mi}}
     volumeMounts: [{name: home, mountPath: /workspace}]
   volumes:
   - name: home
@@ -83,6 +84,7 @@ test "$(wc -l <<<"$before")" = 2
 kubectl exec tenant-101 -- sh -ec '
   cd /workspace
   if err=$(dd if=/dev/zero of=fill bs=1M count=80 conv=fsync 2>&1); then exit 1; fi
+  echo "$err"
   echo "$err" | grep -i "quota exceeded"
   test "$(stat -c %s fill)" -gt 16777216
 '
