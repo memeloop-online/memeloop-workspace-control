@@ -11,6 +11,7 @@ mod webhook;
 
 const MAX_JOB_ATTEMPTS: i64 = 10;
 const PENDING_JOB_DELAY_SECONDS: i64 = 5;
+const ONLINE_MOVE_RETRY_SECONDS: i64 = 1;
 const CHECKPOINT_REPAIR_SECONDS: i64 = 60;
 
 pub use kubernetes::WorkspaceReconcileHandler;
@@ -175,35 +176,89 @@ impl<H: JobHandler> JobWorker<H> {
                 payload,
                 short_retry,
             }) => {
-                tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
-                self.park_workspace_for_readiness(job, &payload, short_retry, now)
+                self.persist_checkpoint_pending(job, message, payload, short_retry, now)
                     .await
             }
-            Err(JobHandlerError::Pending(error)) => {
-                tracing::debug!(
-                    job_id = %job.id,
-                    attempts = job.attempts,
-                    error = %error,
-                    "job execution is waiting for external readiness"
-                );
-                self.database
-                    .defer_job_without_attempt(
-                        job.id,
-                        &self.lease_owner,
-                        now.saturating_add(PENDING_JOB_DELAY_SECONDS),
-                        now,
-                    )
+            Err(JobHandlerError::Pending(error)) => self.persist_pending_job(job, error, now).await,
+            Err(JobHandlerError::PendingCutover {
+                message,
+                checkpoint,
+            }) => {
+                self.persist_cutover_pending(job, message, checkpoint, now)
                     .await
             }
             Err(error) => self.persist_failed_job(job, error, now).await,
         }
     }
 
+    async fn persist_checkpoint_pending(
+        &self,
+        job: &ClaimedJob,
+        message: String,
+        payload: serde_json::Value,
+        short_retry: bool,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
+        let retry_delay = short_retry.then_some(PENDING_JOB_DELAY_SECONDS);
+        self.park_workspace_for_readiness(job, &payload, retry_delay, now)
+            .await
+    }
+
+    async fn persist_pending_job(
+        &self,
+        job: &ClaimedJob,
+        error: String,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        tracing::debug!(
+            job_id = %job.id,
+            attempts = job.attempts,
+            error = %error,
+            "job execution is waiting for external readiness"
+        );
+        self.defer_job_without_attempt(job, PENDING_JOB_DELAY_SECONDS, now)
+            .await
+    }
+
+    async fn persist_cutover_pending(
+        &self,
+        job: &ClaimedJob,
+        message: String,
+        checkpoint: Option<serde_json::Value>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        tracing::debug!(
+            job_id = %job.id,
+            attempts = job.attempts,
+            error = %message,
+            "online move cutover job is waiting for external readiness"
+        );
+        if let Some(payload) = checkpoint {
+            self.park_workspace_for_readiness(job, &payload, Some(ONLINE_MOVE_RETRY_SECONDS), now)
+                .await
+        } else {
+            self.defer_job_without_attempt(job, ONLINE_MOVE_RETRY_SECONDS, now)
+                .await
+        }
+    }
+
+    async fn defer_job_without_attempt(
+        &self,
+        job: &ClaimedJob,
+        delay: i64,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.database
+            .defer_job_without_attempt(job.id, &self.lease_owner, now.saturating_add(delay), now)
+            .await
+    }
+
     async fn park_workspace_for_readiness(
         &self,
         job: &ClaimedJob,
         payload: &serde_json::Value,
-        short_retry: bool,
+        retry_delay: Option<i64>,
         now: i64,
     ) -> Result<(), StorageError> {
         // Repeated readiness checks share the original apply deadline.
@@ -213,11 +268,9 @@ impl<H: JobHandler> JobWorker<H> {
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(now)
             .saturating_add(CHECKPOINT_REPAIR_SECONDS);
-        let until = if short_retry {
-            repair_at.min(now.saturating_add(PENDING_JOB_DELAY_SECONDS))
-        } else {
-            repair_at
-        };
+        let until = retry_delay
+            .map(|delay| repair_at.min(now.saturating_add(delay)))
+            .unwrap_or(repair_at);
         self.database
             .park_workspace_job(job.id, &self.lease_owner, payload, until, now)
             .await?;
@@ -426,6 +479,11 @@ pub enum JobHandlerError {
         message: String,
         payload: serde_json::Value,
         short_retry: bool,
+    },
+    #[error("{message}")]
+    PendingCutover {
+        message: String,
+        checkpoint: Option<serde_json::Value>,
     },
 }
 
