@@ -20,6 +20,7 @@ helm template "$installation" deploy/helm/memeloop-workspace-control \
   --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
   --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
   --set-string "workspace.storageShrink.helperImage=$MWC_STORAGE_SHRINK_IMAGE,workspace.storageShrink.xattrPolicy=posix-user" \
+  --set 'workspace.scratchStorageClassName=mwc-ci-scratch,workspace.scratchFallback.storageClassName=mwc-ci-fallback,workspace.scratchFallback.capacityNamespace=topolvm-system' \
   --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' | w apply -f -
 w create token "mwc-$installation" --duration=1h > "$dir/controller.token"
 kubectl config view --raw --minify --flatten -o json |
@@ -33,6 +34,8 @@ export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
 export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false
 export MWC_TTYD_IMAGE=unused.invalid/ttyd:ci MWC_STORAGE_CLASS_NAME=mwc-ci-home
 export MWC_SCRATCH_STORAGE_CLASS_NAME=mwc-ci-scratch MWC_STORAGE_SHRINK_XATTR_POLICY=posix-user
+# Exercise the same fallback-enabled startup guard on rollback and resume.
+export MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME=mwc-ci-fallback MWC_SCRATCH_FALLBACK_CAPACITY_NAMESPACE=topolvm-system
 MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
 MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
 export MWC_STORAGE_SHRINK_IMAGE MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
@@ -103,9 +106,12 @@ template=$(api templates -H 'Idempotency-Key: move-template' -d \
     metadata:{name:"CI move"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,
     workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:500,memory_mib:512,gpu_count:0,disk_gib:1},
     pod_requests:{cpu_millis:100,memory_mib:128},storage_policy:{temporary_storage_gib:1}}}|tojson)}')" | jq -er .id)
+ssh-keygen -q -t ed25519 -N '' -f "$dir/client"
 api workspaces -H 'Idempotency-Key: move-workspace' -d \
-  "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" \
-    '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker"}')" > "$dir/created.json"
+  "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile pub "$dir/client.pub" \
+    '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker",
+      inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
+        value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}')" > "$dir/created.json"
 id=$(jq -er .workspace.id "$dir/created.json")
 pod="w-$(jq -er .workspace.short_id "$dir/created.json")-0"
 shrink="workspaces/$id/storage-shrink"
@@ -120,6 +126,24 @@ await_ready() {
 }
 exec_workspace() { w exec "$pod" -c workspace -- sh -euc "$@"; }
 pod_node() { w get "pod/$pod" -o jsonpath='{.spec.nodeName}'; }
+check_original_ssh() (
+  local phase=$1 forward port alias login remote_port
+  jq -e --slurpfile original "$dir/ssh.json" '.ssh_connection == $original[0]' "$dir/workspace.json" >/dev/null
+  read -r alias login remote_port < <(jq -er '[.host_key_alias,.user,.port]|@tsv' "$dir/ssh.json")
+  kubectl -n "$ns" port-forward --address=127.0.0.1 "pod/$pod" ":$remote_port" > "$dir/forward.log" 2>&1 &
+  forward=$!
+  trap 'kill "$forward" 2>/dev/null || true; wait "$forward" 2>/dev/null || true' EXIT
+  for _ in {1..100}; do
+    port=$(sed -nE 's/^Forwarding from 127\.0\.0\.1:([0-9]+) .*/\1/p' "$dir/forward.log")
+    [[ -n $port ]] && break
+    sleep 0.1
+  done
+  test -n "$port"
+  timeout 15 ssh -T -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+    -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$dir/known_hosts" -o "HostKeyAlias=$alias" \
+    -i "$dir/client" -p "$port" "$login@127.0.0.1" 'id -u' > "$dir/evidence/$phase-ssh-uid"
+  cmp "$dir/expected-uid" "$dir/evidence/$phase-ssh-uid"
+)
 snapshot_volumes() {
   local phase=$1 pod_json=$2 volume mount claim
   for volume in home temporary; do
@@ -178,6 +202,10 @@ jq --slurpfile original "$dir/original-pod.json" --slurpfile accepted "$dir/rest
    image_id:(.status.containerStatuses[]|select(.name=="workspace")|.imageID)}' \
   "$dir/restarted-pod.json" > "$dir/evidence/restarted-pod.json"
 
+jq -e '.ssh_connection' "$dir/workspace.json" > "$dir/ssh.json"
+jq -er '.known_hosts_entry' "$dir/ssh.json" > "$dir/known_hosts"
+exec_workspace 'id -u workspace' > "$dir/expected-uid"
+check_original_ssh original
 for outcome in failed completed; do
   generation=$(jq -er .workspace.generation "$dir/workspace.json")
   op=$(api "$shrink" -H "Idempotency-Key: move-$outcome" -d \
@@ -230,6 +258,7 @@ YAML
   done
   jq -e --arg op "$op" --arg outcome "$outcome" '.id==$op and .phase==$outcome' "$dir/operation.json" >/dev/null
   await_ready
+  check_original_ssh "$outcome"
   exec_workspace 'for d in /workspace /tmp; do grep -Fx "$1" "$d/move-marker"; done' sh "$op"
   if [[ $outcome == failed ]]; then
     test "$(pod_node)" = move-worker
