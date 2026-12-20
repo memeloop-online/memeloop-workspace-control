@@ -16,7 +16,7 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delta_links import linked_names, split_stale_links
 from storage_move import (BLOCK, PORT, READY, ROOTS, TERMINATION, authenticate,
-                          canonical_proof, encoded, entries, role_name, tls_context)
+                          canonical_proof, connect_export, encoded, entries, role_name, tls_context)
 
 OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
            "--checksum", "--delete", "--no-whole-file", "--compress"]
@@ -107,9 +107,16 @@ async def bridge(reader, writer, local_in, local_out, receiver=None):
 
 
 async def wire(peer, identity, root):
-    reader, writer = await asyncio.open_connection(
-        str(ipaddress.ip_address(peer)), PORT, ssl=tls_context("export"),
-        server_hostname=role_name("import"), ssl_handshake_timeout=30)
+    # This rsync transport process has no concurrent tasks until the bridge starts.
+    connection = connect_export(str(ipaddress.ip_address(peer)))
+    try:
+        connection.setblocking(False)
+        reader, writer = await asyncio.open_connection(
+            sock=connection, ssl=tls_context("export"),
+            server_hostname=role_name("import"), ssl_handshake_timeout=30)
+    except BaseException:
+        connection.close()
+        raise
     try:
         authenticate(writer.get_extra_info("ssl_object"), "import")
         await send(writer, identity)

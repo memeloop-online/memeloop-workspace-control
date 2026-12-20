@@ -27,6 +27,19 @@ TAR_METADATA = ("--sparse", "--xattrs", "--xattrs-include=*", "--acls", "--numer
 ACL_ATTRIBUTES = {"system.posix_acl_access", "system.posix_acl_default"}
 
 
+def connect_export(address):
+    # The receiver is listening, but cross-node policies can still be converging.
+    # Retry only a refused TCP open, never a TLS handshake or a partial transfer.
+    deadline = time.monotonic() + 10
+    while True:
+        try:
+            return socket.create_connection((address, PORT), timeout=30)
+        except ConnectionRefusedError:
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
+
+
 def role_name(role):
     return f"mwc-storage-move-{role}"
 
@@ -397,7 +410,7 @@ class Move:
         if self.role == "export":
             address = str(ipaddress.ip_address(peer_ip))
             self.stage = "tcp-connect"
-            with socket.create_connection((address, PORT), timeout=30) as connection:
+            with connect_export(address) as connection:
                 self.stage = "tls-handshake"
                 with context.wrap_socket(connection, server_hostname=role_name("import")) as stream:
                     authenticate(stream, "import")
