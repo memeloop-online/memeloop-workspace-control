@@ -4,7 +4,7 @@ import type { ApiClient } from "../api";
 import type { WorkspaceProcess, WorkspaceRuntimeView } from "../types";
 import { useI18n } from "../i18n";
 import { formatBytes } from "../shared";
-import { diagnosticActionKey, diagnosticFactKey, primaryDiagnostic } from "../workspaceDiagnostics";
+import { diagnosticActionTarget, diagnosticTargetLabelKey, diagnosticFactKey, primaryDiagnostic } from "../workspaceDiagnostics";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -27,7 +27,8 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
   const findings = runtime?.diagnostics ?? [];
   const primary = primaryDiagnostic(findings);
   const legacyTimeout = !runtime?.diagnostics && runtime?.ssh_endpoint_health === "unavailable";
-  const action = primary?.action === "inspect_processes" && !inspect ? "review_storage" : primary?.action;
+  const suggested = primary ? diagnosticActionTarget(primary, inspect) : "refresh";
+  const target = suggested === "resource_settings" && !settings ? "refresh" : suggested;
 
   async function sample() {
     setOpen(true);
@@ -52,13 +53,7 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
     try { await refresh(); } finally { setBusy(false); }
   }
 
-  function mainAction() {
-    if (action === "inspect_processes") return sample;
-    if (action === "review_storage" && settings) return settings;
-    if (action === "view_events") return events;
-    return recheck;
-  }
-  const run = mainAction();
+  const run = { inspect_processes: sample, resource_settings: settings ?? recheck, view_events: events, refresh: recheck }[target];
   return <>
     {(primary || legacyTimeout) && <MessageBar intent="warning">
       <MessageBarBody>
@@ -67,7 +62,7 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
         ).join(" · ")}
       </MessageBarBody>
       <Button size="small" disabled={busy} onClick={() => void run()}>
-        {t(run === recheck || !action ? "retryRuntime" : diagnosticActionKey(action))}
+        {t(diagnosticTargetLabelKey(target))}
       </Button>
     </MessageBar>}
     <div className={styles.toolbarGroup}>

@@ -1,5 +1,5 @@
 import type { MessageKey } from "./i18n";
-import type { WorkspaceDiagnostic, WorkspaceDiagnosticAction, WorkspaceDiagnosticCode, WorkspaceResponse, WorkspaceRuntimeStatus, WorkspaceRuntimeView } from "./types";
+import type { WorkspaceDiagnostic, WorkspaceDiagnosticCode, WorkspaceResponse, WorkspaceRuntimeStatus, WorkspaceRuntimeView } from "./types";
 
 const factKeys: Record<WorkspaceDiagnosticCode, MessageKey> = {
   ssh_timeout: "diagnosticSshTimeout",
@@ -9,13 +9,6 @@ const factKeys: Record<WorkspaceDiagnosticCode, MessageKey> = {
   container_restarting: "diagnosticContainerRestarting",
 };
 
-const actionKeys: Record<WorkspaceDiagnosticAction, MessageKey> = {
-  inspect_processes: "diagnosticActionInspectProcesses",
-  review_storage: "diagnosticActionReviewStorage",
-  view_events: "diagnosticActionViewEvents",
-  retry: "retry",
-};
-
 /** Where a diagnostic action leads in the UI. */
 export type DiagnosticActionTarget = "inspect_processes" | "resource_settings" | "view_events" | "refresh";
 
@@ -23,7 +16,7 @@ const targetKeys: Record<DiagnosticActionTarget, MessageKey> = {
   inspect_processes: "diagnosticActionInspectProcesses",
   resource_settings: "diagnosticActionReviewStorage",
   view_events: "diagnosticActionViewEvents",
-  refresh: "retry",
+  refresh: "retryRuntime",
 };
 
 /** The backend orders diagnostics by priority; the first entry is primary. */
@@ -33,10 +26,6 @@ export function primaryDiagnostic(diagnostics: WorkspaceDiagnostic[] | undefined
 
 export function diagnosticFactKey(code: WorkspaceDiagnosticCode): MessageKey {
   return factKeys[code];
-}
-
-export function diagnosticActionKey(action: WorkspaceDiagnosticAction): MessageKey {
-  return actionKeys[action];
 }
 
 /** Process inspection needs explicit backend support, connect permission, and unrestricted SSH. */

@@ -19,6 +19,7 @@ import { containerNameLabelKey, containerStateLabelKey, formatDurationSeconds, s
 import { eventPresentationKeys, eventSchedulingPresentationKeys } from "./workspaceEvents";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 import { WorkspaceDiagnostics } from "./workspaces/WorkspaceDiagnostics";
+import { processInspectionAllowed } from "./workspaceDiagnostics";
 
 type WorkspaceAction = "start" | "stop" | "restart" | "delete";
 type DetailView = "status" | "events";
@@ -70,7 +71,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     state={workspace.state}
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
     alert={<WorkspaceDiagnostics api={api} runtime={runtime} id={workspace.id}
-      inspect={canConnect && running && !workspace.restricted_ssh && !!runtime?.process_inspection_supported}
+      inspect={running && processInspectionAllowed(runtime, canConnect, !!workspace.restricted_ssh)}
       refresh={() => onRequestRuntime(workspace.id)}
       events={() => { if (detailView !== "events") toggleDetail("events"); }}
       settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined} />}

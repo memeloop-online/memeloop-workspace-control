@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import type { WorkspaceDiagnostic, WorkspaceResponse, WorkspaceRuntimeView } from "./types.ts";
-import { diagnosticActionKey, diagnosticActionTarget, diagnosticFactKey, diagnosticTargetLabelKey, primaryDiagnostic, processInspectionAllowed, workspacesWithDiagnostics } from "./workspaceDiagnostics.ts";
+import { diagnosticActionTarget, diagnosticFactKey, diagnosticTargetLabelKey, primaryDiagnostic, processInspectionAllowed, workspacesWithDiagnostics } from "./workspaceDiagnostics.ts";
 
 test("the primary diagnostic is the first entry in backend order", () => {
   const diagnostics: WorkspaceDiagnostic[] = [
@@ -20,10 +20,6 @@ test("every diagnostic code and action maps to a message key", () => {
   assert.equal(diagnosticFactKey("home_full"), "diagnosticHomeFull");
   assert.equal(diagnosticFactKey("temporary_full"), "diagnosticTemporaryFull");
   assert.equal(diagnosticFactKey("container_restarting"), "diagnosticContainerRestarting");
-  assert.equal(diagnosticActionKey("inspect_processes"), "diagnosticActionInspectProcesses");
-  assert.equal(diagnosticActionKey("review_storage"), "diagnosticActionReviewStorage");
-  assert.equal(diagnosticActionKey("view_events"), "diagnosticActionViewEvents");
-  assert.equal(diagnosticActionKey("retry"), "retry");
 });
 
 test("only workspaces with at least one diagnostic are flagged", () => {
@@ -64,5 +60,5 @@ test("every action target maps to a message key", () => {
   assert.equal(diagnosticTargetLabelKey("inspect_processes"), "diagnosticActionInspectProcesses");
   assert.equal(diagnosticTargetLabelKey("resource_settings"), "diagnosticActionReviewStorage");
   assert.equal(diagnosticTargetLabelKey("view_events"), "diagnosticActionViewEvents");
-  assert.equal(diagnosticTargetLabelKey("refresh"), "retry");
+  assert.equal(diagnosticTargetLabelKey("refresh"), "retryRuntime");
 });
