@@ -74,7 +74,7 @@ impl WorkspaceReconcileHandler {
             self.advance_storage_shrink(&workspace, &mut operation, job, now)
                 .await
         };
-        match result {
+        let result = match result {
             Err(JobHandlerError::Failed(error))
                 if operation.phase != StorageShrinkPhase::RollingBack =>
             {
@@ -82,7 +82,8 @@ impl WorkspaceReconcileHandler {
                     .await
             }
             result => result,
-        }
+        };
+        online_move_retry_result(&operation, result)
     }
 
     async fn recover_storage_failure(
@@ -941,4 +942,37 @@ fn volume_mut<'operation>(
 
 fn pending(message: &str) -> Result<(), JobHandlerError> {
     Err(JobHandlerError::Pending(message.to_owned()))
+}
+
+fn online_move_retry_result(
+    operation: &StorageShrinkOperation,
+    result: Result<(), JobHandlerError>,
+) -> Result<(), JobHandlerError> {
+    let in_online_cutover = operation.resume
+        && operation.request.move_to.is_some()
+        && operation.move_cutover_deadline.is_some()
+        && matches!(
+            operation.phase,
+            StorageShrinkPhase::Stopping
+                | StorageShrinkPhase::Copying
+                | StorageShrinkPhase::Switching
+                | StorageShrinkPhase::Resuming
+                | StorageShrinkPhase::RollingBack
+        );
+    if !in_online_cutover {
+        return result;
+    }
+    match result {
+        Err(JobHandlerError::Pending(message)) => Err(JobHandlerError::PendingCutover {
+            message,
+            checkpoint: None,
+        }),
+        Err(JobHandlerError::PendingWithCheckpoint {
+            message, payload, ..
+        }) => Err(JobHandlerError::PendingCutover {
+            message,
+            checkpoint: Some(payload),
+        }),
+        result => result,
+    }
 }

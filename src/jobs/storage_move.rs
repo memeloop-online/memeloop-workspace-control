@@ -83,6 +83,7 @@ impl WorkspaceReconcileHandler {
             .save_storage_shrink(&stopping, ShrinkWorkspaceUpdate::Stopping)
             .await
             .map_err(job_error)?;
+        *operation = stopping;
         pending("destination volumes are ready; stopping the source workspace")
     }
 

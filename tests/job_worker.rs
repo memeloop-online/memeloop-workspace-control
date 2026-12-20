@@ -415,6 +415,52 @@ async fn terminal_workspace_failure_ignores_stale_generation() {
     );
 }
 
+struct CutoverHandler;
+
+impl JobHandler for CutoverHandler {
+    async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
+        assert_eq!(job.attempts, 1);
+        Err(JobHandlerError::PendingCutover {
+            message: "waiting for cutover".to_owned(),
+            checkpoint: job
+                .payload
+                .get("reconciled_at")
+                .map(|_| job.payload.clone()),
+        })
+    }
+
+    async fn on_checkpoint_deferred(&self, _: uuid::Uuid, _: i64) -> Result<(), StorageError> {
+        panic!("storage jobs are not subscribed to workspace readiness watches")
+    }
+}
+
+#[tokio::test]
+async fn cutover_rechecks_in_one_second_without_extending_checkpoint_repair() {
+    for (payload, next) in [
+        (json!({}), 101),
+        (json!({"reconciled_at": 100}), 101),
+        (json!({"reconciled_at": 40}), 100),
+    ] {
+        let database = database().await;
+        database
+            .enqueue_job(
+                NewJob {
+                    kind: "workspace_storage_shrink".to_owned(),
+                    workspace_id: None,
+                    payload,
+                    available_at: 100,
+                },
+                100,
+            )
+            .await
+            .unwrap();
+        let worker = JobWorker::new(database, Arc::new(CutoverHandler), "owner".to_owned());
+        assert!(worker.run_once(100).await.unwrap());
+        assert!(!worker.run_once(next - 1).await.unwrap());
+        assert!(worker.run_once(next).await.unwrap());
+    }
+}
+
 struct CheckpointHandler;
 
 impl JobHandler for CheckpointHandler {
