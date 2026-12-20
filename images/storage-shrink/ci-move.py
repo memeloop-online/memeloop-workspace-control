@@ -252,6 +252,127 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp, *, time3
     assert changed_categories() == {"metadata", "mode"}
 
 
+def mode_transfer_regression(move):
+    class Stream(BytesIO):
+        recv_into = BytesIO.readinto
+        sendall = BytesIO.write
+
+    def transfer(source, target):
+        stream = Stream()
+        move.send_sockets(stream, str(source))
+        stream.seek(0)
+        move.receive_sockets(stream, str(target))
+
+    def expect_rejected(source, target, message):
+        stream = Stream()
+        move.send_sockets(stream, str(source))
+        stream.seek(0)
+        try:
+            move.receive_sockets(stream, str(target))
+        except ValueError as error:
+            assert "mode" in str(error).lower(), error
+        else:
+            raise AssertionError(message)
+
+    def mode(path):
+        return stat.S_IMODE(path.lstat().st_mode)
+
+    # Regular files, directories, hard links, and symlinks keep their identities
+    # while only the source permissions are restored onto the destination.
+    with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as target_dir, tempfile.TemporaryDirectory() as outside_dir:
+        source, target = Path(source_dir), Path(target_dir)
+        outside = Path(outside_dir) / "decoy"
+        outside.write_bytes(b"outside")
+        outside.chmod(0o604)
+        for root in (source, target):
+            (root / "folder").mkdir()
+            (root / "folder" / "regular").write_bytes(b"regular")
+            (root / "folder" / "hard-a").write_bytes(b"hard")
+            os.link(root / "folder" / "hard-a", root / "folder" / "hard-b")
+            (root / "folder" / "link").symlink_to(outside)
+        source.chmod(0o751)
+        target.chmod(0o700)
+        (source / "folder").chmod(0o3750)
+        (target / "folder").chmod(0o700)
+        (source / "folder" / "regular").chmod(0o640)
+        (target / "folder" / "regular").chmod(0o600)
+        (source / "folder" / "hard-a").chmod(0o6750)
+        (target / "folder" / "hard-a").chmod(0o600)
+
+        transfer(source, target)
+
+        assert mode(source) == mode(target) == 0o751
+        assert mode(source / "folder") == mode(target / "folder") == 0o3750
+        assert mode(target / "folder" / "regular") == 0o640
+        assert mode(target / "folder" / "hard-a") == 0o6750
+        assert mode(target / "folder" / "hard-b") == 0o6750
+        assert (target / "folder" / "hard-a").stat().st_ino == (target / "folder" / "hard-b").stat().st_ino
+        assert (target / "folder" / "link").is_symlink()
+        assert mode(outside) == 0o604
+
+    # A destination path that differs from the source identity is rejected
+    # before any destination mode is changed.
+    with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as target_dir:
+        source, target = Path(source_dir), Path(target_dir)
+        source.chmod(0o751)
+        target.chmod(0o700)
+        (source / "from-source").write_bytes(b"source")
+        (source / "from-source").chmod(0o640)
+        (target / "from-target").write_bytes(b"target")
+        (target / "from-target").chmod(0o600)
+        expect_rejected(source, target, "a different destination path was not rejected")
+        assert mode(target) == 0o700
+        assert mode(target / "from-target") == 0o600
+
+    # A mismatched destination owner is also rejected without changing modes.
+    with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as target_dir:
+        source, target = Path(source_dir), Path(target_dir)
+        source.chmod(0o751)
+        target.chmod(0o700)
+        for root in (source, target):
+            (root / "owned").write_bytes(b"owned")
+        (source / "owned").chmod(0o640)
+        (target / "owned").chmod(0o600)
+        os.chown(target / "owned", 31017, 31018)
+        expect_rejected(source, target, "a different destination owner was not rejected")
+        assert mode(target) == 0o700
+        assert mode(target / "owned") == 0o600
+        assert (target / "owned").lstat().st_uid == 31017
+        assert (target / "owned").lstat().st_gid == 31018
+
+    # A symlink at a destination regular-file path is never followed.
+    with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as target_dir:
+        source, target = Path(source_dir), Path(target_dir)
+        (source / "expected").write_bytes(b"source")
+        (source / "expected").chmod(0o640)
+        (target / "decoy").write_bytes(b"decoy")
+        (target / "decoy").chmod(0o600)
+        (target / "expected").symlink_to("decoy")
+        expect_rejected(source, target, "a destination symlink was followed")
+        assert mode(target) == 0o700
+        assert mode(target / "decoy") == 0o600
+        assert (target / "expected").is_symlink()
+
+    # More than 1024 mode entries exercise the second wire batch.
+    with tempfile.TemporaryDirectory() as source_dir, tempfile.TemporaryDirectory() as target_dir:
+        source, target = Path(source_dir), Path(target_dir)
+        source.chmod(0o750)
+        target.chmod(0o700)
+        expected = {}
+        for index in range(1025):
+            name = f"file-{index:04d}"
+            (source / name).write_bytes(b"")
+            (target / name).write_bytes(b"")
+            expected[name] = 0o640 if index % 2 == 0 else 0o600
+            (source / name).chmod(expected[name])
+            (target / name).chmod(0o660)
+        transfer(source, target)
+        assert mode(target) == 0o750
+        for name in ("file-0000", "file-1022", "file-1023", "file-1024"):
+            assert mode(target / name) == expected[name], name
+        assert all(mode(target / name) == expected[name] for name in expected)
+
+
 def archive_error():
     spec = importlib.util.spec_from_file_location(
         "storage_move", "/usr/local/lib/mwc/storage_move.py"
@@ -262,6 +383,7 @@ def archive_error():
                                        f"--directory={HOME}",
                                        "--transform=s,^compiled-data$,readonly/compiled-data,",
                                        "compiled-data"])
+    mode_transfer_regression(move)
 
     class Frames(BytesIO):
         recv_into = BytesIO.readinto
