@@ -56,6 +56,8 @@ workspace:
   clusterAccess: true
   # Opt in after verifying in-place Pod resize on the Kubernetes and CRI versions used by workspace nodes.
   liveMemoryResize: false
+  # Optional named workspace Pods only. Enables Kubernetes exec on these Pods.
+  processInspectionPods: []
   # Default CSI class for temporary build and cache storage.
   scratchStorageClassName: mwc-local-scratch
   # Optional same-node TopoLVM class for explicit Start when an unused default

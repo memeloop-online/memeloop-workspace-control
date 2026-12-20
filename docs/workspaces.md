@@ -17,6 +17,29 @@ The same resource summary and lifecycle actions adapt to narrow screens:
 
 ![Workspace navigation on mobile](/img/screenshots/workspaces-mobile.png)
 
+## Workspace diagnostics
+
+The runtime API reports independent observations. A running workspace can
+still time out while sending its SSH identification line. This check is from
+the controller network, not a login from the user's desktop. Memory is the
+workspace container's working set relative to its live limit (95% or more).
+Storage alerts use fresh critical samples for each volume. These observations
+do not identify a root cause.
+
+Process snapshots are optional. The Helm value `workspace.processInspectionPods`
+defaults to an empty list. Adding an exact workspace Pod name grants the
+controller **Kubernetes exec access to that entire named Pod**, including
+other containers. Only opt in where that trust is acceptable. Remove the
+name to revoke the grant. No exec access is needed for routine diagnostics.
+
+With read and connect permissions, `GET /api/v1/workspaces/{workspace_id}/runtime?processes=true`
+requests a single sample from a ready, unrestricted, opted-in workspace.
+It runs a fixed `/bin/sh` and `/usr/bin/awk` collector against `/proc` inside
+the workspace container. Only PID, short name and RSS for up to five processes
+are returned. Shared pages can count toward several processes. The workspace
+controls this output. If it cannot run the collector, the normal runtime
+response remains available without `top_processes`.
+
 ## Lifecycle
 
 Workspaces support four actions, in the console or through

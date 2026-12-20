@@ -29,10 +29,12 @@ use crate::{
 use super::{ApiError, AppState, auth::principal};
 
 mod details;
+mod diagnostics;
 mod memory_metrics;
 pub(super) mod organization_metrics;
 pub(super) mod pod_metrics;
 mod pod_views;
+pub(super) mod processes;
 pub(super) mod ssh_endpoint_health;
 mod startup;
 pub(super) mod storage_metrics;
@@ -52,6 +54,8 @@ pub(super) const STORAGE_ROLE_TEMPORARY: &str = "temporary";
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(super) struct WorkspaceRuntimeStatus {
+    process_inspection_supported: bool,
+    diagnostics: Vec<diagnostics::Finding>,
     allocated: Resources,
     persistent_storage: StorageTelemetry,
     temporary_storage: StorageTelemetry,
@@ -68,6 +72,8 @@ pub(super) struct WorkspaceRuntimeStatus {
 
 #[derive(Debug, Serialize, ToSchema)]
 pub(super) struct WorkspaceRuntimeResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    top_processes: Option<Vec<processes::Process>>,
     #[serde(flatten)]
     status: WorkspaceRuntimeStatus,
     /// Last failure for the current requested memory limit.
@@ -187,6 +193,10 @@ pub(super) async fn list(
         &storage_metrics,
         unix_timestamp(),
         ssh_health,
+        state
+            .process_inspection
+            .as_deref()
+            .filter(|_| actor.allows(Permission::ConnectWorkspace, query.organization_id)),
     )))
 }
 
@@ -350,6 +360,7 @@ fn build_runtime_entries(
     storage_metrics: &StorageMetricBatch,
     observed_now: i64,
     mut ssh_health: BTreeMap<Uuid, ssh_endpoint_health::SshEndpointHealth>,
+    inspector: Option<&processes::Inspector>,
 ) -> Vec<WorkspaceRuntimeEntry> {
     workspaces
         .into_iter()
@@ -382,6 +393,8 @@ fn build_runtime_entries(
             WorkspaceRuntimeEntry {
                 workspace_id,
                 runtime: WorkspaceRuntimeStatus {
+                    process_inspection_supported: inspector.is_some_and(|i| i.supports(&workspace)),
+                    diagnostics: Vec::new(),
                     allocated: workspace.template.resources,
                     persistent_storage: storage_metrics.telemetry(
                         storage_pvcs.persistent.as_ref(),
@@ -400,17 +413,25 @@ fn build_runtime_entries(
                     node_name,
                     pods,
                     metrics,
-                },
+                }
+                .diagnose(),
             }
         })
         .collect()
 }
 
-#[utoipa::path(get, path = "/api/v1/workspaces/{workspace_id}/runtime", params(("workspace_id" = Uuid, Path)), responses((status = 200, body = WorkspaceRuntimeResponse), (status = 403, body = super::ErrorEnvelope), (status = 503, body = super::ErrorEnvelope)))]
+#[derive(Deserialize, IntoParams)]
+pub(super) struct RuntimeQuery {
+    #[serde(default)]
+    processes: bool,
+}
+
+#[utoipa::path(get, path = "/api/v1/workspaces/{workspace_id}/runtime", params(("workspace_id" = Uuid, Path), RuntimeQuery), responses((status = 200, body = WorkspaceRuntimeResponse), (status = 403, body = super::ErrorEnvelope), (status = 503, body = super::ErrorEnvelope)))]
 pub(super) async fn get(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
     Path(workspace_id): Path<Uuid>,
+    Query(query): Query<RuntimeQuery>,
 ) -> Result<Json<WorkspaceRuntimeResponse>, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
@@ -453,23 +474,27 @@ pub(super) async fn get(
         state
             .database
             .list_workspace_runtime_incidents(&workspace_ids, observed_now, 50),
-        async {
-            if show_runtime && state.workspace_live_memory_resize_supported() {
-                state
-                    .database
-                    .workspace_memory_resize_failure(workspace_id, workspace.generation)
-                    .await
-            } else {
-                Ok(None)
-            }
-        },
+        resize_failure(&state, &workspace),
     );
     let details = details?;
     kubernetes_request.success();
     let storage_metrics = state.storage_metrics.snapshot();
     let mut incidents = incidents?;
+    let inspector = state.process_inspection.as_deref().filter(|i| {
+        actor.allows(Permission::ConnectWorkspace, workspace.organization_id)
+            && i.supports(&workspace)
+    });
+    let top_processes = match inspector {
+        Some(i) if query.processes && details.running_pod_uid.is_some() => {
+            i.inspect(workspace.id).await
+        }
+        _ => None,
+    };
     let response = WorkspaceRuntimeResponse {
+        top_processes,
         status: WorkspaceRuntimeStatus {
+            process_inspection_supported: inspector.is_some(),
+            diagnostics: Vec::new(),
             allocated: workspace.template.resources,
             persistent_storage: storage_metrics.telemetry(
                 details.storage_pvcs.persistent.as_ref(),
@@ -492,7 +517,8 @@ pub(super) async fn get(
             node_name: details.node_name,
             pods: details.pods,
             metrics: details.metrics,
-        },
+        }
+        .diagnose(),
         memory_resize_failure: memory_resize_failure?,
         events: merge_current_events(
             incidents.remove(&workspace_id).unwrap_or_default(),
@@ -500,6 +526,20 @@ pub(super) async fn get(
         ),
     };
     Ok(Json(response))
+}
+
+async fn resize_failure(
+    state: &AppState,
+    workspace: &Workspace,
+) -> Result<Option<String>, ApiError> {
+    if has_live_runtime(workspace.state) && state.workspace_live_memory_resize_supported() {
+        Ok(state
+            .database
+            .workspace_memory_resize_failure(workspace.id, workspace.generation)
+            .await?)
+    } else {
+        Ok(None)
+    }
 }
 
 fn pod_event_from_incident(incident: WorkspaceRuntimeIncident) -> PodEvent {

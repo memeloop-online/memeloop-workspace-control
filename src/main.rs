@@ -58,6 +58,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     let job_wakeup = Arc::new(Notify::new());
     let KubernetesRuntime {
         client: kubernetes_client,
+        stream_client,
         handler: workspace_handler,
         observations,
         background: kubernetes_background_handle,
@@ -82,6 +83,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         plugins,
     )?;
     state.set_job_wakeup(job_wakeup.clone());
+    configure_process_inspection(&mut state, stream_client);
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     state.set_workspace_cluster_access(workspace_cluster_access);
     let ssh_endpoint_health_handle = observations.as_ref().map(|observations| {
@@ -91,14 +93,13 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
     let incident_handle = incident_client.map(|client| {
-        let database = database.clone();
-        let shutdown = shutdown_tx.subscribe();
-        tokio::spawn(async move {
+        tokio::spawn(
             memeloop_workspace_control::runtime_incidents::collect_until_shutdown(
-                client, database, shutdown,
-            )
-            .await;
-        })
+                client,
+                database.clone(),
+                shutdown_tx.subscribe(),
+            ),
+        )
     });
     let worker = job_worker(
         &config,
@@ -160,6 +161,7 @@ async fn serve_http(
 #[derive(Default)]
 struct KubernetesRuntime {
     client: Option<kube::Client>,
+    stream_client: Option<kube::Client>,
     handler: Option<WorkspaceReconcileHandler>,
     observations: Option<WorkspaceObservations>,
     background: Option<KubernetesBackgroundHandle>,
@@ -273,6 +275,7 @@ async fn kubernetes_runtime(
     let background_database = database.clone();
     let observer_shutdown = shutdown.clone();
     let route_observations = observations.clone();
+    let inspection_client = stream_client.clone();
     let bootstrap_coordinator = coordinator.clone();
     let bootstrap_shutdown = shutdown.clone();
     let background_handle = tokio::spawn(async move {
@@ -295,6 +298,7 @@ async fn kubernetes_runtime(
     });
     Ok(KubernetesRuntime {
         client: Some(client),
+        stream_client: Some(inspection_client),
         handler: Some(handler),
         observations: Some(route_observations),
         background: Some(background_handle),
@@ -364,6 +368,12 @@ fn app_state(
     }
     configure_internal_auth(&mut state, kubernetes_enabled || diagnostics_enabled)?;
     Ok(state)
+}
+
+fn configure_process_inspection(state: &mut AppState, client: Option<kube::Client>) {
+    if let (Some(client), Ok(pods)) = (client, std::env::var("MWC_PROCESS_INSPECTION_PODS")) {
+        state.enable_process_inspection(client, &pods);
+    }
 }
 
 fn configure_ssh_node_hosts(

@@ -18,6 +18,7 @@ import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { containerNameLabelKey, containerStateLabelKey, formatDurationSeconds, startupStageLabelKey } from "./workspaceStartup";
 import { eventPresentationKeys, eventSchedulingPresentationKeys } from "./workspaceEvents";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
+import { WorkspaceDiagnostics } from "./workspaces/WorkspaceDiagnostics";
 
 type WorkspaceAction = "start" | "stop" | "restart" | "delete";
 type DetailView = "status" | "events";
@@ -68,9 +69,11 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     shortId={workspace.short_id}
     state={workspace.state}
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
-    statusBadge={running && runtime?.ssh_endpoint_health === "unavailable"
-      ? <Badge appearance="tint" color="warning">{t("workspaceSshNotResponding")}</Badge>
-      : undefined}
+    alert={<WorkspaceDiagnostics api={api} runtime={runtime} id={workspace.id}
+      inspect={canConnect && running && !workspace.restricted_ssh && !!runtime?.process_inspection_supported}
+      refresh={() => onRequestRuntime(workspace.id)}
+      events={() => { if (detailView !== "events") toggleDetail("events"); }}
+      settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined} />}
     metadata={<div className={styles.workspaceMetadata}>
       <div className={styles.workspaceContext}>
         {templateName && <dl className={styles.workspaceFacts}>
