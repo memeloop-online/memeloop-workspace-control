@@ -13,16 +13,13 @@ use uuid::Uuid;
 
 use crate::{
     auth::Permission,
-    storage::{IdempotencyDecision, PluginConfigurationWrite, Principal},
+    storage::{PluginConfigurationWrite, Principal},
 };
 
 use super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{
-        IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, replay_response,
-        unix_timestamp,
-    },
+    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
 };
 
 mod backend;
@@ -288,27 +285,6 @@ fn operation_scope(
 ) -> String {
     let selected = organization_id.map_or_else(|| "installation".to_owned(), |id| id.to_string());
     format!("{user_id}:plugin-{action}:{plugin_id}:{selected}")
-}
-
-async fn reserve(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-    request_hash: &str,
-    now: i64,
-) -> Result<Option<Response>, ApiError> {
-    Ok(
-        match state
-            .database
-            .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-            .await?
-        {
-            IdempotencyDecision::Replay(replay) => Some(replay_response(replay)?),
-            IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-            IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-            IdempotencyDecision::Reserved => None,
-        },
-    )
 }
 
 async fn finish(

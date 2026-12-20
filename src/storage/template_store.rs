@@ -97,9 +97,9 @@ impl Database {
     ) -> Result<Vec<WorkspaceTemplate>, StorageError> {
         let organization = organization_id.map(|id| id.to_string());
         match self {
-            Self::Sqlite { pool, installation_id } => sqlx::query(&format!("SELECT {TEMPLATE_COLUMNS} FROM workspace_templates WHERE installation_id = ?1 AND (organization_id IS NULL OR organization_id = ?2) ORDER BY organization_id, name"))
+            Self::Sqlite { pool, installation_id } => sqlx::query(&format!("SELECT {TEMPLATE_COLUMNS} FROM workspace_templates WHERE installation_id = ?1 AND enabled = 1 AND (organization_id IS NULL OR organization_id = ?2) ORDER BY organization_id, name"))
                 .bind(installation_id.as_str()).bind(organization).fetch_all(pool).await?.into_iter().map(decode_template).collect(),
-            Self::Postgres { pool, installation_id } => sqlx::query(&format!("SELECT {TEMPLATE_COLUMNS} FROM workspace_templates WHERE installation_id = $1 AND (organization_id IS NULL OR organization_id = $2) ORDER BY organization_id, name"))
+            Self::Postgres { pool, installation_id } => sqlx::query(&format!("SELECT {TEMPLATE_COLUMNS} FROM workspace_templates WHERE installation_id = $1 AND enabled = 1 AND (organization_id IS NULL OR organization_id = $2) ORDER BY organization_id, name"))
                 .bind(installation_id.as_str()).bind(organization).fetch_all(pool).await?.into_iter().map(decode_template).collect(),
         }
     }
@@ -243,43 +243,6 @@ impl Database {
                 .await?;
                 transaction.commit().await?;
                 decode_template(row)
-            }
-        }
-    }
-
-    pub async fn set_workspace_template_enabled(
-        &self,
-        template_id: Uuid,
-        enabled: bool,
-        allow_cluster_access: bool,
-        now: i64,
-    ) -> Result<WorkspaceTemplate, StorageError> {
-        match self {
-            Self::Sqlite {
-                pool,
-                installation_id,
-            } => {
-                let mut transaction = pool.begin().await?;
-                let current = sqlx::query(&format!("SELECT {TEMPLATE_COLUMNS} FROM workspace_templates WHERE installation_id = ?1 AND id = ?2"))
-                    .bind(installation_id.as_str()).bind(template_id.to_string()).fetch_optional(&mut *transaction).await?.map(TemplateDatabaseRow::Sqlite);
-                ensure_template_access(current, allow_cluster_access)?;
-                let row = sqlx::query(&format!("UPDATE workspace_templates SET enabled = ?1, updated_at = ?2 WHERE installation_id = ?3 AND id = ?4 RETURNING {TEMPLATE_COLUMNS}"))
-                    .bind(i64::from(enabled)).bind(now).bind(installation_id.as_str()).bind(template_id.to_string()).fetch_optional(&mut *transaction).await?.map(TemplateDatabaseRow::Sqlite);
-                transaction.commit().await?;
-                decode_optional_template(row)
-            }
-            Self::Postgres {
-                pool,
-                installation_id,
-            } => {
-                let mut transaction = pool.begin().await?;
-                let current = sqlx::query(&format!("SELECT {TEMPLATE_COLUMNS} FROM workspace_templates WHERE installation_id = $1 AND id = $2 FOR UPDATE"))
-                    .bind(installation_id.as_str()).bind(template_id.to_string()).fetch_optional(&mut *transaction).await?.map(TemplateDatabaseRow::Postgres);
-                ensure_template_access(current, allow_cluster_access)?;
-                let row = sqlx::query(&format!("UPDATE workspace_templates SET enabled = $1, updated_at = $2 WHERE installation_id = $3 AND id = $4 RETURNING {TEMPLATE_COLUMNS}"))
-                    .bind(i64::from(enabled)).bind(now).bind(installation_id.as_str()).bind(template_id.to_string()).fetch_optional(&mut *transaction).await?.map(TemplateDatabaseRow::Postgres);
-                transaction.commit().await?;
-                decode_optional_template(row)
             }
         }
     }

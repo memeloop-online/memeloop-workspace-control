@@ -100,6 +100,32 @@ struct Claims {
     nbf: Option<i64>,
     nonce: String,
     auth_time: Option<i64>,
+    mwc_session_expires_at: Option<i64>,
+    mwc_session_browser_only: Option<bool>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) struct VerifiedIdentity {
+    pub(super) subject: String,
+    session_expires_at: Option<i64>,
+    session_browser_only: Option<bool>,
+}
+
+pub(super) struct SessionLifetime {
+    pub(super) expires_at: i64,
+    pub(super) browser_only: bool,
+}
+
+impl VerifiedIdentity {
+    pub(super) fn session_lifetime(&self, now: i64) -> Result<SessionLifetime> {
+        match (self.session_expires_at, self.session_browser_only) {
+            (Some(expires_at), Some(browser_only)) if expires_at > now => Ok(SessionLifetime {
+                expires_at,
+                browser_only,
+            }),
+            _ => Err(ProviderError::InvalidAssertion),
+        }
+    }
 }
 
 impl Provider {
@@ -176,7 +202,14 @@ impl Provider {
             .append_pair("client_id", &self.client_id)
             .append_pair("redirect_uri", self.redirect_uri.as_str())
             .append_pair("response_type", "code")
-            .append_pair("scope", "openid")
+            .append_pair(
+                "scope",
+                if force_login {
+                    "openid"
+                } else {
+                    "openid mwc-session"
+                },
+            )
             .append_pair("state", state)
             .append_pair("nonce", nonce)
             .append_pair("code_challenge", &challenge)
@@ -188,13 +221,13 @@ impl Provider {
         }
     }
 
-    pub(super) async fn verified_subject(
+    pub(super) async fn verified_identity(
         &self,
         code: &str,
         nonce: &str,
         verifier: &str,
         fresh_after: Option<i64>,
-    ) -> Result<String> {
+    ) -> Result<VerifiedIdentity> {
         if code.is_empty() || code.len() > 4096 {
             return Err(ProviderError::InvalidAssertion);
         }
@@ -239,7 +272,7 @@ impl Provider {
                 .as_secs(),
         )
         .map_err(|_| ProviderError::Unavailable)?;
-        claims.subject(self.issuer(), &self.client_id, nonce, now, fresh_after)
+        claims.identity(self.issuer(), &self.client_id, nonce, now, fresh_after)
     }
 
     async fn endpoints(&self) -> Result<&Endpoints> {
@@ -397,14 +430,14 @@ fn decode(value: &str) -> Result<Vec<u8>> {
 }
 
 impl Claims {
-    fn subject(
+    fn identity(
         self,
         issuer: &str,
         client_id: &str,
         nonce: &str,
         now: i64,
         fresh_after: Option<i64>,
-    ) -> Result<String> {
+    ) -> Result<VerifiedIdentity> {
         let audience_matches = match &self.aud {
             Audience::Single(audience) => audience == client_id,
             // No additional audiences have been configured as trusted.
@@ -434,7 +467,11 @@ impl Claims {
         {
             return Err(ProviderError::InvalidAssertion);
         }
-        Ok(self.sub)
+        Ok(VerifiedIdentity {
+            subject: self.sub,
+            session_expires_at: self.mwc_session_expires_at,
+            session_browser_only: self.mwc_session_browser_only,
+        })
     }
 }
 
@@ -470,13 +507,15 @@ mod tests {
     #[test]
     fn exact_signed_fixture_and_tampering() {
         assert_eq!(
-            claims().subject(
-                TEST_ISSUER,
-                "mwc-test",
-                "browser-nonce",
-                TEST_TIME,
-                Some(TEST_TIME)
-            ),
+            claims()
+                .identity(
+                    TEST_ISSUER,
+                    "mwc-test",
+                    "browser-nonce",
+                    TEST_TIME,
+                    Some(TEST_TIME)
+                )
+                .map(|identity| identity.subject),
             Ok("stable-subject".into())
         );
         let (header, _) = TEST_JWT.split_once('.').unwrap();
@@ -495,6 +534,38 @@ mod tests {
             }),
             Err(ProviderError::InvalidAssertion)
         ));
+    }
+
+    #[test]
+    fn browser_sessions_require_both_signed_lifetime_claims_and_a_future_deadline() {
+        fn identity(expires_at: Option<i64>, browser_only: Option<bool>) -> VerifiedIdentity {
+            let mut claims = claims();
+            claims.mwc_session_expires_at = expires_at;
+            claims.mwc_session_browser_only = browser_only;
+            claims
+                .identity(TEST_ISSUER, "mwc-test", "browser-nonce", TEST_TIME, None)
+                .unwrap()
+        }
+
+        for (expires_at, browser_only) in [
+            (None, Some(false)),
+            (Some(TEST_TIME + 3600), None),
+            (Some(TEST_TIME), Some(true)),
+        ] {
+            assert!(matches!(
+                identity(expires_at, browser_only).session_lifetime(TEST_TIME),
+                Err(ProviderError::InvalidAssertion)
+            ));
+        }
+        for browser_only in [false, true] {
+            // The ID token's own expiration still only gates the assertion exchange.
+            let expires_at = TEST_TIME + 3600;
+            let lifetime = identity(Some(expires_at), Some(browser_only))
+                .session_lifetime(TEST_TIME)
+                .unwrap();
+            assert_eq!(lifetime.expires_at, expires_at);
+            assert_eq!(lifetime.browser_only, browser_only);
+        }
     }
 
     #[test]
@@ -548,14 +619,14 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                claims().subject(issuer, client, nonce, now, fresh_after),
+                claims().identity(issuer, client, nonce, now, fresh_after),
                 Err(ProviderError::InvalidAssertion)
             );
         }
         let mut claims = claims();
         claims.auth_time = None;
         assert_eq!(
-            claims.subject(
+            claims.identity(
                 TEST_ISSUER,
                 "mwc-test",
                 "browser-nonce",
@@ -618,5 +689,13 @@ mod tests {
         assert_eq!(fields["prompt"], "login");
         assert_eq!(fields["max_age"], "0");
         assert!(!fields.contains_key("client_secret"));
+
+        let mut login = endpoints.authorize.clone();
+        login.set_query(None);
+        provider.write_authorization_query(&mut login, "state", "nonce", "verifier", false);
+        let fields: std::collections::HashMap<_, _> = login.query_pairs().collect();
+        assert_eq!(fields["scope"], "openid mwc-session");
+        assert!(!fields.contains_key("prompt"));
+        assert!(!fields.contains_key("max_age"));
     }
 }

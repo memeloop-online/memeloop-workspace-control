@@ -3,6 +3,7 @@ import { readFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 
+const maxSetting = 65535;
 const baseUrl = process.env.E2E_BASE_URL;
 const adminToken = process.env.E2E_ADMIN_TOKEN;
 const playwrightModule = process.env.E2E_PLAYWRIGHT_MODULE ?? "playwright-core";
@@ -24,10 +25,10 @@ test("administrator saves CPU overcommit and concurrency independently with loca
     assert.equal(response.status, 200);
   };
   const original = await readScaling();
-  assert.ok(Number.isSafeInteger(original.job_worker_concurrency) && original.job_worker_concurrency >= 1 && original.job_worker_concurrency <= 256);
-  assert.ok(Number.isSafeInteger(original.cpu_overcommit_ratio) && original.cpu_overcommit_ratio >= 1 && original.cpu_overcommit_ratio <= 1000);
-  const nextConcurrency = original.job_worker_concurrency === 256 ? 255 : original.job_worker_concurrency + 1;
-  const nextRatio = original.cpu_overcommit_ratio === 1000 ? 999 : original.cpu_overcommit_ratio + 1;
+  assert.ok(Number.isSafeInteger(original.job_worker_concurrency) && original.job_worker_concurrency >= 1 && original.job_worker_concurrency <= maxSetting);
+  assert.ok(Number.isSafeInteger(original.cpu_overcommit_ratio) && original.cpu_overcommit_ratio >= 1 && original.cpu_overcommit_ratio <= maxSetting);
+  const nextConcurrency = original.job_worker_concurrency === maxSetting ? maxSetting - 1 : original.job_worker_concurrency + 1;
+  const nextRatio = original.cpu_overcommit_ratio === maxSetting ? maxSetting - 1 : original.cpu_overcommit_ratio + 1;
   const { chromium } = await import(playwrightModule);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
@@ -82,9 +83,9 @@ test("administrator saves CPU overcommit and concurrency independently with loca
       editor = await edit(section, locale);
       assert.equal(await editor.cpu.inputValue(), String(original.cpu_overcommit_ratio));
       assert.equal(await editor.cpu.getAttribute("min"), "1");
-      assert.equal(await editor.cpu.getAttribute("max"), "1000");
+      assert.equal(await editor.cpu.getAttribute("max"), String(maxSetting));
       await section.getByText(translations[locale].cpuOvercommitRatioHelp, { exact: true }).waitFor();
-      await editor.cpu.fill("1001");
+      await editor.cpu.fill(String(maxSetting + 1));
       await section.getByRole("button", { name: translations[locale].saveScaling }).click();
       await page.locator(".fui-ToastTitle").filter({ hasText: translations[locale].invalidCpuOvercommitRatio }).waitFor();
       assert.deepEqual(scalingPuts, []);

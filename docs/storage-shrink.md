@@ -107,6 +107,15 @@ starts the workspace on its original volumes and cleans unused replacements
 afterwards. This limits when a cutover may occur; it cannot guarantee when an
 unavailable cluster will let the source start.
 
+An administrator upgrading the workspace's temporary storage runtime on the
+same node can reuse an existing XFS claim in the configured managed scratch
+class. The workspace briefly stops while the original files are moved into the
+managed layout within that claim. Its Home, temporary storage capacity and claim
+identity stay the same. Only an incompatible scratch class needs a replacement
+claim. Before switching runtimes, a failed conversion restores the original
+layout before restarting the workspace. If startup fails after the switch, the
+workspace stops with its current volume and any new writes intact.
+
 With `reclaim_source: false`, success becomes `completed`, with
 `sources_retained: true` and `reclaimable: true`. **This is recovery success, not
 freed backend capacity.** Both old and new allocations remain until confirmation.

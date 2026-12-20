@@ -210,7 +210,7 @@ fn rejects_workspace_identity_that_could_escape_generated_ssh_configuration() {
 }
 
 #[test]
-fn storage_policy_requires_a_bounded_total_and_valid_placement() {
+fn storage_policy_requires_positive_signed_byte_capacity_and_valid_placement() {
     let mut spec = WorkspaceTemplateSpec::standard(
         "registry.example/dev:latest",
         AccessMode::Internal,
@@ -225,7 +225,9 @@ fn storage_policy_requires_a_bounded_total_and_valid_placement() {
     assert_eq!(spec.validate(), Err(TemplateError::StoragePolicy));
 
     spec.storage_policy = WorkspaceStoragePolicy::default();
-    spec.storage_policy.temporary_storage_gib = 2_049;
+    spec.storage_policy.temporary_storage_gib = 8_589_934_591;
+    assert_eq!(spec.validate(), Ok(()));
+    spec.storage_policy.temporary_storage_gib += 1;
     assert_eq!(spec.validate(), Err(TemplateError::StoragePolicy));
 
     spec.storage_policy = WorkspaceStoragePolicy::default();
@@ -255,7 +257,7 @@ fn cpu_overcommit_is_optional_bounded_and_rounds_up_to_one_millicore() {
     let old = WorkspaceTemplateDocument::parse(&old_yaml).unwrap();
     assert_eq!(old.spec.cpu_overcommit_ratio, None);
     assert_eq!(old.spec.cpu_request_millis(1_000), 1_000);
-    for ratio in [1, 10, 1_000] {
+    for ratio in [1, 10, 1_001, u16::MAX] {
         spec.cpu_overcommit_ratio = Some(ratio);
         let document = WorkspaceTemplateDocument::new("overcommit", spec.clone());
         assert_eq!(
@@ -268,8 +270,6 @@ fn cpu_overcommit_is_optional_bounded_and_rounds_up_to_one_millicore() {
     assert_eq!(spec.cpu_request_millis(1), 1);
     assert_eq!(spec.cpu_request_millis(0), 1);
     assert_eq!(spec.cpu_request_millis(u64::MAX), u64::MAX.div_ceil(10));
-    for ratio in [0, 1_001] {
-        spec.cpu_overcommit_ratio = Some(ratio);
-        assert_eq!(spec.validate(), Err(TemplateError::CpuOvercommitRatio));
-    }
+    spec.cpu_overcommit_ratio = Some(0);
+    assert_eq!(spec.validate(), Err(TemplateError::CpuOvercommitRatio));
 }

@@ -60,6 +60,23 @@ helm upgrade --install memeloop-workspace-control \
 Use image digests in production. A configured digest takes precedence over its
 tag.
 
+## Initial execution settings
+
+To choose the initial settings of an installation, set either or both:
+
+```yaml
+runtimeSettings:
+  initialJobWorkerConcurrency: 64
+  initialCpuOvercommitRatio: 10
+```
+
+Concurrency counts running jobs per control plane replica. CPU overcommit
+affects newly created workspaces and can be overridden by a template. If you
+omit a field, MWC uses its application default (32 concurrent jobs, 10 for the
+CPU ratio). These chart values initialize settings that have not been saved
+yet. After initialization, change the values in MWC settings; a Helm update
+does not replace saved settings.
+
 ## Storage
 
 `workspace.storageClassName` stores durable workspace home volumes.

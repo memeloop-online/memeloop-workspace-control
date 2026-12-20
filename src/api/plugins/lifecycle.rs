@@ -21,13 +21,13 @@ use crate::{
 use super::super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{hash, idempotency_key, unix_timestamp},
+    idempotency::{hash, idempotency_key, reserve, unix_timestamp},
 };
 
 const INSPECTION_TTL_SECONDS: i64 = 15 * 60;
 mod operations;
 mod view;
-use operations::{abandon, finish_json, reserve, system_admin};
+use operations::{abandon, finish_json, system_admin};
 use view::{
     PluginInspectionView, PluginPackageView, current_view, inspection_manifest, package_view,
 };

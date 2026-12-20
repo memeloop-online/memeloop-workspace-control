@@ -4,7 +4,7 @@ import { mappingUrl, parseInternalPort, safeBootstrapUrl, validateSubdomain } fr
 import type { PortMapping } from "./portMappings.ts";
 
 test("validates internal ports without accepting decimals or reserved values", () => {
-  assert.equal(parseInternalPort("1"), null);
+  assert.equal(parseInternalPort("1"), 1);
   assert.equal(parseInternalPort("80"), 80);
   assert.equal(parseInternalPort("443"), 443);
   for (const port of ["22", "2222", "3389", "7681", "8080", "8081", "8443"]) assert.equal(parseInternalPort(port), null);

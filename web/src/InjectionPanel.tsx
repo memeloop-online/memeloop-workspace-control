@@ -194,7 +194,7 @@ export function InjectionPanel(props: Props) {
   useEffect(() => {
     let active = true;
     props.api.templates(props.organizationId)
-      .then((value) => { if (active) setTemplates(value.filter((item) => item.enabled)); })
+      .then((value) => { if (active) setTemplates(value); })
       .catch((error) => active && props.onError(message(error, t("operationFailed"))));
     return () => { active = false; };
   }, [props.api, props.organizationId, props.onError]);

@@ -273,7 +273,7 @@ export interface ScalingStatus {
   configured_replicas: number;
   schema_version: number;
   job_worker_concurrency: number;
-  cpu_overcommit_ratio?: number;
+  cpu_overcommit_ratio: number;
   jobs: { pending: number; running: number; completed: number; failed: number };
 }
 
@@ -374,6 +374,8 @@ export interface WorkspaceSshConnection {
 }
 
 export interface WorkspaceRuntimeStatus {
+  /** True only when the backend can read container processes for this workspace and the caller holds connect permission. */
+  process_inspection_supported?: boolean;
   allocated: Resources;
   persistent_storage: WorkspaceStorageTelemetry;
   temporary_storage: WorkspaceStorageTelemetry;
@@ -383,14 +385,34 @@ export interface WorkspaceRuntimeStatus {
   node_name: string | null;
   pods: WorkspaceRuntimePod[];
   metrics: { pod: string; container: string; cpu: string | null; memory: string | null }[];
+  /** Actionable runtime findings, ordered by priority; the first entry is primary. */
+  diagnostics?: WorkspaceDiagnostic[];
 }
 
 export interface WorkspaceRuntime extends WorkspaceRuntimeStatus {
   memory_resize_failure: string | null;
   events: WorkspaceRuntimeEvent[];
+  /** Highest memory processes, present only when requested with ?processes=true. */
+  top_processes?: WorkspaceProcess[] | null;
 }
 
 export type WorkspaceRuntimeView = WorkspaceRuntimeStatus & { events?: WorkspaceRuntimeEvent[] };
+
+export type WorkspaceDiagnosticCode = "ssh_timeout" | "memory_high" | "home_full" | "temporary_full" | "container_restarting";
+
+export type WorkspaceDiagnosticAction = "inspect_processes" | "review_storage" | "view_events" | "retry";
+
+export interface WorkspaceDiagnostic {
+  code: WorkspaceDiagnosticCode;
+  action: WorkspaceDiagnosticAction;
+  percent?: number;
+}
+
+export interface WorkspaceProcess {
+  pid: number;
+  name: string;
+  rss_bytes: number;
+}
 
 export interface WorkspaceRuntimePod {
   name: string;

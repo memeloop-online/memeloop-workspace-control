@@ -2,6 +2,7 @@ use std::net::IpAddr;
 
 use k8s_openapi::api::core::v1::{Node, Secret};
 use kube::ResourceExt;
+use uuid::Uuid;
 
 use super::{
     move_manifests::{
@@ -25,7 +26,9 @@ impl KubernetesCoordinator {
                 .source_volume
                 .as_ref()
                 .ok_or("source PV identity is missing")?;
-            let node = self.move_volume_node(workspace, binding, identity).await?;
+            let node = self
+                .move_volume_node(workspace, binding, identity, None)
+                .await?;
             if source_node
                 .as_ref()
                 .is_some_and(|existing| existing != &node)
@@ -77,11 +80,22 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         binding: &WorkspaceHomeVolumeBinding,
         identity: &StorageVolumeIdentity,
+        operation_id: Option<Uuid>,
     ) -> Result<String, MoveError> {
         if identity.csi_driver != "topolvm.io" {
             return Err("cross-node move supports TopoLVM local volumes".into());
         }
         let claim = self.observe_shrink_claim(workspace, binding, true).await?;
+        if let Some(operation_id) = operation_id
+            && claim
+                .metadata
+                .labels
+                .as_ref()
+                .and_then(|labels| labels.get(OPERATION_LABEL))
+                != Some(&operation_id.to_string())
+        {
+            return Err("replacement claim belongs to another operation".into());
+        }
         if claim.spec.and_then(|spec| spec.volume_name).as_ref() != Some(&identity.pv_name) {
             return Err("claim no longer references the recorded PV".into());
         }
@@ -157,7 +171,10 @@ impl KubernetesCoordinator {
         {
             let binding = side_binding(Side::Import, selected)?;
             let identity = self.shrink_volume_identity(workspace, binding).await?;
-            if self.move_volume_node(workspace, binding, &identity).await? != node
+            if self
+                .move_volume_node(workspace, binding, &identity, None)
+                .await?
+                != node
                 || selected
                     .source_volume
                     .as_ref()
@@ -398,10 +415,8 @@ impl KubernetesCoordinator {
                 .destination_volume
                 .as_ref()
                 .ok_or("replacement PV identity is missing")?;
-            self.verify_move_claim(workspace, operation, destination)
-                .await?;
             if self
-                .move_volume_node(workspace, destination, identity)
+                .move_volume_node(workspace, destination, identity, Some(operation.id))
                 .await?
                 != move_target_node(operation)?
             {
@@ -409,25 +424,6 @@ impl KubernetesCoordinator {
             }
         }
         Ok(())
-    }
-
-    async fn verify_move_claim(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-        binding: &WorkspaceHomeVolumeBinding,
-    ) -> Result<PersistentVolumeClaim, String> {
-        let claim = self.shrink_claim(workspace, binding, false).await?;
-        if claim
-            .metadata
-            .labels
-            .as_ref()
-            .and_then(|labels| labels.get(OPERATION_LABEL))
-            != Some(&operation.id.to_string())
-        {
-            return Err("replacement claim belongs to another operation".to_owned());
-        }
-        Ok(claim)
     }
 
     pub(crate) async fn clean_failed_move_destinations(

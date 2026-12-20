@@ -114,10 +114,15 @@ pub(super) fn storage_response(error: StorageError) -> ErrorResponse {
         return response;
     }
     match error {
+        StorageError::InvalidJobWorkerConcurrency => response(
+            StatusCode::BAD_REQUEST,
+            "invalid_job_worker_concurrency",
+            "job worker concurrency must be positive",
+        ),
         StorageError::InvalidCpuOvercommitRatio => response(
             StatusCode::BAD_REQUEST,
             "invalid_cpu_overcommit_ratio",
-            "CPU overcommit ratio must be between 1 and 1000",
+            "CPU overcommit ratio must be positive",
         ),
         StorageError::OrganizationNotFound => response(
             StatusCode::NOT_FOUND,
@@ -217,7 +222,7 @@ fn workspace_storage_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidWorkspaceTemporaryStorage => response(
             StatusCode::BAD_REQUEST,
             "invalid_workspace_temporary_storage",
-            "temporary storage must be between 1 and 2048 GiB",
+            "temporary storage must be a positive whole number of GiB supported by Kubernetes",
         ),
         StorageError::WorkspaceTemporaryStorageUpdateConflict => response(
             StatusCode::CONFLICT,
@@ -263,7 +268,7 @@ fn port_mapping_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidPortMappingPort => response(
             StatusCode::BAD_REQUEST,
             "invalid_port_mapping_port",
-            "choose port 80, 443, or an application port from 1024 through 65535",
+            "choose an application port from 1 through 65535 that is not reserved by the platform",
         ),
         StorageError::PortMappingPortConflict => response(
             StatusCode::CONFLICT,

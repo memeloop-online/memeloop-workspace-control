@@ -23,7 +23,7 @@ use crate::storage::IdempotencyDecision;
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdateWorkspaceCpuOvercommitRequest {
-    #[schema(minimum = 1, maximum = 1000)]
+    #[schema(minimum = 1, maximum = 65535)]
     pub cpu_overcommit_ratio: u16,
     pub expected_generation: u64,
 }

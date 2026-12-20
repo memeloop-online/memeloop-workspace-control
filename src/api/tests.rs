@@ -333,7 +333,6 @@ async fn openapi_document_contains_versioned_api() {
     let temporary_storage =
         &body["components"]["schemas"]["CreateWorkspace"]["properties"]["temporary_storage_gib"];
     assert_eq!(temporary_storage["minimum"], 1);
-    assert_eq!(temporary_storage["maximum"], 2048);
     assert_eq!(
         body["components"]["schemas"]["CreateWorkspace"]["properties"]["use_longhorn"]["type"],
         "boolean"

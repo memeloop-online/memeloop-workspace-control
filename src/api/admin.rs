@@ -1,6 +1,6 @@
 use axum::{http::StatusCode, response::Response};
 
-use crate::storage::{IdempotencyDecision, Principal};
+use crate::storage::Principal;
 
 mod api_keys;
 #[path = "admin/audit.rs"]
@@ -46,12 +46,7 @@ pub(super) use users::{
 
 pub(super) use super::ErrorEnvelope;
 
-use super::{
-    ApiError, AppState,
-    auth::principal,
-    idempotency,
-    idempotency::{IDEMPOTENCY_TTL_SECONDS, replay_response},
-};
+use super::{ApiError, AppState, auth::principal, idempotency};
 
 async fn require_system_admin(
     state: &AppState,
@@ -62,25 +57,6 @@ async fn require_system_admin(
         return Err(ApiError::Forbidden);
     }
     Ok(actor)
-}
-
-async fn reserve(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-    request_hash: &str,
-    now: i64,
-) -> Result<Option<Response>, ApiError> {
-    match state
-        .database
-        .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-        .await?
-    {
-        IdempotencyDecision::Reserved => Ok(None),
-        IdempotencyDecision::Replay(replay) => replay_response(replay).map(Some),
-        IdempotencyDecision::Conflict => Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => Err(ApiError::IdempotencyInProgress),
-    }
 }
 
 async fn finish_empty(

@@ -385,7 +385,10 @@ async fn rejects_unauthenticated_stale_running_and_out_of_range_requests_without
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::CONFLICT);
-    for ratio in [0, 1001] {
+    for (ratio, expected) in [
+        (0, StatusCode::BAD_REQUEST),
+        (65_536, StatusCode::UNPROCESSABLE_ENTITY),
+    ] {
         let mut invalid = request(
             ADMIN_TOKEN,
             workspace.id,
@@ -398,7 +401,7 @@ async fn rejects_unauthenticated_stale_running_and_out_of_range_requests_without
         );
         assert_eq!(
             app.clone().oneshot(invalid).await.unwrap().status(),
-            StatusCode::BAD_REQUEST
+            expected
         );
     }
     assert_eq!(
@@ -594,5 +597,5 @@ async fn openapi_describes_the_stopped_workspace_ratio_update() {
     let property = &document["components"]["schemas"]["UpdateWorkspaceCpuOvercommitRequest"]["properties"]
         ["cpu_overcommit_ratio"];
     assert_eq!(property["minimum"], 1);
-    assert_eq!(property["maximum"], 1000);
+    assert_eq!(property["maximum"], 65_535);
 }

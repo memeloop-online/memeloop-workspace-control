@@ -29,8 +29,7 @@ async fn assert_backfilled(database: &Database) {
 // The actual v31 table layout, without the new subdomain. Unrelated baseline
 // tables stay identical; a real migration must preserve every existing row.
 fn version_31_statements() -> Vec<String> {
-    schema::BASELINE
-        .iter()
+    version_34_baseline()
         .filter(|statement| {
             !statement.starts_with("CREATE UNIQUE INDEX workspace_port_mappings_subdomain_idx")
                 && !statement.starts_with("CREATE TABLE workspace_port_subdomain_claims")

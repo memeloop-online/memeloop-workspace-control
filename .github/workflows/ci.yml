@@ -88,6 +88,13 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - run: npm ci && npm run check && npm test && npm run build
         working-directory: web
+      - name: Share PR console for interactive browser review
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: console-preview
+          path: web/dist/
+          retention-days: 1
       - name: Verify user credential configuration in Chromium
         working-directory: web
         timeout-minutes: 10
@@ -186,6 +193,7 @@ jobs:
         run: |
           set -o pipefail
           if [[ -n $BASE_SHA ]] && git diff --quiet "$BASE_SHA" HEAD -- \
+            src/jobs.rs \
             src/kubernetes/client_tests/coordinator_tests/gated_startup/worker_capacity.rs \
             src/kubernetes/client_apply.rs src/kubernetes/client_apply/startup_gate.rs; then
             exit 0
@@ -217,6 +225,8 @@ jobs:
         timeout-minutes: 10
         run: |
           shellcheck tests/workspace_cold_start.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends quota
           # Permit RootlessKit's nested user namespace on this disposable Ubuntu runner.
           apparmor_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
           trap 'sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$apparmor_userns"' EXIT
@@ -246,6 +256,10 @@ jobs:
           bash tests/kali_browser_desktop_smoke.sh mwc-kali-browser-desktop-ci
       - name: Verify Helm chart
         run: |
+          /bin/sh src/api/runtime/processes.sh | awk -F '\t' '
+            NF != 3 || $1 <= 0 || $2 <= 0 || (NR > 1 && $1 > previous) { exit 1 }
+            { previous = $1 }
+            END { if (!NR || NR > 5) exit 1 }'
           curl -fsSL https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz -o helm.tgz
           printf '%s  %s\n' c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3 helm.tgz | sha256sum -c -
           tar -xzf helm.tgz
@@ -268,6 +282,13 @@ jobs:
             --namespace memeloop-workspace-control \
             -f deploy/helm/memeloop-workspace-control/values.example.yaml)
           grep -q 'phase: AUTHN' <<<"${rendered_public}"
+          if grep -q 'pods/exec' <<<"${rendered_public}"; then exit 1; fi
+          inspection=$(linux-amd64/helm template public deploy/helm/memeloop-workspace-control \
+            --namespace memeloop-workspace-control \
+            -f deploy/helm/memeloop-workspace-control/values.example.yaml \
+            --set 'workspace.processInspectionPods[0]=w-example-0')
+          grep -Fq 'resourceNames: ["w-example-0"]' <<<"${inspection}"
+          grep -Fq 'MWC_PROCESS_INSPECTION_PODS' <<<"${inspection}"
           grep -q 'priority: 360' <<<"${rendered_public}"
           grep -q 'failStrategy: FAIL_CLOSE' <<<"${rendered_public}"
           grep -q 'defaultConfigDisable: true' <<<"${rendered_public}"

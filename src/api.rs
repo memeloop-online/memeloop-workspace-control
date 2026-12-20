@@ -72,6 +72,7 @@ pub struct AppState {
     workspace_live_memory_resize: bool,
     workspace_cluster_access: bool,
     kubernetes_client: Option<kube::Client>,
+    process_inspection: Option<Arc<runtime::processes::Inspector>>,
     manual_only_workspace_nodes: Arc<Vec<String>>,
     ssh_node_hosts: Option<Arc<SshNodeHosts>>,
     jump_host_public_key: Option<crate::storage::WorkspaceSshPublicIdentity>,
@@ -102,6 +103,7 @@ impl AppState {
             workspace_live_memory_resize: false,
             workspace_cluster_access: true,
             kubernetes_client: None,
+            process_inspection: None,
             manual_only_workspace_nodes: Arc::default(),
             ssh_node_hosts: None,
             jump_host_public_key: None,
@@ -115,31 +117,9 @@ impl AppState {
     }
 
     pub fn with_cipher(config: AppConfig, database: Database, cipher: EnvelopeCipher) -> Self {
-        let plugins = PluginRuntime::disabled(database.clone());
         Self {
-            storage_metrics: runtime::storage_metrics::StorageMetricsCache::new(
-                config.prometheus_url.is_some(),
-            ),
-            config,
-            database,
-            oidc: None,
             cipher: Some(cipher),
-            internal_auth_token_hash: None,
-            trusted_internal_network: false,
-            observability: Observability::default(),
-            diagnostics_enabled: false,
-            workspace_live_memory_resize: false,
-            workspace_cluster_access: true,
-            kubernetes_client: None,
-            manual_only_workspace_nodes: Arc::default(),
-            ssh_node_hosts: None,
-            jump_host_public_key: None,
-            plugins,
-            job_wakeup: None,
-            organization_metrics: Default::default(),
-            pod_metrics: Default::default(),
-            ssh_endpoint_health: None,
-            move_progress: Default::default(),
+            ..Self::new(config, database)
         }
     }
 
@@ -233,6 +213,10 @@ impl AppState {
 
     pub fn enable_workspace_live_memory_resize(&mut self) {
         self.workspace_live_memory_resize = true;
+    }
+
+    pub fn enable_process_inspection(&mut self, client: kube::Client, pods: &str) {
+        self.process_inspection = Some(Arc::new(runtime::processes::Inspector::new(client, pods)));
     }
 
     fn workspace_live_memory_resize_supported(&self) -> bool {

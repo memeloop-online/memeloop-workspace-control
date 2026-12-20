@@ -4,7 +4,10 @@ use serde::{Deserialize, Serialize};
 use sqlx::{PgConnection, Row, SqliteConnection};
 use utoipa::ToSchema;
 
-use crate::{templates::WorkspacePlacement, workspaces::ResolvedPlacement};
+use crate::{
+    templates::{WorkspacePlacement, valid_node_pool_name},
+    workspaces::ResolvedPlacement,
+};
 
 use super::{Database, StorageError};
 
@@ -505,19 +508,6 @@ fn validate_node_pool(name: &str, command: &PutNodePool) -> Result<(), StorageEr
         return Err(StorageError::InvalidNodePool);
     }
     Ok(())
-}
-
-fn valid_node_pool_name(value: &str) -> bool {
-    value.len() <= 63
-        && !value.is_empty()
-        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && value
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'-'
-        })
 }
 
 fn valid_label_key(value: &str) -> bool {

@@ -1,6 +1,7 @@
 import type { MessageKey } from "../i18n";
 import type { Principal, ScalingSettingsPatch } from "../types";
 import { canManageOrganization, canManageOtherUserApiKeys, canManageSystem, hasApiKeyScope } from "../permissions.ts";
+import { MAX_U16 } from "../shared/integerRange.ts";
 import { settingsFields } from "./fields.ts";
 
 export type SettingsCategory = "personal" | "organization" | "system";
@@ -39,8 +40,7 @@ export const settingsSections: readonly SettingsSection[] = [
 ];
 
 export const JOB_WORKER_CONCURRENCY_MIN = 1;
-export const JOB_WORKER_CONCURRENCY_MAX = 256;
-export const JOB_WORKER_CONCURRENCY_DEFAULT = 32;
+export const JOB_WORKER_CONCURRENCY_MAX = MAX_U16;
 
 export class InvalidJobWorkerConcurrency extends Error {}
 
@@ -52,8 +52,7 @@ export function parseJobWorkerConcurrency(value: string): number {
 }
 
 export const CPU_OVERCOMMIT_RATIO_MIN = 1;
-export const CPU_OVERCOMMIT_RATIO_MAX = 1000;
-export const CPU_OVERCOMMIT_RATIO_DEFAULT = 10;
+export const CPU_OVERCOMMIT_RATIO_MAX = MAX_U16;
 
 export class InvalidCpuOvercommitRatio extends Error {}
 

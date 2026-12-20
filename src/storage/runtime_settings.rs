@@ -1,9 +1,7 @@
 use super::{Database, StorageError};
 
 pub const DEFAULT_JOB_WORKER_CONCURRENCY: u16 = 32;
-pub const MAX_JOB_WORKER_CONCURRENCY: u16 = 256;
 pub const DEFAULT_CPU_OVERCOMMIT_RATIO: u16 = 10;
-pub const MAX_CPU_OVERCOMMIT_RATIO: u16 = 1000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RuntimeSettings {
@@ -24,11 +22,11 @@ impl RuntimeSettings {
     fn from_row((concurrency, ratio): (i64, i64)) -> Result<Self, StorageError> {
         let job_worker_concurrency = u16::try_from(concurrency)
             .ok()
-            .filter(|value| (1..=MAX_JOB_WORKER_CONCURRENCY).contains(value))
+            .filter(|&value| value != 0)
             .ok_or(StorageError::InvalidJobWorkerConcurrency)?;
         let cpu_overcommit_ratio = u16::try_from(ratio)
             .ok()
-            .filter(|value| (1..=MAX_CPU_OVERCOMMIT_RATIO).contains(value))
+            .filter(|&value| value != 0)
             .ok_or(StorageError::InvalidCpuOvercommitRatio)?;
         Ok(Self {
             job_worker_concurrency,
@@ -38,6 +36,25 @@ impl RuntimeSettings {
 }
 
 impl Database {
+    /// Initialize defaults once, without overwriting settings saved by an administrator.
+    pub async fn initialize_runtime_settings(
+        &self,
+        settings: RuntimeSettings,
+    ) -> Result<(), StorageError> {
+        let now = super::migration::unix_timestamp()?;
+        let concurrency = i64::from(settings.job_worker_concurrency);
+        let ratio = i64::from(settings.cpu_overcommit_ratio);
+        match self {
+            Self::Sqlite { pool, installation_id } => sqlx::query(
+                "INSERT INTO installation_runtime_settings (installation_id, job_worker_concurrency, cpu_overcommit_ratio, updated_at) VALUES (?1, ?2, ?3, ?4) ON CONFLICT (installation_id) DO NOTHING",
+            ).bind(installation_id.as_str()).bind(concurrency).bind(ratio).bind(now).execute(pool).await?.rows_affected(),
+            Self::Postgres { pool, installation_id } => sqlx::query(
+                "INSERT INTO installation_runtime_settings (installation_id, job_worker_concurrency, cpu_overcommit_ratio, updated_at) VALUES ($1, $2, $3, $4) ON CONFLICT (installation_id) DO NOTHING",
+            ).bind(installation_id.as_str()).bind(concurrency).bind(ratio).bind(now).execute(pool).await?.rows_affected(),
+        };
+        Ok(())
+    }
+
     pub async fn runtime_settings(&self) -> Result<RuntimeSettings, StorageError> {
         let value: Option<(i64, i64)> = match self {
             Self::Sqlite { pool, installation_id } => sqlx::query_as(
@@ -67,10 +84,10 @@ impl Database {
         cpu_ratio: Option<u16>,
         now: i64,
     ) -> Result<RuntimeSettings, StorageError> {
-        if concurrency.is_some_and(|value| !(1..=MAX_JOB_WORKER_CONCURRENCY).contains(&value)) {
+        if concurrency == Some(0) {
             return Err(StorageError::InvalidJobWorkerConcurrency);
         }
-        if cpu_ratio.is_some_and(|value| !(1..=MAX_CPU_OVERCOMMIT_RATIO).contains(&value)) {
+        if cpu_ratio == Some(0) {
             return Err(StorageError::InvalidCpuOvercommitRatio);
         }
         if concurrency.is_none() && cpu_ratio.is_none() {

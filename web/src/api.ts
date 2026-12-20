@@ -361,12 +361,6 @@ export class ApiClient {
     });
   }
 
-  setTemplateEnabled(templateId: string, enabled: boolean): Promise<WorkspaceTemplate> {
-    return this.request(`/api/v1/templates/${templateId}/enabled`, {
-      method: "PUT", body: JSON.stringify({ enabled }), idempotent: true,
-    });
-  }
-
   deleteTemplate(templateId: string): Promise<void> {
     return this.request(`/api/v1/templates/${templateId}`, { method: "DELETE" });
   }
@@ -415,6 +409,11 @@ export class ApiClient {
 
   workspaceRuntime(workspaceId: string): Promise<WorkspaceRuntime> {
     return this.request(`/api/v1/workspaces/${workspaceId}/runtime`);
+  }
+
+  /** Runtime detail including top memory processes; requires the connect_workspace scope. */
+  workspaceRuntimeProcesses(workspaceId: string): Promise<WorkspaceRuntime> {
+    return this.request(`/api/v1/workspaces/${workspaceId}/runtime?${queryString({ processes: "true" })}`);
   }
 
   workspaceRuntimes(organizationId: string, workspaceIds: string[]): Promise<WorkspaceRuntimeEntry[]> {

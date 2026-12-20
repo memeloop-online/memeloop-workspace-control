@@ -16,12 +16,11 @@ use crate::{
     storage::{OidcBindingResult, Principal, hash_secret},
 };
 
-use super::oidc_provider::ProviderError;
+use super::oidc_provider::{ProviderError, VerifiedIdentity};
 
 const FLOW_COOKIE: &str = "__Host-mwc-oidc";
 const SESSION_COOKIE: &str = "__Host-mwc-session";
 const FLOW_TTL: i64 = 300;
-const SESSION_TTL: i64 = 4 * 60 * 60;
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -152,7 +151,7 @@ pub(in crate::api) async fn start(
         Json(serde_json::json!({"authorization_url": authorization_url.as_str()})).into_response(),
         FLOW_COOKIE,
         &flow_cookie,
-        FLOW_TTL,
+        Some(FLOW_TTL),
     ))
 }
 
@@ -193,11 +192,11 @@ pub(in crate::api) async fn callback(
         return Ok(finish("/?oidc=failed"));
     };
     let fresh_after = (!matches!(action, Action::Login)).then_some(started_at);
-    let subject = match provider
-        .verified_subject(&code, &nonce, &verifier, fresh_after)
+    let identity = match provider
+        .verified_identity(&code, &nonce, &verifier, fresh_after)
         .await
     {
-        Ok(subject) => subject,
+        Ok(identity) => identity,
         Err(error) => {
             if matches!(error, ProviderError::Unavailable) {
                 tracing::warn!("OIDC provider unavailable during callback");
@@ -206,7 +205,7 @@ pub(in crate::api) async fn callback(
         }
     };
     match action {
-        Action::Login => complete_login(&state, &issuer, &subject, now).await,
+        Action::Login => complete_login(&state, &issuer, identity).await,
         Action::Bind | Action::Unbind => {
             let secret = random_secret()?;
             save_flow(
@@ -215,7 +214,7 @@ pub(in crate::api) async fn callback(
                 &Flow::Confirm {
                     action,
                     issuer,
-                    subject,
+                    subject: identity.subject,
                 },
                 now,
             )
@@ -229,7 +228,7 @@ pub(in crate::api) async fn callback(
                 Redirect::to(location).into_response(),
                 FLOW_COOKIE,
                 &secret,
-                FLOW_TTL,
+                Some(FLOW_TTL),
             ))
         }
     }
@@ -238,12 +237,17 @@ pub(in crate::api) async fn callback(
 async fn complete_login(
     state: &AppState,
     issuer: &str,
-    subject: &str,
-    now: i64,
+    identity: VerifiedIdentity,
 ) -> Result<Response, ApiError> {
+    let now = unix_timestamp()?;
+    let Ok(lifetime) = identity.session_lifetime(now) else {
+        tracing::warn!("OIDC login requires a valid provider session lifetime");
+        return Ok(finish("/?oidc=failed"));
+    };
+    let subject = &identity.subject;
+    let expires_at = lifetime.expires_at;
     let secret = random_secret()?;
     let session_hash = hash_secret(&secret);
-    let expires_at = now + SESSION_TTL;
     let active = state
         .database
         .oidc_create_session(issuer, subject, &session_hash, expires_at)
@@ -253,7 +257,12 @@ async fn complete_login(
             .oidc_claim_migration(issuer, subject, &session_hash, expires_at, now)
             .await?;
     Ok(if active {
-        with_cookie(finish("/"), SESSION_COOKIE, &secret, SESSION_TTL)
+        let remaining = expires_at - unix_timestamp()?;
+        if remaining <= 0 {
+            return Ok(finish("/?oidc=failed"));
+        }
+        let max_age = (!lifetime.browser_only).then_some(remaining);
+        with_cookie(finish("/"), SESSION_COOKIE, &secret, max_age)
     } else {
         finish("/?oidc=unbound")
     })
@@ -302,7 +311,7 @@ pub(in crate::api) async fn confirm(
             StatusCode::NO_CONTENT.into_response(),
             FLOW_COOKIE,
             "",
-            0,
+            Some(0),
         )),
         OidcBindingResult::Unauthorized => Err(ApiError::Forbidden),
         OidcBindingResult::Conflict => Err(ApiError::IdentityAlreadyLinked),
@@ -326,7 +335,7 @@ pub(in crate::api) async fn logout(
         StatusCode::NO_CONTENT.into_response(),
         SESSION_COOKIE,
         "",
-        0,
+        Some(0),
     ))
 }
 
@@ -377,8 +386,11 @@ fn random_secret() -> Result<String, ApiError> {
     Ok(URL_SAFE_NO_PAD.encode(bytes))
 }
 
-fn with_cookie(mut response: Response, name: &str, value: &str, ttl: i64) -> Response {
-    let cookie = format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age={ttl}");
+fn with_cookie(mut response: Response, name: &str, value: &str, max_age: Option<i64>) -> Response {
+    let mut cookie = format!("{name}={value}; Path=/; Secure; HttpOnly; SameSite=Lax");
+    if let Some(max_age) = max_age {
+        cookie.push_str(&format!("; Max-Age={max_age}"));
+    }
     response.headers_mut().append(
         header::SET_COOKIE,
         HeaderValue::from_str(&cookie).expect("fixed cookie attributes and URL-safe token"),
@@ -387,7 +399,12 @@ fn with_cookie(mut response: Response, name: &str, value: &str, ttl: i64) -> Res
 }
 
 fn finish(location: &str) -> Response {
-    with_cookie(Redirect::to(location).into_response(), FLOW_COOKIE, "", 0)
+    with_cookie(
+        Redirect::to(location).into_response(),
+        FLOW_COOKIE,
+        "",
+        Some(0),
+    )
 }
 
 #[cfg(test)]
@@ -405,6 +422,32 @@ mod tests {
     const ORIGIN: &str = "https://mwc.example";
     const ISSUER: &str = "https://idp.example/application/o/mwc/";
     const KEY: &str = "oidc-test-key-valid-12345678901234567890";
+
+    #[test]
+    fn session_cookie_preserves_the_providers_browser_close_policy() {
+        let value = "session";
+        let attributes =
+            format!("{SESSION_COOKIE}={value}; Path=/; Secure; HttpOnly; SameSite=Lax");
+        let browser = with_cookie(finish("/"), SESSION_COOKIE, value, None);
+        let persistent = with_cookie(finish("/"), SESSION_COOKIE, value, Some(900));
+        let browser_cookie = browser
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .next_back()
+            .unwrap();
+        let persistent_cookie = persistent
+            .headers()
+            .get_all(header::SET_COOKIE)
+            .iter()
+            .next_back()
+            .unwrap();
+        assert_eq!(browser_cookie.to_str().unwrap(), attributes);
+        assert_eq!(
+            persistent_cookie.to_str().unwrap(),
+            format!("{attributes}; Max-Age=900")
+        );
+    }
 
     #[tokio::test]
     async fn operator_migration_requires_the_approved_provider_identity_and_preserves_the_account()

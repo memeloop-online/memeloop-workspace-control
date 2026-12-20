@@ -1,4 +1,4 @@
-pub(super) const SCHEMA_VERSION: i64 = 34;
+pub(super) const SCHEMA_VERSION: i64 = 35;
 
 pub(super) const MIGRATION_TABLE: &str = "CREATE TABLE IF NOT EXISTS schema_migrations (version BIGINT PRIMARY KEY, applied_at BIGINT NOT NULL)";
 
@@ -14,10 +14,12 @@ pub(super) const OIDC_SCHEMA: &[&str] = &[
     "CREATE INDEX oidc_flows_expiry_idx ON oidc_flows (installation_id, expires_at)",
 ];
 
+pub(super) const RUNTIME_SETTINGS_TABLE: &str = "CREATE TABLE installation_runtime_settings (installation_id TEXT PRIMARY KEY, job_worker_concurrency BIGINT NOT NULL CHECK (job_worker_concurrency BETWEEN 1 AND 65535), updated_at BIGINT NOT NULL, cpu_overcommit_ratio BIGINT NOT NULL DEFAULT 10 CHECK (cpu_overcommit_ratio BETWEEN 1 AND 65535))";
+
 /// Current core schema for a new installation, applied together with OIDC_SCHEMA.
 pub(super) const BASELINE: &[&str] = &[
     "CREATE TABLE installation_metadata (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), installation_id TEXT NOT NULL)",
-    "CREATE TABLE installation_runtime_settings (installation_id TEXT PRIMARY KEY, job_worker_concurrency BIGINT NOT NULL CHECK (job_worker_concurrency BETWEEN 1 AND 256), updated_at BIGINT NOT NULL, cpu_overcommit_ratio BIGINT NOT NULL DEFAULT 10 CHECK (cpu_overcommit_ratio BETWEEN 1 AND 1000))",
+    RUNTIME_SETTINGS_TABLE,
     "CREATE TABLE users (id TEXT PRIMARY KEY, installation_id TEXT NOT NULL, display_name TEXT NOT NULL, token_hash TEXT NOT NULL, system_admin BIGINT NOT NULL, disabled BIGINT NOT NULL, created_at BIGINT NOT NULL, avatar_url TEXT, UNIQUE (installation_id, token_hash))",
     "CREATE INDEX users_installation_idx ON users (installation_id, id)",
     "CREATE INDEX users_page_idx ON users (installation_id, created_at, id)",

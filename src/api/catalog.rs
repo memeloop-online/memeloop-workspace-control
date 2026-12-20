@@ -12,28 +12,20 @@ use uuid::Uuid;
 
 use crate::{
     auth::Permission,
-    storage::{CreateWorkspaceTemplate, IdempotencyDecision, ImagePolicy, WorkspaceTemplate},
+    storage::{CreateWorkspaceTemplate, ImagePolicy, WorkspaceTemplate},
     templates::WorkspaceTemplateDocument,
 };
 
 use super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{
-        IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, replay_response,
-        unix_timestamp,
-    },
+    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub(super) struct PutImageRequest {
     image: String,
     #[serde(default = "enabled_by_default")]
-    enabled: bool,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
-pub(super) struct SetTemplateEnabledRequest {
     enabled: bool,
 }
 
@@ -234,75 +226,6 @@ pub(super) async fn replace_template(
     .await
 }
 
-#[utoipa::path(put, path = "/api/v1/templates/{template_id}/enabled", request_body = SetTemplateEnabledRequest, params(("template_id" = Uuid, Path), ("Idempotency-Key" = String, Header)), responses((status = 200, body = WorkspaceTemplate), (status = 403, body = super::ErrorEnvelope), (status = 422, body = super::ErrorEnvelope)))]
-pub(super) async fn set_template_enabled(
-    State(state): State<Arc<AppState>>,
-    headers: HeaderMap,
-    Path(template_id): Path<Uuid>,
-    Json(request): Json<SetTemplateEnabledRequest>,
-) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    let current = state.database.get_workspace_template(template_id).await?;
-    let allowed = current
-        .organization_id
-        .map_or(actor.may_manage_system(), |organization_id| {
-            actor.allows(Permission::ManageOrganization, organization_id)
-        });
-    if !allowed || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
-    if current.template.cluster_access && !actor.may_manage_system() {
-        return Err(ApiError::Forbidden);
-    }
-    state.check_workspace_cluster_access(request.enabled && current.template.cluster_access)?;
-    let key = idempotency_key(&headers)?;
-    let request_hash = hash(&(template_id, &request))?;
-    let scope = format!("{}:set-template-enabled", actor.user_id);
-    let now = unix_timestamp()?;
-    if let Some(response) = reserve(&state, &scope, key, &request_hash, now).await? {
-        return Ok(response);
-    }
-    let template = match state
-        .database
-        .set_workspace_template_enabled(
-            template_id,
-            request.enabled,
-            actor.may_manage_system() && (!request.enabled || state.workspace_cluster_access),
-            now,
-        )
-        .await
-    {
-        Ok(template) => template,
-        Err(error) => {
-            state
-                .database
-                .abandon_idempotency(&scope, key, &request_hash)
-                .await?;
-            return Err(error.into());
-        }
-    };
-    state
-        .database
-        .record_audit(
-            Some(actor.user_id),
-            template.organization_id,
-            None,
-            "template.enabled",
-            serde_json::json!({"template_id": template.id, "enabled": template.enabled}),
-            now,
-        )
-        .await?;
-    finish(
-        &state,
-        &scope,
-        key,
-        &request_hash,
-        StatusCode::OK,
-        &template,
-    )
-    .await
-}
-
 #[utoipa::path(delete, path = "/api/v1/templates/{template_id}", params(("template_id" = Uuid, Path)), responses((status = 204), (status = 403, body = super::ErrorEnvelope), (status = 409, body = super::ErrorEnvelope)))]
 pub(super) async fn delete_template(
     State(state): State<Arc<AppState>>,
@@ -338,25 +261,6 @@ pub(super) async fn delete_template(
         )
         .await?;
     Ok(StatusCode::NO_CONTENT)
-}
-
-async fn reserve(
-    state: &AppState,
-    scope: &str,
-    key: &str,
-    request_hash: &str,
-    now: i64,
-) -> Result<Option<Response>, ApiError> {
-    match state
-        .database
-        .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-        .await?
-    {
-        IdempotencyDecision::Reserved => Ok(None),
-        IdempotencyDecision::Replay(replay) => replay_response(replay).map(Some),
-        IdempotencyDecision::Conflict => Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => Err(ApiError::IdempotencyInProgress),
-    }
 }
 
 async fn finish<T: Serialize>(

@@ -80,6 +80,32 @@ index 254db4d..64d7c36 100644
  
  	return s.server.NodeExpandVolume(ctx, req)
  }
+@@ -232,6 +243,9 @@
+ 	if !mounted {
+ 		mountFunc := s.mounter.Mount
+ 		if len(fsType) == 0 {
++			if req.GetReadonly() {
++				return status.Error(codes.FailedPrecondition, "cannot format a read-only volume")
++			}
+ 			// wipefs to clear stray signatures (e.g., JMicron marker in the
+ 			// last sector per #1126). Behavior was verified in PR 1127. If you
+ 			// need the verification code, see that PR.
+@@ -247,9 +261,15 @@
+ 		if err := mountFunc(lv.GetPath(), req.GetTargetPath(), mountOption.FsType, mountOptions); err != nil {
+ 			return status.Errorf(codes.Internal, "mount failed: volume=%s, error=%v", req.GetVolumeId(), err)
+ 		}
++	}
++	// A read-only export must not change permissions or grow the source filesystem.
++	if req.GetReadonly() {
++		return nil
++	}
++	if !mounted {
+ 		if err := os.Chmod(req.GetTargetPath(), 0777|os.ModeSetgid); err != nil {
+ 			return status.Errorf(codes.Internal, "chmod 2777 failed: target=%s, error=%v", req.GetTargetPath(), err)
+ 		}
+ 	}
+ 
+ 	r := mountutil.NewResizeFs(s.mounter.Exec)
 diff --git a/internal/driver/node_test.go b/internal/driver/node_test.go
 index 6fec517..77fa525 100644
 --- a/internal/driver/node_test.go

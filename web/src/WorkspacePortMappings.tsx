@@ -8,6 +8,8 @@ import type { MessageKey } from "./i18n";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import {
+  PORT_MAX,
+  PORT_MIN,
   mappingUrl,
   parseInternalPort,
   safeBootstrapUrl,
@@ -204,7 +206,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
           <DialogContent className={styles.dialogBody}>
             {showEditor ? <>
             <form className={styles.formGrid} onSubmit={(event) => void save(event)}>
-              <Field label={t("internalPort")} required hint={t("portMappingPortHelp")}><Input aria-label={t("internalPort")} disabled={(!editing && !workspaceReady) || busy} autoFocus type="number" min={1} max={65535} step={1} required value={draft.port} onChange={(_, data) => setDraft((current) => ({ ...current, port: data.value }))} placeholder={t("portMappingPortPlaceholder")} /></Field>
+              <Field label={t("internalPort")} required hint={t("portMappingPortHelp")}><Input aria-label={t("internalPort")} disabled={(!editing && !workspaceReady) || busy} autoFocus type="number" min={PORT_MIN} max={PORT_MAX} step={1} required value={draft.port} onChange={(_, data) => setDraft((current) => ({ ...current, port: data.value }))} placeholder={t("portMappingPortPlaceholder")} /></Field>
               <Field label={t("displayNameOptional")}>
                 <Input disabled={(!editing && !workspaceReady) || busy} value={draft.displayName} onChange={(_, data) => setDraft((current) => ({ ...current, displayName: data.value }))} placeholder={t("portMappingNamePlaceholder")} />
               </Field>

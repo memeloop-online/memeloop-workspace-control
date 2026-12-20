@@ -420,7 +420,7 @@ async fn sqlite_v32_new_oidc_does_not_remap_users_and_preserves_cli_access() {
         .execute(pool)
         .await
         .unwrap();
-    for statement in schema::BASELINE {
+    for statement in version_34_baseline() {
         sqlx::query(&statement.replace(", node_name TEXT", ""))
             .execute(pool)
             .await
@@ -480,7 +480,7 @@ async fn postgres_v32_new_oidc_does_not_remap_users_and_preserves_cli_access() {
     let Database::Postgres { pool, .. } = &database else {
         unreachable!()
     };
-    for statement in schema::BASELINE {
+    for statement in version_34_baseline() {
         sqlx::query(&statement.replace(", node_name TEXT", ""))
             .execute(pool)
             .await

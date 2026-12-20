@@ -215,10 +215,6 @@ fn workspace_routes(router: ApiRouter) -> ApiRouter {
             axum::routing::put(catalog::replace_template).delete(catalog::delete_template),
         )
         .route(
-            "/api/v1/templates/{template_id}/enabled",
-            axum::routing::put(catalog::set_template_enabled),
-        )
-        .route(
             "/api/v1/workspaces",
             get(workspaces::list).post(workspaces::create),
         )

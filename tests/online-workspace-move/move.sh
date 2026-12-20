@@ -16,11 +16,15 @@ w() { kubectl -n "$ns" "$@"; }
 kubectl create namespace "$ns"
 kubectl label namespace "$ns" "workspace.memeloop.dev/owner-installation=$installation" \
   app.kubernetes.io/managed-by=memeloop-workspace-control
+# Default the ServiceAccount namespace without overriding the capacity Role in topolvm-system.
+cp "$KUBECONFIG" "$dir/rbac.kubeconfig"
+kubectl --kubeconfig="$dir/rbac.kubeconfig" config set-context --current --namespace="$ns"
 helm template "$installation" deploy/helm/memeloop-workspace-control \
   --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
   --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
   --set-string "workspace.storageShrink.helperImage=$MWC_STORAGE_SHRINK_IMAGE,workspace.storageShrink.xattrPolicy=posix-user" \
-  --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' | w apply -f -
+  --set 'workspace.scratchStorageClassName=mwc-ci-scratch,workspace.scratchFallback.storageClassName=mwc-ci-fallback,workspace.scratchFallback.capacityNamespace=topolvm-system' \
+  --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' | kubectl --kubeconfig="$dir/rbac.kubeconfig" apply -f -
 w create token "mwc-$installation" --duration=1h > "$dir/controller.token"
 kubectl config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$dir/controller.token" '
@@ -33,6 +37,8 @@ export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
 export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false
 export MWC_TTYD_IMAGE=unused.invalid/ttyd:ci MWC_STORAGE_CLASS_NAME=mwc-ci-home
 export MWC_SCRATCH_STORAGE_CLASS_NAME=mwc-ci-scratch MWC_STORAGE_SHRINK_XATTR_POLICY=posix-user
+# Exercise the same fallback-enabled startup guard on rollback and resume.
+export MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME=mwc-ci-fallback MWC_SCRATCH_FALLBACK_CAPACITY_NAMESPACE=topolvm-system
 MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
 MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
 export MWC_STORAGE_SHRINK_IMAGE MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
@@ -103,9 +109,12 @@ template=$(api templates -H 'Idempotency-Key: move-template' -d \
     metadata:{name:"CI move"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,
     workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:500,memory_mib:512,gpu_count:0,disk_gib:1},
     pod_requests:{cpu_millis:100,memory_mib:128},storage_policy:{temporary_storage_gib:1}}}|tojson)}')" | jq -er .id)
+ssh-keygen -q -t ed25519 -N '' -f "$dir/client"
 api workspaces -H 'Idempotency-Key: move-workspace' -d \
-  "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" \
-    '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker"}')" > "$dir/created.json"
+  "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile pub "$dir/client.pub" \
+    '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker",
+      inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
+        value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}')" > "$dir/created.json"
 id=$(jq -er .workspace.id "$dir/created.json")
 pod="w-$(jq -er .workspace.short_id "$dir/created.json")-0"
 shrink="workspaces/$id/storage-shrink"
@@ -120,6 +129,24 @@ await_ready() {
 }
 exec_workspace() { w exec "$pod" -c workspace -- sh -euc "$@"; }
 pod_node() { w get "pod/$pod" -o jsonpath='{.spec.nodeName}'; }
+check_original_ssh() (
+  local phase=$1 forward port alias login remote_port
+  jq -e --slurpfile original "$dir/ssh.json" '.ssh_connection == $original[0]' "$dir/workspace.json" >/dev/null
+  read -r alias login remote_port < <(jq -er '[.host_key_alias,.user,.port]|@tsv' "$dir/ssh.json")
+  kubectl -n "$ns" port-forward --address=127.0.0.1 "pod/$pod" ":$remote_port" > "$dir/forward.log" 2>&1 &
+  forward=$!
+  trap 'kill "$forward" 2>/dev/null || true; wait "$forward" 2>/dev/null || true' EXIT
+  for _ in {1..100}; do
+    port=$(sed -nE 's/^Forwarding from 127\.0\.0\.1:([0-9]+) .*/\1/p' "$dir/forward.log")
+    [[ -n $port ]] && break
+    sleep 0.1
+  done
+  test -n "$port"
+  timeout 15 ssh -T -F /dev/null -o BatchMode=yes -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes \
+    -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$dir/known_hosts" -o "HostKeyAlias=$alias" \
+    -i "$dir/client" -p "$port" "$login@127.0.0.1" 'id -u' > "$dir/evidence/$phase-ssh-uid"
+  cmp "$dir/expected-uid" "$dir/evidence/$phase-ssh-uid"
+)
 snapshot_volumes() {
   local phase=$1 pod_json=$2 volume mount claim
   for volume in home temporary; do
@@ -178,9 +205,17 @@ jq --slurpfile original "$dir/original-pod.json" --slurpfile accepted "$dir/rest
    image_id:(.status.containerStatuses[]|select(.name=="workspace")|.imageID)}' \
   "$dir/restarted-pod.json" > "$dir/evidence/restarted-pod.json"
 
-for outcome in failed completed; do
+jq -e '.ssh_connection' "$dir/workspace.json" > "$dir/ssh.json"
+jq -er '.known_hosts_entry' "$dir/ssh.json" > "$dir/known_hosts"
+exec_workspace 'id -u workspace' > "$dir/expected-uid"
+check_original_ssh original
+scenarios=(denied)
+if [[ ${MWC_CI_CUTOVER_TIMEOUT:-false} == true ]]; then scenarios+=(timeout); fi
+for scenario in "${scenarios[@]}" completed; do
+  outcome=failed
+  if [[ $scenario == completed ]]; then outcome=completed; fi
   generation=$(jq -er .workspace.generation "$dir/workspace.json")
-  op=$(api "$shrink" -H "Idempotency-Key: move-$outcome" -d \
+  op=$(api "$shrink" -H "Idempotency-Key: move-$scenario" -d \
     "$(jq -nc --argjson g "$generation" '{expected_generation:$g,move_to:{node_pool:"default",node_name:"move-worker2"}}')" | jq -er .id)
   prefix=move-${op//-/}
   # Pause only the external CI controller process once the exporter exists.
@@ -198,7 +233,7 @@ for outcome in failed completed; do
       '.spec.dataSource.kind=="PersistentVolumeClaim" and .status.phase=="Bound"' >/dev/null
   done
   exec_workspace 'for d in /workspace /tmp; do grep -Fx before "$d/move-marker"; printf "%s\n" "$1" >> "$d/move-marker"; done; sync' sh "$op"
-  if [[ $outcome == failed ]]; then
+  if [[ $scenario == denied ]]; then
     # Reject only this operation's final Home exporter. Allow the seed, all
     # source restarts, and all subsequent operations on the same workspace.
     jq -n --arg name "$prefix-delta-home-export" --arg ns "$ns" '
@@ -221,6 +256,15 @@ YAML
     grep -Fq 'CI final exporter denial' "$dir/denial.log"
   fi
   kill -CONT "$controller"
+  if [[ $scenario == timeout ]]; then
+    # Exercise the real ten-minute cutover deadline, without editing the clock or database.
+    w wait --for=delete "pod/$pod" --timeout=2m
+    kill -STOP "$controller"
+    paused=$SECONDS
+    while ((SECONDS - paused < 605)); do sleep 10; done
+    kill -CONT "$controller"
+  fi
+  resumed=$SECONDS
   until_s=$((SECONDS+760))
   while ((SECONDS < until_s)); do
     api "$shrink" > "$dir/operation.json"
@@ -230,10 +274,14 @@ YAML
   done
   jq -e --arg op "$op" --arg outcome "$outcome" '.id==$op and .phase==$outcome' "$dir/operation.json" >/dev/null
   await_ready
+  check_original_ssh "$scenario"
+  printf '%s\n' "$((SECONDS-resumed))" > "$dir/evidence/$scenario-controller-resume-to-ssh-seconds"
   exec_workspace 'for d in /workspace /tmp; do grep -Fx "$1" "$d/move-marker"; done' sh "$op"
   if [[ $outcome == failed ]]; then
     test "$(pod_node)" = move-worker
-    jq -e '.switched==false and (.error | contains("403"))' "$dir/operation.json" >/dev/null
+    expected_error=403
+    if [[ $scenario == timeout ]]; then expected_error='exceeded its cutover window'; fi
+    jq -e --arg error "$expected_error" '.switched==false and (.error | contains($error))' "$dir/operation.json" >/dev/null
     side=source
   else
     test "$(pod_node)" = move-worker2
@@ -255,7 +303,7 @@ YAML
   done
   jq '{id,phase,switched,home:{verified:.home.verified,source:.home.source_volume,destination:.home.destination_volume},
     temporary:{verified:.temporary.verified,source:.temporary.source_volume,destination:.temporary.destination_volume}}' \
-    "$dir/operation.json" > "$dir/evidence/$outcome.json"
+    "$dir/operation.json" > "$dir/evidence/$scenario.json"
 done
 
 # Reuse the moved workspace. Re-adopt its mounted Home to advance intent without

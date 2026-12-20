@@ -27,30 +27,26 @@ async fn exercise_settings(database: &Database) {
         }
     );
     // Invalid combined updates are rejected before either field is written.
-    for ratio in [0, 1001] {
-        assert!(matches!(
-            database
-                .patch_runtime_settings(Some(70), Some(ratio), 2)
-                .await,
-            Err(StorageError::InvalidCpuOvercommitRatio)
-        ));
-    }
+    assert!(matches!(
+        database.patch_runtime_settings(Some(70), Some(0), 2).await,
+        Err(StorageError::InvalidCpuOvercommitRatio)
+    ));
     assert_eq!(database.runtime_settings().await.unwrap(), settings);
     let (concurrency, cpu) = tokio::join!(
-        database.patch_runtime_settings(Some(96), None, 3),
-        database.patch_runtime_settings(None, Some(1000), 3)
+        database.patch_runtime_settings(Some(257), None, 3),
+        database.patch_runtime_settings(None, Some(1001), 3)
     );
     concurrency.unwrap();
     cpu.unwrap();
     assert_eq!(
         database.runtime_settings().await.unwrap(),
         RuntimeSettings {
-            job_worker_concurrency: 96,
-            cpu_overcommit_ratio: 1000
+            job_worker_concurrency: 257,
+            cpu_overcommit_ratio: 1001
         }
     );
     database.set_job_worker_concurrency(1, 4).await.unwrap();
-    assert_eq!(database.cpu_overcommit_ratio().await.unwrap(), 1000);
+    assert_eq!(database.cpu_overcommit_ratio().await.unwrap(), 1001);
     database
         .patch_runtime_settings(None, Some(1), 5)
         .await
@@ -58,6 +54,17 @@ async fn exercise_settings(database: &Database) {
     assert_eq!(database.job_worker_concurrency().await.unwrap(), 1);
     assert_eq!(database.cpu_overcommit_ratio().await.unwrap(), 1);
     assert_eq!(database.job_counts().await.unwrap().pending, 0);
+    database
+        .initialize_runtime_settings(settings)
+        .await
+        .unwrap();
+    assert_eq!(
+        database.runtime_settings().await.unwrap(),
+        RuntimeSettings {
+            job_worker_concurrency: 1,
+            cpu_overcommit_ratio: 1
+        }
+    );
 }
 
 #[tokio::test]
@@ -77,13 +84,19 @@ async fn sqlite_defaults_patches_and_concurrent_updates_preserve_other_fields() 
         other.runtime_settings().await.unwrap(),
         RuntimeSettings::default()
     );
+    let initial = RuntimeSettings {
+        job_worker_concurrency: 300,
+        cpu_overcommit_ratio: 15,
+    };
+    other.initialize_runtime_settings(initial).await.unwrap();
+    assert_eq!(other.runtime_settings().await.unwrap(), initial);
     other
         .patch_runtime_settings(None, Some(8), 6)
         .await
         .unwrap();
-    assert_eq!(other.job_worker_concurrency().await.unwrap(), 32);
+    assert_eq!(other.job_worker_concurrency().await.unwrap(), 300);
     assert_eq!(database.cpu_overcommit_ratio().await.unwrap(), 1);
-    for ratio in [0, 1001] {
+    for ratio in [0, 65_536] {
         assert!(
             sqlx::query("UPDATE installation_runtime_settings SET cpu_overcommit_ratio = ?1")
                 .bind(ratio)
@@ -120,7 +133,7 @@ async fn postgres_defaults_patches_and_concurrent_updates_preserve_other_fields(
     let Database::Postgres { pool, .. } = &database else {
         unreachable!()
     };
-    for ratio in [0, 1001] {
+    for ratio in [0, 65_536] {
         assert!(
             sqlx::query("UPDATE installation_runtime_settings SET cpu_overcommit_ratio = $1")
                 .bind(i64::from(ratio))

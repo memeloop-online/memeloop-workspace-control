@@ -193,8 +193,8 @@ fn normalized_incident(event: &Event) -> Option<NewWorkspaceRuntimeIncident> {
     if event.type_.as_deref() != Some("Warning") || startup_gate_pending(event) {
         return None;
     }
-    let category = runtime_event_category(event.reason.as_deref(), event.message.as_deref());
     let details = event_details(event);
+    let category = classify_event(event, &details);
     if !details.is_informative(category) {
         return None;
     }
@@ -263,13 +263,36 @@ fn event_start(event: &Event) -> Option<i64> {
 }
 
 /// Classify in memory; never return the sensitive source message to callers.
-fn runtime_event_category(reason: Option<&str>, message: Option<&str>) -> RuntimeEventCategory {
-    let reason = reason.unwrap_or_default().to_ascii_lowercase();
-    let message = message.unwrap_or_default().to_ascii_lowercase();
-    let contains = |needle: &str| reason.contains(needle) || message.contains(needle);
-    if reason == "failedscheduling" && !scheduling_blockers(Some(&message)).is_empty() {
+fn classify_event(event: &Event, details: &RuntimeEventDetails) -> RuntimeEventCategory {
+    if !details.scheduling_blockers.is_empty() {
         return RuntimeEventCategory::Scheduling;
     }
+    if let Some(diagnostic) = &details.diagnostic {
+        return match diagnostic {
+            RuntimeDiagnostic::ContainerLocalEphemeralLimit { .. }
+            | RuntimeDiagnostic::PodLocalEphemeralLimit { .. }
+            | RuntimeDiagnostic::NodeResourcePressure {
+                resource: RuntimePressureResource::EphemeralStorage,
+            } => RuntimeEventCategory::EphemeralStorage,
+            RuntimeDiagnostic::NodeResourcePressure {
+                resource: RuntimePressureResource::Memory,
+            } => RuntimeEventCategory::MemoryPressure,
+            RuntimeDiagnostic::NodeResourcePressure {
+                resource: RuntimePressureResource::Pids,
+            } => RuntimeEventCategory::PidPressure,
+        };
+    }
+    let reason = event
+        .reason
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let message = event
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let contains = |needle: &str| reason.contains(needle) || message.contains(needle);
     if contains("ephemeral-storage") || contains("ephemeral storage") {
         RuntimeEventCategory::EphemeralStorage
     } else if contains("memorypressure")
@@ -315,3 +338,5 @@ fn runtime_event_category(reason: Option<&str>, message: Option<&str>) -> Runtim
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+use tests::runtime_event_category;

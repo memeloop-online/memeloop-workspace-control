@@ -81,8 +81,8 @@ export function validateSubdomain(raw: string): SubdomainValidation {
 export function parseInternalPort(value: string): number | null {
   if (!/^\d+$/.test(value)) return null;
   const port = Number(value);
-  const applicationPort = port === 80 || port === 443 || (port >= 1024 && port <= PORT_MAX);
-  const reserved = [2222, 3389, 7681, 8080, 8081, 8443].includes(port);
+  const applicationPort = port >= PORT_MIN && port <= PORT_MAX;
+  const reserved = [22, 2222, 3389, 7681, 8080, 8081, 8443].includes(port);
   return Number.isSafeInteger(port) && applicationPort && !reserved ? port : null;
 }
 

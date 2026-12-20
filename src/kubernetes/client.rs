@@ -40,7 +40,7 @@ pub(crate) use memory_resize::MemoryResize;
 pub(super) use memory_resize::retained_memory_revision;
 pub(crate) use scratch_fallback::{ScratchFallbackPlan, ScratchFallbackStart, ScratchFallbackStep};
 pub(crate) use storage_shrink::storage_shrink_image;
-pub(crate) use storage_shrink::{ShrinkPodStage, ShrinkUsage};
+pub(crate) use storage_shrink::{ShrinkPodProof, ShrinkPodStage};
 
 #[derive(Clone)]
 pub struct KubernetesCoordinator {

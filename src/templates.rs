@@ -2,7 +2,10 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use utoipa::ToSchema;
 
-use crate::{quota::Resources, workspaces::AccessMode};
+use crate::{
+    quota::Resources,
+    workspaces::{AccessMode, MAX_VOLUME_GIB},
+};
 
 pub const TEMPLATE_API_VERSION: &str = "workspace.memeloop.dev/v1";
 pub const TEMPLATE_KIND: &str = "WorkspaceTemplate";
@@ -140,7 +143,7 @@ impl Default for WorkspaceStoragePolicy {
 
 impl WorkspaceStoragePolicy {
     fn validate(self) -> Result<(), TemplateError> {
-        if !(1..=2_048).contains(&self.temporary_storage_gib) {
+        if !(1..=MAX_VOLUME_GIB).contains(&self.temporary_storage_gib) {
             return Err(TemplateError::StoragePolicy);
         }
         Ok(())
@@ -269,10 +272,7 @@ impl WorkspaceTemplateSpec {
         {
             return Err(TemplateError::PodResources);
         }
-        if self
-            .cpu_overcommit_ratio
-            .is_some_and(|ratio| !(1..=1_000).contains(&ratio))
-        {
+        if self.cpu_overcommit_ratio == Some(0) {
             return Err(TemplateError::CpuOvercommitRatio);
         }
         if !valid_workspace_user(&self.workspace_user)
@@ -367,7 +367,7 @@ fn valid_workspace_home(value: &str) -> bool {
             .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
 }
 
-fn valid_node_pool_name(value: &str) -> bool {
+pub(crate) fn valid_node_pool_name(value: &str) -> bool {
     value.len() <= 63
         && !value.is_empty()
         && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
@@ -410,7 +410,7 @@ pub enum TemplateError {
     Resources,
     #[error("Pod requests exceed workspace resource limits")]
     PodResources,
-    #[error("CPU overcommit ratio must be between 1 and 1000")]
+    #[error("CPU overcommit ratio must be positive")]
     CpuOvercommitRatio,
     #[error("workspace user or home path is invalid")]
     WorkspaceIdentity,

@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use crate::{
     auth::{ApiKeyScope, Permission, Role},
-    storage::{IdempotencyDecision, InitialUserCommand, UserPage, UserSummary},
+    storage::{InitialUserCommand, UserPage, UserSummary},
 };
 
 use super::{
     ApiError, AppState, ErrorEnvelope,
-    idempotency::{hash, idempotency_key, json_response, unix_timestamp},
+    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
     require_system_admin,
 };
 
@@ -138,23 +138,8 @@ pub(in crate::api) async fn create_user(
     let command = initial_user_command(&actor, &request, now)?;
     let request_hash = hash(&request)?;
     let scope = format!("{}:admin-create-user", actor.user_id);
-    match state
-        .database
-        .begin_idempotency(
-            &scope,
-            key,
-            &request_hash,
-            now,
-            now + super::super::idempotency::IDEMPOTENCY_TTL_SECONDS,
-        )
-        .await?
-    {
-        IdempotencyDecision::Replay(replay) => {
-            return super::super::idempotency::replay_response(replay);
-        }
-        IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-        IdempotencyDecision::Reserved => {}
+    if let Some(response) = reserve(&state, &scope, key, &request_hash, now).await? {
+        return Ok(response);
     }
     let principal = match state
         .database

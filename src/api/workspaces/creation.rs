@@ -147,7 +147,7 @@ mod tests {
     #[tokio::test]
     async fn creation_persists_the_cpu_and_storage_snapshot_and_wakes_one_worker() {
         let (mut state, actor, mut request, template, _) = setup().await;
-        request.workspace.temporary_storage_gib = Some(2_048);
+        request.workspace.temporary_storage_gib = Some(2_049);
         request.workspace.use_longhorn = true;
         state
             .database
@@ -179,7 +179,7 @@ mod tests {
         assert!(workspace.template.storage_policy.use_longhorn);
         assert_eq!(
             workspace.template.storage_policy.temporary_storage_gib,
-            2_048
+            2_049
         );
         assert_eq!(
             state

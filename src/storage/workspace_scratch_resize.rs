@@ -3,7 +3,7 @@ use uuid::Uuid;
 
 use crate::{
     templates::WorkspaceTemplateDocument,
-    workspaces::{Workspace, WorkspaceState},
+    workspaces::{MAX_VOLUME_GIB, Workspace, WorkspaceState},
 };
 
 use super::{
@@ -20,7 +20,7 @@ impl Database {
         actor_user_id: Uuid,
         now: i64,
     ) -> Result<Workspace, StorageError> {
-        if !(1..=2_048).contains(&temporary_storage_gib) {
+        if !(1..=MAX_VOLUME_GIB).contains(&temporary_storage_gib) {
             return Err(StorageError::InvalidWorkspaceTemporaryStorage);
         }
         let update = ScratchResize {

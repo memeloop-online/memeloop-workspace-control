@@ -20,14 +20,10 @@ use crate::{templates::is_platform_reserved_port, workspaces::Workspace};
 pub(crate) const PORT_MAPPING_RECONCILE_JOB: &str = "reconcile_port_mappings";
 
 /// HTTP ports which a workspace is allowed to publish through the authenticated
-/// gateway.  Port 80 is deliberately allowed: it is a *container* port behind
-/// a ClusterIP service, never a host port or NodePort.
+/// gateway. This is a container port behind a ClusterIP service; binding a
+/// low port depends on the permissions of the application in the workspace.
 pub fn validate_http_port(port: u16) -> Result<(), StorageError> {
-    let allowed = port == 80 || port == 443 || (1024..=65535).contains(&port);
-    // These are control-plane / workspace platform listeners, not application
-    // ports.  Keeping the deny-list here makes every caller enforce it.
-    let reserved = is_platform_reserved_port(port);
-    if !allowed || reserved {
+    if port == 0 || is_platform_reserved_port(port) {
         return Err(StorageError::InvalidPortMappingPort);
     }
     Ok(())
@@ -659,6 +655,7 @@ mod tests {
 
     #[test]
     fn accepts_application_ports_and_rejects_platform_ports() {
+        assert!(validate_http_port(1).is_ok());
         assert!(validate_http_port(80).is_ok());
         assert!(validate_http_port(3000).is_ok());
         assert!(validate_http_port(2222).is_err());

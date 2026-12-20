@@ -30,8 +30,8 @@ pub(super) struct ContainerRuntime {
     name: String,
     ready: bool,
     restarts: i32,
-    state: &'static str,
-    reason: Option<String>,
+    pub(super) state: &'static str,
+    pub(super) reason: Option<String>,
     exit_code: Option<i32>,
     /// A limit confirmed by the kubelet, independent of metrics-server.
     applied_memory_mib: Option<u64>,

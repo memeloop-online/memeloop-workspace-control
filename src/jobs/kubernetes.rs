@@ -153,12 +153,13 @@ impl WorkspaceReconcileHandler {
         job: &ClaimedJob,
     ) -> Result<bool, JobHandlerError> {
         let fallback_enabled = self.coordinator.scratch_fallback_enabled();
-        if fallback_enabled
+        // Only queued reconciles can be stale during a scratch claim replacement.
+        // A migration owns the current operation across stop, resume and rollback.
+        if job.kind == "reconcile_workspace"
+            && fallback_enabled
             && workspace.state == WorkspaceState::Starting
             && job.payload["generation"].as_u64() != Some(workspace.generation)
         {
-            // The worker releases the workspace lease while parking an unused claim
-            // replacement. An older reconcile must not consume the claim in that gap.
             return Ok(false);
         }
         let fallback_plan = job

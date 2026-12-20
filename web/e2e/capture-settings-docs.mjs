@@ -103,7 +103,7 @@ function fixture(path) {
   if (path === "/api/v1/webhooks" || path === "/api/v1/admin/images") return [];
   if (path === "/api/v1/node-pools") return [{ name: "default", display_name: "Demo pool" }];
   if (path === "/api/v1/admin/node-pools") return [{ name: "default", display_name: "Demo pool", placement: { selector: {}, required_hosts: [], preferred_hosts: [] }, enabled: true, created_at: 1_700_000_000, updated_at: 1_700_000_000 }];
-  if (path === "/api/v1/admin/scaling") return { database_mode: "sqlite", configured_replicas: 1, schema_version: 1, job_worker_concurrency: 32, jobs: { pending: 0, running: 0, completed: 0, failed: 0 } };
+  if (path === "/api/v1/admin/scaling") return { database_mode: "sqlite", configured_replicas: 1, schema_version: 1, job_worker_concurrency: 32, cpu_overcommit_ratio: 10, jobs: { pending: 0, running: 0, completed: 0, failed: 0 } };
   if (path === "/api/v1/audit") return { items: [], next_offset: null };
   return undefined;
 }

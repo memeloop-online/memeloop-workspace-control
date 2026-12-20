@@ -32,12 +32,10 @@ MWC 有三种角色：
 
 ## 模板
 
-模板是用户创建工作区的单元（见[工作区](./workspaces.md)）。管理员可创建、
-更新、启用、停用与删除模板：
+模板是用户创建工作区的单元（见[工作区](./workspaces.md)）。管理员可创建、更新和删除模板。没有工作区引用的模板可以直接删除：
 
 - `GET /api/v1/templates` / `POST /api/v1/templates`
 - `PUT /api/v1/templates/{template_id}` / `DELETE /api/v1/templates/{template_id}`
-- `PUT /api/v1/templates/{template_id}/enabled`
 
 ## 用户与组织
 
