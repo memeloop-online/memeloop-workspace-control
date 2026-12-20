@@ -209,9 +209,13 @@ jq -e '.ssh_connection' "$dir/workspace.json" > "$dir/ssh.json"
 jq -er '.known_hosts_entry' "$dir/ssh.json" > "$dir/known_hosts"
 exec_workspace 'id -u workspace' > "$dir/expected-uid"
 check_original_ssh original
-for outcome in failed completed; do
+scenarios=(denied)
+if [[ ${MWC_CI_CUTOVER_TIMEOUT:-false} == true ]]; then scenarios+=(timeout); fi
+for scenario in "${scenarios[@]}" completed; do
+  outcome=failed
+  if [[ $scenario == completed ]]; then outcome=completed; fi
   generation=$(jq -er .workspace.generation "$dir/workspace.json")
-  op=$(api "$shrink" -H "Idempotency-Key: move-$outcome" -d \
+  op=$(api "$shrink" -H "Idempotency-Key: move-$scenario" -d \
     "$(jq -nc --argjson g "$generation" '{expected_generation:$g,move_to:{node_pool:"default",node_name:"move-worker2"}}')" | jq -er .id)
   prefix=move-${op//-/}
   # Pause only the external CI controller process once the exporter exists.
@@ -229,7 +233,7 @@ for outcome in failed completed; do
       '.spec.dataSource.kind=="PersistentVolumeClaim" and .status.phase=="Bound"' >/dev/null
   done
   exec_workspace 'for d in /workspace /tmp; do grep -Fx before "$d/move-marker"; printf "%s\n" "$1" >> "$d/move-marker"; done; sync' sh "$op"
-  if [[ $outcome == failed ]]; then
+  if [[ $scenario == denied ]]; then
     # Reject only this operation's final Home exporter. Allow the seed, all
     # source restarts, and all subsequent operations on the same workspace.
     jq -n --arg name "$prefix-delta-home-export" --arg ns "$ns" '
@@ -252,6 +256,15 @@ YAML
     grep -Fq 'CI final exporter denial' "$dir/denial.log"
   fi
   kill -CONT "$controller"
+  if [[ $scenario == timeout ]]; then
+    # Exercise the real ten-minute cutover deadline, without editing the clock or database.
+    w wait --for=delete "pod/$pod" --timeout=2m
+    kill -STOP "$controller"
+    paused=$SECONDS
+    while ((SECONDS - paused < 605)); do sleep 10; done
+    kill -CONT "$controller"
+  fi
+  resumed=$SECONDS
   until_s=$((SECONDS+760))
   while ((SECONDS < until_s)); do
     api "$shrink" > "$dir/operation.json"
@@ -261,11 +274,14 @@ YAML
   done
   jq -e --arg op "$op" --arg outcome "$outcome" '.id==$op and .phase==$outcome' "$dir/operation.json" >/dev/null
   await_ready
-  check_original_ssh "$outcome"
+  check_original_ssh "$scenario"
+  printf '%s\n' "$((SECONDS-resumed))" > "$dir/evidence/$scenario-controller-resume-to-ssh-seconds"
   exec_workspace 'for d in /workspace /tmp; do grep -Fx "$1" "$d/move-marker"; done' sh "$op"
   if [[ $outcome == failed ]]; then
     test "$(pod_node)" = move-worker
-    jq -e '.switched==false and (.error | contains("403"))' "$dir/operation.json" >/dev/null
+    expected_error=403
+    if [[ $scenario == timeout ]]; then expected_error='exceeded its cutover window'; fi
+    jq -e --arg error "$expected_error" '.switched==false and (.error | contains($error))' "$dir/operation.json" >/dev/null
     side=source
   else
     test "$(pod_node)" = move-worker2
@@ -287,7 +303,7 @@ YAML
   done
   jq '{id,phase,switched,home:{verified:.home.verified,source:.home.source_volume,destination:.home.destination_volume},
     temporary:{verified:.temporary.verified,source:.temporary.source_volume,destination:.temporary.destination_volume}}' \
-    "$dir/operation.json" > "$dir/evidence/$outcome.json"
+    "$dir/operation.json" > "$dir/evidence/$scenario.json"
 done
 
 # Reuse the moved workspace. Re-adopt its mounted Home to advance intent without

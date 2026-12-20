@@ -6,7 +6,7 @@ on:
       mode:
         description: Scenario to run on disposable hosted TopoLVM
         type: choice
-        options: [move, startup]
+        options: [move, move-with-timeout, startup]
         default: move
       startup_wave:
         description: Startup only — baseline, 8 or 16, Pod/PVC polling comparison, or TopoLVM worker comparison
@@ -73,6 +73,8 @@ jobs:
         run: bash tests/online-workspace-move/cluster.sh
       - name: Exercise failed and successful moves through the product
         if: github.event_name != 'workflow_dispatch' || inputs.mode != 'startup'
+        env:
+          MWC_CI_CUTOVER_TIMEOUT: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'move-with-timeout' }}
         run: bash tests/online-workspace-move/move.sh
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && (github.event_name != 'workflow_dispatch' || inputs.mode != 'startup')
