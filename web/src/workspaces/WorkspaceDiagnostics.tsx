@@ -26,7 +26,7 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
   const [error, setError] = useState("");
   const findings = runtime?.diagnostics ?? [];
   const primary = primaryDiagnostic(findings);
-  const legacyTimeout = !runtime?.diagnostics && runtime?.ssh_endpoint_health === "unavailable";
+  const sshTimeout = !runtime?.diagnostics && runtime?.ssh_endpoint_health === "unavailable";
   const suggested = primary ? diagnosticActionTarget(primary, inspect) : "refresh";
   const target = suggested === "resource_settings" && !settings ? "refresh" : suggested;
 
@@ -55,9 +55,9 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
 
   const run = { inspect_processes: sample, resource_settings: settings ?? recheck, view_events: events, refresh: recheck }[target];
   return <>
-    {(primary || legacyTimeout) && <MessageBar intent="warning">
+    {(primary || sshTimeout) && <MessageBar intent="warning">
       <MessageBarBody>
-        {legacyTimeout ? t("workspaceSshNotResponding") : findings.map(f =>
+        {sshTimeout ? t("workspaceSshNotResponding") : findings.map(f =>
           t(diagnosticFactKey(f.code), { percent: f.percent == null ? "—" : Math.round(f.percent) })
         ).join(" · ")}
       </MessageBarBody>
@@ -71,7 +71,7 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
         if (!open && !busy) void recheck();
       }}>{t("diagnostics")}</Button>
       {open && <>
-        {(!primary && !legacyTimeout || run !== recheck) && <Button size="small" disabled={busy} onClick={() => void recheck()}>{t("retryRuntime")}</Button>}
+        {(!primary && !sshTimeout || run !== recheck) && <Button size="small" disabled={busy} onClick={() => void recheck()}>{t("retryRuntime")}</Button>}
         {inspect && run !== sample && <Button size="small" disabled={busy} onClick={() => void sample()}>{t("diagnosticActionInspectProcesses")}</Button>}
         <Button size="small" onClick={events}>{t("diagnosticActionViewEvents")}</Button>
       </>}
