@@ -176,58 +176,82 @@ impl<H: JobHandler> JobWorker<H> {
                 payload,
                 short_retry,
             }) => {
-                tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
-                let retry_delay = short_retry.then_some(PENDING_JOB_DELAY_SECONDS);
-                self.park_workspace_for_readiness(job, &payload, retry_delay, now)
+                self.persist_checkpoint_pending(job, message, payload, short_retry, now)
                     .await
             }
-            Err(JobHandlerError::Pending(error)) => {
-                tracing::debug!(
-                    job_id = %job.id,
-                    attempts = job.attempts,
-                    error = %error,
-                    "job execution is waiting for external readiness"
-                );
-                self.database
-                    .defer_job_without_attempt(
-                        job.id,
-                        &self.lease_owner,
-                        now.saturating_add(PENDING_JOB_DELAY_SECONDS),
-                        now,
-                    )
-                    .await
-            }
+            Err(JobHandlerError::Pending(error)) => self.persist_pending_job(job, error, now).await,
             Err(JobHandlerError::PendingCutover {
                 message,
                 checkpoint,
             }) => {
-                tracing::debug!(
-                    job_id = %job.id,
-                    attempts = job.attempts,
-                    error = %message,
-                    "online move cutover job is waiting for external readiness"
-                );
-                if let Some(payload) = checkpoint {
-                    self.park_workspace_for_readiness(
-                        job,
-                        &payload,
-                        Some(ONLINE_MOVE_RETRY_SECONDS),
-                        now,
-                    )
+                self.persist_cutover_pending(job, message, checkpoint, now)
                     .await
-                } else {
-                    self.database
-                        .defer_job_without_attempt(
-                            job.id,
-                            &self.lease_owner,
-                            now.saturating_add(ONLINE_MOVE_RETRY_SECONDS),
-                            now,
-                        )
-                        .await
-                }
             }
             Err(error) => self.persist_failed_job(job, error, now).await,
         }
+    }
+
+    async fn persist_checkpoint_pending(
+        &self,
+        job: &ClaimedJob,
+        message: String,
+        payload: serde_json::Value,
+        short_retry: bool,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
+        let retry_delay = short_retry.then_some(PENDING_JOB_DELAY_SECONDS);
+        self.park_workspace_for_readiness(job, &payload, retry_delay, now)
+            .await
+    }
+
+    async fn persist_pending_job(
+        &self,
+        job: &ClaimedJob,
+        error: String,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        tracing::debug!(
+            job_id = %job.id,
+            attempts = job.attempts,
+            error = %error,
+            "job execution is waiting for external readiness"
+        );
+        self.defer_job_without_attempt(job, PENDING_JOB_DELAY_SECONDS, now)
+            .await
+    }
+
+    async fn persist_cutover_pending(
+        &self,
+        job: &ClaimedJob,
+        message: String,
+        checkpoint: Option<serde_json::Value>,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        tracing::debug!(
+            job_id = %job.id,
+            attempts = job.attempts,
+            error = %message,
+            "online move cutover job is waiting for external readiness"
+        );
+        if let Some(payload) = checkpoint {
+            self.park_workspace_for_readiness(job, &payload, Some(ONLINE_MOVE_RETRY_SECONDS), now)
+                .await
+        } else {
+            self.defer_job_without_attempt(job, ONLINE_MOVE_RETRY_SECONDS, now)
+                .await
+        }
+    }
+
+    async fn defer_job_without_attempt(
+        &self,
+        job: &ClaimedJob,
+        delay: i64,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        self.database
+            .defer_job_without_attempt(job.id, &self.lease_owner, now.saturating_add(delay), now)
+            .await
     }
 
     async fn park_workspace_for_readiness(
