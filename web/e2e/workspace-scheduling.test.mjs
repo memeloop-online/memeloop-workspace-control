@@ -71,6 +71,10 @@ const runtimes = workspaces.map(({ workspace }, index) => ({
 }));
 const summary = { total_count: workspaces.length, requested: resources, temporary_requested_gib: 32, state_counts: { starting: 3, ready: 1 } };
 function fixture(path, nativeSshHealth = "unavailable") {
+  const health = {
+    ssh_endpoint_health: nativeSshHealth,
+    diagnostics: nativeSshHealth === "unavailable" ? [{ code: "ssh_timeout", action: "retry" }] : [],
+  };
   if (path === "/api/v1/me") return {
     user_id: "fixture-user", display_name: "Scheduling fixture", system_admin: false,
     memberships: [{ organization_id: organizationId, role: "member" }], api_key_scopes: ["read_workspace", "connect_workspace"],
@@ -80,11 +84,11 @@ function fixture(path, nativeSshHealth = "unavailable") {
   if (path === "/api/v1/organizations") return { items: [{ id: organizationId, name: "Scheduling fixture", created_at: 1_700_000_000 }], next_cursor: null };
   if (path === "/api/v1/workspaces") return { items: workspaces, next_cursor: null, summary };
   if (path === "/api/v1/workspace-runtimes") return runtimes.map(({ workspace_id, runtime: { events, ...status } }) => ({
-    workspace_id, runtime: workspace_id === "scheduling-3" ? { ...status, ssh_endpoint_health: nativeSshHealth } : status,
+    workspace_id, runtime: workspace_id === "scheduling-3" ? { ...status, ...health } : status,
   }));
   const runtime = /^\/api\/v1\/workspaces\/scheduling-(\d)\/runtime$/.exec(path);
   if (runtime) return runtime[1] === "3"
-    ? { ...runtimes[3].runtime, ssh_endpoint_health: nativeSshHealth }
+    ? { ...runtimes[3].runtime, ...health }
     : runtimes[Number(runtime[1])].runtime;
   if (path === `/api/v1/organizations/${organizationId}/quota`) return null;
   if (path === `/api/v1/organizations/${organizationId}/usage-summary`) return {
@@ -163,8 +167,14 @@ test("workspace event log preserves native identity and distinguishes local limi
       }
       const nativeCard = page.getByRole("group", { name: names[3], exact: true });
       const nativeSummary = page.getByRole("article", { name: names[3], exact: true });
-      await nativeSummary.getByText(messages.workspaceSshNotResponding, { exact: true }).waitFor();
-      assert.equal(await nativeSummary.getByText(messages.stateReady, { exact: true }).count(), 0);
+      await nativeSummary.getByText(messages.diagnosticSshTimeout, { exact: true }).waitFor();
+      await nativeSummary.getByText(messages.stateReady, { exact: true }).waitFor();
+      await page.getByRole("button", { name: messages.workspaceAnomaliesOnly, exact: true }).click();
+      await page.getByRole("article", { name: names[0], exact: true }).waitFor({ state: "hidden" });
+      await nativeSummary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
+      assert.equal(await nativeSummary.getByText(messages.diagnosticActionInspectProcesses).count(), 0);
+      await nativeSummary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
+      await page.getByRole("button", { name: messages.workspaceAnomaliesShowAll, exact: true }).click();
       await nativeCard.getByRole("button", { name: messages.openSshConnection, exact: true }).click();
       const sshDialog = page.getByRole("dialog", { name: messages.sshConnectionTitle, exact: true });
       await sshDialog.getByText(nativeSshConnection.config, { exact: true }).waitFor();
@@ -174,7 +184,7 @@ test("workspace event log preserves native identity and distinguishes local limi
       nativeSshHealth = "available";
       await nativeCard.getByRole("button", { name: messages.eventLog, exact: true }).click();
       await nativeSummary.getByText(messages.stateReady, { exact: true }).waitFor();
-      assert.equal(await nativeSummary.getByText(messages.workspaceSshNotResponding, { exact: true }).count(), 0);
+      await nativeSummary.getByText(messages.diagnosticSshTimeout, { exact: true }).waitFor({ state: "hidden" });
       const nativeLog = page.locator("#workspace-scheduling-3-event-log");
       const rows = nativeLog.getByRole("article");
       await rows.nth(nativeEvents.length - 1).waitFor();

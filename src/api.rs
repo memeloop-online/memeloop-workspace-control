@@ -72,6 +72,7 @@ pub struct AppState {
     workspace_live_memory_resize: bool,
     workspace_cluster_access: bool,
     kubernetes_client: Option<kube::Client>,
+    process_inspection: Option<Arc<runtime::processes::Inspector>>,
     manual_only_workspace_nodes: Arc<Vec<String>>,
     ssh_node_hosts: Option<Arc<SshNodeHosts>>,
     jump_host_public_key: Option<crate::storage::WorkspaceSshPublicIdentity>,
@@ -102,6 +103,7 @@ impl AppState {
             workspace_live_memory_resize: false,
             workspace_cluster_access: true,
             kubernetes_client: None,
+            process_inspection: None,
             manual_only_workspace_nodes: Arc::default(),
             ssh_node_hosts: None,
             jump_host_public_key: None,
@@ -211,6 +213,10 @@ impl AppState {
 
     pub fn enable_workspace_live_memory_resize(&mut self) {
         self.workspace_live_memory_resize = true;
+    }
+
+    pub fn enable_process_inspection(&mut self, client: kube::Client, pods: &str) {
+        self.process_inspection = Some(Arc::new(runtime::processes::Inspector::new(client, pods)));
     }
 
     fn workspace_live_memory_resize_supported(&self) -> bool {

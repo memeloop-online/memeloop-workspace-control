@@ -13,6 +13,8 @@ export interface WorkspaceStatusCardProps {
   stateLabels: Partial<Record<WorkspaceState, string>>;
   statusBadge?: ReactNode;
   metadata?: ReactNode;
+  /** Prominent finding rendered directly under the title row. */
+  alert?: ReactNode;
   /** Product controls and expandable details rendered after the summary. */
   children?: ReactNode;
   titleId?: string;
@@ -20,7 +22,7 @@ export interface WorkspaceStatusCardProps {
 }
 
 /** Read-only workspace summary card: identity, state, metadata, and usage meters. */
-export function WorkspaceStatusCard({ title, shortId, state, stateLabels, statusBadge, metadata, children, titleId, resources }: WorkspaceStatusCardProps) {
+export function WorkspaceStatusCard({ title, shortId, state, stateLabels, statusBadge, metadata, alert, children, titleId, resources }: WorkspaceStatusCardProps) {
   const styles = useSharedStyles();
   return (
     <Card className={styles.card} appearance="filled-alternative" role="article" aria-labelledby={titleId}>
@@ -31,6 +33,7 @@ export function WorkspaceStatusCard({ title, shortId, state, stateLabels, status
         </div>
         {statusBadge ?? <WorkspaceStateBadge state={state} labels={stateLabels} />}
       </div>
+      {alert}
       {metadata}
       {resources && <div className={styles.resourceGrid}>{resources}</div>}
       {children}

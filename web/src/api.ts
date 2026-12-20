@@ -411,6 +411,11 @@ export class ApiClient {
     return this.request(`/api/v1/workspaces/${workspaceId}/runtime`);
   }
 
+  /** Runtime detail including top memory processes; requires the connect_workspace scope. */
+  workspaceRuntimeProcesses(workspaceId: string): Promise<WorkspaceRuntime> {
+    return this.request(`/api/v1/workspaces/${workspaceId}/runtime?${queryString({ processes: "true" })}`);
+  }
+
   workspaceRuntimes(organizationId: string, workspaceIds: string[]): Promise<WorkspaceRuntimeEntry[]> {
     return this.request(`/api/v1/workspace-runtimes?${queryString({ organization_id: organizationId, workspace_ids: workspaceIds.join(",") })}`);
   }
