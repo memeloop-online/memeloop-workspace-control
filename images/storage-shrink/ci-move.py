@@ -18,6 +18,8 @@ FUTURE_XFS_MTIME = 2_200_000_000_123_456_789
 BUILD_CACHE_DB = Path("build-cache/state/metadata_v2.db")
 TMP_SOCKET_DIR = TEMPORARY / "build-cache" / "runtime" / ("long-name-" * 14)
 TMP_SOCKET = TMP_SOCKET_DIR / ("socket-node-" * 15)
+SGID_ACL_FILE = HOME / "sgid-acl-file"
+SGID_ACL_DIR = HOME / "sgid-acl-dir"
 
 
 def fixture_times():
@@ -52,6 +54,22 @@ def seed(time32_tmp):
     )
     os.setxattr(data, "system.posix_acl_access", acl)
     os.setxattr(HOME, "system.posix_acl_default", acl)
+    # Exercise SGID together with extended access/default ACLs on both a
+    # regular file and a directory, using a group different from the helper's.
+    SGID_ACL_FILE.write_bytes(b"sgid-with-access-acl")
+    os.chown(SGID_ACL_FILE, 31017, 31018)
+    os.setxattr(SGID_ACL_FILE, "system.posix_acl_access", acl)
+    SGID_ACL_FILE.chmod(0o2750)
+    SGID_ACL_DIR.mkdir()
+    os.chown(SGID_ACL_DIR, 31017, 31018)
+    os.setxattr(SGID_ACL_DIR, "system.posix_acl_access", acl)
+    SGID_ACL_DIR.chmod(0o2770)
+    os.setxattr(SGID_ACL_DIR, "system.posix_acl_default", acl)
+    assert SGID_ACL_FILE.stat().st_mode & stat.S_ISGID
+    assert "system.posix_acl_access" in os.listxattr(SGID_ACL_FILE)
+    assert SGID_ACL_DIR.stat().st_mode & stat.S_ISGID
+    assert {"system.posix_acl_access", "system.posix_acl_default"} <= set(
+        os.listxattr(SGID_ACL_DIR))
     with (HOME / "sparse").open("wb") as sparse:
         sparse.write(b"first")
         sparse.seek(16 * 1024 * 1024)
@@ -195,6 +213,15 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp, *, time3
     assert stat.S_ISFIFO((HOME / "fifo").stat().st_mode)
     socket_link = (TEMPORARY / "socket-link").stat()
     assert stat.S_ISSOCK(socket_link.st_mode) and socket_link.st_nlink == 2
+    sgid_file = SGID_ACL_FILE.stat()
+    assert (sgid_file.st_uid, sgid_file.st_gid, stat.S_IMODE(sgid_file.st_mode)) == (
+        31017, 31018, 0o2750)
+    assert "system.posix_acl_access" in os.listxattr(SGID_ACL_FILE)
+    sgid_dir = SGID_ACL_DIR.stat()
+    assert (sgid_dir.st_uid, sgid_dir.st_gid, stat.S_IMODE(sgid_dir.st_mode)) == (
+        31017, 31018, 0o2770)
+    assert {"system.posix_acl_access", "system.posix_acl_default"} <= set(
+        os.listxattr(SGID_ACL_DIR))
 
     workspace_tmp = TEMPORARY / "workspace-cache" / "tmp" / ".mwc-move-canary"
     copied = workspace_tmp / "marker"
