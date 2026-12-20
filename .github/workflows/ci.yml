@@ -225,6 +225,8 @@ jobs:
         timeout-minutes: 10
         run: |
           shellcheck tests/workspace_cold_start.sh
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends quota
           # Permit RootlessKit's nested user namespace on this disposable Ubuntu runner.
           apparmor_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns)
           trap 'sudo sysctl -w "kernel.apparmor_restrict_unprivileged_userns=$apparmor_userns"' EXIT

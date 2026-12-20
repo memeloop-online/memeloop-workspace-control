@@ -60,6 +60,22 @@ for enabled in false true; do
   sudo mount -t tmpfs -o size=128m,nr_inodes=512,mode=0755 tmpfs "$root/scratch"
   sudo mount -t tmpfs -o size=1m,mode=0700 tmpfs "$root/codex-socket"
   scratch_mounts+=("$root/scratch" "$root/codex-socket")
+  if [ "$enabled" = false ]; then
+    # Isolated filesystem on the CI runner only. Two tenants share the same UID.
+    truncate -s 256M "$root/quota.img"
+    mkfs.ext4 -q -O project,quota -E quotatype=prjquota "$root/quota.img"
+    mkdir "$root/tenants"
+    sudo mount -o loop,prjquota "$root/quota.img" "$root/tenants"
+    scratch_mounts+=("$root/tenants")
+    for project in 101 102; do
+      sudo mkdir "$root/tenants/$project"
+      sudo chattr -p "$project" +P "$root/tenants/$project"
+      sudo setquota -P "$project" 0 65536 0 4096 "$root/tenants"
+      sudo chown 1000:1000 "$root/tenants/$project"
+    done
+    sudo mount --bind "$root/tenants/101" "$root/home"
+    scratch_mounts=("$root/home" "${scratch_mounts[@]}")
+  fi
   socket_dir=$(jq -er '.pod.containers[] | select(.name == "workspace") |
     .volumeMounts[] | select(.name == "codex-daemon") | .mountPath' "$fixture")
   jq -er '.config["mwc-workspace-bootstrap"]' "$fixture" > "$root/config/mwc-workspace-bootstrap"
@@ -311,5 +327,25 @@ EOF
     test "$(cat /workspace/tmp-capacity-home)" = home-still-writable
   '
   echo "cold start and replacement with full TMP preserved strict SSH and Home (buildkit=$enabled)"
+  if [ "$enabled" = false ]; then
+    started=$(docker inspect --format '{{.State.StartedAt}}' "$workspace_container")
+    docker exec --user 1000:1000 "$workspace_container" sh -ec '
+      mkdir /workspace/quota-test
+      if error=$(LC_ALL=C dd if=/dev/zero of=/workspace/quota-test/fill bs=1M count=80 conv=fsync 2>&1); then
+        exit 1
+      fi
+      echo "$error" | grep -F "Disk quota exceeded"
+    '
+    (cd "$root/tenants/102" && sudo -u '#1000' sh -ec 'echo neighbor > check')
+    docker exec "$workspace_container" ssh -p 2222 \
+      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+      -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
+      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 'set -e
+        rm /workspace/quota-test/fill
+        echo recovered > /workspace/quota-test/check
+        test "$(cat /workspace/.codex/sessions/keep)" = keep-session'
+    test "$started" = "$(docker inspect --format '{{.State.StartedAt}}' "$workspace_container")"
+    echo "ext4 project quota isolated writes; SSH cleanup succeeded without container restart"
+  fi
 done
 success=true
