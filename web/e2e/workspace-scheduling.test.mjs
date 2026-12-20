@@ -232,6 +232,103 @@ test("workspace event log preserves native identity and distinguishes local limi
   } finally { await browser.close(); }
 });
 
+test("process diagnostics samples a supported ready workspace and recovers after one collection failure", { timeout: 90_000 }, async () => {
+  const messages = JSON.parse(await readFile(new URL("../src/locales/en.json", import.meta.url), "utf8"));
+  const processId = "scheduling-process";
+  const processName = "Process diagnostics workspace";
+  const processWorkspace = {
+    ...workspaces[3],
+    workspace: { ...workspaces[3].workspace, id: processId, short_id: processId, name: processName, restricted_ssh: false },
+    ssh_connection: null,
+  };
+  // fixture() keeps the ordinary member with read_workspace and connect_workspace.
+  const processRuntime = {
+    ...runtimes[3].runtime,
+    process_inspection_supported: true,
+    ssh_endpoint_health: "available",
+    diagnostics: [],
+  };
+  delete processRuntime.events;
+  const processSummary = { total_count: 1, requested: resources, temporary_requested_gib: 8, state_counts: { ready: 1 } };
+  const processRuntimePath = `/api/v1/workspaces/${processId}/runtime`;
+  const processRows = [
+    { pid: 4242, name: "codex", rss_bytes: 512 * 1024 ** 2 },
+    { pid: 77, name: "node", rss_bytes: 64 * 1024 ** 2 },
+  ];
+  const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
+  try {
+    const context = await browser.newContext();
+    const unexpected = [];
+    const errors = [];
+    let processRequests = 0;
+    await context.addInitScript(({ organizationId }) => {
+      sessionStorage.setItem("mwc.api-token", "scheduling-fixture-token");
+      localStorage.setItem("mwc.locale", "en");
+      localStorage.setItem("mwc.organization-id", organizationId);
+      localStorage.setItem("mwc.view", "workspaces");
+    }, { organizationId });
+    await context.route("**/*", async (route) => {
+      const request = route.request();
+      const url = new URL(request.url());
+      if (url.origin !== new URL(baseUrl).origin) { unexpected.push("external request"); return route.abort(); }
+      if (!url.pathname.startsWith("/api/")) return route.continue();
+      if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: false, signed_in: false } });
+      if (request.method() === "GET" && url.pathname === "/api/v1/workspaces") {
+        return route.fulfill({ json: { items: [processWorkspace], next_cursor: null, summary: processSummary } });
+      }
+      if (request.method() === "GET" && url.pathname === "/api/v1/workspace-runtimes") {
+        return route.fulfill({ json: [{ workspace_id: processId, runtime: processRuntime }] });
+      }
+      if (request.method() === "GET" && url.pathname === processRuntimePath) {
+        if (url.searchParams.get("processes") !== "true") return route.fulfill({ json: processRuntime });
+        processRequests += 1;
+        if (processRequests === 1) {
+          return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "collector unavailable" }) });
+        }
+        return route.fulfill({ json: { ...processRuntime, top_processes: processRows } });
+      }
+      const body = request.method() === "GET" ? fixture(url.pathname) : undefined;
+      if (body === undefined) unexpected.push(`${request.method()} ${url.pathname}`);
+      await route.fulfill({ status: body === undefined ? 501 : 200, contentType: "application/json", body: JSON.stringify(body ?? null) });
+    });
+    const page = await context.newPage();
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const summary = page.getByRole("article", { name: processName, exact: true });
+    await summary.getByText(messages.stateReady, { exact: true }).waitFor();
+    await summary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
+    const inspect = summary.getByRole("button", { name: messages.diagnosticActionInspectProcesses, exact: true });
+    await inspect.waitFor();
+    const isProcessRequest = (request) => {
+      const url = new URL(request.url());
+      return url.pathname === processRuntimePath && url.searchParams.get("processes") === "true";
+    };
+    const firstSample = page.waitForRequest(isProcessRequest);
+    await inspect.click();
+    await firstSample;
+    await summary.getByText(messages.topProcessesUnavailable, { exact: true }).waitFor();
+    assert.equal(await summary.getByRole("table").count(), 0);
+    const retrySample = page.waitForRequest(isProcessRequest);
+    await inspect.click();
+    await retrySample;
+    const table = summary.getByRole("table");
+    await table.waitFor();
+    assert.equal(await table.locator("tbody tr").count(), processRows.length);
+    const tableText = await table.innerText();
+    assert.match(tableText, /\b4242\b/);
+    assert.match(tableText, /\bcodex\b/);
+    assert.match(tableText, /\b512 MiB\b/);
+    assert.match(tableText, /\b77\b/);
+    assert.match(tableText, /\bnode\b/);
+    assert.match(tableText, /\b64 MiB\b/);
+    assert.equal(await summary.getByText(messages.topProcessesUnavailable, { exact: true }).count(), 0);
+    assert.equal(processRequests, 2);
+    assert.deepEqual(unexpected, [], "process inspection: unexpected requests");
+    assert.deepEqual(errors, [], "process inspection: browser errors");
+    await context.close();
+  } finally { await browser.close(); }
+});
+
 test("workspace creation offers automatic, pool and node placement without waiting for the node catalog", { timeout: 120_000 }, async () => {
   const messages = JSON.parse(await readFile(new URL("../src/locales/en.json", import.meta.url), "utf8"));
   const locationTrigger = (page) => page.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
