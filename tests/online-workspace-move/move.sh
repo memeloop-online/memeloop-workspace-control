@@ -16,12 +16,15 @@ w() { kubectl -n "$ns" "$@"; }
 kubectl create namespace "$ns"
 kubectl label namespace "$ns" "workspace.memeloop.dev/owner-installation=$installation" \
   app.kubernetes.io/managed-by=memeloop-workspace-control
+# Default the ServiceAccount namespace without overriding the capacity Role in topolvm-system.
+cp "$KUBECONFIG" "$dir/rbac.kubeconfig"
+kubectl --kubeconfig="$dir/rbac.kubeconfig" config set-context --current --namespace="$ns"
 helm template "$installation" deploy/helm/memeloop-workspace-control \
   --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
   --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
   --set-string "workspace.storageShrink.helperImage=$MWC_STORAGE_SHRINK_IMAGE,workspace.storageShrink.xattrPolicy=posix-user" \
   --set 'workspace.scratchStorageClassName=mwc-ci-scratch,workspace.scratchFallback.storageClassName=mwc-ci-fallback,workspace.scratchFallback.capacityNamespace=topolvm-system' \
-  --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' | w apply -f -
+  --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' | kubectl --kubeconfig="$dir/rbac.kubeconfig" apply -f -
 w create token "mwc-$installation" --duration=1h > "$dir/controller.token"
 kubectl config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$dir/controller.token" '
