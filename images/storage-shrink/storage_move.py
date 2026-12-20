@@ -19,7 +19,8 @@ from contextlib import ExitStack
 PORT = 7443
 BLOCK = 1024 * 1024
 PROGRESS_INTERVAL = 60
-MAGIC = b"MWCMOVE\x02"
+MAGIC = b"MWCMOVE\x03"
+MODE_BATCH = 1024
 READY = Path("/tmp/mwc-move-ready")
 TERMINATION = Path("/dev/termination-log")
 ROOTS = {"home": "/home-volume", "temporary": "/temporary-volume"}
@@ -268,17 +269,66 @@ def receive_archive(stream, root, progress):
             diagnostics.join()
 
 
-def send_sockets(stream, root):
-    # GNU tar omits socket inodes; transmit only their metadata and link groups.
+def mode_entries(root, socket_record=None):
+    # Both ends walk in canonical order. A hard link shares its inode's mode.
     links = {}
     for relative, path, meta in entries(root):
-        if stat.S_ISSOCK(meta.st_mode):
+        if stat.S_ISSOCK(meta.st_mode) and socket_record:
             first = links.setdefault((meta.st_dev, meta.st_ino), relative)
-            send_frame(stream, encoded([
+            socket_record(encoded([
                 relative, first, stat.S_IMODE(meta.st_mode), meta.st_uid, meta.st_gid,
                 meta.st_atime_ns, meta.st_mtime_ns, attributes(path),
             ]))
+        elif stat.S_ISDIR(meta.st_mode) or stat.S_ISREG(meta.st_mode):
+            if stat.S_ISREG(meta.st_mode) and meta.st_nlink > 1:
+                if links.setdefault((meta.st_dev, meta.st_ino), relative) != relative:
+                    continue
+            yield relative, path, meta
+
+
+def mode_identity(batch):
+    return hashlib.sha256(encoded([
+        (relative, stat.S_IFMT(meta.st_mode), meta.st_uid, meta.st_gid)
+        for relative, _, meta in batch
+    ])).digest()
+
+
+def send_sockets(stream, root):
+    # Piggyback compact mode records on the existing socket walk, not a second
+    # source scan. Tar can lose special bits during ownership/ACL restoration.
+    from itertools import islice
+    items = mode_entries(root, lambda record: send_frame(stream, record))
+    while batch := list(islice(items, MODE_BATCH)):
+        modes = [stat.S_IMODE(meta.st_mode) for _, _, meta in batch]
+        send_frame(stream, b"M" + mode_identity(batch) + struct.pack(f"!{len(batch)}H", *modes))
     send_frame(stream, b"")
+
+
+def restore_modes(items, frame):
+    from itertools import islice
+    size = len(frame) - 33
+    if size <= 0 or size % 2 or size > 2 * MODE_BATCH:
+        raise ValueError("invalid mode record")
+    count = size // 2
+    batch = list(islice(items, count))
+    if len(batch) != count or mode_identity(batch) != frame[1:33]:
+        raise ValueError("mode identity mismatch")
+    changed = 0
+    for (_, path, meta), (mode,) in zip(batch, struct.iter_unpack("!H", frame[33:])):
+        if mode > 0o7777:
+            raise ValueError("invalid permission bits")
+        if stat.S_IMODE(meta.st_mode) != mode:
+            # Only use local paths on the private destination. Refuse symlinks
+            # and verify the opened inode before changing its permissions.
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            try:
+                if not os.path.samestat(meta, os.fstat(fd)):
+                    raise ValueError("mode target changed")
+                os.fchmod(fd, mode)
+                changed += 1
+            finally:
+                os.close(fd)
+    return changed
 
 
 def open_parent(root, relative):
@@ -315,7 +365,12 @@ def create_socket(directory, name):
 
 
 def receive_sockets(stream, root):
+    items = mode_entries(root)
+    changed = 0
     for frame in frames(stream):
+        if frame[:1] == b"M":
+            changed += restore_modes(items, frame)
+            continue
         relative, representative, mode, uid, gid, atime, mtime, expected = json.loads(frame)
         directory, name = open_parent(root, relative)
         try:
@@ -345,6 +400,10 @@ def receive_sockets(stream, root):
             os.utime(directory, ns=(parent.st_atime_ns, parent.st_mtime_ns))
         finally:
             os.close(directory)
+    if next(items, None) is not None:
+        raise ValueError("missing mode records")
+    if changed:
+        print(json.dumps({"event": "storage_move_modes_restored", "count": changed}), file=sys.stderr)
 
 
 class Move:
@@ -353,7 +412,7 @@ class Move:
         self.operation = operation
         self.claims = dict(zip(ROOTS, claims))
         self.seed = seed
-        magic = b"MWCSEED\x01" if seed else MAGIC
+        magic = b"MWCSEED\x02" if seed else MAGIC
         self.handshake = magic + uuid.UUID(operation).bytes + bytes([len(claims)])
         self.stage = "tls-setup"
         self.archive_bytes = 0
