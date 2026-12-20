@@ -829,6 +829,17 @@ impl KubernetesCoordinator {
             .runtime_names(workspace)
             .map_err(safe_error)?
             .resources;
+        let moving = operation.request.move_to.is_some();
+        // Fail before provisioning and seeding. Retention and stop still check
+        // fresh managed fields because ownership can change during the seed.
+        if moving
+            && operation.resume
+            && operation.home.destination.is_none()
+            && let Some(workload) = self.shrink_workload(workspace, &names.stateful_set).await?
+            && let Some(managers) = workload.current["metadata"]["managedFields"].as_array()
+        {
+            workload_apply::validate_replica_ownership(managers)?;
+        }
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
             workspace.runtime.namespace(),
@@ -853,7 +864,6 @@ impl KubernetesCoordinator {
             self.shrink_claim(workspace, home, true).await?;
         }
         operation.original_home_gib = home.capacity_gib;
-        let moving = operation.request.move_to.is_some();
         if moving {
             operation.home.target_gib =
                 Some(operation.request.home_gib.unwrap_or(home.capacity_gib));

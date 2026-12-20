@@ -61,7 +61,7 @@ pub(super) fn retained_workload_apply(current: &Value, stop: bool) -> Result<Val
     Ok(apply)
 }
 
-fn validate_replica_ownership(managers: &[Value]) -> Result<(), String> {
+pub(super) fn validate_replica_ownership(managers: &[Value]) -> Result<(), String> {
     for entry in managers {
         let ours = entry["manager"].as_str() == Some(super::super::FIELD_MANAGER)
             && entry["operation"].as_str() == Some("Apply")
