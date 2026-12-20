@@ -9,6 +9,7 @@ use memeloop_workspace_control::{
     jobs::{ControlPlaneJobHandler, JobWorker, WebhookDeliveryHandler, WorkspaceReconcileHandler},
     kubernetes::{KubernetesCoordinator, WorkspaceObservations, config as kubernetes_config},
     plugins::PluginRuntime,
+    runtime_incidents::collect_until_shutdown as collect_incidents,
     storage::{Database, RuntimeSettings},
 };
 use tokio::{net::TcpListener, sync::Notify};
@@ -93,13 +94,11 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
     let incident_handle = incident_client.map(|client| {
-        tokio::spawn(
-            memeloop_workspace_control::runtime_incidents::collect_until_shutdown(
-                client,
-                database.clone(),
-                shutdown_tx.subscribe(),
-            ),
-        )
+        tokio::spawn(collect_incidents(
+            client,
+            database.clone(),
+            shutdown_tx.subscribe(),
+        ))
     });
     let worker = job_worker(
         &config,
