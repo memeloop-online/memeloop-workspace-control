@@ -1,6 +1,5 @@
 #!/usr/bin/env bash
-# The runner assigns projects to empty, provisioned PVCs. This tests kernel and
-# kubelet behavior, not a production provisioner or an eviction under node pressure.
+# A host-side fixture acknowledges each setup before the provisioner binds the PVC.
 set -euo pipefail
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 dir=$(mktemp -d "$RUNNER_TEMP/quota.XXXXXXXX")
@@ -36,6 +35,23 @@ image=docker.io/library/alpine@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9
 docker pull "$image"
 docker tag "$image" mwc-quota:ci
 "$dir/kind" load docker-image mwc-quota:ci --name quota
+setup=$(cat <<'SCRIPT'
+set -eu
+base=${VOL_DIR%/*}
+name=${VOL_DIR##*/}
+pv=${name%%_*}
+mkdir -p -m 0700 "$VOL_DIR"
+echo "$VOL_SIZE_BYTES" > "$base/.request-$pv"
+mv "$base/.request-$pv" "$base/.size-$pv"
+until test -f "$base/.ready-$pv"; do sleep 1; done
+SCRIPT
+)
+helper=$(kubectl -n local-path-storage get cm local-path-config -o json |
+  jq -r '.data["helperPod.yaml"]' | sed 's|image: .*|image: mwc-quota:ci|')
+kubectl -n local-path-storage patch configmap local-path-config --type merge \
+  -p "$(jq -n --arg setup "$setup" --arg helper "$helper" '{data:{setup:$setup,"helperPod.yaml":$helper}}')"
+kubectl -n local-path-storage rollout restart deployment/local-path-provisioner
+kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=90s
 for id in 101 102; do
   kubectl create -f - <<EOF
 apiVersion: v1
@@ -64,14 +80,19 @@ spec:
   - name: home
     persistentVolumeClaim: {claimName: home-$id}
 EOF
+done
+for id in 101 102; do
+  pv=pvc-$(kubectl get pvc "home-$id" -o jsonpath='{.metadata.uid}')
+  for _ in {1..60}; do
+    [[ -f $dir/volumes/.size-$pv ]] && break
+    sleep 1
+  done
+  test "$(kubectl get pvc "home-$id" -o jsonpath='{.status.phase}')" = Pending
+  bash tests/quota-host.sh assign "$dir/volumes" "$pv" "home-$id"
+  bash tests/quota-host.sh assign "$dir/volumes" "$pv" "home-$id"
+done
+for id in 101 102; do
   kubectl wait --for=condition=Ready "pod/tenant-$id" --timeout=120s
-  pv=$(kubectl get pvc "home-$id" -o jsonpath='{.spec.volumeName}')
-  path=$(kubectl get pv "$pv" -o json | jq -er '.spec.hostPath.path // .spec.local.path')
-  [[ $path == /var/local-path-provisioner/"$pv"_default_home-"$id" ]]
-  home="$dir/volumes/${path##*/}"
-  sudo chattr -p "$id" +P "$home"
-  sudo setquota -P "$id" 0 65536 0 128 "$dir/volumes"
-  sudo chown 1000:1000 "$home"
 done
 identity() {
   kubectl get pods tenant-101 tenant-102 -o json | jq -er '
@@ -111,4 +132,33 @@ kubectl exec tenant-102 -- sh -ec 'test "$(cat /workspace/neighbor)" = keep; tou
 kubectl exec tenant-101 -- sh -ec 'cd /workspace; rm files/1; echo recovered > check'
 test "$before" = "$(identity)"
 test -z "$(kubectl get events --field-selector reason=Evicted -o name)"
-echo "Block and inode quota isolation passed; both original Pods running without restarts"
+
+# Free the inode-limit fixture while preserving the original check file.
+# shellcheck disable=SC2016 # Expand inside tenant 101.
+kubectl exec tenant-101 -- sh -ec 'cd /workspace; rm -rf files; test "$(cat check)" = recovered'
+bash tests/quota-host.sh grow "$dir/volumes" "$(kubectl get pvc home-101 -o jsonpath='{.spec.volumeName}')" 131072
+# shellcheck disable=SC2016 # Expand inside tenant 101.
+kubectl exec tenant-101 -- sh -ec '
+  cd /workspace
+  test "$(cat check)" = recovered
+  dd if=/dev/zero of=grow bs=1M count=80 conv=fsync 2>/dev/null
+  test "$(stat -c %s grow)" = 83886080
+  rm grow
+  test ! -e grow
+  test "$(cat check)" = recovered
+'
+test "$before" = "$(identity)"
+
+oldpv=$(kubectl get pvc home-101 -o jsonpath='{.spec.volumeName}')
+kubectl delete pod tenant-101 --wait=true --timeout=120s
+kubectl delete pvc home-101 --wait=true --timeout=120s
+kubectl wait --for=delete "pv/$oldpv" --timeout=180s
+bash tests/quota-host.sh release "$dir/volumes" "$oldpv"
+bash tests/quota-host.sh release "$dir/volumes" "$oldpv"
+test ! -e "$dir/projects/$oldpv"
+# shellcheck disable=SC2016 # Read the neighbor inside tenant 102.
+kubectl exec tenant-102 -- sh -ec '
+  echo after-release > /workspace/after-release
+  test "$(cat /workspace/after-release)" = after-release
+'
+echo "Block/inode isolation and live quota growth passed; released tenant and neighbor writable"

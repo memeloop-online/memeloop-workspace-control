@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/local-quota.yml'
       - 'tests/local-quota.sh'
+      - 'tests/quota-host.sh'
 permissions:
   contents: read
 jobs:
@@ -16,7 +17,7 @@ jobs:
         with:
           persist-credentials: false
       - run: |
-          shellcheck tests/local-quota.sh
+          shellcheck tests/local-quota.sh tests/quota-host.sh
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends quota
           bash tests/local-quota.sh
