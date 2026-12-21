@@ -70,6 +70,7 @@ use super::{
         node_pools::list_available,
         runtime::list,
         runtime::get,
+        runtime::processes::terminate,
         organization_usage::get,
         workspaces::action,
         workspace_cpu_overcommit::update,

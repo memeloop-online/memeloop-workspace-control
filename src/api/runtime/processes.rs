@@ -1,15 +1,102 @@
-use std::{collections::HashSet, time::Duration};
+use std::{collections::HashSet, sync::Arc, time::Duration};
 
-use super::{Api, Client, Pod, Serialize, ToSchema, Uuid, WORKSPACE_NAMESPACE, Workspace};
-use crate::{workspace_runtime::workspace_short_id_for, workspaces::WorkspaceState};
+use super::{
+    Api, ApiError, AppState, Client, Deserialize, Json, Path, Permission, Pod, Serialize, State,
+    ToSchema, Uuid, WORKSPACE_NAMESPACE, Workspace, principal, runtime_selector, ssh_pod_uid,
+    unix_timestamp,
+};
+use crate::{
+    auth::Role,
+    storage::{Database, Principal},
+    workspace_runtime::workspace_short_id_for,
+    workspaces::WorkspaceState,
+};
+use axum::http::{HeaderMap, StatusCode};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use kube::api::AttachParams;
-use tokio::{io::AsyncReadExt, sync::Semaphore, time::timeout};
+use sha2::{Digest, Sha256};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    sync::Semaphore,
+    time::timeout,
+};
 
-#[derive(Debug, Serialize, ToSchema)]
+use ApiError::{ProcessSnapshotStale as Stale, ProcessTerminationUnavailable as Unavailable};
+
+const HELPER: &str = include_str!("processes.py");
+const EXEC_TIMEOUT: Duration = Duration::from_secs(4);
+const TICKET_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
+
+#[derive(Deserialize, Serialize, ToSchema)]
 pub(super) struct Process {
     pid: u32,
     name: String,
     rss_bytes: u64,
+    /// One-time confirmation for this sample, valid for 60 seconds.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    termination_token: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Sample {
+    #[serde(flatten)]
+    process: Process,
+    target: Option<Target>,
+}
+
+#[derive(Deserialize, Serialize)]
+struct Target {
+    pid: u32,
+    identity: String,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub(super) struct Container(String);
+
+impl Container {
+    pub(super) fn from_pod(pod: &Pod, workspace_id: Uuid) -> Option<Self> {
+        let (id, pod_uid) = ssh_pod_uid(pod)?;
+        let status = pod
+            .status
+            .as_ref()?
+            .container_statuses
+            .as_ref()?
+            .iter()
+            .find(|c| c.name == "workspace" && c.ready)?;
+        let container_id = status.container_id.as_deref()?;
+        if id != workspace_id || pod_uid.is_empty() || container_id.is_empty() {
+            return None;
+        }
+        let digest = Sha256::digest(format!("{pod_uid}\0{container_id}"));
+        Some(Self(URL_SAFE_NO_PAD.encode(digest)))
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+struct Selection {
+    container: Container,
+    target: Target,
+}
+
+pub(super) fn can_offer_termination(
+    enabled: bool,
+    actor: &Principal,
+    workspace: &Workspace,
+) -> bool {
+    enabled
+        && (actor.user_id == workspace.owner_id
+            || actor.system_admin
+            || actor.memberships.iter().any(|m| {
+                m.organization_id == workspace.organization_id && m.role == Role::OrganizationAdmin
+            }))
+}
+
+fn may_terminate(enabled: bool, actor: &Principal, workspace: &Workspace) -> bool {
+    let org = workspace.organization_id;
+    actor.allows(Permission::ReadWorkspace, org)
+        && actor.allows(Permission::ConnectWorkspace, org)
+        && actor.may_access_workspace_template(workspace.template_id)
+        && can_offer_termination(enabled, actor, workspace)
 }
 
 pub(in crate::api) struct Inspector {
@@ -37,35 +124,245 @@ impl Inspector {
             && self.allowed.contains(&pod_name(workspace.id))
     }
 
-    pub(super) async fn inspect(&self, id: Uuid) -> Option<Vec<Process>> {
-        let _slot = self.slots.try_acquire().ok()?;
-        timeout(Duration::from_secs(4), async {
-            let params = AttachParams::default().container("workspace").stderr(false);
-            let mut exec = self
-                .pods
-                .exec(
-                    &pod_name(id),
-                    ["/bin/sh", "-c", include_str!("processes.sh")],
-                    &params,
-                )
-                .await
-                .ok()?;
-            let mut body = String::new();
-            exec.stdout()?
-                .take(1025)
-                .read_to_string(&mut body)
-                .await
-                .ok()?;
-            if body.len() > 1024 || exec.take_status()?.await?.status.as_deref() != Some("Success")
-            {
-                return None;
-            }
-            parse(&body)
-        })
-        .await
-        .ok()
-        .flatten()
+    async fn exec(&self, id: Uuid, command: &[&str], target: Option<&Target>) -> Option<String> {
+        let params = AttachParams::default()
+            .container("workspace")
+            .stdin(target.is_some())
+            .stderr(false);
+        let mut exec = self
+            .pods
+            .exec(&pod_name(id), command.iter().copied(), &params)
+            .await
+            .ok()?;
+        // Keep stdin open until the remote status arrives (also on older exec protocols).
+        let mut stdin = exec.stdin();
+        if let Some(target) = target {
+            let mut input = serde_json::to_vec(target).ok()?;
+            input.push(b'\n');
+            stdin.as_mut()?.write_all(&input).await.ok()?;
+        }
+        let mut body = String::new();
+        exec.stdout()?
+            .take(4097)
+            .read_to_string(&mut body)
+            .await
+            .ok()?;
+        if body.len() > 4096 || exec.take_status()?.await?.status.as_deref() != Some("Success") {
+            return None;
+        }
+        Some(body)
     }
+
+    pub(super) async fn inspect(
+        &self,
+        database: &Database,
+        workspace: &Workspace,
+        actor: Uuid,
+        container: Option<Container>,
+    ) -> Option<Vec<Process>> {
+        let _slot = self.slots.try_acquire().ok()?;
+        // Only opted-in, authorized samples can run the helper's SIGTERM probe.
+        // A denied probe still returns valid rows, just without targets.
+        if let Some(container) = container
+            && let Ok(Some(body)) = timeout(
+                EXEC_TIMEOUT,
+                self.exec(workspace.id, &python("sample"), None),
+            )
+            .await
+            && let Some(rows) = snapshot(&body)
+        {
+            return Some(issue_tokens(database, workspace, actor, container, rows).await);
+        }
+        let command = ["/bin/sh", "-c", include_str!("processes.sh")];
+        let body = timeout(EXEC_TIMEOUT, self.exec(workspace.id, &command, None))
+            .await
+            .ok()??;
+        parse(&body)
+    }
+
+    async fn send(
+        &self,
+        selector: &str,
+        workspace: Uuid,
+        ticket: &Selection,
+    ) -> Result<(), ApiError> {
+        let _slot = self.slots.try_acquire().map_err(|_| Unavailable)?;
+        let pods = self
+            .pods
+            .list(&super::ListParams::default().labels(selector))
+            .await
+            .map_err(|_| Unavailable)?;
+        let current = pods
+            .items
+            .iter()
+            .find_map(|pod| Container::from_pod(pod, workspace));
+        if current.as_ref() != Some(&ticket.container) {
+            return Err(Stale);
+        }
+        let result = self
+            .exec(workspace, &python("terminate"), Some(&ticket.target))
+            .await;
+        delivery(result.as_deref())
+    }
+}
+
+fn delivery(result: Option<&str>) -> Result<(), ApiError> {
+    match result {
+        Some("sent\n") => Ok(()),
+        Some("stale\n") => Err(Stale),
+        _ => Err(Unavailable),
+    }
+}
+
+fn snapshot(body: &str) -> Option<Vec<Sample>> {
+    let rows: Vec<Sample> = serde_json::from_str(body).ok()?;
+    if !(1..=5).contains(&rows.len()) || rows.iter().any(|r| !valid_name(&r.process.name)) {
+        return None;
+    }
+    Some(rows)
+}
+
+async fn issue_tokens(
+    database: &Database,
+    workspace: &Workspace,
+    actor: Uuid,
+    container: Container,
+    mut rows: Vec<Sample>,
+) -> Vec<Process> {
+    let mut selections = Vec::new();
+    let mut eligible = Vec::new();
+    for row in &mut rows {
+        if let Some(target) = row.target.take()
+            && target.pid == row.process.pid
+            && target.pid > 1
+            && let Ok(bytes) = serde_json::to_vec(&Selection {
+                container: container.clone(),
+                target,
+            })
+        {
+            selections.push(URL_SAFE_NO_PAD.encode(bytes));
+            eligible.push(&mut row.process);
+        }
+    }
+    if !selections.is_empty()
+        && let Ok(Ok(tokens)) = timeout(
+            TICKET_WRITE_TIMEOUT,
+            database.issue_process_tickets(workspace, actor, &selections, unix_timestamp()),
+        )
+        .await
+    {
+        for (process, token) in eligible.into_iter().zip(tokens) {
+            process.termination_token = Some(token);
+        }
+    }
+    rows.into_iter().map(|row| row.process).collect()
+}
+
+async fn consume(
+    database: &Database,
+    token: &str,
+    actor: Uuid,
+    workspace: Uuid,
+) -> Result<Selection, ApiError> {
+    // Authenticate the entire token and consume it before parsing its payload.
+    if !database
+        .consume_process_ticket(token, actor, workspace, unix_timestamp())
+        .await
+        .map_err(|_| Unavailable)?
+    {
+        return Err(Stale);
+    }
+    let (_, encoded) = token.split_once('.').ok_or(Stale)?;
+    let bytes = URL_SAFE_NO_PAD.decode(encoded).map_err(|_| Stale)?;
+    serde_json::from_slice(&bytes).map_err(|_| Stale)
+}
+
+fn python(mode: &'static str) -> [&'static str; 7] {
+    ["/usr/bin/python3", "-I", "-S", "-B", "-c", HELPER, mode]
+}
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(in crate::api) struct TerminateRequest {
+    termination_token: String,
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/processes/terminate",
+    params(("workspace_id" = Uuid, Path)),
+    request_body = TerminateRequest,
+    responses(
+        (status = 204, description = "SIGTERM sent; process exit is not guaranteed"),
+        (status = 401, body = crate::api::ErrorEnvelope),
+        (status = 403, body = crate::api::ErrorEnvelope),
+        (status = 409, body = crate::api::ErrorEnvelope),
+        (status = 503, body = crate::api::ErrorEnvelope)
+    )
+)]
+pub(in crate::api) async fn terminate(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Json(request): Json<TerminateRequest>,
+) -> Result<StatusCode, ApiError> {
+    let actor = principal(&state, &headers).await?;
+    let workspace = state.database.get_workspace(workspace_id).await?;
+    if !may_terminate(state.process_termination, &actor, &workspace) {
+        return Err(ApiError::Forbidden);
+    }
+    let inspector = state
+        .process_inspection
+        .as_deref()
+        .ok_or(ApiError::Forbidden)?;
+    if !inspector.supports(&workspace) {
+        return Err(Stale);
+    }
+    let ticket = consume(
+        &state.database,
+        &request.termination_token,
+        actor.user_id,
+        workspace_id,
+    )
+    .await?;
+    let selector = runtime_selector(
+        &state.config.installation_id,
+        std::slice::from_ref(&workspace),
+    );
+    let attempt = Uuid::now_v7();
+    let audit = |action: &'static str, outcome: &'static str| {
+        state.database.record_audit(
+            Some(actor.user_id),
+            Some(workspace.organization_id),
+            Some(workspace_id),
+            action,
+            serde_json::json!({"attempt": attempt, "pid": ticket.target.pid, "outcome": outcome}),
+            unix_timestamp(),
+        )
+    };
+    // A disconnect after exec starts must not leave an unaudited signal.
+    audit("workspace.process.terminate_requested", "requested")
+        .await
+        .map_err(|_| Unavailable)?;
+    let result = timeout(
+        EXEC_TIMEOUT,
+        inspector.send(&selector, workspace_id, &ticket),
+    )
+    .await
+    .unwrap_or(Err(Unavailable));
+    let outcome = match &result {
+        Ok(()) => "sent",
+        Err(Stale) => "stale",
+        Err(_) => "unconfirmed",
+    };
+    if audit("workspace.process.terminate", outcome).await.is_err() {
+        tracing::warn!(%attempt, %workspace_id, outcome, "process outcome audit unavailable");
+    }
+    result.map(|()| StatusCode::NO_CONTENT)
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
 }
 
 fn parse(body: &str) -> Option<Vec<Process>> {
@@ -76,13 +373,14 @@ fn parse(body: &str) -> Option<Vec<Process>> {
             let rss_bytes = cols.next()?.parse::<u64>().ok()?.checked_mul(1024)?;
             let pid = cols.next()?.parse::<u32>().ok()?;
             let name = cols.next()?;
-            if name.is_empty() || name.len() > 64 || name.chars().any(char::is_control) {
+            if !valid_name(name) {
                 return None;
             }
             Some(Process {
                 pid,
                 name: name.to_owned(),
                 rss_bytes,
+                termination_token: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
@@ -90,17 +388,4 @@ fn parse(body: &str) -> Option<Vec<Process>> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_accept_bounded_snapshots() {
-        let rows = parse("2048\t123\tnode (vitest 1)\n").unwrap();
-        assert_eq!(rows[0].rss_bytes, 2 * 1024 * 1024);
-        assert_eq!(rows[0].name, "node (vitest 1)");
-        assert!(parse("").is_none());
-        assert!(parse("1\t2\tname\textra").is_none());
-        assert!(parse(&"1\t2\tname\n".repeat(6)).is_none());
-        assert!(parse("18446744073709551615\t2\tname").is_none());
-    }
-}
+mod tests;

@@ -311,6 +311,24 @@ async fn metrics_use_route_templates_instead_of_concrete_identifiers() {
 }
 
 #[tokio::test]
+async fn termination_requires_authentication_without_an_idempotency_header() {
+    let response = test_app()
+        .await
+        .oneshot(
+            Request::post(format!(
+                "/api/v1/workspaces/{}/processes/terminate",
+                uuid::Uuid::now_v7()
+            ))
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"termination_token":"unissued"}"#))
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn openapi_document_contains_versioned_api() {
     let response = test_app()
         .await
@@ -327,6 +345,11 @@ async fn openapi_document_contains_versioned_api() {
     assert!(body["paths"]["/readyz"].is_object());
     assert!(body["paths"]["/api/v1/system/info"].is_object());
     assert!(body["paths"]["/api/v1/webhooks"].is_object());
+    let terminate = &body["paths"]["/api/v1/workspaces/{workspace_id}/processes/terminate"]["post"];
+    for code in ["204", "403", "409", "503"] {
+        assert!(terminate["responses"][code].is_object());
+    }
+    assert!(terminate["responses"]["204"].get("content").is_none());
     assert!(body["paths"]["/api/v1/plugins"].is_object());
     assert!(body["paths"]["/api/v1/me/profile"]["put"].is_object());
     assert!(body["paths"]["/api/v1/me/api-keys"]["post"].is_object());

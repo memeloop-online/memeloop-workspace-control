@@ -412,6 +412,7 @@ export interface WorkspaceProcess {
   pid: number;
   name: string;
   rss_bytes: number;
+  termination_token?: string | null;
 }
 
 export interface WorkspaceRuntimePod {

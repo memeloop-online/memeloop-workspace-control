@@ -1,0 +1,362 @@
+use super::*;
+use crate::{
+    auth::ApiKeyScope, storage::Membership, templates::WorkspaceTemplateSpec,
+    workspaces::AccessMode,
+};
+
+#[test]
+fn only_accept_bounded_snapshots() {
+    let rows = parse("2048\t123\tnode (vitest 1)\n").unwrap();
+    assert_eq!(rows[0].rss_bytes, 2 * 1024 * 1024);
+    assert_eq!(rows[0].name, "node (vitest 1)");
+    assert!(rows[0].termination_token.is_none());
+    assert!(parse("").is_none());
+    assert!(parse("1\t2\tname\textra").is_none());
+    assert!(parse(&"1\t2\tname\n".repeat(6)).is_none());
+    assert!(parse("18446744073709551615\t2\tname").is_none());
+}
+
+fn workspace_fixture() -> Workspace {
+    Workspace {
+        id: Uuid::now_v7(),
+        short_id: "test".into(),
+        organization_id: Uuid::now_v7(),
+        owner_id: Uuid::now_v7(),
+        name: "test".into(),
+        template_id: Some(Uuid::now_v7()),
+        node_pool: "default".into(),
+        node_name: None,
+        runtime: Default::default(),
+        home_volume_binding: None,
+        scratch_volume_binding: None,
+        template: WorkspaceTemplateSpec::standard(
+            "workspace",
+            AccessMode::Internal,
+            Default::default(),
+        ),
+        state: WorkspaceState::Ready,
+        generation: 1,
+        created_at: 0,
+        updated_at: 0,
+    }
+}
+
+#[tokio::test]
+async fn write_requires_scoped_owner_or_administrator_and_supported_workspace() {
+    let mut workspace = workspace_fixture();
+    let org = workspace.organization_id;
+    let mut actor = Principal {
+        user_id: workspace.owner_id,
+        display_name: "member".into(),
+        system_admin: false,
+        memberships: vec![Membership {
+            organization_id: org,
+            role: Role::Member,
+        }],
+        api_key_scopes: vec![ApiKeyScope::ReadWorkspace, ApiKeyScope::ConnectWorkspace],
+        api_key_expires_at: None,
+        allowed_template_ids: None,
+    };
+    assert!(!can_offer_termination(false, &actor, &workspace));
+    assert!(!may_terminate(false, &actor, &workspace));
+    assert!(may_terminate(true, &actor, &workspace));
+    actor.user_id = Uuid::now_v7();
+    assert!(!may_terminate(true, &actor, &workspace));
+    actor.memberships[0].role = Role::OrganizationAdmin;
+    assert!(may_terminate(true, &actor, &workspace));
+    actor.allowed_template_ids = Some(vec![Uuid::now_v7()]);
+    assert!(!may_terminate(true, &actor, &workspace));
+    actor.allowed_template_ids = Some(vec![workspace.template_id.unwrap()]);
+    assert!(may_terminate(true, &actor, &workspace));
+    for scope in [ApiKeyScope::ReadWorkspace, ApiKeyScope::ConnectWorkspace] {
+        actor.api_key_scopes = vec![scope];
+        assert!(!may_terminate(true, &actor, &workspace));
+    }
+
+    let service = tower::service_fn(|_: axum::http::Request<kube::client::Body>| async {
+        Ok::<_, std::convert::Infallible>(axum::http::Response::new(axum::body::Body::empty()))
+    });
+    let client = Client::new(service, "default");
+    assert!(!Inspector::new(client.clone(), "").supports(&workspace));
+    let inspector = Inspector::new(client, &pod_name(workspace.id));
+    assert!(inspector.supports(&workspace));
+    workspace.template.restricted_ssh = true;
+    assert!(!inspector.supports(&workspace));
+    workspace.template.restricted_ssh = false;
+    workspace.state = WorkspaceState::Stopped;
+    assert!(!inspector.supports(&workspace));
+}
+
+#[test]
+fn same_pod_name_does_not_identify_a_container_instance() {
+    use crate::kubernetes::WORKSPACE_ID_LABEL;
+    use k8s_openapi::api::core::v1::{ContainerStatus, PodStatus};
+
+    let id = Uuid::now_v7();
+    let mut pod = Pod::default();
+    pod.metadata.name = Some(pod_name(id));
+    pod.metadata.labels = Some([(WORKSPACE_ID_LABEL.to_owned(), id.to_string())].into());
+    let observed = |mut pod: Pod, uid: &str, container: &str| {
+        pod.metadata.uid = Some(uid.into());
+        pod.status = Some(PodStatus {
+            phase: Some("Running".into()),
+            container_statuses: Some(vec![ContainerStatus {
+                name: "workspace".into(),
+                ready: true,
+                container_id: Some(container.into()),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        });
+        Container::from_pod(&pod, id)
+    };
+    let original = observed(pod.clone(), "pod-a", "container-a").unwrap();
+    assert!(observed(pod.clone(), "pod-b", "container-a").unwrap() != original);
+    assert!(observed(pod.clone(), "pod-a", "container-b").unwrap() != original);
+    assert!(observed(pod, "pod-a", "").is_none());
+}
+
+const SAMPLE: &str = r#"[{"pid":1,"name":"sshd","rss_bytes":9000,"termination_token":"fake"},
+    {"pid":42,"name":"node","rss_bytes":8000,"target":{"pid":42,"identity":"a"}},
+    {"pid":43,"name":"cargo","rss_bytes":7000,"target":{"pid":43,"identity":"b"}}]"#;
+
+#[tokio::test]
+async fn failed_ticket_write_keeps_the_original_sample_read_only() {
+    // No schema: the optional write fails, but no second exec is needed.
+    let db = Database::connect("sqlite::memory:", "no-tickets".parse().unwrap())
+        .await
+        .unwrap();
+    let w = workspace_fixture();
+    let sample = snapshot(SAMPLE).unwrap();
+    let rows = issue_tokens(&db, &w, w.owner_id, Container("c".into()), sample).await;
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].pid, 42);
+    assert!(rows.iter().all(|r| r.termination_token.is_none()));
+}
+
+#[test]
+fn only_an_explicit_acknowledgement_confirms_delivery() {
+    assert!(delivery(Some("sent\n")).is_ok());
+    assert!(matches!(delivery(Some("stale\n")), Err(Stale)));
+    for result in [None, Some(""), Some("sent\nsent\n")] {
+        assert!(matches!(delivery(result), Err(Unavailable)));
+    }
+}
+
+async fn exercise_replicas(url: &str) {
+    let first = Database::connect(url, "tickets".parse().unwrap())
+        .await
+        .unwrap();
+    first.migrate().await.unwrap();
+    let second = Database::connect(url, "tickets".parse().unwrap())
+        .await
+        .unwrap();
+    let w = workspace_fixture();
+    let user = w.owner_id;
+    let container = Container("container".into());
+    let sample = snapshot(SAMPLE).unwrap();
+    let rows = issue_tokens(&first, &w, user, container.clone(), sample).await;
+    assert!(rows[0].termination_token.is_none());
+    let token = rows[1].termination_token.as_deref().unwrap();
+    let other = rows[2].termination_token.as_deref().unwrap();
+    let now = unix_timestamp();
+    let shell = second
+        .consume_web_shell_ticket(token, w.id, now)
+        .await
+        .unwrap();
+    assert!(shell.is_none());
+    let forged = format!("{token}x");
+    assert!(consume(&second, &forged, user, w.id).await.is_err());
+    for (actor, id) in [(Uuid::now_v7(), w.id), (user, Uuid::now_v7())] {
+        assert!(matches!(
+            consume(&second, token, actor, id).await,
+            Err(Stale)
+        ));
+    }
+    let selection = consume(&second, token, user, w.id).await.unwrap();
+    assert!(selection.container == container);
+    assert_eq!(selection.target.pid, 42);
+    assert!(matches!(
+        consume(&first, token, user, w.id).await,
+        Err(Stale)
+    ));
+    let (a, b) = tokio::join!(
+        consume(&first, other, user, w.id),
+        consume(&second, other, user, w.id)
+    );
+    assert!(matches!((a, b), (Ok(_), Err(Stale)) | (Err(Stale), Ok(_))));
+
+    let shell = first
+        .issue_web_shell_ticket(w.organization_id, w.id, user, now, 60)
+        .await
+        .unwrap();
+    assert!(matches!(
+        consume(&second, &shell.ticket, user, w.id).await,
+        Err(Stale)
+    ));
+    let identity = second
+        .consume_web_shell_ticket(&shell.ticket, w.id, now)
+        .await
+        .unwrap();
+    assert_eq!(identity.unwrap().user_id, user);
+    let batch = ["selection".to_owned()];
+    let expired = first
+        .issue_process_tickets(&w, user, &batch, now)
+        .await
+        .unwrap();
+    let expired_token = &expired[0];
+    let redeem = |time| second.consume_process_ticket(expired_token, user, w.id, time);
+    assert!(!redeem(now + 60).await.unwrap());
+    first
+        .issue_process_tickets(&w, user, &batch, now + 60)
+        .await
+        .unwrap();
+    // Even an earlier clock cannot find the physically removed expired row.
+    assert!(!redeem(now).await.unwrap());
+}
+
+#[tokio::test]
+async fn sqlite_process_tickets_cross_replicas() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("tickets.db");
+    let url = format!("sqlite://{}?mode=rwc", path.display());
+    exercise_replicas(&url).await;
+}
+
+#[tokio::test]
+async fn postgres_process_tickets_cross_replicas() {
+    let Ok(url) = std::env::var("MWC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let admin = sqlx::PgPool::connect(&url).await.unwrap();
+    let schema = format!("mwc_tickets_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(&url).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-c search_path={schema}"));
+    exercise_replicas(scoped.as_str()).await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helper_pins_before_rechecking_and_never_signals_a_replacement() {
+    let checks = r#"
+from unittest.mock import Mock
+calls = []
+os.getpid = lambda: 777
+os.pidfd_open = lambda pid: calls.append(('open', pid)) or 33
+os.close = lambda fd: calls.append(('close', fd))
+signal.pidfd_send_signal = Mock()
+instance = lambda: ['boot', 9, 10]
+uids = b'1000 1000 1000 1000'
+def read(path):
+    calls.append(('read', path))
+    if path.endswith('/status'):
+        return b'Uid:\t' + uids + b'\nVmRSS:\t2048 kB\n'
+    return b'42 (node ) x) S ' + b'0 ' * 18 + b'99 0'
+row = inspect(42, 1000, instance(), 100)
+target = row['target']
+assert row['name'] == 'node ) x' and stat(42)[1] == 99
+assert 'target' not in inspect(42, 1000, instance(), 99)
+assert 'target' not in inspect(1, 1000, instance(), 100)
+original_stat = stat
+for comm, start, ns, init in [(b'other', 99, 9, 10), (b'node ) x', 98, 9, 10),
+                               (b'node ) x', 99, 8, 10), (b'node ) x', 99, 9, 8)]:
+    stat = lambda pid: (comm, start)
+    instance = lambda: ['boot', ns, init]
+    calls.clear()
+    assert terminate(1000, target) == 'stale'
+    assert calls[0] == ('open', 42) and calls[-1] == ('close', 33)
+stat = original_stat
+instance = lambda: ['boot', 9, 10]
+for i in range(3):
+    fields = [b'1000'] * 4
+    fields[i] = b'0'
+    uids = b' '.join(fields)
+    assert terminate(1000, target) == 'stale'
+uids = b'1000 1000 1000 1000'
+signal.pidfd_send_signal.assert_not_called()
+assert terminate(1000, target) == 'sent'
+signal.pidfd_send_signal.assert_called_once_with(33, signal.SIGTERM)
+os.pidfd_open = Mock(side_effect=ProcessLookupError)
+assert terminate(1000, target) == 'stale'
+signal.pidfd_send_signal.assert_called_once()
+stat = lambda pid: (b'sshd-session', 99)
+assert 'target' not in inspect(42, 1000, instance(), 100)
+stat = lambda pid: ('编译'.encode() + b'\xe4', 99)
+row = inspect(42, 1000, instance(), 100)
+stat = lambda pid: ('编译'.encode() + b'\xe5', 99)
+other = inspect(42, 1000, instance(), 100)
+assert row['name'] == other['name'] and row['target'] != other['target']
+"#;
+    run_helper_checks(checks);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_probe_actionable_top_five_and_require_confirmed_sigterm() {
+    run_helper_checks(
+        r#"
+from unittest.mock import Mock
+instance = lambda: ['boot', 9, 10]
+os.getpid = lambda: 777
+os.listdir = lambda path: list('234567')
+eligible = {7}
+def inspect(pid, *args):
+    row = dict(pid=pid, name='job', rss_bytes=100-pid)
+    if pid in eligible:
+        row['target'] = dict(pid=pid, identity='id')
+    return row
+
+os.fork = Mock(return_value=888)
+os.pidfd_open = Mock(return_value=33)
+os.close = Mock()
+os.waitpid = Mock(return_value=(888, 0))
+signal.pidfd_send_signal = Mock()
+readonly = sample(1000)
+assert [r['pid'] for r in readonly] == [2, 3, 4, 5, 6]
+os.fork.assert_not_called()
+eligible.update([2, 4])
+signal.pidfd_send_signal.side_effect = PermissionError
+assert sample(1000) == readonly
+os.fork.assert_called_once()
+os.pidfd_open.assert_called_once_with(888)
+signal.pidfd_send_signal.assert_called_once_with(33, signal.SIGTERM)
+os.close.assert_called_once_with(33)
+os.waitpid.assert_called_once_with(888, os.WNOHANG)
+
+signal.pidfd_send_signal.side_effect = None
+assert sample(1000) == readonly  # natural exit, even though send succeeded
+os.waitpid.return_value = (888, signal.SIGTERM)
+assert [r['pid'] for r in sample(1000) if 'target' in r] == [2, 4]
+os.waitpid.reset_mock()
+os.pidfd_open.side_effect = PermissionError
+assert sample(1000) == readonly
+os.waitpid.assert_called_once_with(888, os.WNOHANG)
+os.pidfd_open.side_effect = None
+os.waitpid.return_value = (0, 0)
+time.monotonic = Mock(side_effect=[0, 1])
+assert sample(1000) == readonly
+os.fork.side_effect = BlockingIOError
+assert sample(1000) == readonly
+"#,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_helper_checks(checks: &str) {
+    let script = format!("__name__ = 'helper_test'\n{HELPER}\n{checks}");
+    let status = std::process::Command::new("python3")
+        .args(["-I", "-S", "-B", "-c", &script])
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
