@@ -98,6 +98,11 @@ impl std::fmt::Display for MoveError {
                 status.code
             ),
             Self::Observe(_) => f.write_str("Kubernetes storage move read failed"),
+            Self::Write(kube::Error::Api(status)) => write!(
+                f,
+                "Kubernetes storage move write failed (HTTP {})",
+                status.code
+            ),
             Self::Write(_) => f.write_str("Kubernetes storage move write failed"),
             Self::Fail(error) => f.write_str(error),
         }
