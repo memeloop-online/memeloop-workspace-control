@@ -220,6 +220,9 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
 
 #[test]
 fn only_transient_observation_errors_can_defer_rollback() {
+    let disconnect = || kube::Error::Service("client error (SendRequest)".into());
+    assert!(MoveError::Observe(disconnect()).retryable_observation());
+    assert!(!MoveError::Write(disconnect()).retryable_observation());
     for (code, retryable) in [
         (403, false),
         (404, false),

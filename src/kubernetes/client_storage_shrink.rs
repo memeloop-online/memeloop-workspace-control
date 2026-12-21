@@ -48,16 +48,21 @@ mod workload_apply;
 #[derive(Debug)]
 pub(crate) enum MoveError {
     Observe(kube::Error),
+    Write(kube::Error),
     Fail(String),
 }
 
 impl MoveError {
     pub(crate) fn retryable_observation(&self) -> bool {
         match self {
-            Self::Observe(kube::Error::Api(status)) => {
+            // A GET can be repeated even when the client only reports SendRequest
+            // without a lower-level cause. Never extend that fallback to writes.
+            Self::Observe(kube::Error::Service(_)) => true,
+            Self::Observe(kube::Error::Api(status)) | Self::Write(kube::Error::Api(status)) => {
                 matches!(status.code, 408 | 429 | 500 | 502..=504)
             }
-            Self::Observe(error @ (kube::Error::Service(_) | kube::Error::HyperError(_))) => {
+            Self::Observe(error @ kube::Error::HyperError(_))
+            | Self::Write(error @ (kube::Error::Service(_) | kube::Error::HyperError(_))) => {
                 use std::{error::Error, io};
 
                 std::iter::successors(error.source(), |&cause| cause.source()).any(|cause| {
@@ -93,6 +98,7 @@ impl std::fmt::Display for MoveError {
                 status.code
             ),
             Self::Observe(_) => f.write_str("Kubernetes storage move read failed"),
+            Self::Write(_) => f.write_str("Kubernetes storage move write failed"),
             Self::Fail(error) => f.write_str(error),
         }
     }

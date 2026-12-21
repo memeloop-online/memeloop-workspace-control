@@ -13,7 +13,7 @@ use super::{WorkspaceReconcileHandler, job_error, reconcile_error, unix_timestam
 #[path = "storage_move.rs"]
 mod storage_move;
 
-fn move_observation_error(error: crate::kubernetes::MoveError) -> JobHandlerError {
+pub(super) fn move_observation_error(error: crate::kubernetes::MoveError) -> JobHandlerError {
     if error.retryable_observation() {
         JobHandlerError::Pending(
             "Kubernetes temporarily unavailable while observing the storage move".into(),

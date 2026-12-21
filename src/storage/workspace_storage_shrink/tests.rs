@@ -806,6 +806,159 @@ async fn move_cutover_fixture(online: bool) -> (Database, Workspace, StorageShri
     (database, workspace, operation)
 }
 
+async fn starting_move(switched: bool, now: i64) -> (Database, Workspace, StorageShrinkOperation) {
+    use ShrinkWorkspaceUpdate as Update;
+    use StorageShrinkPhase as Phase;
+
+    let (database, ready, mut op) = move_cutover_fixture(true).await;
+    op.updated_at = now;
+    op.move_seed_complete = true;
+    database
+        .save_storage_shrink(&op, Update::None)
+        .await
+        .unwrap();
+    op.move_cutover_deadline = Some(now + 600);
+    op.phase = Phase::Stopping;
+    database
+        .save_storage_shrink(&op, Update::Stopping)
+        .await
+        .unwrap();
+    op.phase = Phase::Copying;
+    database
+        .save_storage_shrink(&op, Update::Stopped)
+        .await
+        .unwrap();
+    if switched {
+        op.phase = Phase::Switching;
+        for volume in [&mut op.home, &mut op.temporary] {
+            volume.verified = true;
+            volume.digest = Some("a".repeat(64));
+        }
+        database
+            .save_storage_shrink(&op, Update::None)
+            .await
+            .unwrap();
+        op.switched = true;
+        op.phase = Phase::Resuming;
+        database
+            .save_storage_shrink(&op, Update::Switch)
+            .await
+            .unwrap();
+        op = database
+            .latest_storage_shrink(ready.id)
+            .await
+            .unwrap()
+            .unwrap();
+        database
+            .save_storage_shrink(&op, Update::Resume)
+            .await
+            .unwrap();
+    } else {
+        op.phase = Phase::RollingBack;
+        database
+            .save_storage_shrink(&op, Update::Rollback)
+            .await
+            .unwrap();
+    }
+    let workspace = database.get_workspace(ready.id).await.unwrap();
+    assert_eq!(workspace.state, WorkspaceState::Starting);
+    let recorded = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    (database, workspace, recorded)
+}
+
+#[tokio::test]
+async fn online_move_readiness_disconnect_keeps_resume_and_rollback_checkpoint() {
+    use crate::{
+        crypto::EnvelopeCipher,
+        jobs::{JobHandler, JobHandlerError, WorkspaceReconcileHandler},
+        kubernetes::{KubernetesCoordinator, ResourceBuilder},
+        storage::ClaimedJob,
+    };
+    use axum::{
+        body::Body,
+        http::{Request, Response},
+    };
+    use std::time::SystemTime;
+
+    for switched in [true, false] {
+        let now = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let (database, workspace, op) = starting_move(switched, now).await;
+        let service = tower::service_fn(|request: Request<kube::client::Body>| async move {
+            assert_eq!(request.method(), "GET");
+            Err::<Response<Body>, _>(std::io::Error::other("client error (SendRequest)"))
+        });
+        let builder = ResourceBuilder {
+            installation_id: "storage-shrink-test".parse().unwrap(),
+            ttyd_image: "example/ttyd:1".into(),
+            buildkit_image: "moby/buildkit:test".into(),
+            ttyd_mtls: None,
+            higress_namespace: "higress-system".into(),
+            higress_pod_labels: Default::default(),
+            higress_source_cidrs: Vec::new(),
+            internet_egress: None,
+            jump_host_namespace: "access".into(),
+            jump_host_pod_labels: Default::default(),
+            storage_class_name: None,
+            scratch_storage_class_name: "local-nvme-scratch".into(),
+            web_shell_domain: None,
+            port_mapping_domain: None,
+            higress_gateway_name: "higress".into(),
+            higress_https_section_name: "https".into(),
+            internal_ssh_node_port_enabled: false,
+        };
+        let coordinator =
+            KubernetesCoordinator::new(kube::Client::new(service, "default"), builder.clone());
+        let handler = WorkspaceReconcileHandler::new(
+            database.clone(),
+            EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap(),
+            builder,
+            coordinator,
+        );
+        let job = ClaimedJob {
+            id: Uuid::now_v7(),
+            kind: "workspace_storage_shrink".into(),
+            workspace_id: Some(workspace.id),
+            payload: serde_json::json!({
+                "operation_id": op.id,
+                "reconciled_generation": workspace.generation,
+                "reconciled_at": now - 27,
+            }),
+            attempts: 1,
+            lease_expires_at: now + 60,
+        };
+        for _ in 0..2 {
+            let Err(JobHandlerError::PendingCutover {
+                checkpoint: Some(payload),
+                ..
+            }) = handler.handle(&job).await
+            else {
+                panic!("expected parked migration")
+            };
+            assert_eq!(payload, job.payload);
+        }
+        assert_eq!(
+            database.get_workspace(workspace.id).await.unwrap(),
+            workspace
+        );
+        let after = database
+            .latest_storage_shrink(workspace.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(after).unwrap(),
+            serde_json::to_value(op).unwrap()
+        );
+    }
+}
+
 async fn rollback_reconcile_job(
     database: &Database,
     workspace_id: Uuid,

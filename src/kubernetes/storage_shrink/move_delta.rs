@@ -187,7 +187,7 @@ impl KubernetesCoordinator {
                     Err(kube::Error::Api(status)) if status.code == 409 => {
                         pods.get(&name).await.map_err(MoveError::Observe)?
                     }
-                    Err(error) => return Err(MoveError::Observe(error)),
+                    Err(error) => return Err(MoveError::Write(error)),
                 }
             }
         };
@@ -262,7 +262,7 @@ impl KubernetesCoordinator {
                 Err(kube::Error::Api(status)) if status.code == 409 => {
                     policies.get(&name).await.map_err(MoveError::Observe)?
                 }
-                Err(error) => return Err(MoveError::Observe(error)),
+                Err(error) => return Err(MoveError::Write(error)),
             },
         };
         self.validate_delta_metadata(pair, side, &actual.metadata)?;
