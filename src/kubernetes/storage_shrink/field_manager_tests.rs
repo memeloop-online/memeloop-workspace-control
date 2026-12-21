@@ -77,6 +77,13 @@ fn owned_fields(value: &Value, field: &str) -> Value {
 fn mock_coordinator(
     patch: WorkloadPatch,
 ) -> (KubernetesCoordinator, Workspace, CapturedRequests, Value) {
+    mock_workload(patch, |_| {})
+}
+
+fn mock_workload(
+    patch: WorkloadPatch,
+    customize: impl FnOnce(&mut Value),
+) -> (KubernetesCoordinator, Workspace, CapturedRequests, Value) {
     let workspace = super::workspace();
     let builder = ResourceBuilder {
         installation_id: "shrink-field-manager".parse().unwrap(),
@@ -176,6 +183,7 @@ fn mock_coordinator(
             "fieldsV1": {"f:status": {"f:observedGeneration": {}}}
         }
     ]);
+    customize(&mut response);
     let replies = Arc::new(Mutex::new(VecDeque::from([response.clone(), response])));
     let requests = CapturedRequests::default();
     let captured = requests.clone();
@@ -288,6 +296,36 @@ async fn assert_workload_patch(patch: WorkloadPatch) {
             "spec": spec
         })
     );
+}
+
+#[tokio::test]
+async fn online_move_rejects_scale_coowner_before_provisioning() {
+    let (coordinator, workspace, requests, _) =
+        mock_workload(WorkloadPatch::RetainSources, |set| {
+            set["metadata"]["managedFields"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!({
+                    "manager": "kubectl", "operation": "Update", "subresource": "scale",
+                    "apiVersion": "apps/v1", "fieldsType": "FieldsV1",
+                    "fieldsV1": {"f:spec": {"f:replicas": {}}}
+                }));
+        });
+    let mut operation = super::operation(&workspace);
+    operation.resume = true;
+    operation.request.move_to = Some(crate::storage::StorageMoveRequest {
+        node_pool: "development".into(),
+        node_name: "east".into(),
+    });
+    let error = coordinator
+        .discover_shrink_sources(&workspace, &mut operation)
+        .await
+        .unwrap_err();
+    assert!(error.contains("workspace replicas have another field owner"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "GET");
+    assert!(requests[0].uri.contains("/statefulsets/"));
 }
 
 #[tokio::test]
