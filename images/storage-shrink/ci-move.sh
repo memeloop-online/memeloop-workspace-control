@@ -210,10 +210,10 @@ PY
       start_export export "$ip" "$delta" export "${args[@]}" "$ip"
       wait_role export 0
       wait_role import 0
-      python3 - "$temp" "${args[@]}" "$attempt" <<'PY'
-import json, sys
+      python3 - "$temp" "${args[@]}" "$attempt" "$run" <<'PY'
+import json, subprocess, sys
 from pathlib import Path
-directory, op, volume, source, target, attempt = sys.argv[1:]
+directory, op, volume, source, target, attempt, run = sys.argv[1:]
 proofs = []
 for role, uid in (("import", target), ("export", source)):
     receipt = json.loads((Path(directory) / f"{role}.json").read_bytes())
@@ -222,6 +222,19 @@ for role, uid in (("import", target), ("export", source)):
     proof = receipt["proof"]
     assert proof.pop("claim_uid") == uid
     proofs.append(proof)
+    logs = subprocess.run(["docker", "logs", f"{run}-{role}"], check=True,
+                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT).stdout
+    records = [json.loads(line) for line in logs.decode().splitlines()]
+    assert records
+    for record in records:
+        assert set(record) == {"event", "operation_id", "role", "volume", "stage", "elapsed_ms"}
+        assert (record["event"], record["operation_id"], record["role"], record["volume"]) == (
+            "storage_delta_progress", op, role, volume)
+        assert type(record["elapsed_ms"]) is int
+    elapsed = [record["elapsed_ms"] for record in records]
+    assert elapsed[0] >= 0 and elapsed == sorted(elapsed)
+    stages = [record["stage"] for record in records]
+    assert stages[-2:] == ["proof", "completed"], stages
     if role == "import":
         wire_bytes = receipt["rsync_received_bytes"]
         assert 0 < wire_bytes < 1 << 20, wire_bytes  # 4 MiB of existing incompressible data

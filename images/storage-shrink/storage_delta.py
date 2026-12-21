@@ -10,6 +10,7 @@ import stat
 import struct
 import subprocess
 import sys
+import time
 import uuid
 
 # Executed with python -I. Only import sibling modules from the immutable image.
@@ -21,6 +22,25 @@ from storage_move import (BLOCK, PORT, READY, ROOTS, TERMINATION, authenticate,
 OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
            "--checksum", "--delete", "--no-whole-file", "--compress"]
 INODE = struct.Struct("!IQ")
+
+
+def progress_reporter(operation, role, volume):
+    started = time.monotonic()
+
+    def report(stage):
+        try:
+            os.write(2, encoded({
+                "event": "storage_delta_progress",
+                "operation_id": operation,
+                "role": role,
+                "volume": volume,
+                "stage": stage,
+                "elapsed_ms": int((time.monotonic() - started) * 1000),
+            }) + b"\n")
+        except OSError:
+            pass  # Observability is not a condition for moving data.
+
+    return report
 
 
 async def send(writer, data):
@@ -133,7 +153,8 @@ async def wire(peer, identity, root):
         await writer.wait_closed()
 
 
-async def import_volume(identity, root):
+async def import_volume(identity, root, progress=lambda stage: None):
+    progress("connect")
     accepted = asyncio.get_running_loop().create_future()
 
     def accept(reader, writer):
@@ -157,8 +178,10 @@ async def import_volume(identity, root):
     try:
         if await receive(reader) != identity:
             raise ValueError("unexpected transfer identity")
+        progress("hardlinks")
         await prepare_target(reader, writer, root)
         # No module, shell, remotely provided argv, or remotely chosen root.
+        progress("rsync")
         receiver = await asyncio.create_subprocess_exec(
             "rsync", "--server", *OPTIONS, ".", root + "/", stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
@@ -186,21 +209,27 @@ def main():
         # those arguments is executed or sent to the peer.
         asyncio.run(wire(extra[0], identity, root))
         return
+    progress = progress_reporter(ids[0], role, volume)
     evidence = {}
     if role == "import" and not extra:
-        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root))
+        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root, progress))
+        progress("sync")
         subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
     elif role == "export" and len(extra) == 1:
         peer = str(ipaddress.ip_address(extra[0]))
         shell = shlex.join([sys.executable, "-I", __file__, "wire", ids[0], volume, *ids[1:], peer])
+        progress("rsync")
         subprocess.run(["rsync", *OPTIONS, "-e", shell, "--", root + "/", "paired:."],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         raise ValueError("unexpected helper arguments")
+    progress("proof")
+    proof = canonical_proof(root, ids[1 if role == "export" else 2])
     # Intentionally not the offline controller's cutover evidence schema.
     TERMINATION.write_bytes(encoded({**evidence, "kind": "delta-volume", "operation_id": ids[0],
                                      "role": role, "volume": volume,
-                                     "proof": canonical_proof(root, ids[1 if role == "export" else 2])}))
+                                     "proof": proof}))
+    progress("completed")
 
 
 if __name__ == "__main__":
