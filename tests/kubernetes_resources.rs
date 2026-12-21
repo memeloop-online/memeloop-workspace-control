@@ -319,7 +319,8 @@ fn bound_home_uses_only_the_persisted_claim_and_preserves_scratch() {
             .spec
             .unwrap();
         assert!(spec.volume_claim_templates.is_none());
-        let mut volumes = spec.template.spec.unwrap().volumes.unwrap();
+        let pod = spec.template.spec.unwrap();
+        let mut volumes = pod.volumes.unwrap();
         let home_index = volumes
             .iter()
             .position(|volume| volume.name == "workspace-data")
@@ -331,6 +332,17 @@ fn bound_home_uses_only_the_persisted_claim_and_preserves_scratch() {
             "existing-home-20gi"
         );
         assert_eq!(volumes, unbound_volumes);
+        let mounts = pod.containers[0].volume_mounts.as_ref().unwrap();
+        assert!(mounts.iter().any(|mount| {
+            mount.mount_path == "/workspace"
+                && mount.name == "workspace-data"
+                && mount.sub_path.is_none()
+        }));
+        assert!(mounts.iter().any(|mount| {
+            mount.mount_path == "/tmp"
+                && mount.name == "workspace-scratch"
+                && mount.sub_path.as_deref() == Some("tmp")
+        }));
     }
 }
 
@@ -2383,4 +2395,106 @@ fn explicitly_bound_scratch_keeps_its_claim_without_allocating_a_default_claim()
         "bound-scratch"
     );
     assert!(scratch.ephemeral.is_none());
+}
+
+#[test]
+fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts() {
+    let mut workspace = workspace(WorkspaceState::Ready);
+    workspace.template.buildkit = true;
+    workspace.template.storage_policy.temporary_storage_gib = workspace.template.resources.disk_gib;
+    let separate = workspace.clone();
+    let binding = WorkspaceHomeVolumeBinding {
+        namespace: workspace.runtime.namespace().to_owned(),
+        claim_name: "shared-workspace-claim".to_owned(),
+        claim_uid: "shared-claim-uid".to_owned(),
+        capacity_gib: workspace.template.resources.disk_gib,
+    };
+    workspace.home_volume_binding = Some(binding.clone());
+    workspace.scratch_volume_binding = Some(binding);
+    let names = runtime_names(&workspace);
+
+    let separate_pod = builder()
+        .build(&separate)
+        .unwrap()
+        .stateful_set
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap();
+    let resources = builder().build(&workspace).unwrap();
+    assert!(resources.scratch_claim.is_none());
+    let stateful_set = resources.stateful_set.spec.unwrap();
+    assert!(stateful_set.volume_claim_templates.is_none());
+    let pod = stateful_set.template.spec.unwrap();
+    let volumes = pod.volumes.as_ref().unwrap();
+    assert!(
+        volumes
+            .iter()
+            .all(|volume| volume.name != "workspace-scratch")
+    );
+    let pvcs = volumes
+        .iter()
+        .filter(|volume| volume.persistent_volume_claim.is_some())
+        .collect::<Vec<_>>();
+    assert_eq!(pvcs.len(), 1);
+    assert_eq!(pvcs[0].name, names.resources.data_claim_template);
+    assert_eq!(
+        pvcs[0].persistent_volume_claim.as_ref().unwrap().claim_name,
+        "shared-workspace-claim"
+    );
+
+    let before = separate_pod
+        .containers
+        .iter()
+        .chain(separate_pod.init_containers.iter().flatten())
+        .collect::<Vec<_>>();
+    let after = pod
+        .containers
+        .iter()
+        .chain(pod.init_containers.iter().flatten())
+        .collect::<Vec<_>>();
+    assert_eq!(before.len(), after.len());
+    for name in ["workspace", "buildkitd", "ttyd", "workspace-scratch-init"] {
+        assert!(
+            after.iter().any(|container| container.name == name),
+            "{name}"
+        );
+    }
+    let mut home_mounts = 0;
+    for (before, after) in before.into_iter().zip(after) {
+        assert_eq!(before.name, after.name);
+        let before_mounts = before.volume_mounts.as_ref().unwrap();
+        let after_mounts = after.volume_mounts.as_ref().unwrap();
+        assert_eq!(before_mounts.len(), after_mounts.len());
+        for (before, after) in before_mounts.iter().zip(after_mounts) {
+            assert_eq!(before.mount_path, after.mount_path);
+            assert_eq!(before.read_only, after.read_only);
+            assert_ne!(after.name, "workspace-scratch");
+            let prefix = if before.name == names.resources.data_claim_template {
+                home_mounts += 1;
+                assert_eq!(after.mount_path, "/workspace");
+                "home"
+            } else if before.name == "workspace-scratch" {
+                "temporary"
+            } else {
+                assert_eq!(after.name, before.name);
+                assert_eq!(after.sub_path, before.sub_path);
+                continue;
+            };
+            assert_eq!(after.name, names.resources.data_claim_template);
+            let expected = before
+                .sub_path
+                .as_deref()
+                .map_or_else(|| prefix.to_owned(), |path| format!("{prefix}/{path}"));
+            assert_eq!(
+                after.sub_path.as_deref(),
+                Some(expected.as_str()),
+                "{} {}",
+                after.name,
+                after.mount_path
+            );
+        }
+    }
+    assert_eq!(home_mounts, 1);
 }
