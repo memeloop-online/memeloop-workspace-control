@@ -2402,7 +2402,7 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
     let mut workspace = workspace(WorkspaceState::Ready);
     workspace.template.buildkit = true;
     workspace.template.storage_policy.temporary_storage_gib = workspace.template.resources.disk_gib;
-    let legacy = workspace.clone();
+    let separate = workspace.clone();
     let binding = WorkspaceHomeVolumeBinding {
         namespace: workspace.runtime.namespace().to_owned(),
         claim_name: "shared-workspace-claim".to_owned(),
@@ -2413,8 +2413,8 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
     workspace.scratch_volume_binding = Some(binding);
     let names = runtime_names(&workspace);
 
-    let legacy_pod = builder()
-        .build(&legacy)
+    let separate_pod = builder()
+        .build(&separate)
         .unwrap()
         .stateful_set
         .spec
@@ -2429,9 +2429,9 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
     let pod = stateful_set.template.spec.unwrap();
     let volumes = pod.volumes.as_ref().unwrap();
     assert!(
-        !volumes
+        volumes
             .iter()
-            .any(|volume| volume.name == "workspace-scratch")
+            .all(|volume| volume.name != "workspace-scratch")
     );
     let pvcs = volumes
         .iter()
@@ -2444,10 +2444,10 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
         "shared-workspace-claim"
     );
 
-    let before = legacy_pod
+    let before = separate_pod
         .containers
         .iter()
-        .chain(legacy_pod.init_containers.iter().flatten())
+        .chain(separate_pod.init_containers.iter().flatten())
         .collect::<Vec<_>>();
     let after = pod
         .containers
