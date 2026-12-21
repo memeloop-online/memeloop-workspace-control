@@ -409,6 +409,16 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<(), String> {
+        Ok(self
+            .observe_move_destination_bindings(workspace, operation)
+            .await?)
+    }
+
+    pub(super) async fn observe_move_destination_bindings(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<(), MoveError> {
         for (_, volume) in selected_volumes(operation) {
             let destination = side_binding(Side::Import, volume)?;
             let identity = volume
@@ -420,7 +430,7 @@ impl KubernetesCoordinator {
                 .await?
                 != move_target_node(operation)?
             {
-                return Err("replacement volume no longer belongs to the selected node".to_owned());
+                return Err("replacement volume no longer belongs to the selected node".into());
             }
         }
         Ok(())

@@ -329,6 +329,130 @@ async fn online_move_rejects_scale_coowner_before_provisioning() {
 }
 
 #[tokio::test]
+async fn block_secret_read_retries_only_transient_kubernetes_errors() {
+    for (code, retryable) in [(503_u16, true), (429, true), (403, false), (404, false)] {
+        let (base, workspace, _, _) = mock_coordinator(WorkloadPatch::RetainSources);
+        let name = format!("mwc-block-{}", uuid::Uuid::now_v7());
+        let path = format!(
+            "/api/v1/namespaces/{}/secrets/{name}",
+            workspace.runtime.namespace()
+        );
+        let service = service_fn(move |request: Request<kube::client::Body>| {
+            assert_eq!(request.method(), "GET");
+            assert_eq!(request.uri().path(), path);
+            async move {
+                let status = json!({
+                    "apiVersion":"v1", "kind":"Status", "status":"Failure",
+                    "reason":"Test", "message":"private diagnostic", "code":code
+                });
+                Ok::<_, Infallible>(
+                    Response::builder()
+                        .status(code)
+                        .header("content-type", "application/json")
+                        .body(Body::from(status.to_string()))
+                        .unwrap(),
+                )
+            }
+        });
+        let coordinator =
+            KubernetesCoordinator::new(kube::Client::new(service, "default"), base.builder);
+        let mut operation = super::operation(&workspace);
+        let error = coordinator
+            .select_block_transfer(&workspace, &operation, &name, 10)
+            .await
+            .unwrap_err();
+        assert_eq!(error.retryable_observation(), retryable);
+        assert!(!error.to_string().contains("private diagnostic"));
+        operation.block_transfer = Some(crate::storage::BlockTransfer {
+            name,
+            uid: "pinned".to_owned(),
+            expires_at: 500,
+        });
+        operation.phase = crate::storage::StorageShrinkPhase::Copying;
+        let error = coordinator
+            .observe_block_transfer(&workspace, &mut operation, 11)
+            .await
+            .unwrap_err();
+        assert_eq!(error.retryable_observation(), retryable);
+    }
+}
+
+#[tokio::test]
+async fn external_block_wait_only_reads_the_pinned_secret_and_never_deletes_failed_targets() {
+    let name = format!("mwc-block-{}", uuid::Uuid::now_v7());
+    let operator = uuid::Uuid::now_v7();
+    let (coordinator, workspace, requests, _) =
+        mock_workload(WorkloadPatch::RetainSources, |reply| {
+            let authorization = k8s_openapi::ByteString(serde_json::to_vec(&json!({
+                "workspace_id": reply["metadata"]["labels"]["workspace.memeloop.dev/workspace-id"],
+                "actor_user_id": operator,
+                "expected_generation": 1,
+                "source_home_uid": "uid-home", "source_temporary_uid": "uid-temporary",
+                "target_node": "east", "expires_at": 500
+            })).unwrap());
+            *reply = json!({
+                "apiVersion":"v1", "kind":"Secret", "type":"Opaque",
+                "metadata":{"name":name, "uid":"pinned"},
+                "data":{"authorization":authorization}
+            });
+        });
+    let mut operation = super::operation(&workspace);
+    operation.actor_user_id = operator;
+    operation.request.home_gib = None;
+    operation.request.move_to = Some(crate::storage::StorageMoveRequest {
+        node_pool: "dev".into(),
+        node_name: "east".into(),
+    });
+    operation.resume = true;
+    for (volume, role) in [
+        (&mut operation.home, "home"),
+        (&mut operation.temporary, "temporary"),
+    ] {
+        volume.source = Some(super::binding(role, 10));
+        volume.target_gib = Some(10);
+    }
+    assert!(
+        coordinator
+            .select_block_transfer(&workspace, &operation, "other-secret", 10)
+            .await
+            .is_err()
+    );
+    operation.block_transfer = Some(
+        coordinator
+            .select_block_transfer(&workspace, &operation, &name, 10)
+            .await
+            .unwrap(),
+    );
+    operation.home.destination = Some(super::binding("replacement", 10));
+    assert!(
+        !coordinator
+            .observe_block_transfer(&workspace, &mut operation, 11)
+            .await
+            .unwrap()
+    );
+    operation.phase = crate::storage::StorageShrinkPhase::Failed;
+    assert!(
+        coordinator
+            .delete_workspace_shrink_storage(&workspace, &[operation])
+            .await
+            .unwrap()
+    );
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 2);
+    for request in requests.iter() {
+        assert_eq!(request.method, "GET");
+        assert!(
+            request
+                .uri
+                .split('?')
+                .next()
+                .unwrap()
+                .ends_with(&format!("/secrets/{name}"))
+        );
+    }
+}
+
+#[tokio::test]
 async fn retaining_sources_uses_workload_field_manager_with_identity_guards() {
     assert_workload_patch(WorkloadPatch::RetainSources).await;
 }

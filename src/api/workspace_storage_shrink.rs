@@ -55,6 +55,26 @@ fn may_operate_storage(actor: &Principal) -> bool {
     actor.may_manage_system() && !actor.has_template_restriction()
 }
 
+// ManageSystem alone is not a general workspace read permission. Only the
+// initiating operator may use it to follow their pinned external transfer.
+fn authorize_status(
+    actor: &Principal,
+    workspace: &Workspace,
+    operation: Option<&StorageShrinkOperation>,
+) -> Result<bool, ApiError> {
+    let initiating_operator = may_operate_storage(actor)
+        && operation.is_some_and(|op| {
+            op.workspace_id == workspace.id
+                && op.actor_user_id == actor.user_id
+                && op.request.move_to.is_some()
+                && op.block_transfer.is_some()
+        });
+    if !initiating_operator {
+        authorize(actor, workspace, false)?;
+    }
+    Ok(initiating_operator)
+}
+
 fn maintenance_access(
     actor: &Principal,
     workspace: &Workspace,
@@ -341,26 +361,25 @@ pub(super) async fn get(
 ) -> Result<Json<Option<StorageShrinkOperation>>, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
-    authorize(&actor, &workspace, false)?;
     let operation = state.database.latest_storage_shrink(workspace_id).await?;
+    let operator = authorize_status(&actor, &workspace, operation.as_ref())?;
     Ok(Json(operation.map(|mut operation| {
         operation.move_progress = state.kubernetes_client.as_ref().and_then(|client| {
             state
                 .move_progress
                 .observe(client, workspace.runtime.namespace(), &operation)
         });
-        operation.public_status()
+        operation.status_for_storage_reader(operator)
     })))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::ApiKeyScope;
 
-    #[test]
-    fn workspace_move_authority_is_scoped_and_does_not_allow_source_reclaim() {
+    fn move_fixture() -> (Workspace, Principal, StorageShrinkRequest) {
         use crate::{
-            auth::ApiKeyScope,
             quota::Resources,
             storage::{Membership, StorageMoveRequest},
             templates::WorkspaceTemplateSpec,
@@ -389,7 +408,7 @@ mod tests {
             created_at: 0,
             updated_at: 0,
         };
-        let mut actor = Principal {
+        let actor = Principal {
             user_id: Uuid::now_v7(),
             display_name: "Organization administrator".into(),
             system_admin: false,
@@ -412,6 +431,57 @@ mod tests {
             }),
             upgrade_scratch_runtime: false,
         };
+        (workspace, actor, request)
+    }
+
+    #[test]
+    fn only_the_initiating_unrestricted_operator_can_read_the_block_challenge() {
+        use crate::storage::{BlockTransfer, StorageShrinkPhase};
+        let (workspace, mut actor, request) = move_fixture();
+        actor.system_admin = true;
+        actor.api_key_scopes = vec![ApiKeyScope::ManageSystem];
+        let mut op = StorageShrinkOperation::new(workspace.id, request, actor.user_id, 1);
+        op.resume = true;
+        assert!(authorize_create(&actor, &workspace, &op.request).is_ok());
+        assert!(authorize(&actor, &workspace, false).is_err());
+        assert!(authorize_status(&actor, &workspace, None).is_err());
+        assert!(authorize_status(&actor, &workspace, Some(&op)).is_err());
+        op.block_transfer = Some(BlockTransfer {
+            name: format!("mwc-block-{}", Uuid::now_v7()),
+            uid: "pinned".into(),
+            expires_at: 500,
+        });
+        op.phase = StorageShrinkPhase::Copying;
+        let challenge = Uuid::now_v7();
+        op.block_transfer_challenge = Some(challenge);
+        let read = |actor: &Principal| {
+            let operator = authorize_status(actor, &workspace, Some(&op))?;
+            Ok::<_, ApiError>(
+                op.clone()
+                    .status_for_storage_reader(operator)
+                    .block_transfer_challenge,
+            )
+        };
+        assert_eq!(read(&actor).unwrap(), Some(challenge));
+        actor.allowed_template_ids = Some(vec![workspace.template_id.unwrap()]);
+        assert!(read(&actor).is_err());
+        actor.allowed_template_ids = None;
+        actor.user_id = Uuid::now_v7();
+        assert!(read(&actor).is_err());
+        actor.api_key_scopes.push(ApiKeyScope::ReadWorkspace);
+        assert_eq!(read(&actor).unwrap(), None);
+        actor.system_admin = false;
+        actor.memberships[0].role = Role::Member;
+        assert!(read(&actor).is_err());
+        actor.user_id = workspace.owner_id;
+        assert_eq!(read(&actor).unwrap(), None);
+    }
+
+    #[test]
+    fn workspace_move_authority_is_scoped_and_does_not_allow_source_reclaim() {
+        use crate::storage::Membership;
+        let (workspace, mut actor, request) = move_fixture();
+        let organization_id = workspace.organization_id;
         assert!(authorize_create(&actor, &workspace, &request).is_ok());
         let mut operation =
             StorageShrinkOperation::new(workspace.id, request.clone(), actor.user_id, 1);

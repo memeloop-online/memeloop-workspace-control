@@ -13,6 +13,16 @@ use super::{WorkspaceReconcileHandler, job_error, reconcile_error, unix_timestam
 #[path = "storage_move.rs"]
 mod storage_move;
 
+fn move_observation_error(error: crate::kubernetes::MoveError) -> JobHandlerError {
+    if error.retryable_observation() {
+        JobHandlerError::Pending(
+            "Kubernetes temporarily unavailable while observing the storage move".into(),
+        )
+    } else {
+        job_error(error)
+    }
+}
+
 impl WorkspaceReconcileHandler {
     pub(super) async fn handle_storage_shrink(
         &self,
@@ -306,6 +316,12 @@ impl WorkspaceReconcileHandler {
             return pending("waiting for workspace Pod termination and volume exclusivity");
         }
         let mut stopped = operation.clone();
+        if operation.block_transfer.is_some() {
+            self.coordinator
+                .observe_block_transfer(workspace, operation, unix_timestamp()?)
+                .await
+                .map_err(move_observation_error)?;
+        }
         stopped.phase = if operation.request.move_to.is_some() {
             StorageShrinkPhase::Copying
         } else {
@@ -525,10 +541,17 @@ impl WorkspaceReconcileHandler {
             return pending("waiting for exclusive offline claims before switching");
         }
         if operation.request.move_to.is_some() {
-            self.coordinator
-                .verify_move_destination_bindings(workspace, operation)
-                .await
-                .map_err(job_error)?;
+            if operation.block_transfer.is_some() {
+                self.coordinator
+                    .observe_block_transfer(workspace, operation, unix_timestamp()?)
+                    .await
+                    .map_err(move_observation_error)?;
+            } else {
+                self.coordinator
+                    .verify_move_destination_bindings(workspace, operation)
+                    .await
+                    .map_err(job_error)?;
+            }
             if operation.move_cutover_expired(unix_timestamp()?) {
                 return Err(job_error(
                     "online migration exceeded its cutover window; restoring the original volumes",

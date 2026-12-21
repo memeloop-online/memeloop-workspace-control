@@ -217,6 +217,14 @@ pub struct StorageVolumeIdentity {
     pub longhorn_volume_uid: Option<String>,
 }
 
+// Only the Secret reference is durable. Never store its data in the public API.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct BlockTransfer {
+    pub name: String,
+    pub uid: String,
+    pub expires_at: i64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 pub struct StorageShrinkOperation {
     pub id: Uuid,
@@ -247,6 +255,12 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_source_node_ip: Option<IpAddr>,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) block_transfer: Option<BlockTransfer>,
+    /// Available only to storage operators during external block copying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) block_transfer_challenge: Option<Uuid>,
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) move_seeds: BTreeMap<String, WorkspaceHomeVolumeBinding>,
@@ -944,11 +958,45 @@ impl StorageShrinkOperation {
     ) -> Result<Self, StorageError> {
         let mut recorded = self.clone();
         let previous: Self = serde_json::from_str(previous_json)?;
+        if self.block_transfer_challenge != previous.block_transfer_challenge {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
+        if self.block_transfer != previous.block_transfer
+            && !(previous.block_transfer.is_none()
+                && previous.phase == StorageShrinkPhase::Queued
+                && previous.home.source_volume.is_none()
+                && previous.home.destination.is_none()
+                && previous.resume
+                && previous.request.move_to.is_some()
+                && self.phase == StorageShrinkPhase::Queued
+                && self.home.destination.is_none()
+                && matches!(update, ShrinkWorkspaceUpdate::None))
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if self.request.upgrade_scratch_runtime || previous.request.upgrade_scratch_runtime {
             return self.prepare_scratch_runtime_upgrade(workspace, &previous, update);
         }
         if self.request.move_to.is_none() {
             return Ok(recorded);
+        }
+        // Publish the challenge in the transaction that records the stopped
+        // workspace. A retry can only read that challenge, never replace it.
+        if self.block_transfer.is_some()
+            && self.phase == StorageShrinkPhase::Copying
+            && previous.phase != StorageShrinkPhase::Copying
+        {
+            if previous.phase != StorageShrinkPhase::Stopping
+                || !matches!(update, ShrinkWorkspaceUpdate::Stopped)
+                || !previous.move_seed_complete
+                || previous.block_transfer_challenge.is_some()
+            {
+                return Err(StorageError::WorkspaceStorageShrinkConflict);
+            }
+            let mut bytes = [0; 16];
+            getrandom::fill(&mut bytes).map_err(|_| StorageError::RandomSource)?;
+            recorded.block_transfer_challenge =
+                Some(uuid::Builder::from_random_bytes(bytes).into_uuid());
         }
         let switching_move = self.move_cutover_target(update).is_some();
         let freezing = previous.phase == StorageShrinkPhase::Queued
@@ -1201,10 +1249,18 @@ impl StorageShrinkOperation {
         Ok(document)
     }
 
-    pub(crate) fn public_status(mut self) -> Self {
+    pub(crate) fn public_status(self) -> Self {
+        self.status_for_storage_reader(false)
+    }
+
+    pub(crate) fn status_for_storage_reader(mut self, operator: bool) -> Self {
+        if !operator || self.phase != StorageShrinkPhase::Copying || self.block_transfer.is_none() {
+            self.block_transfer_challenge = None;
+        }
         self.move_placement = None;
         self.move_node_selector.clear();
         self.move_source_node_ip = None;
+        self.block_transfer = None;
         self.move_seeds.clear();
         self.move_seed_complete = false;
         self.move_cutover_deadline = None;
@@ -1242,6 +1298,8 @@ impl StorageShrinkOperation {
             move_placement: None,
             move_node_selector: Default::default(),
             move_source_node_ip: None,
+            block_transfer: None,
+            block_transfer_challenge: None,
             move_seeds: BTreeMap::new(),
             move_seed_complete: false,
             move_cutover_deadline: None,
