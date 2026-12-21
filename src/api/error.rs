@@ -26,6 +26,8 @@ pub enum ApiError {
     IdentityAlreadyLinked,
     EncryptionUnavailable,
     WorkspaceNotConnectable,
+    ProcessSnapshotStale,
+    ProcessTerminationUnavailable,
     KubernetesUnavailable,
     Kubernetes(kube::Error),
     Injection(crate::injections::InjectionError),
@@ -84,6 +86,8 @@ impl ApiError {
             | Self::IdentityAlreadyLinked
             | Self::EncryptionUnavailable
             | Self::WorkspaceNotConnectable
+            | Self::ProcessSnapshotStale
+            | Self::ProcessTerminationUnavailable
             | Self::KubernetesUnavailable
             | Self::Kubernetes(_)) => operational_response(error),
             Self::Injection(error) => injection_response(error),

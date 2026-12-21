@@ -270,6 +270,10 @@ fn workspace_routes(router: ApiRouter) -> ApiRouter {
             get(runtime::get),
         )
         .route(
+            "/api/v1/workspaces/{workspace_id}/processes/terminate",
+            post(runtime::processes::terminate),
+        )
+        .route(
             "/api/v1/workspaces/{workspace_id}/actions/{action}",
             post(workspaces::action),
         )

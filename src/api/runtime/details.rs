@@ -14,6 +14,7 @@ pub(super) struct WorkspaceRuntimeDetails {
     pub(super) scratch_backing: StorageBacking,
     pub(super) node_name: Option<String>,
     pub(super) running_pod_uid: Option<String>,
+    pub(super) process_container: Option<processes::Container>,
     pub(super) pods: Vec<PodRuntime>,
     pub(super) metrics: Vec<PodMetric>,
     pub(super) scheduling_events: Vec<PodEvent>,
@@ -89,6 +90,10 @@ pub(super) async fn fetch_workspace_runtime_details(
             .iter()
             .filter_map(ssh_pod_uid)
             .find_map(|(id, uid)| (id == workspace.id).then_some(uid)),
+        process_container: pod_list
+            .items
+            .iter()
+            .find_map(|pod| processes::Container::from_pod(pod, workspace.id)),
         pods,
         metrics,
         scheduling_events,

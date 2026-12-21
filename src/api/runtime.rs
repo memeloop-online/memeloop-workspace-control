@@ -70,7 +70,7 @@ pub(super) struct WorkspaceRuntimeStatus {
     metrics: Vec<PodMetric>,
 }
 
-#[derive(Debug, Serialize, ToSchema)]
+#[derive(Serialize, ToSchema)]
 pub(super) struct WorkspaceRuntimeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_processes: Option<Vec<processes::Process>>,
@@ -486,7 +486,11 @@ pub(super) async fn get(
     });
     let top_processes = match inspector {
         Some(i) if query.processes && details.running_pod_uid.is_some() => {
-            i.inspect(workspace.id).await
+            let container = details.process_container.filter(|_| {
+                processes::can_offer_termination(state.process_termination, &actor, &workspace)
+            });
+            i.inspect(&state.database, &workspace, actor.user_id, container)
+                .await
         }
         _ => None,
     };

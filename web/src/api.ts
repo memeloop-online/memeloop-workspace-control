@@ -416,6 +416,13 @@ export class ApiClient {
     return this.request(`/api/v1/workspaces/${workspaceId}/runtime?${queryString({ processes: "true" })}`);
   }
 
+  terminateWorkspaceProcess(workspaceId: string, terminationToken: string): Promise<void> {
+    return this.request(`/api/v1/workspaces/${workspaceId}/processes/terminate`, {
+      method: "POST",
+      body: JSON.stringify({ termination_token: terminationToken }),
+    });
+  }
+
   workspaceRuntimes(organizationId: string, workspaceIds: string[]): Promise<WorkspaceRuntimeEntry[]> {
     return this.request(`/api/v1/workspace-runtimes?${queryString({ organization_id: organizationId, workspace_ids: workspaceIds.join(",") })}`);
   }

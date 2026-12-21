@@ -251,16 +251,22 @@ test("process diagnostics samples a supported ready workspace and recovers from 
   delete processRuntime.events;
   const processSummary = { total_count: 1, requested: resources, temporary_requested_gib: 8, state_counts: { ready: 1 } };
   const processRuntimePath = `/api/v1/workspaces/${processId}/runtime`;
+  const terminatePath = `/api/v1/workspaces/${processId}/processes/terminate`;
+  const staleToken = "fixture-termination-token-stale-4242";
+  const freshToken = "fixture-termination-token-fresh-4242";
   const processRows = [
-    { pid: 4242, name: "codex", rss_bytes: 512 * 1024 ** 2 },
+    { pid: 4242, name: "codex", rss_bytes: 512 * 1024 ** 2, termination_token: staleToken },
     { pid: 77, name: "node", rss_bytes: 64 * 1024 ** 2 },
   ];
+  const freshProcessRows = processRows.map((row) => row.pid === 4242 ? { ...row, termination_token: freshToken } : row);
+  const postTerminationRows = processRows.slice(1);
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
     const context = await browser.newContext();
     const unexpected = [];
     const errors = [];
     let processRequests = 0;
+    const terminationPosts = [];
     await context.addInitScript(({ organizationId }) => {
       sessionStorage.setItem("mwc.api-token", "scheduling-fixture-token");
       localStorage.setItem("mwc.locale", "en");
@@ -285,7 +291,21 @@ test("process diagnostics samples a supported ready workspace and recovers from 
         if (processRequests === 1 || processRequests === 3) {
           return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "collector unavailable" }) });
         }
-        return route.fulfill({ json: { ...processRuntime, top_processes: processRows } });
+        const rows = processRequests === 5 ? freshProcessRows : processRequests >= 6 ? postTerminationRows : processRows;
+        return route.fulfill({ json: { ...processRuntime, top_processes: rows } });
+      }
+      if (request.method() === "POST" && url.pathname === terminatePath) {
+        const payload = request.postDataJSON();
+        terminationPosts.push(payload);
+        if (payload.termination_token === staleToken) {
+          return route.fulfill({ status: 409, json: { error: {
+            code: "process_snapshot_stale",
+            message: "the process selection is no longer valid; refresh the process list",
+          } } });
+        }
+        if (payload.termination_token === freshToken) return route.fulfill({ status: 204 });
+        unexpected.push(`POST ${url.pathname} with unexpected termination token`);
+        return route.fulfill({ status: 409, json: { error: { code: "process_snapshot_stale", message: "invalid fixture token" } } });
       }
       const body = request.method() === "GET" ? fixture(url.pathname) : undefined;
       if (body === undefined) unexpected.push(`${request.method()} ${url.pathname}`);
@@ -330,6 +350,7 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     assert.match(tableText, /\bnode\b/);
     assert.match(tableText, /\b64 MiB\b/);
     assert.equal(await summary.getByText(messages.topProcessesUnavailable, { exact: true }).count(), 0);
+    assert.equal((await page.content()).includes(staleToken), false, "a one-time termination token is never rendered");
     assert.equal(processRequests, 2);
     assert.equal(await retry.isVisible(), false, "retry is hidden after a successful sample");
     const secondFailureSample = nextProcessSample();
@@ -351,6 +372,65 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     assert.equal(await table.locator("tbody").innerText(), sampledRows);
     assert.equal(await retry.isVisible(), false, "retry is hidden after recovery");
     assert.equal(processRequests, 4);
+    const firstProcessRow = table.locator("tbody tr").nth(0);
+    const secondProcessRow = table.locator("tbody tr").nth(1);
+    const terminate = firstProcessRow.getByRole("button", { name: messages.terminateProcess, exact: true });
+    await terminate.waitFor();
+    assert.equal(await secondProcessRow.getByRole("button", { name: messages.terminateProcess, exact: true }).count(), 0, "only a process with a termination ticket offers termination");
+    await terminate.click();
+    const confirmation = messages.terminateProcessConfirm
+      .replace("{{name}}", processRows[0].name)
+      .replace("{{pid}}", String(processRows[0].pid));
+    assert.ok(confirmation.includes(processRows[0].name) && confirmation.includes(String(processRows[0].pid)));
+    await firstProcessRow.getByText(confirmation, { exact: true }).waitFor();
+    const confirm = firstProcessRow.getByRole("button", { name: messages.terminateProcessConfirmButton, exact: true });
+    const cancel = firstProcessRow.getByRole("button", { name: messages.cancel, exact: true });
+    await confirm.waitFor();
+    await cancel.waitFor();
+    await cancel.click();
+    await confirm.waitFor({ state: "hidden" });
+    assert.equal(terminationPosts.length, 0, "cancelling termination sends no request");
+    await terminate.click();
+    await confirm.waitFor();
+    const terminationResponse = page.waitForResponse((response) => {
+      const request = response.request();
+      return request.method() === "POST" && new URL(request.url()).pathname === terminatePath;
+    });
+    await confirm.click();
+    const posted = await terminationResponse;
+    assert.equal(posted.status(), 409);
+    assert.deepEqual(posted.request().postDataJSON(), { termination_token: staleToken });
+    await summary.getByText(messages.terminateProcessFailed, { exact: true }).waitFor();
+    assert.equal(processRequests, 4, "a stale ticket is rejected without consuming a new sample request");
+    assert.equal(terminationPosts.length, 1, "termination is sent exactly once");
+    assert.equal(await summary.getByRole("button", { name: messages.terminateProcess, exact: true }).count(), 0, "the stale ticket is discarded after the operation");
+    assert.equal((await page.content()).includes(staleToken), false, "the stale ticket stays out of the DOM");
+    await retry.waitFor({ state: "visible" });
+    const freshSample = nextProcessSample();
+    await retry.click();
+    assert.equal((await freshSample).status(), 200);
+    await summary.getByText(messages.terminateProcessFailed, { exact: true }).waitFor({ state: "hidden" });
+    assert.equal(processRequests, 5);
+    const freshTerminate = firstProcessRow.getByRole("button", { name: messages.terminateProcess, exact: true });
+    await freshTerminate.waitFor();
+    assert.equal(await secondProcessRow.getByRole("button", { name: messages.terminateProcess, exact: true }).count(), 0);
+    await freshTerminate.click();
+    await firstProcessRow.getByText(confirmation, { exact: true }).waitFor();
+    const successResponse = page.waitForResponse((response) => {
+      const request = response.request();
+      return request.method() === "POST" && new URL(request.url()).pathname === terminatePath;
+    });
+    const resample = nextProcessSample();
+    await confirm.click();
+    const succeeded = await successResponse;
+    assert.equal(succeeded.status(), 204);
+    assert.deepEqual(succeeded.request().postDataJSON(), { termination_token: freshToken });
+    assert.equal((await resample).status(), 200);
+    await summary.getByText(messages.terminateProcessSent, { exact: true }).waitFor();
+    assert.equal(processRequests, 6);
+    assert.deepEqual(terminationPosts, [{ termination_token: staleToken }, { termination_token: freshToken }], "only the user-confirmed stale and fresh tickets are posted");
+    assert.equal(await summary.getByRole("button", { name: messages.terminateProcess, exact: true }).count(), 0, "the consumed ticket is discarded after resampling");
+    assert.equal((await page.content()).includes(staleToken) || (await page.content()).includes(freshToken), false, "termination tickets stay out of the DOM");
     assert.deepEqual(unexpected, [], "process inspection: unexpected requests");
     assert.deepEqual(errors, [], "process inspection: browser errors");
     await context.close();

@@ -58,6 +58,16 @@ pub(super) fn operational_response(error: ApiError) -> ErrorResponse {
             "workspace_not_connectable",
             "new Web Shell and SSH authorization requires a ready workspace",
         ),
+        ApiError::ProcessSnapshotStale => response(
+            StatusCode::CONFLICT,
+            "process_snapshot_stale",
+            "the process selection is no longer valid; refresh the process list",
+        ),
+        ApiError::ProcessTerminationUnavailable => response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "process_termination_unavailable",
+            "SIGTERM delivery could not be confirmed; refresh the process list before acting again",
+        ),
         ApiError::KubernetesUnavailable => response(
             StatusCode::SERVICE_UNAVAILABLE,
             "kubernetes_unavailable",

@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { Button, MessageBar, MessageBarBody, Spinner, Text } from "@fluentui/react-components";
 import type { ApiClient } from "../api";
 import type { WorkspaceProcess, WorkspaceRuntimeView } from "../types";
@@ -24,16 +24,21 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
   const [busy, setBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<{ rows: WorkspaceProcess[]; time: string }>();
   const [error, setError] = useState("");
+  const [confirming, setConfirming] = useState<WorkspaceProcess>();
+  const [notice, setNotice] = useState("");
+  const terminating = useRef(false);
   const findings = runtime?.diagnostics ?? [];
   const primary = primaryDiagnostic(findings);
   const sshTimeout = !runtime?.diagnostics && runtime?.ssh_endpoint_health === "unavailable";
   const suggested = primary ? diagnosticActionTarget(primary, inspect) : "refresh";
   const target = suggested === "resource_settings" && !settings ? "refresh" : suggested;
 
-  async function sample() {
+  async function sample(noticeAfter = "") {
     setOpen(true);
+    setConfirming(undefined);
     setBusy(true);
     setError("");
+    setNotice(noticeAfter);
     try {
       const result = await api.workspaceRuntimeProcesses(id);
       if (!result.top_processes) setError(t("topProcessesUnavailable"));
@@ -46,12 +51,42 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
   }
 
   async function recheck() {
+    setConfirming(undefined);
     setBusy(true);
     try { await refresh(); } finally { setBusy(false); }
   }
 
+  async function terminateProcess(target: WorkspaceProcess) {
+    const token = target.termination_token;
+    if (!token || busy || terminating.current) return;
+    terminating.current = true;
+    setConfirming(undefined);
+    setBusy(true);
+    setError("");
+    setNotice("");
+    setSnapshot(current => current && {
+      ...current,
+      rows: current.rows.map(row => row === target ? { ...row, termination_token: null } : row),
+    });
+    try {
+      await api.terminateWorkspaceProcess(id, token);
+      await sample(t("terminateProcessSent"));
+    } catch (failure) {
+      setSnapshot(current => current && {
+        ...current,
+        rows: current.rows.map(row => ({ ...row, termination_token: null })),
+      });
+      const status = failure instanceof Error && "status" in failure ? failure.status : undefined;
+      setError(t(status === 409 ? "terminateProcessFailed" : "terminateProcessRetry"));
+    } finally {
+      terminating.current = false;
+      setBusy(false);
+    }
+  }
+
   const run = { inspect_processes: sample, resource_settings: settings ?? recheck, view_events: events, refresh: recheck }[target];
   const retrySample = inspect && open && !!error;
+  const hasProcessActions = snapshot?.rows.some(row => !!row.termination_token) ?? false;
   return <>
     {(primary || sshTimeout) && <MessageBar intent="warning">
       <MessageBarBody>
@@ -66,12 +101,13 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
     <div className={styles.toolbarGroup}>
       <Button size="small" appearance="subtle" aria-expanded={open} onClick={() => {
         setOpen(!open);
+        setConfirming(undefined);
         if (!open && !busy) void recheck();
       }}>{t("diagnostics")}</Button>
       {open && <>
         {(!primary && !sshTimeout || run !== recheck) && <Button size="small" disabled={busy} onClick={() => void recheck()}>{t("retryRuntime")}</Button>}
         {inspect && !error && run !== sample && <Button size="small" disabled={busy} onClick={() => void sample()}>{t("diagnosticActionInspectProcesses")}</Button>}
-        <Button size="small" onClick={events}>{t("diagnosticActionViewEvents")}</Button>
+        <Button size="small" onClick={() => { setConfirming(undefined); events(); }}>{t("diagnosticActionViewEvents")}</Button>
       </>}
     </div>
     {open && <section className={styles.statusPanel} aria-label={t("diagnostics")} aria-live="polite">
@@ -79,14 +115,25 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
         {t(runtime?.ssh_endpoint_health === "available" ? "sshProbeAvailable" :
           runtime?.ssh_endpoint_health === "unavailable" ? "diagnosticSshTimeout" : "sshProbeUnknown")}
       </Text>}
+      {notice && <Text role="status">{notice}</Text>}
       {retrySample && <div className={styles.toolbarGroup}>
         <Text>{error}</Text>
         <Button size="small" disabled={busy} onClick={() => void sample()}>{t("retryProcessSampling")}</Button>
       </div>}
       {inspect && snapshot && (snapshot.rows.length ? <table>
         <caption>{t("topProcesses")} · {snapshot.time}</caption>
-        <thead><tr><th>{t("processPid")}</th><th>{t("name")}</th><th>RSS</th></tr></thead>
-        <tbody>{snapshot.rows.map(row => <tr key={row.pid}><td>{row.pid}</td><td>{row.name}</td><td>{formatBytes(row.rss_bytes)}</td></tr>)}</tbody>
+        <thead><tr><th>{t("processPid")}</th><th>{t("name")}</th><th>RSS</th>{hasProcessActions && <th>{t("actions")}</th>}</tr></thead>
+        <tbody>{snapshot.rows.map(row => <tr key={row.pid}>
+          <td>{row.pid}</td><td>{row.name}</td><td>{formatBytes(row.rss_bytes)}</td>
+          {hasProcessActions && <td>{confirming === row ? <div className={styles.toolbarGroup}>
+            <Text>{t("terminateProcessConfirm", { name: row.name, pid: row.pid })}</Text>
+            <Button size="small" appearance="primary" disabled={busy} onClick={() => void terminateProcess(row)}>{t("terminateProcessConfirmButton")}</Button>
+            <Button size="small" disabled={busy} onClick={() => setConfirming(undefined)}>{t("cancel")}</Button>
+          </div> : !!row.termination_token && <Button size="small" disabled={busy} onClick={() => {
+            setNotice("");
+            setConfirming(row);
+          }}>{t("terminateProcess")}</Button>}</td>}
+        </tr>)}</tbody>
       </table> : <Text>{t("topProcessesEmpty")}</Text>)}
     </section>}
   </>;

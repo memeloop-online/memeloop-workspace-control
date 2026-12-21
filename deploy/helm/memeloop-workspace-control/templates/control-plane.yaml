@@ -78,6 +78,10 @@ spec:
             {{- with .Values.workspace.processInspectionPods }}
             - name: MWC_PROCESS_INSPECTION_PODS
               value: {{ join "," . | quote }}
+            {{- if eq $.Values.workspace.processTermination true }}
+            - name: MWC_PROCESS_TERMINATION
+              value: "true"
+            {{- end }}
             {{- end }}
             {{- if .Values.workspace.liveMemoryResize }}
             - name: MWC_WORKSPACE_LIVE_MEMORY_RESIZE

@@ -10,6 +10,12 @@ use super::{Database, StorageError};
 
 const TICKET_BYTES: usize = 32;
 
+fn random_ticket() -> Result<String, StorageError> {
+    let mut bytes = [0; TICKET_BYTES];
+    getrandom::fill(&mut bytes).map_err(|_| StorageError::RandomSource)?;
+    Ok(URL_SAFE_NO_PAD.encode(bytes))
+}
+
 #[derive(Clone, Serialize, ToSchema)]
 pub struct IssuedWebShellTicket {
     pub ticket: String,
@@ -50,9 +56,7 @@ impl Database {
         let expires_at = now
             .checked_add(ttl_seconds)
             .ok_or(StorageError::InvalidTicketTtl)?;
-        let mut bytes = [0_u8; TICKET_BYTES];
-        getrandom::fill(&mut bytes).map_err(|_| StorageError::RandomSource)?;
-        let ticket = URL_SAFE_NO_PAD.encode(bytes);
+        let ticket = random_ticket()?;
         let ticket_hash = hash_ticket(&ticket);
         let id = Uuid::now_v7();
         match self {
@@ -129,4 +133,106 @@ where
 
 fn hash_ticket(ticket: &str) -> String {
     format!("{:x}", Sha256::digest(ticket.as_bytes()))
+}
+
+// Prefix the stored digest, not just the bearer token. Even older Web Shell
+// consumers can only match an unprefixed hex digest, never a process ticket.
+fn process_hash(token: &str) -> String {
+    format!("process:{}", hash_ticket(token))
+}
+
+impl Database {
+    pub(crate) async fn issue_process_tickets(
+        &self,
+        workspace: &crate::workspaces::Workspace,
+        actor: Uuid,
+        selections: &[String],
+        now: i64,
+    ) -> Result<Vec<String>, StorageError> {
+        if selections.is_empty() {
+            return Ok(Vec::new());
+        }
+        let tokens = selections
+            .iter()
+            .map(|selection| Ok(format!("{}.{selection}", random_ticket()?)))
+            .collect::<Result<Vec<_>, StorageError>>()?;
+        // One bounded insert per sample, not one transaction per process.
+        macro_rules! issue {
+            ($pool:expr, $installation:expr, $backend:ty) => {{
+                let mut insert = sqlx::QueryBuilder::<$backend>::new(
+                    "INSERT INTO web_shell_tickets \
+                     (id, installation_id, ticket_hash, organization_id, workspace_id, user_id, expires_at, created_at) ",
+                );
+                insert.push_values(&tokens, |mut row, token| {
+                    row.push_bind(Uuid::now_v7().to_string())
+                        .push_bind($installation.as_str())
+                        .push_bind(process_hash(token))
+                        .push_bind(workspace.organization_id.to_string())
+                        .push_bind(workspace.id.to_string())
+                        .push_bind(actor.to_string())
+                        .push_bind(now + 60)
+                        .push_bind(now);
+                });
+                let mut tx = $pool.begin().await?;
+                sqlx::query(
+                    "DELETE FROM web_shell_tickets WHERE installation_id = $1 \
+                     AND expires_at <= $2 AND ticket_hash LIKE 'process:%'",
+                )
+                .bind($installation.as_str())
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+                insert.build().execute(&mut *tx).await?;
+                tx.commit().await?;
+            }};
+        }
+        match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => issue!(pool, installation_id, sqlx::Sqlite),
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => issue!(pool, installation_id, sqlx::Postgres),
+        }
+        Ok(tokens)
+    }
+
+    pub(crate) async fn consume_process_ticket(
+        &self,
+        token: &str,
+        actor: Uuid,
+        workspace: Uuid,
+        now: i64,
+    ) -> Result<bool, StorageError> {
+        const DELETE: &str = "DELETE FROM web_shell_tickets WHERE installation_id = $1 \
+             AND ticket_hash = $2 AND user_id = $3 AND workspace_id = $4 \
+             AND consumed_at IS NULL AND expires_at > $5";
+        let hash = process_hash(token);
+        macro_rules! consume {
+            ($pool:expr, $installation:expr) => {
+                sqlx::query(DELETE)
+                    .bind($installation.as_str())
+                    .bind(hash)
+                    .bind(actor.to_string())
+                    .bind(workspace.to_string())
+                    .bind(now)
+                    .execute($pool)
+                    .await?
+                    .rows_affected()
+            };
+        }
+        let deleted = match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => consume!(pool, installation_id),
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => consume!(pool, installation_id),
+        };
+        Ok(deleted == 1)
+    }
 }

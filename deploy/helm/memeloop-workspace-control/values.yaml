@@ -58,6 +58,8 @@ workspace:
   liveMemoryResize: false
   # Optional named workspace Pods only. Enables Kubernetes exec on these Pods.
   processInspectionPods: []
+  # Allow manual SIGTERM for sampled user processes on the same named Pods only.
+  processTermination: false
   # Default CSI class for temporary build and cache storage.
   scratchStorageClassName: mwc-local-scratch
   # Optional same-node TopoLVM class for explicit Start when an unused default

@@ -84,7 +84,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         plugins,
     )?;
     state.set_job_wakeup(job_wakeup.clone());
-    configure_process_inspection(&mut state, stream_client);
+    configure_process_inspection(&mut state, stream_client)?;
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     state.set_workspace_cluster_access(workspace_cluster_access);
     let ssh_endpoint_health_handle = observations.as_ref().map(|observations| {
@@ -369,10 +369,17 @@ fn app_state(
     Ok(state)
 }
 
-fn configure_process_inspection(state: &mut AppState, client: Option<kube::Client>) {
+fn configure_process_inspection(
+    state: &mut AppState,
+    client: Option<kube::Client>,
+) -> io::Result<()> {
     if let (Some(client), Ok(pods)) = (client, std::env::var("MWC_PROCESS_INSPECTION_PODS")) {
         state.enable_process_inspection(client, &pods);
+        if env_bool("MWC_PROCESS_TERMINATION", false)? {
+            state.enable_process_termination();
+        }
     }
+    Ok(())
 }
 
 fn configure_ssh_node_hosts(
