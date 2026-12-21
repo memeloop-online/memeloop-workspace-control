@@ -219,7 +219,24 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
 }
 
 #[test]
+fn denied_exporter_write_preserves_http_status_without_admission_details() {
+    let status = serde_json::from_value(json!({
+        "status": "Failure", "code": 403, "reason": "Forbidden", "message": "private diagnostic"
+    }))
+    .unwrap();
+    let error = MoveError::Write(kube::Error::Api(Box::new(status)));
+    assert!(!error.retryable_observation());
+    assert_eq!(
+        error.to_string(),
+        "Kubernetes storage move write failed (HTTP 403)"
+    );
+}
+
+#[test]
 fn only_transient_observation_errors_can_defer_rollback() {
+    let disconnect = || kube::Error::Service("client error (SendRequest)".into());
+    assert!(MoveError::Observe(disconnect()).retryable_observation());
+    assert!(!MoveError::Write(disconnect()).retryable_observation());
     for (code, retryable) in [
         (403, false),
         (404, false),

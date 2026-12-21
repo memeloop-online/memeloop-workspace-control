@@ -84,7 +84,7 @@ impl WorkspaceReconcileHandler {
             }
             let now = unix_timestamp()?;
             return self
-                .observe_workspace(workspace, true)
+                .observe_workspace(workspace, job, true)
                 .await
                 .map_err(|error| {
                     let error = match error {
@@ -104,7 +104,7 @@ impl WorkspaceReconcileHandler {
 
         if startup_checkpoint_matches(workspace, job, unix_timestamp()?) {
             return self
-                .observe_workspace(workspace, false)
+                .observe_workspace(workspace, job, false)
                 .await
                 .map_err(|error| checkpoint_error(error, job, workspace, None));
         }
@@ -135,7 +135,11 @@ impl WorkspaceReconcileHandler {
         // Public mapping discovery is refreshed alongside observation, so a slow
         // ConfigMap write cannot postpone recording an already-ready workspace.
         let (observation, metadata) = tokio::join!(
-            Box::pin(self.observe_workspace(workspace, workspace.state == WorkspaceState::Ready)),
+            Box::pin(self.observe_workspace(
+                workspace,
+                job,
+                workspace.state == WorkspaceState::Ready
+            )),
             Box::pin(
                 self.coordinator
                     .apply_port_mapping_metadata(workspace, &port_mappings)
@@ -461,6 +465,7 @@ impl WorkspaceReconcileHandler {
     async fn observe_workspace(
         &self,
         workspace: &Workspace,
+        job: &ClaimedJob,
         runtime_observation: bool,
     ) -> Result<(), JobHandlerError> {
         match workspace.state {
@@ -469,7 +474,18 @@ impl WorkspaceReconcileHandler {
             | WorkspaceState::Restarting => {
                 if !self
                     .has_workspace_connection(workspace, runtime_observation)
-                    .await?
+                    .await
+                    .map_err(|error| match error {
+                        ReconcileError::Kubernetes(error)
+                            if job.kind == "workspace_storage_shrink"
+                                && workspace.state == WorkspaceState::Starting =>
+                        {
+                            storage_shrink::move_observation_error(
+                                crate::kubernetes::MoveError::Observe(error),
+                            )
+                        }
+                        error => job_error(error),
+                    })?
                 {
                     self.coordinator
                         .recover_scratch_scheduling(workspace, runtime_observation)
@@ -529,7 +545,7 @@ impl WorkspaceReconcileHandler {
         &self,
         workspace: &Workspace,
         runtime_observation: bool,
-    ) -> Result<bool, JobHandlerError> {
+    ) -> Result<bool, ReconcileError> {
         if runtime_observation {
             self.coordinator
                 .has_running_workspace_connection(workspace)
@@ -537,7 +553,6 @@ impl WorkspaceReconcileHandler {
         } else {
             self.coordinator.has_observed_replicas(workspace, 1).await
         }
-        .map_err(job_error)
     }
 
     async fn reconcile_deletion(&self, workspace: &Workspace) -> Result<(), JobHandlerError> {
