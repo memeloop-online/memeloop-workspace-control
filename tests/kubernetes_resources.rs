@@ -2413,9 +2413,8 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
     workspace.scratch_volume_binding = Some(binding);
     let names = runtime_names(&workspace);
 
-    let separate_pod = builder()
-        .build(&separate)
-        .unwrap()
+    let separate_resources = builder().build(&separate).unwrap();
+    let separate_pod = separate_resources
         .stateful_set
         .spec
         .unwrap()
@@ -2424,10 +2423,34 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
         .unwrap();
     let resources = builder().build(&workspace).unwrap();
     assert!(resources.scratch_claim.is_none());
+    for key in ["buildkit-subuid", "buildkit-subgid"] {
+        assert!(
+            !separate_resources
+                .workspace_config
+                .data
+                .as_ref()
+                .unwrap()
+                .contains_key(key)
+        );
+        assert_eq!(
+            resources.workspace_config.data.as_ref().unwrap()[key],
+            "user:1:999\nuser:1001:64535\n"
+        );
+    }
     let stateful_set = resources.stateful_set.spec.unwrap();
     assert!(stateful_set.volume_claim_templates.is_none());
     let pod = stateful_set.template.spec.unwrap();
+    assert_eq!(pod.host_users, Some(false));
+    assert_eq!(separate_pod.host_users, None);
     let volumes = pod.volumes.as_ref().unwrap();
+    let config = volumes
+        .iter()
+        .find(|v| v.name == "workspace-config")
+        .unwrap();
+    assert_eq!(
+        config.config_map.as_ref().unwrap().name,
+        names.resources.workspace_config
+    );
     assert!(
         volumes
             .iter()
@@ -2466,7 +2489,26 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
         assert_eq!(before.name, after.name);
         let before_mounts = before.volume_mounts.as_ref().unwrap();
         let after_mounts = after.volume_mounts.as_ref().unwrap();
-        assert_eq!(before_mounts.len(), after_mounts.len());
+        let buildkit = after.name == "buildkitd";
+        assert_eq!(
+            before_mounts.len() + if buildkit { 2 } else { 0 },
+            after_mounts.len()
+        );
+        if buildkit {
+            for file in ["subuid", "subgid"] {
+                let path = format!("/etc/{file}");
+                let mapping = after_mounts.iter().find(|m| m.mount_path == path).unwrap();
+                assert_eq!(mapping.name, "workspace-config");
+                assert_eq!(mapping.read_only, Some(true));
+                assert_eq!(mapping.sub_path, Some(format!("buildkit-{file}")));
+            }
+        }
+        if after.name == "workspace-scratch-init" {
+            let script = &after.args.as_ref().unwrap()[0];
+            assert!(script.contains("$scratch_root/build-cache-userns/tmp"));
+            assert!(!script.contains("$scratch_root/build-cache/"));
+            assert!(!script.contains("$scratch_root/build-cache\""));
+        }
         for (before, after) in before_mounts.iter().zip(after_mounts) {
             assert_eq!(before.mount_path, after.mount_path);
             assert_eq!(before.read_only, after.read_only);
@@ -2486,7 +2528,8 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
             let expected = before
                 .sub_path
                 .as_deref()
-                .map_or_else(|| prefix.to_owned(), |path| format!("{prefix}/{path}"));
+                .map_or_else(|| prefix.to_owned(), |path| format!("{prefix}/{path}"))
+                .replace("/build-cache", "/build-cache-userns");
             assert_eq!(
                 after.sub_path.as_deref(),
                 Some(expected.as_str()),
@@ -2497,4 +2540,53 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
         }
     }
     assert_eq!(home_mounts, 1);
+    let mut disabled = workspace.clone();
+    disabled.template.buildkit = false;
+    let disabled = builder().build(&disabled).unwrap();
+    assert!(
+        !disabled
+            .workspace_config
+            .data
+            .unwrap()
+            .keys()
+            .any(|key| key.starts_with("buildkit-"))
+    );
+    let mut managed = workspace.clone();
+    managed.template.runtime_class_name = Some("mwc-native".into());
+    let managed = builder()
+        .build(&managed)
+        .unwrap()
+        .stateful_set
+        .spec
+        .unwrap()
+        .template
+        .spec
+        .unwrap();
+    for (name, path) in [
+        ("workspace", "/run/mwc-buildkit"),
+        ("buildkitd", "/var/lib/mwc-buildkit"),
+        ("buildkitd", "/home/user/.local/share/buildkit"),
+    ] {
+        let container = managed
+            .containers
+            .iter()
+            .find(|container| container.name == name)
+            .unwrap();
+        assert!(container.volume_mounts.iter().flatten().any(|mount| {
+            mount.mount_path == path
+                && mount.name == "workspace-data"
+                && mount.sub_path.as_deref() == Some("temporary/data/build-cache-userns")
+        }));
+    }
+    let mut drifted = workspace.clone();
+    drifted.scratch_volume_binding.as_mut().unwrap().claim_uid = "other".into();
+    assert!(builder().build(&drifted).is_err());
+    let mut drifted = workspace;
+    drifted
+        .scratch_volume_binding
+        .as_mut()
+        .unwrap()
+        .capacity_gib += 1;
+    drifted.template.storage_policy.temporary_storage_gib += 1;
+    assert!(builder().build(&drifted).is_err());
 }

@@ -266,7 +266,11 @@ fn render_pod<'a>(
             volumes.push(
                 json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name}}),
             );
-            mounts.push(json!({"name":role,"mountPath":format!("/{role}-volume")}));
+            let mut mount = json!({"name":role,"mountPath":format!("/{role}-volume")});
+            if operation.request.local_project().is_some() {
+                mount["subPath"] = json!(role);
+            }
+            mounts.push(mount);
         } else {
             volumes.push(json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name,"readOnly":true}}));
             mounts.push(json!({"name":role,"mountPath":format!("/{role}-volume"),"readOnly":true}));
@@ -289,10 +293,27 @@ fn render_pod<'a>(
     if !env.is_empty() {
         container["env"] = json!(env);
     }
-    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{
+    let mut manifest = json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{
         "restartPolicy":"Never", "activeDeadlineSeconds":86400, "terminationGracePeriodSeconds":1,
         "nodeSelector":selector, "automountServiceAccountToken":false, "enableServiceLinks":false,
         "securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},
         "containers":[container], "volumes":volumes
-    }})).map_err(safe_error)
+    }});
+    if operation.request.local_project().is_some() {
+        let limit = operation
+            .project_idmap_max
+            .ok_or("missing project mapping proof")?;
+        if script != "storage_delta.py" {
+            return Err("local project requires the verified file delta".into());
+        }
+        manifest["spec"]["hostUsers"] = json!(!importing);
+        manifest["spec"]["containers"][0]["command"] = json!([
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            super::project_ids::GUARD,
+            limit.to_string()
+        ]);
+    }
+    serde_json::from_value(manifest).map_err(safe_error)
 }

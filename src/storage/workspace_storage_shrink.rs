@@ -25,6 +25,54 @@ use crate::{
 pub struct StorageMoveRequest {
     pub node_pool: String,
     pub node_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_project: Option<LocalProjectTarget>,
+}
+
+/// Operator-prepared, exclusively handed off to the final file delta.
+/// `home_gib` is the shared capacity; both bindings refer to this one PVC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub struct LocalProjectTarget {
+    pub source_home_uid: String,
+    pub source_temporary_uid: String,
+    pub claim_name: String,
+    pub claim_uid: String,
+    pub pv_name: String,
+    pub pv_uid: String,
+    pub path: String,
+}
+
+impl LocalProjectTarget {
+    fn valid(&self) -> bool {
+        // storage_delta.py canonicalizes claim UUIDs before emitting its proof.
+        [
+            &self.source_home_uid,
+            &self.source_temporary_uid,
+            &self.claim_uid,
+        ]
+        .into_iter()
+        .all(|uid| Uuid::parse_str(uid).is_ok_and(|id| id.to_string() == *uid))
+            && !self.pv_uid.trim().is_empty()
+            && self.source_home_uid != self.source_temporary_uid
+            && self.claim_uid != self.source_home_uid
+            && self.claim_uid != self.source_temporary_uid
+            && [&self.claim_name, &self.pv_name].iter().all(|name| {
+                !name.is_empty()
+                    && name.split('.').all(|part| {
+                        !part.is_empty()
+                            && !part.starts_with('-')
+                            && !part.ends_with('-')
+                            && part
+                                .bytes()
+                                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                    })
+            })
+            && self
+                .path
+                .strip_prefix('/')
+                .is_some_and(|path| path.split('/').all(|part| !matches!(part, "" | "." | "..")))
+    }
 }
 
 impl StorageMoveRequest {
@@ -54,6 +102,10 @@ pub struct StorageShrinkRequest {
 }
 
 impl StorageShrinkRequest {
+    pub(crate) fn local_project(&self) -> Option<&LocalProjectTarget> {
+        self.move_to.as_ref()?.local_project.as_ref()
+    }
+
     pub fn validate(&self, workspace: &Workspace) -> Result<(), StorageError> {
         if self.upgrade_scratch_runtime {
             if self.move_to.is_some()
@@ -76,6 +128,11 @@ impl StorageShrinkRequest {
         }
         if self.move_to.is_some() {
             if self.reclaim_source
+                || self.local_project().is_some_and(|target| {
+                    !target.valid()
+                        || self.home_gib.is_none()
+                        || self.temporary_storage_gib.is_some()
+                })
                 || [self.home_gib, self.temporary_storage_gib]
                     .into_iter()
                     .flatten()
@@ -267,6 +324,10 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) move_seed_complete: bool,
+    /// Inclusive numeric ID ceiling actually tested on both project subpaths.
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_idmap_max: Option<u32>,
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_cutover_deadline: Option<i64>,
@@ -958,6 +1019,26 @@ impl StorageShrinkOperation {
     ) -> Result<Self, StorageError> {
         let mut recorded = self.clone();
         let previous: Self = serde_json::from_str(previous_json)?;
+        if self.project_idmap_max != previous.project_idmap_max
+            && !(previous.project_idmap_max.is_none()
+                && self.request.local_project().is_some()
+                && previous.phase == StorageShrinkPhase::Queued
+                && self.phase == StorageShrinkPhase::Queued
+                && self.project_idmap_max.is_some_and(|max| max >= 65535)
+                && matches!(update, ShrinkWorkspaceUpdate::None))
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
+        if (previous.request.local_project().is_some() || self.request.local_project().is_some())
+            && (previous.request != self.request
+                || self.block_transfer.is_some()
+                || !self.home.preserves_recorded_volumes(&previous.home)
+                || !self
+                    .temporary
+                    .preserves_recorded_volumes(&previous.temporary))
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if self.block_transfer_challenge != previous.block_transfer_challenge {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
@@ -1002,6 +1083,12 @@ impl StorageShrinkOperation {
         let freezing = previous.phase == StorageShrinkPhase::Queued
             && self.phase == StorageShrinkPhase::Stopping
             && matches!(update, ShrinkWorkspaceUpdate::Stopping);
+        if freezing
+            && self.request.local_project().is_some()
+            && previous.project_idmap_max.is_none()
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if self.request != previous.request
             || self.move_placement != previous.move_placement
             || self.move_node_selector != previous.move_node_selector
@@ -1254,6 +1341,9 @@ impl StorageShrinkOperation {
     }
 
     pub(crate) fn status_for_storage_reader(mut self, operator: bool) -> Self {
+        if !operator && let Some(target) = &mut self.request.move_to {
+            target.local_project = None;
+        }
         if !operator || self.phase != StorageShrinkPhase::Copying || self.block_transfer.is_none() {
             self.block_transfer_challenge = None;
         }
@@ -1302,6 +1392,7 @@ impl StorageShrinkOperation {
             block_transfer_challenge: None,
             move_seeds: BTreeMap::new(),
             move_seed_complete: false,
+            project_idmap_max: None,
             move_cutover_deadline: None,
             scratch_layout_token: None,
             scratch_layout_restored: false,
@@ -1529,8 +1620,70 @@ fn validate_scratch_runtime_reuse(
     Ok(())
 }
 
+impl StorageShrinkOperation {
+    pub(crate) fn validate_project_bindings(&self) -> Result<(), StorageError> {
+        let invalid = || StorageError::InvalidWorkspaceStorageMove;
+        let target = self.request.local_project().ok_or_else(invalid)?;
+        let size = self.request.home_gib.ok_or_else(invalid)?;
+        let binding = self.home.destination.as_ref().ok_or_else(invalid)?;
+        if !target.valid()
+            || !binding.is_valid()
+            || binding.claim_name != target.claim_name
+            || binding.claim_uid != target.claim_uid
+            || binding.capacity_gib != size
+            || self.temporary.destination.as_ref() != Some(binding)
+            || self.request.temporary_storage_gib.is_some()
+            || self.request.reclaim_source
+            || self.block_transfer.is_some()
+        {
+            return Err(invalid());
+        }
+        let mut pvs = std::collections::BTreeSet::new();
+        let mut handles = std::collections::BTreeSet::new();
+        for (volume, uid) in [
+            (&self.home, &target.source_home_uid),
+            (&self.temporary, &target.source_temporary_uid),
+        ] {
+            let source = volume.source.as_ref().ok_or_else(invalid)?;
+            let pv = volume.source_volume.as_ref().ok_or_else(invalid)?;
+            if !source.is_valid()
+                || source.claim_uid != *uid
+                || source.namespace != binding.namespace
+                || source.claim_name == binding.claim_name
+                || pv.csi_driver != "topolvm.io"
+                || pv.pv_uid.is_empty()
+                || pv.pv_uid == target.pv_uid
+                || pv.pv_name == target.pv_name
+                || !pvs.insert(&pv.pv_uid)
+                || pv.csi_volume_handle.is_empty()
+                || !handles.insert(&pv.csi_volume_handle)
+                || volume.destination_volume.is_some()
+                || volume.target_gib != Some(size)
+            {
+                return Err(invalid());
+            }
+        }
+        Ok(())
+    }
+}
+
 fn validate_move_pair(operation: &StorageShrinkOperation) -> Result<(), StorageError> {
     let invalid = || StorageError::InvalidWorkspaceStorageMove;
+    if operation.request.local_project().is_some() {
+        operation.validate_project_bindings()?;
+        if operation.project_idmap_max.is_none() {
+            return Err(invalid());
+        }
+        if [&operation.home, &operation.temporary].iter().any(|v| {
+            !v.verified
+                || v.digest
+                    .as_ref()
+                    .is_none_or(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
+        }) {
+            return Err(invalid());
+        }
+        return Ok(());
+    }
     let mut claim_uids = std::collections::BTreeSet::new();
     let mut pv_uids = std::collections::BTreeSet::new();
     let mut handles = std::collections::BTreeSet::new();

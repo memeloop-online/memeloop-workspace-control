@@ -46,14 +46,23 @@ pub(super) struct WorkspacePod<'a> {
     pub login_user: &'a str,
     pub home: &'a str,
     template: &'a WorkspaceTemplateSpec,
+    pub(super) shared_claim: bool,
 }
 
 impl<'a> WorkspacePod<'a> {
+    pub fn from_workspace(workspace: &'a crate::workspaces::Workspace) -> Self {
+        Self {
+            shared_claim: super::workload::shared_home_scratch_claim(workspace),
+            ..Self::from_template(&workspace.template)
+        }
+    }
+
     pub fn from_template(template: &'a WorkspaceTemplateSpec) -> Self {
         Self {
             login_user: &template.workspace_user,
             home: &template.workspace_home,
             template,
+            shared_claim: false,
         }
     }
 
@@ -152,7 +161,9 @@ impl<'a> WorkspacePod<'a> {
             name: "workspace-scratch-init".to_owned(),
             image: Some(image.to_owned()),
             command: Some(vec!["sh".to_owned(), "-c".to_owned()]),
-            args: Some(vec![scratch_init_script().to_owned()]),
+            args: Some(vec![
+                scratch_init_script().replace("@BUILD_CACHE@", self.buildkit_cache()),
+            ]),
             env: Some(vec![
                 env("MWC_WORKSPACE_USER", self.login_user),
                 env(
@@ -231,8 +242,17 @@ impl<'a> WorkspacePod<'a> {
     }
 
     pub fn buildkit_container(&self, image: &str) -> Option<Container> {
-        buildkit::container(self.has_buildkit(), image, self.cpu_request_millis(250))
-            .map(|container| self.scratch_runtime_container(container))
+        buildkit::container(*self, image).map(|container| self.scratch_runtime_container(container))
+    }
+
+    pub(super) fn buildkit_cache(self) -> &'static str {
+        // RootlessKit's old subordinate IDs are not the pod userns mapping.
+        // Isolate the entire daemon root, client and tmp; never chown the old tree.
+        if self.shared_claim {
+            "build-cache-userns"
+        } else {
+            "build-cache"
+        }
     }
 
     pub fn pod_security_context(&self) -> Option<k8s_openapi::api::core::v1::PodSecurityContext> {
@@ -379,7 +399,7 @@ impl<'a> WorkspacePod<'a> {
         if self.has_buildkit() {
             mounts.push(scratch_sub_path_mount(
                 BUILDKIT_VOLUME_MOUNT,
-                buildkit::CACHE_SUB_PATH,
+                self.buildkit_cache(),
             ));
         }
         if let Some(uid) = self.stock_codex_daemon_uid() {
@@ -436,8 +456,8 @@ fi
 prepare_directory "$scratch_root/workspace-cache" "$MWC_WORKSPACE_USER" "$workspace_group"
 prepare_directory "$scratch_root/codex-session-scratch" "$MWC_WORKSPACE_USER" "$workspace_group"
 if [ "$MWC_BUILDKIT_ENABLED" = true ]; then
-    prepare_directory "$scratch_root/build-cache" 1000 1000
-    prepare_directory "$scratch_root/build-cache/tmp" 1000 1000
+    prepare_directory "$scratch_root/@BUILD_CACHE@" 1000 1000
+    prepare_directory "$scratch_root/@BUILD_CACHE@/tmp" 1000 1000
 fi
 "#
 }

@@ -19,7 +19,17 @@ impl WorkspaceReconcileHandler {
             .storage_move_source_node(workspace, operation)
             .await
             .map_err(move_observation_error)?;
-        if let Some(name) = transfer
+        if operation.request.local_project().is_some() {
+            if transfer.is_some() || operation.block_transfer.is_some() {
+                return Err(job_error(
+                    "local project migration cannot use a block transfer",
+                ));
+            }
+            self.coordinator
+                .adopt_project_target(workspace, operation)
+                .await
+                .map_err(move_observation_error)?;
+        } else if let Some(name) = transfer
             .as_deref()
             .or_else(|| operation.block_transfer.as_ref().map(|t| t.name.as_str()))
         {
@@ -44,6 +54,15 @@ impl WorkspaceReconcileHandler {
             .map_err(move_observation_error)?
         {
             return pending("waiting for the SSH Service entry node to be confirmed");
+        }
+        if operation.request.local_project().is_some() {
+            // No create, seed PVC or block receipt. The administrator has finished
+            // writing both subdirectories. Only the stopped delta can verify them.
+            return self
+                .database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error);
         }
         if first_online_prepare {
             // Pin both the native and external decisions before any create.
@@ -70,17 +89,67 @@ impl WorkspaceReconcileHandler {
             .map_err(job_error)
     }
 
+    async fn prepare_local_project_move(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        provisioning: bool,
+    ) -> Result<(), JobHandlerError> {
+        if operation.project_idmap_max.is_none() {
+            let previous = operation.helper_pod_uids.len();
+            let result = self
+                .coordinator
+                .preflight_project_ids(workspace, operation)
+                .await;
+            if let Ok(Some(limit)) = &result {
+                operation.project_idmap_max = Some(*limit);
+                operation.move_seed_complete = true;
+            }
+            if previous != operation.helper_pod_uids.len() || operation.project_idmap_max.is_some()
+            {
+                self.database
+                    .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                    .await
+                    .map_err(job_error)?;
+            }
+            result.map_err(move_observation_error)?;
+            return pending("checking numeric ownership against both project ID mappings");
+        }
+        if !operation.helper_pod_uids.is_empty() {
+            if !self
+                .coordinator
+                .remove_shrink_helpers(workspace, operation)
+                .await
+                .map_err(job_error)?
+            {
+                return pending("unmounting project ID mapping probes");
+            }
+            operation.helper_pod_uids.clear();
+        }
+        if !provisioning {
+            self.coordinator
+                .observe_project_target(workspace, operation)
+                .await
+                .map_err(move_observation_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare_storage_move(
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
         now: i64,
     ) -> Result<(), JobHandlerError> {
-        if operation.home.destination.is_none() {
+        let provisioning = operation.home.destination.is_none();
+        if provisioning {
             self.provision_move_destinations(workspace, operation)
                 .await?;
         }
-        if operation.block_transfer.is_some() {
+        if operation.request.local_project().is_some() {
+            self.prepare_local_project_move(workspace, operation, provisioning)
+                .await?;
+        } else if operation.block_transfer.is_some() {
             if !self
                 .coordinator
                 .observe_block_transfer(workspace, operation, unix_timestamp()?)
@@ -239,7 +308,10 @@ impl WorkspaceReconcileHandler {
         operation: &StorageShrinkOperation,
     ) -> Result<bool, JobHandlerError> {
         let mut gone = true;
-        if operation.resume && operation.block_transfer.is_none() {
+        if operation.resume
+            && operation.block_transfer.is_none()
+            && operation.request.local_project().is_none()
+        {
             for role in ["home", "temporary"] {
                 if volume(operation, role).source.is_none() {
                     continue;
@@ -265,7 +337,9 @@ impl WorkspaceReconcileHandler {
             self.coordinator
                 .observe_block_transfer(workspace, operation, now)
                 .await
-        } else if operation.move_cutover_deadline.is_some() {
+        } else if operation.move_cutover_deadline.is_some()
+            || operation.request.local_project().is_some()
+        {
             self.coordinator
                 .advance_move_delta(workspace, operation)
                 .await
@@ -304,6 +378,9 @@ impl WorkspaceReconcileHandler {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, JobHandlerError> {
+        if operation.request.local_project().is_some() {
+            return Ok(true); // Administrator-owned Retain target, even on preflight failure.
+        }
         if operation.block_transfer.is_some() {
             // Expiry or lost contact is not evidence that a node writer closed.
             // Leave both replacement claims for explicit administrator cleanup.

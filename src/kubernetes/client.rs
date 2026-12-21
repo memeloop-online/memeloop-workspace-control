@@ -217,6 +217,14 @@ impl KubernetesCoordinator {
         self.builder
             .verify_delete_ownership(&pod.metadata, workspace.id)?;
         Ok(expected == 1
+            && (!super::workload::shared_home_scratch_claim(workspace)
+                || (pod.spec.as_ref().and_then(|spec| spec.host_users) == Some(false)
+                    && stateful_set
+                        .spec
+                        .as_ref()
+                        .and_then(|s| s.template.spec.as_ref())
+                        .and_then(|spec| spec.host_users)
+                        == Some(false)))
             && current_workspace_pod(
                 &stateful_set,
                 &pod,

@@ -105,6 +105,7 @@ use super::{
         DatabaseMode,
         crate::storage::Principal,
         crate::storage::StorageMoveRequest,
+        crate::storage::LocalProjectTarget,
         crate::storage::StorageMoveProgress,
         crate::storage::StorageMoveProgressStage,
         crate::storage::StorageShrinkRequest,

@@ -29,8 +29,12 @@ const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 
 #[path = "storage_shrink/block_transfer.rs"]
 mod block_transfer;
+#[path = "storage_shrink/local_project.rs"]
+mod local_project;
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
+#[path = "storage_shrink/project_ids.rs"]
+mod project_ids;
 pub(super) use move_controller::topolvm_node;
 #[path = "storage_shrink/move_delta.rs"]
 mod move_delta;
@@ -249,8 +253,8 @@ impl KubernetesCoordinator {
             let (requested, applied) =
                 super::super::storage_growth::claim_sizes(&claim, &binding.claim_uid)
                     .map_err(|_| invalid())?;
-            let minimum = binding.capacity_gib * (1 << 30);
-            if requested < minimum || applied < minimum {
+            let shared = workspace.home_volume_binding.as_ref() == Some(binding);
+            if !scratch_capacity_matches(binding.capacity_gib, requested, applied, shared) {
                 return Err(invalid());
             }
         }
@@ -565,6 +569,7 @@ impl KubernetesCoordinator {
         operation: &mut StorageShrinkOperation,
         include_sources: bool,
     ) -> Result<(), String> {
+        let project = operation.request.local_project().is_some();
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
             workspace.runtime.namespace(),
@@ -573,7 +578,8 @@ impl KubernetesCoordinator {
             ("home", &mut operation.home),
             ("temporary", &mut operation.temporary),
         ] {
-            if let Some(target_gib) = selected.target_gib
+            if !project
+                && let Some(target_gib) = selected.target_gib
                 && selected.destination.is_none()
             {
                 let name = format!("shrink-{}-{role}", operation.id.simple());
@@ -616,7 +622,7 @@ impl KubernetesCoordinator {
                     true,
                 ),
             ] {
-                if !destination && !include_sources {
+                if destination && project || !destination && !include_sources {
                     continue;
                 }
                 let (Some(binding), None) = (binding, identity.as_ref()) else {
@@ -674,7 +680,8 @@ impl KubernetesCoordinator {
         for operation in operations {
             // Failed external writers are outside Kubernetes Pod lifetime.
             // Their targets require explicit release by the node administrator.
-            let keep_targets = operation.block_transfer.is_some() && !operation.switched;
+            let keep_targets = operation.request.local_project().is_some()
+                || operation.block_transfer.is_some() && !operation.switched;
             for volume in [&operation.home, &operation.temporary] {
                 for (binding, identity) in [
                     (volume.source.as_ref(), volume.source_volume.as_ref()),
@@ -1520,14 +1527,18 @@ impl KubernetesCoordinator {
             return Ok(true);
         }
         if operation.request.move_to.is_some() {
-            if operation.move_cutover_deadline.is_some()
+            if (operation.move_cutover_deadline.is_some()
+                || operation.request.local_project().is_some())
                 && !self
                     .remove_move_delta_policies(workspace, operation)
                     .await?
             {
                 return Ok(false);
             }
-            return self.remove_move_support(workspace, operation).await;
+            let removed = self.remove_move_support(workspace, operation).await?;
+            if !removed || operation.request.local_project().is_none() {
+                return Ok(removed);
+            }
         }
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
@@ -1687,6 +1698,18 @@ fn parse_usage_evidence(status: Option<&PodStatus>) -> Result<ShrinkUsage, Strin
     serde_json::from_str(message).map_err(|_| "copy Pod returned invalid usage evidence".to_owned())
 }
 
+fn scratch_capacity_matches(gib: u64, requested: u64, applied: u64, shared: bool) -> bool {
+    let Some(bytes) = gib.checked_mul(1 << 30) else {
+        return false;
+    };
+    if shared {
+        // The same PVC is the workspace's entire billed disk budget.
+        requested == bytes && applied == bytes
+    } else {
+        requested >= bytes && applied >= bytes
+    }
+}
+
 fn binding_from_claim(
     claim: &PersistentVolumeClaim,
     workspace: &Workspace,
@@ -1733,6 +1756,7 @@ fn validate_helper_spec(actual: &Pod, desired: &Pod) -> Result<(), String> {
             .as_ref()
             .is_some_and(|containers| !containers.is_empty())
         || actual_spec.automount_service_account_token != Some(false)
+        || desired_spec.host_users.is_some() && actual_spec.host_users != desired_spec.host_users
         || actual_spec.volumes != desired_spec.volumes
         || actual_spec.security_context != desired_spec.security_context
         || actual_spec.host_network.unwrap_or(false)

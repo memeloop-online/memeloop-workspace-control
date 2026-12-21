@@ -187,6 +187,14 @@ pub(super) fn workspace_config(
     };
     if pod.has_buildkit() {
         data.insert("buildkitd.toml".to_owned(), buildkit::CONFIG.to_owned());
+        if pod.shared_claim {
+            for file in buildkit::ID_FILES {
+                data.insert(
+                    format!("buildkit-{file}"),
+                    buildkit::SUBORDINATE_IDS.to_owned(),
+                );
+            }
+        }
     }
     ConfigMap {
         metadata: namespaced_metadata(

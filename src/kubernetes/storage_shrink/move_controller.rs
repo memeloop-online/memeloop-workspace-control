@@ -40,7 +40,9 @@ impl KubernetesCoordinator {
             source_node = Some(node);
         }
         let source_node = source_node.ok_or("source Home volume is missing")?;
-        if source_node == move_target_node(operation)? {
+        if source_node == move_target_node(operation)?
+            && operation.request.local_project().is_none()
+        {
             return Err("source and destination nodes must differ for a storage move".into());
         }
         Ok(source_node)
@@ -419,6 +421,9 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<(), MoveError> {
+        if operation.request.local_project().is_some() {
+            return self.observe_project_target(workspace, operation).await;
+        }
         for (_, volume) in selected_volumes(operation) {
             let destination = side_binding(Side::Import, volume)?;
             let identity = volume

@@ -14,6 +14,7 @@ fn operation(with_tmp: bool) -> StorageShrinkOperation {
             reclaim_source: false,
             upgrade_scratch_runtime: false,
             move_to: Some(StorageMoveRequest {
+                local_project: None,
                 node_pool: "development".to_owned(),
                 node_name: "chenhouse".to_owned(),
             }),
@@ -40,6 +41,70 @@ fn operation(with_tmp: bool) -> StorageShrinkOperation {
 }
 
 #[test]
+fn project_delta_mounts_only_the_role_subdirectory_on_import() {
+    use super::super::move_manifests::{DeltaVolume, delta_move_pod};
+    let mut op = operation(true);
+    op.project_idmap_max = Some(262143);
+    op.request.move_to.as_mut().unwrap().local_project = Some(crate::storage::LocalProjectTarget {
+        source_home_uid: "uid-home-source".into(),
+        source_temporary_uid: "uid-temporary-source".into(),
+        claim_name: "shared".into(),
+        claim_uid: "shared-uid".into(),
+        pv_name: "local".into(),
+        pv_uid: "pv-uid".into(),
+        path: "/projects/a".into(),
+    });
+    for v in [&mut op.home, &mut op.temporary] {
+        let dest = v.destination.as_mut().unwrap();
+        dest.claim_name = "shared".into();
+        dest.claim_uid = "shared-uid".into();
+    }
+    for role in DeltaVolume::ALL {
+        for side in [Side::Import, Side::Export] {
+            let plan = MovePod {
+                side,
+                node: "chenhouse",
+                peer_ip: Some("10.0.0.1".parse().unwrap()),
+                image: "pin",
+                seed: false,
+            };
+            let pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role).unwrap();
+            let spec = pod.spec.as_ref().unwrap();
+            assert_eq!(spec.host_users, Some(side == Side::Export));
+            assert_eq!(
+                spec.containers[0].command.as_ref().unwrap().last().unwrap(),
+                "262143"
+            );
+            if side == Side::Import {
+                validate_helper_spec(&pod, &pod).unwrap();
+                for host_users in [None, Some(true)] {
+                    let mut changed = pod.clone();
+                    changed.spec.as_mut().unwrap().host_users = host_users;
+                    assert!(validate_helper_spec(&changed, &pod).is_err());
+                }
+            }
+            let mounts = spec.containers[0].volume_mounts.as_ref().unwrap();
+            let mount = mounts.iter().find(|m| m.name == role.name()).unwrap();
+            let claims: Vec<_> = spec
+                .volumes
+                .iter()
+                .flatten()
+                .filter_map(|v| v.persistent_volume_claim.as_ref())
+                .collect();
+            assert_eq!(claims.len(), 1);
+            if side == Side::Import {
+                assert_eq!(claims[0].claim_name, "shared");
+                assert_eq!(mount.sub_path.as_deref(), Some(role.name()));
+            } else {
+                assert_eq!(claims[0].claim_name, format!("{}-source", role.name()));
+                assert_eq!(mount.read_only, Some(true));
+                assert!(mount.sub_path.is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn topology_move_mounts_exact_claims_and_scopes_transfer_to_its_peer() {
     let mut operation = operation(true);
     operation
@@ -56,6 +121,7 @@ fn topology_move_mounts_exact_claims_and_scopes_transfer_to_its_peer() {
         };
         let pod = move_pod(&operation, ObjectMeta::default(), &plan).unwrap();
         let spec = pod.spec.unwrap();
+        assert_eq!(spec.host_users, None);
         assert!(
             spec.node_name.is_none(),
             "must schedule before provisioning a WFFC claim"

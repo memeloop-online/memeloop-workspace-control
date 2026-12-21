@@ -311,6 +311,32 @@ mod coordinator_tests {
     }
 
     #[tokio::test]
+    async fn shared_claim_ready_requires_isolation_in_both_template_and_pod() {
+        let (mut workspace, mut set, mut pod) = ready_pod_fixture();
+        let binding = crate::workspaces::WorkspaceHomeVolumeBinding {
+            namespace: workspace.runtime.namespace().into(),
+            claim_name: "shared".into(),
+            claim_uid: "claim-uid".into(),
+            capacity_gib: workspace.template.resources.disk_gib,
+        };
+        workspace.template.storage_policy.temporary_storage_gib = binding.capacity_gib;
+        workspace.home_volume_binding = Some(binding.clone());
+        workspace.scratch_volume_binding = Some(binding);
+        for (template, actual, ready) in [
+            (false, None, false),
+            (false, Some(true), false),
+            (true, Some(false), false),
+            (false, Some(false), true),
+        ] {
+            set["spec"]["template"]["spec"]["hostUsers"] = serde_json::json!(template);
+            pod["spec"] = serde_json::json!({"containers": [], "hostUsers": actual});
+            let (result, _) =
+                observe_ready_fixture(&workspace, set.clone(), Some(pod.clone()), 1).await;
+            assert_eq!(result.unwrap(), ready);
+        }
+    }
+
+    #[tokio::test]
     async fn current_ready_pod_does_not_wait_for_stateful_set_aggregate_status() {
         let (workspace, stateful_set, pod) = ready_pod_fixture();
         let (result, requests) =

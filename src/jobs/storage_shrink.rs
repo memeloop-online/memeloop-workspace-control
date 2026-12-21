@@ -541,6 +541,12 @@ impl WorkspaceReconcileHandler {
             return pending("waiting for exclusive offline claims before switching");
         }
         if operation.request.move_to.is_some() {
+            if operation.request.local_project().is_some() {
+                self.coordinator
+                    .storage_move_source_node(workspace, operation)
+                    .await
+                    .map_err(move_observation_error)?;
+            }
             if operation.block_transfer.is_some() {
                 self.coordinator
                     .observe_block_transfer(workspace, operation, unix_timestamp()?)
@@ -586,6 +592,12 @@ impl WorkspaceReconcileHandler {
     ) -> Result<(), JobHandlerError> {
         if operation.resume {
             if workspace.state == WorkspaceState::Stopped {
+                if operation.request.local_project().is_some() {
+                    self.coordinator
+                        .observe_project_target(workspace, operation)
+                        .await
+                        .map_err(move_observation_error)?;
+                }
                 operation.updated_at = now;
                 let result = self
                     .database
