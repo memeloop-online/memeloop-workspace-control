@@ -33,7 +33,7 @@ pub use client::{
 };
 pub(crate) use client::{
     MoveError, ScratchFallbackPlan, ScratchFallbackStart, ScratchFallbackStep, ShrinkPodProof,
-    ShrinkPodStage,
+    ShrinkPodStage, workspace_ssh_entry,
 };
 pub use egress_refresh::{
     DynamicEgressRefresh, DynamicEgressRefreshConfig, DynamicEgressRefreshError,

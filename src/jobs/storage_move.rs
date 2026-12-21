@@ -37,6 +37,14 @@ impl WorkspaceReconcileHandler {
                 .await
                 .map_err(job_error)?;
         }
+        if !self
+            .coordinator
+            .pin_ssh_entry_node(workspace, &source_node)
+            .await
+            .map_err(move_observation_error)?
+        {
+            return pending("waiting for the SSH Service entry node to be confirmed");
+        }
         if first_online_prepare {
             // Pin both the native and external decisions before any create.
             // A retry after a partial create must not re-read the annotation.
