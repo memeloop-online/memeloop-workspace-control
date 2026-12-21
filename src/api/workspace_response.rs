@@ -195,21 +195,35 @@ async fn ssh_endpoint(
         .kubernetes_client
         .clone()
         .ok_or(ApiError::KubernetesUnavailable)?;
-    let direct_host = state.ssh_node_hosts.as_ref().and_then(|routes| {
-        let node = routes.observations.ready_workspace_node(workspace.id)?;
-        routes.hosts.get(&node)
-    });
-    let host = direct_host.unwrap_or(host);
-    Ok(
-        crate::kubernetes::workspace_ssh_node_port(
-            client,
-            &state.config.installation_id,
-            workspace,
-        )
-        .await
-        .map_err(ApiError::Kubernetes)?
-        .map(|port| (host.clone(), port)),
-    )
+    let entry =
+        crate::kubernetes::workspace_ssh_entry(client, &state.config.installation_id, workspace)
+            .await
+            .map_err(ApiError::Kubernetes)?;
+    Ok(entry.map(|(port, pinned)| {
+        let selected = state
+            .ssh_node_hosts
+            .as_ref()
+            .map_or(host.as_str(), |routes| {
+                internal_ssh_entry_host(host, &routes.hosts, pinned, || {
+                    routes.observations.ready_workspace_node(workspace.id)
+                })
+            });
+        (selected.to_owned(), port)
+    }))
+}
+
+fn internal_ssh_entry_host<'a>(
+    default: &'a str,
+    hosts: &'a std::collections::BTreeMap<String, String>,
+    pinned: Option<String>,
+    current: impl FnOnce() -> Option<String>,
+) -> &'a str {
+    // An unmapped source used the default entry, even if the destination has a route.
+    pinned
+        .or_else(current)
+        .and_then(|node| hosts.get(&node))
+        .map(String::as_str)
+        .unwrap_or(default)
 }
 
 fn build_ssh_connection(
@@ -308,6 +322,78 @@ async fn injection_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn internal_ssh_connection_survives_moves_from_default_and_direct_nodes() {
+        use crate::{
+            quota::Resources, templates::WorkspaceTemplateSpec,
+            workspace_runtime::WorkspaceRuntimeIdentity,
+        };
+        use uuid::Uuid;
+
+        let ws = Workspace {
+            id: Uuid::now_v7(),
+            short_id: "8000000000000001".into(),
+            organization_id: Uuid::now_v7(),
+            owner_id: Uuid::now_v7(),
+            name: "dev".into(),
+            template_id: None,
+            home_volume_binding: None,
+            scratch_volume_binding: None,
+            node_pool: "default".into(),
+            node_name: None,
+            runtime: WorkspaceRuntimeIdentity,
+            template: WorkspaceTemplateSpec::standard(
+                "example/workspace:1",
+                AccessMode::Internal,
+                Resources {
+                    cpu_millis: 1000,
+                    memory_mib: 1024,
+                    gpu_count: 0,
+                    disk_gib: 10,
+                },
+            ),
+            state: WorkspaceState::Ready,
+            generation: 1,
+            created_at: 1,
+            updated_at: 1,
+        };
+        let key = crate::storage::WorkspaceSshPublicIdentity {
+            algorithm: "ssh-ed25519",
+            public_key: "ssh-ed25519 test".into(),
+            fingerprint: "test".into(),
+        };
+        let default = "100.64.0.3".to_owned();
+        let hosts = std::collections::BTreeMap::from([
+            ("chenhouse".into(), "100.64.0.25".into()),
+            ("haixia".into(), "100.64.0.7".into()),
+        ]);
+        let connection = |pinned: Option<&str>, current: &str| {
+            let host = internal_ssh_entry_host(&default, &hosts, pinned.map(str::to_owned), || {
+                Some(current.into())
+            });
+            let alias = crate::ssh_connection::alias(&ws.name, &ws.short_id);
+            let ssh = build_ssh_connection(
+                &ws,
+                Some(&(host.to_owned(), 31422)),
+                None,
+                alias,
+                Some(&key),
+            )
+            .unwrap();
+            serde_json::to_value(ssh).unwrap()
+        };
+        for (source, expected) in [("original", "100.64.0.3"), ("haixia", "100.64.0.7")] {
+            let before = connection(None, source);
+            assert_eq!(before["hostname"], expected);
+            assert_eq!(connection(Some(source), "chenhouse"), before);
+        }
+        assert_eq!(connection(None, "chenhouse")["hostname"], "100.64.0.25");
+        assert_eq!(
+            connection(Some("evil.example"), "chenhouse")["hostname"],
+            default
+        );
+    }
 
     #[test]
     fn ssh_alias_includes_safe_workspace_name_and_stable_short_id() {

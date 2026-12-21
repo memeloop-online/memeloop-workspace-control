@@ -749,6 +749,147 @@ mod coordinator_tests {
         assert_no_pvc_delete(&mock);
     }
 
+    #[tokio::test]
+    async fn storage_moves_pin_only_the_first_internal_ssh_entry_on_the_existing_service() {
+        use http_body_util::BodyExt;
+        use serde_json::json;
+
+        let mut ws = workspace(workspace_id());
+        let mut coordinator =
+            workspace_coordinator(Arc::new(WorkspaceDeleteMock::new("public-a", ws.id)));
+        let name = coordinator
+            .builder
+            .runtime_names(&ws)
+            .unwrap()
+            .resources
+            .ssh_service;
+        let service = Arc::new(Mutex::new(json!({
+            "apiVersion": "v1", "kind": "Service",
+            "metadata": {"name": name, "resourceVersion": "42",
+                "labels": ownership_labels("public-a", ws.id)},
+            "spec": {"type": "NodePort", "externalTrafficPolicy": "Cluster",
+                "ports": [{"name":"ssh", "port":2222, "nodePort":31422}]}
+        })));
+        let live = service.clone();
+        coordinator.client = kube::Client::new(
+            service_fn(move |request: Request<kube::client::Body>| {
+                let live = live.clone();
+                let name = name.clone();
+                async move {
+                    assert!(request.uri().path().ends_with(&format!("/services/{name}")));
+                    if request.method() != Method::GET {
+                        assert_eq!(request.method(), Method::PATCH);
+                        let body = request.into_body().collect().await.unwrap().to_bytes();
+                        let patch: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        assert_eq!(
+                            patch,
+                            json!({"metadata": {
+                                "resourceVersion": "42",
+                                "annotations": {"workspace.memeloop.dev/ssh-entry-node": "source"}
+                            }})
+                        );
+                        live.lock().unwrap()["metadata"]["annotations"] =
+                            patch["metadata"]["annotations"].clone();
+                    }
+                    Ok::<_, Infallible>(json_response(StatusCode::OK, live.lock().unwrap().clone()))
+                }
+            }),
+            "default",
+        );
+        coordinator.builder.internal_ssh_node_port_enabled = true;
+        coordinator.pin_ssh_entry_node(&ws, "public").await.unwrap();
+        ws.template.access_mode = AccessMode::Internal;
+        let read = || {
+            crate::kubernetes::workspace_ssh_entry(
+                coordinator.client.clone(),
+                &coordinator.builder.installation_id,
+                &ws,
+            )
+        };
+        assert_eq!(read().await.unwrap(), Some((31422, None)));
+        assert!(coordinator.pin_ssh_entry_node(&ws, "source").await.unwrap());
+        assert!(coordinator.pin_ssh_entry_node(&ws, "second").await.unwrap());
+        assert_eq!(read().await.unwrap(), Some((31422, Some("source".into()))));
+        for labels in [
+            ownership_labels("other", ws.id),
+            ownership_labels("public-a", Uuid::now_v7()),
+        ] {
+            service.lock().unwrap()["metadata"]["labels"] = labels;
+            assert_eq!(read().await.unwrap(), None);
+            assert!(matches!(
+                coordinator.pin_ssh_entry_node(&ws, "second").await,
+                Err(crate::kubernetes::MoveError::Fail(_))
+            ));
+        }
+        service.lock().unwrap()["metadata"]["labels"] = ownership_labels("public-a", ws.id);
+        service.lock().unwrap()["spec"]["externalTrafficPolicy"] = json!("Local");
+        assert_eq!(read().await.unwrap(), Some((31422, None)));
+        service.lock().unwrap()["metadata"] = json!({});
+        service.lock().unwrap()["spec"]["externalTrafficPolicy"] = json!("Cluster");
+        assert_eq!(read().await.unwrap(), Some((31422, None)));
+    }
+
+    #[tokio::test]
+    async fn ssh_pin_reobserves_uncertain_writes_before_continuing_or_retrying() {
+        use crate::kubernetes::MoveError;
+        use serde_json::json;
+
+        let mut ws = workspace(workspace_id());
+        ws.template.access_mode = AccessMode::Internal;
+        let mut coordinator =
+            workspace_coordinator(Arc::new(WorkspaceDeleteMock::new("public-a", ws.id)));
+        coordinator.builder.internal_ssh_node_port_enabled = true;
+        let mut service = json!({
+            "apiVersion":"v1", "kind":"Service",
+            "metadata":{"labels":ownership_labels("public-a", ws.id), "resourceVersion":"1"},
+            "spec":{"type":"NodePort","ports":[{"name":"ssh","port":2222,"nodePort":31422}]}
+        });
+        let unpinned = (Method::GET, StatusCode::OK, service.clone());
+        service["metadata"]["annotations"] =
+            json!({"workspace.memeloop.dev/ssh-entry-node":"original"});
+        let pinned = (Method::GET, StatusCode::OK, service.clone());
+        service["metadata"]["labels"] = ownership_labels("other", ws.id);
+        let error = |method, status: StatusCode| {
+            (
+                method,
+                status,
+                json!({
+                    "apiVersion":"v1","kind":"Status","status":"Failure","reason":"Error",
+                    "message":"test","code":status.as_u16()
+                }),
+            )
+        };
+        let mut steps = [
+            error(Method::GET, StatusCode::SERVICE_UNAVAILABLE),
+            unpinned.clone(),
+            error(Method::PATCH, StatusCode::CONFLICT),
+            unpinned.clone(),
+            unpinned.clone(),
+            error(Method::PATCH, StatusCode::GATEWAY_TIMEOUT),
+            pinned,
+            unpinned.clone(),
+            error(Method::PATCH, StatusCode::FORBIDDEN),
+            unpinned,
+            error(Method::PATCH, StatusCode::CONFLICT),
+            (Method::GET, StatusCode::OK, service),
+        ]
+        .into_iter();
+        coordinator.client = kube::Client::new(
+            service_fn(move |request: Request<kube::client::Body>| {
+                let (method, status, body) = steps.next().unwrap();
+                assert_eq!(request.method(), method);
+                async move { Ok::<_, Infallible>(json_response(status, body)) }
+            }),
+            "default",
+        );
+        let pin = || coordinator.pin_ssh_entry_node(&ws, "source");
+        assert!(pin().await.unwrap_err().retryable_observation());
+        assert!(!pin().await.unwrap());
+        assert!(pin().await.unwrap());
+        assert!(matches!(pin().await, Err(MoveError::Fail(_))));
+        assert!(matches!(pin().await, Err(MoveError::Fail(_))));
+    }
+
     fn workspace(id: Uuid) -> Workspace {
         Workspace {
             id,

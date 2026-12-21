@@ -338,12 +338,101 @@ fn current_workspace_pod(
         })
 }
 
+const SSH_ENTRY_NODE: &str = "workspace.memeloop.dev/ssh-entry-node";
+
+impl KubernetesCoordinator {
+    pub(crate) async fn pin_ssh_entry_node(
+        &self,
+        workspace: &Workspace,
+        source: &str,
+    ) -> Result<bool, MoveError> {
+        use kube::api::{Patch, PatchParams};
+
+        if !self.builder.internal_ssh_node_port_enabled
+            || workspace.template.access_mode != crate::workspaces::AccessMode::Internal
+        {
+            return Ok(true);
+        }
+        let names = self
+            .builder
+            .runtime_names(workspace)
+            .map_err(|error| MoveError::Fail(error.to_string()))?;
+        let name = &names.resources.ssh_service;
+        let services = Api::<Service>::namespaced(self.client.clone(), &names.namespace);
+        let read = || async {
+            let service = services.get_opt(name).await.map_err(MoveError::Observe)?;
+            if let Some(existing) = &service {
+                self.builder
+                    .verify_delete_ownership(&existing.metadata, workspace.id)
+                    .map_err(|error| MoveError::Fail(error.to_string()))?;
+            }
+            Ok::<_, MoveError>(service)
+        };
+        let Some(service) = read().await? else {
+            return Ok(true);
+        };
+        if !cluster_node_port(&service)
+            || node_port_from_service(&service).is_none()
+            || ssh_entry_node(&service).is_some()
+        {
+            return Ok(true);
+        }
+        // Keep the first entry independent of the regular Service apply manager.
+        let patch = serde_json::json!({"metadata": {
+            "resourceVersion": service.metadata.resource_version,
+            "annotations": { (SSH_ENTRY_NODE): source }
+        }});
+        match services
+            .patch(
+                name,
+                &PatchParams::apply("mwc-ssh-entry"),
+                &Patch::Merge(patch),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(kube::Error::Api(status))
+                if !matches!(status.code, 408 | 409 | 429 | 500..=599) =>
+            {
+                Err(MoveError::Fail(format!(
+                    "SSH entry patch failed (HTTP {})",
+                    status.code
+                )))
+            }
+            // A competing writer or a lost response may already have established the pin.
+            // Never issue a second PATCH here; a pending move starts with a fresh GET.
+            Err(_) => Ok(read().await?.as_ref().and_then(ssh_entry_node).is_some()),
+        }
+    }
+}
+
+fn ssh_entry_node(service: &Service) -> Option<&String> {
+    service.metadata.annotations.as_ref()?.get(SSH_ENTRY_NODE)
+}
+
+fn cluster_node_port(service: &Service) -> bool {
+    service.spec.as_ref().is_some_and(|spec| {
+        spec.type_.as_deref() == Some("NodePort")
+            && spec.external_traffic_policy.as_deref().unwrap_or("Cluster") == "Cluster"
+    })
+}
+
 /// Returns the apiserver-assigned SSH NodePort for an internal workspace.
 pub async fn workspace_ssh_node_port(
     client: kube::Client,
     installation_id: &InstallationId,
     workspace: &Workspace,
 ) -> Result<Option<u16>, kube::Error> {
+    Ok(workspace_ssh_entry(client, installation_id, workspace)
+        .await?
+        .map(|(port, _)| port))
+}
+
+pub(crate) async fn workspace_ssh_entry(
+    client: kube::Client,
+    installation_id: &InstallationId,
+    workspace: &Workspace,
+) -> Result<Option<(u16, Option<String>)>, kube::Error> {
     let names = WorkspaceRuntimeNames::for_workspace(
         installation_id,
         &workspace.runtime,
@@ -353,7 +442,19 @@ pub async fn workspace_ssh_node_port(
     let service = Api::<Service>::namespaced(client, workspace.runtime.namespace())
         .get_opt(&names.resources.ssh_service)
         .await?;
-    Ok(service.as_ref().and_then(node_port_from_service))
+    Ok(service.and_then(|service| {
+        let port = node_port_from_service(&service)?;
+        let node = ssh_entry_node(&service).filter(|_| cluster_node_port(&service));
+        if node.is_some() {
+            super::ownership::verify(
+                &service.metadata,
+                installation_id.as_str(),
+                &workspace.id.to_string(),
+            )
+            .ok()?;
+        }
+        Some((port, node.cloned()))
+    }))
 }
 
 pub(super) fn node_port_from_service(service: &Service) -> Option<u16> {
