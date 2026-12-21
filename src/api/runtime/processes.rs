@@ -161,6 +161,8 @@ impl Inspector {
         container: Option<Container>,
     ) -> Option<Vec<Process>> {
         let _slot = self.slots.try_acquire().ok()?;
+        // Only opted-in, authorized samples can run the helper's SIGTERM probe.
+        // A denied probe still returns valid rows, just without targets.
         if let Some(container) = container
             && let Ok(Some(body)) = timeout(
                 EXEC_TIMEOUT,
@@ -242,8 +244,13 @@ async fn issue_tokens(
             eligible.push(&mut row.process);
         }
     }
-    let issue = database.issue_process_tickets(workspace, actor, &selections, unix_timestamp());
-    if let Ok(Ok(tokens)) = timeout(TICKET_WRITE_TIMEOUT, issue).await {
+    if !selections.is_empty()
+        && let Ok(Ok(tokens)) = timeout(
+            TICKET_WRITE_TIMEOUT,
+            database.issue_process_tickets(workspace, actor, &selections, unix_timestamp()),
+        )
+        .await
+    {
         for (process, token) in eligible.into_iter().zip(tokens) {
             process.termination_token = Some(token);
         }

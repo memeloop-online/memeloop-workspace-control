@@ -297,6 +297,62 @@ stat = lambda pid: ('编译'.encode() + b'\xe5', 99)
 other = inspect(42, 1000, instance(), 100)
 assert row['name'] == other['name'] and row['target'] != other['target']
 "#;
+    run_helper_checks(checks);
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn only_probe_actionable_top_five_and_require_confirmed_sigterm() {
+    run_helper_checks(
+        r#"
+from unittest.mock import Mock
+instance = lambda: ['boot', 9, 10]
+os.getpid = lambda: 777
+os.listdir = lambda path: list('234567')
+eligible = {7}
+def inspect(pid, *args):
+    row = dict(pid=pid, name='job', rss_bytes=100-pid)
+    if pid in eligible:
+        row['target'] = dict(pid=pid, identity='id')
+    return row
+
+os.fork = Mock(return_value=888)
+os.pidfd_open = Mock(return_value=33)
+os.close = Mock()
+os.waitpid = Mock(return_value=(888, 0))
+signal.pidfd_send_signal = Mock()
+readonly = sample(1000)
+assert [r['pid'] for r in readonly] == [2, 3, 4, 5, 6]
+os.fork.assert_not_called()
+eligible.update([2, 4])
+signal.pidfd_send_signal.side_effect = PermissionError
+assert sample(1000) == readonly
+os.fork.assert_called_once()
+os.pidfd_open.assert_called_once_with(888)
+signal.pidfd_send_signal.assert_called_once_with(33, signal.SIGTERM)
+os.close.assert_called_once_with(33)
+os.waitpid.assert_called_once_with(888, os.WNOHANG)
+
+signal.pidfd_send_signal.side_effect = None
+assert sample(1000) == readonly  # natural exit, even though send succeeded
+os.waitpid.return_value = (888, signal.SIGTERM)
+assert [r['pid'] for r in sample(1000) if 'target' in r] == [2, 4]
+os.waitpid.reset_mock()
+os.pidfd_open.side_effect = PermissionError
+assert sample(1000) == readonly
+os.waitpid.assert_called_once_with(888, os.WNOHANG)
+os.pidfd_open.side_effect = None
+os.waitpid.return_value = (0, 0)
+time.monotonic = Mock(side_effect=[0, 1])
+assert sample(1000) == readonly
+os.fork.side_effect = BlockingIOError
+assert sample(1000) == readonly
+"#,
+    );
+}
+
+#[cfg(target_os = "linux")]
+fn run_helper_checks(checks: &str) {
     let script = format!("__name__ = 'helper_test'\n{HELPER}\n{checks}");
     let status = std::process::Command::new("python3")
         .args(["-I", "-S", "-B", "-c", &script])

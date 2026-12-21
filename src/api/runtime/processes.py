@@ -56,13 +56,37 @@ def inspect(pid, uid, container, cutoff=None):
     return row
 
 
-def sample(uid):
-    # Probe both syscalls without delivering a signal to any process.
-    fd = os.pidfd_open(os.getpid())
+def can_signal_child():
+    # Signal 0 can succeed where policy denies SIGTERM. Set dispositions before
+    # fork so an immediate send is safe and the PID stays reserved until reaped.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    pid = os.fork()
+    if pid == 0:
+        try:
+            time.sleep(0.1)  # Also exit if pidfd_open or delivery is denied.
+        finally:
+            os._exit(0)
     try:
-        signal.pidfd_send_signal(fd, 0)
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
     finally:
-        os.close(fd)
+        deadline = time.monotonic() + 0.5
+        while True:
+            reaped, status = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("probe child did not exit")
+            time.sleep(0.005)
+    return os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM
+
+
+def sample(uid):
     container = instance()
     cutoff = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 10**9
     rows = []
@@ -75,7 +99,16 @@ def sample(uid):
             continue
         if row["rss_bytes"] and row["name"]:
             rows.append(row)
-    return sorted(rows, key=lambda row: -row["rss_bytes"])[:5]
+    top = sorted(rows, key=lambda row: -row["rss_bytes"])[:5]
+    if any("target" in row for row in top):
+        try:
+            if can_signal_child():
+                return top
+        except (AttributeError, OSError):
+            pass
+        for row in top:
+            row.pop("target", None)
+    return top
 
 
 def terminate(uid, target):
