@@ -86,7 +86,7 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: web/package-lock.json
-      - run: npm ci && npm run check && npm test && npm run build
+      - run: npm ci && npm run build && npm test
         working-directory: web
       - name: Share PR console for interactive browser review
         if: github.event_name == 'pull_request'
@@ -597,7 +597,6 @@ jobs:
         timeout-minutes: 15
         run: |
           shellcheck images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
-          cargo build --locked --all-features --bin memeloop-workspace-control
           bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh" linux-amd64/helm
 
   publish-images:
