@@ -3,6 +3,65 @@ use super::*;
 const LIVE_CUTOVER_SECONDS: i64 = 10 * 60;
 
 impl WorkspaceReconcileHandler {
+    async fn provision_move_destinations(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<(), JobHandlerError> {
+        let first_online_prepare = operation.resume && operation.home.source_volume.is_none();
+        let transfer = self
+            .coordinator
+            .discover_shrink_sources(workspace, operation)
+            .await
+            .map_err(job_error)?;
+        let source_node = self
+            .coordinator
+            .storage_move_source_node(workspace, operation)
+            .await
+            .map_err(move_observation_error)?;
+        if let Some(name) = transfer
+            .as_deref()
+            .or_else(|| operation.block_transfer.as_ref().map(|t| t.name.as_str()))
+        {
+            operation.block_transfer = Some(
+                self.coordinator
+                    .select_block_transfer(workspace, operation, name, unix_timestamp()?)
+                    .await
+                    .map_err(move_observation_error)?,
+            );
+        }
+        if operation.block_transfer.is_none() {
+            operation.move_source_node_ip = self
+                .coordinator
+                .storage_move_source_node_ip(&source_node)
+                .await
+                .map_err(job_error)?;
+        }
+        if first_online_prepare {
+            // Pin both the native and external decisions before any create.
+            // A retry after a partial create must not re-read the annotation.
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error)?;
+        }
+        for role in ["home", "temporary"] {
+            let selected = volume(operation, role);
+            if let (Some(source), Some(target)) = (selected.source.as_ref(), selected.target_gib) {
+                let destination = self
+                    .coordinator
+                    .create_shrink_destination(workspace, operation, role, source, target)
+                    .await
+                    .map_err(job_error)?;
+                volume_mut(operation, role).destination = Some(destination);
+            }
+        }
+        self.database
+            .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+            .await
+            .map_err(job_error)
+    }
+
     pub(super) async fn prepare_storage_move(
         &self,
         workspace: &Workspace,
@@ -10,39 +69,27 @@ impl WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), JobHandlerError> {
         if operation.home.destination.is_none() {
-            self.coordinator
-                .discover_shrink_sources(workspace, operation)
-                .await
-                .map_err(job_error)?;
-            let source_node = self
-                .coordinator
-                .storage_move_source_node(workspace, operation)
-                .await
-                .map_err(job_error)?;
-            operation.move_source_node_ip = self
-                .coordinator
-                .storage_move_source_node_ip(&source_node)
-                .await
-                .map_err(job_error)?;
-            for role in ["home", "temporary"] {
-                let selected = volume(operation, role);
-                if let (Some(source), Some(target)) =
-                    (selected.source.as_ref(), selected.target_gib)
-                {
-                    let destination = self
-                        .coordinator
-                        .create_shrink_destination(workspace, operation, role, source, target)
-                        .await
-                        .map_err(job_error)?;
-                    volume_mut(operation, role).destination = Some(destination);
-                }
-            }
-            self.database
-                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
-                .await
-                .map_err(job_error)?;
+            self.provision_move_destinations(workspace, operation)
+                .await?;
         }
-        if operation.resume {
+        if operation.block_transfer.is_some() {
+            if !self
+                .coordinator
+                .observe_block_transfer(workspace, operation, unix_timestamp()?)
+                .await
+                .map_err(move_observation_error)?
+            {
+                return pending("waiting for the external block seed receipt");
+            }
+            if !operation.move_seed_complete {
+                operation.move_seed_complete = true;
+                operation.updated_at = now;
+                self.database
+                    .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                    .await
+                    .map_err(job_error)?;
+            }
+        } else if operation.resume {
             self.seed_running_storage_move(workspace, operation, now)
                 .await?;
         } else {
@@ -77,7 +124,16 @@ impl WorkspaceReconcileHandler {
         stopping.phase = StorageShrinkPhase::Stopping;
         stopping.updated_at = unix_timestamp()?;
         if stopping.resume {
-            stopping.move_cutover_deadline = Some(stopping.updated_at + LIVE_CUTOVER_SECONDS);
+            let deadline = stopping.updated_at + LIVE_CUTOVER_SECONDS;
+            stopping.move_cutover_deadline = Some(match &stopping.block_transfer {
+                Some(transfer) if transfer.expires_at <= stopping.updated_at => {
+                    return Err(job_error(
+                        "block transfer authorization expired before stopping",
+                    ));
+                }
+                Some(transfer) => deadline.min(transfer.expires_at),
+                None => deadline,
+            });
         }
         self.database
             .save_storage_shrink(&stopping, ShrinkWorkspaceUpdate::Stopping)
@@ -175,7 +231,7 @@ impl WorkspaceReconcileHandler {
         operation: &StorageShrinkOperation,
     ) -> Result<bool, JobHandlerError> {
         let mut gone = true;
-        if operation.resume {
+        if operation.resume && operation.block_transfer.is_none() {
             for role in ["home", "temporary"] {
                 if volume(operation, role).source.is_none() {
                     continue;
@@ -197,7 +253,11 @@ impl WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), JobHandlerError> {
         let previous = operation.helper_pod_uids.len();
-        let result = if operation.move_cutover_deadline.is_some() {
+        let result = if operation.block_transfer.is_some() {
+            self.coordinator
+                .observe_block_transfer(workspace, operation, now)
+                .await
+        } else if operation.move_cutover_deadline.is_some() {
             self.coordinator
                 .advance_move_delta(workspace, operation)
                 .await
@@ -219,12 +279,7 @@ impl WorkspaceReconcileHandler {
                     "waiting for both authenticated volume copies and digest verification",
                 );
             }
-            Err(error) if error.retryable_observation() => {
-                return pending(
-                    "Kubernetes temporarily unavailable while observing the storage move",
-                );
-            }
-            Err(error) => return Err(job_error(error)),
+            Err(error) => return Err(move_observation_error(error)),
         }
         let mut switching = operation.clone();
         switching.phase = StorageShrinkPhase::Switching;
@@ -241,6 +296,11 @@ impl WorkspaceReconcileHandler {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, JobHandlerError> {
+        if operation.block_transfer.is_some() {
+            // Expiry or lost contact is not evidence that a node writer closed.
+            // Leave both replacement claims for explicit administrator cleanup.
+            return Ok(true);
+        }
         let previous = (operation.home.clone(), operation.temporary.clone());
         self.coordinator
             .capture_move_cleanup_identities(workspace, operation)

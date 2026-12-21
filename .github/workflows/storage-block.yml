@@ -1,0 +1,39 @@
+name: Storage block move
+
+on:
+  pull_request:
+    paths:
+      - '.github/workflows/storage-block.yml'
+      - 'scripts/move-block/**'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/storage-block.yml'
+      - 'scripts/move-block/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('storage-block-pr-{0}', github.event.pull_request.number) || format('storage-block-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Run storage block unit tests
+        run: python3 -m unittest discover -s scripts/move-block -p 'test_*.py'
+      - name: Install LVM tools
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools
+      - name: Run loop and LVM end-to-end verification
+        if: ${{ runner.environment == 'github-hosted' && runner.os == 'Linux' }}
+        run: sudo RUNNER_ENVIRONMENT=github-hosted bash scripts/move-block/ci.sh

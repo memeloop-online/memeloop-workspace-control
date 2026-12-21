@@ -27,6 +27,8 @@ use crate::{
 const OPERATION_LABEL: &str = "workspace.memeloop.dev/storage-shrink";
 const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 
+#[path = "storage_shrink/block_transfer.rs"]
+mod block_transfer;
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
 pub(super) use move_controller::topolvm_node;
@@ -249,13 +251,21 @@ impl KubernetesCoordinator {
         binding: &WorkspaceHomeVolumeBinding,
     ) -> Result<StorageVolumeIdentity, String> {
         let claim = self.shrink_claim(workspace, binding, true).await?;
+        Ok(self.volume_identity_for_claim(binding, &claim).await?)
+    }
+
+    async fn volume_identity_for_claim(
+        &self,
+        binding: &WorkspaceHomeVolumeBinding,
+        claim: &PersistentVolumeClaim,
+    ) -> Result<StorageVolumeIdentity, MoveError> {
         let claim_spec = claim.spec.as_ref().ok_or("claim spec is missing")?;
         let pv_name = claim_spec
             .volume_name
             .as_ref()
             .ok_or("source PV name is missing")?;
         let volumes = Api::<PersistentVolume>::all(self.client.clone());
-        let volume = volumes.get(pv_name).await.map_err(safe_error)?;
+        let volume = volumes.get(pv_name).await.map_err(MoveError::Observe)?;
         let spec = volume.spec.as_ref().ok_or("PV spec is missing")?;
         let csi = spec
             .csi
@@ -266,9 +276,9 @@ impl KubernetesCoordinator {
             .as_ref()
             .ok_or("CSI storage class is missing")?;
         let classes = Api::<StorageClass>::all(self.client.clone());
-        let class = classes.get(class_name).await.map_err(safe_error)?;
+        let class = classes.get(class_name).await.map_err(MoveError::Observe)?;
         if class.provisioner != csi.driver || spec.storage_class_name.as_ref() != Some(class_name) {
-            return Err("CSI driver does not match the source storage class".to_owned());
+            return Err("CSI driver does not match the source storage class".into());
         }
         let mut identity = StorageVolumeIdentity {
             pv_name: pv_name.clone(),
@@ -286,7 +296,10 @@ impl KubernetesCoordinator {
             let resource = longhorn_resource();
             let backend =
                 Api::<DynamicObject>::namespaced_with(self.client.clone(), &namespace, &resource);
-            let longhorn = backend.get(&csi.volume_handle).await.map_err(safe_error)?;
+            let longhorn = backend
+                .get(&csi.volume_handle)
+                .await
+                .map_err(MoveError::Observe)?;
             identity.longhorn_volume_uid = Some(
                 longhorn
                     .metadata
@@ -648,31 +661,28 @@ impl KubernetesCoordinator {
         let mut complete = true;
         let mut seen = std::collections::BTreeSet::new();
         for operation in operations {
-            for (binding, identity) in [
-                (
-                    operation.home.source.as_ref(),
-                    operation.home.source_volume.as_ref(),
-                ),
-                (
-                    operation.home.destination.as_ref(),
-                    operation.home.destination_volume.as_ref(),
-                ),
-                (
-                    operation.temporary.source.as_ref(),
-                    operation.temporary.source_volume.as_ref(),
-                ),
-                (
-                    operation.temporary.destination.as_ref(),
-                    operation.temporary.destination_volume.as_ref(),
-                ),
-            ] {
-                if let (Some(binding), Some(identity)) = (binding, identity)
-                    && seen.insert(binding.claim_uid.clone())
-                {
-                    complete &= self
-                        .delete_shrink_claim(workspace, binding, identity)
-                        .await?;
+            // Failed external writers are outside Kubernetes Pod lifetime.
+            // Their targets require explicit release by the node administrator.
+            let keep_targets = operation.block_transfer.is_some() && !operation.switched;
+            for volume in [&operation.home, &operation.temporary] {
+                for (binding, identity) in [
+                    (volume.source.as_ref(), volume.source_volume.as_ref()),
+                    (
+                        volume.destination.as_ref().filter(|_| !keep_targets),
+                        volume.destination_volume.as_ref(),
+                    ),
+                ] {
+                    if let (Some(binding), Some(identity)) = (binding, identity)
+                        && seen.insert(binding.claim_uid.clone())
+                    {
+                        complete &= self
+                            .delete_shrink_claim(workspace, binding, identity)
+                            .await?;
+                    }
                 }
+            }
+            if keep_targets {
+                continue;
             }
             for selected in [&operation.home, &operation.temporary] {
                 if selected.destination_volume.is_some() {
@@ -823,7 +833,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
-    ) -> Result<(), String> {
+    ) -> Result<Option<String>, String> {
         let names = self
             .builder
             .runtime_names(workspace)
@@ -857,11 +867,19 @@ impl KubernetesCoordinator {
             .source
             .as_ref()
             .ok_or("Home source claim was not found")?;
+        let claim = self.shrink_claim(workspace, home, true).await?;
+        let mut transfer = None;
         if operation.home.source_volume.is_none() {
+            if moving && operation.resume && operation.home.destination.is_none() {
+                transfer = claim
+                    .metadata
+                    .annotations
+                    .as_ref()
+                    .and_then(|a| a.get("workspace.memeloop.dev/block-transfer"))
+                    .cloned();
+            }
             operation.home.source_volume =
-                Some(self.shrink_volume_identity(workspace, home).await?);
-        } else {
-            self.shrink_claim(workspace, home, true).await?;
+                Some(self.volume_identity_for_claim(home, &claim).await?);
         }
         operation.original_home_gib = home.capacity_gib;
         if moving {
@@ -902,7 +920,7 @@ impl KubernetesCoordinator {
                 );
             }
         }
-        Ok(())
+        Ok(transfer)
     }
 
     async fn discover_scratch_source(
@@ -1111,7 +1129,7 @@ impl KubernetesCoordinator {
                 .as_ref()
                 .and_then(|labels| labels.get(OPERATION_LABEL))
                 == Some(&operation.id.to_string());
-            if is_helper {
+            if is_helper && operation.block_transfer.is_none() {
                 continue;
             }
             let owns_workspace = pod
@@ -1422,6 +1440,9 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<bool, String> {
+        if operation.block_transfer.is_some() {
+            return Ok(true); // No controller-managed transfer Pods or credentials.
+        }
         self.remove_shrink_helpers_except(workspace, operation, None)
             .await
     }

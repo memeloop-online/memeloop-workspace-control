@@ -898,8 +898,65 @@ async fn online_cutover_window_is_only_set_at_durable_stop_and_cannot_be_extende
 }
 
 #[tokio::test]
+async fn block_transfer_selection_survives_restart_and_cannot_change_engines() {
+    for external in [false, true] {
+        let (database, ready, mut op) = move_cutover_fixture(true).await;
+        let transfer = BlockTransfer {
+            name: format!("mwc-block-{}", Uuid::now_v7()),
+            uid: "secret-uid".to_owned(),
+            expires_at: 600,
+        };
+        for volume in [&mut op.home, &mut op.temporary] {
+            volume.destination = None;
+            volume.destination_volume = None;
+        }
+        op.block_transfer = external.then(|| transfer.clone());
+        database
+            .save_storage_shrink(&op, ShrinkWorkspaceUpdate::None)
+            .await
+            .unwrap();
+        let mut saved = database
+            .latest_storage_shrink(ready.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.block_transfer, op.block_transfer);
+        let public = serde_json::to_value(saved.clone().public_status()).unwrap();
+        assert!(public.get("block_transfer").is_none());
+        saved.block_transfer = (!external).then_some(transfer);
+        assert!(matches!(
+            database
+                .save_storage_shrink(&saved, ShrinkWorkspaceUpdate::None)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+    }
+}
+
+#[tokio::test]
 async fn expired_online_cutover_keeps_original_bindings_and_rolls_back_to_running() {
+    expired_cutover(false).await;
+    expired_cutover(true).await;
+}
+
+async fn expired_cutover(external: bool) {
     let (database, ready, mut operation) = move_cutover_fixture(true).await;
+    if external {
+        operation.block_transfer = Some(BlockTransfer {
+            name: format!("mwc-block-{}", Uuid::now_v7()),
+            uid: "secret-uid".to_owned(),
+            expires_at: 600,
+        });
+        let mut selected = operation.clone();
+        for volume in [&mut selected.home, &mut selected.temporary] {
+            volume.destination = None;
+            volume.destination_volume = None;
+        }
+        database
+            .save_storage_shrink(&selected, ShrinkWorkspaceUpdate::None)
+            .await
+            .unwrap();
+    }
     operation.move_seed_complete = true;
     database
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
@@ -911,13 +968,52 @@ async fn expired_online_cutover_keeps_original_bindings_and_rolls_back_to_runnin
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopping)
         .await
         .unwrap();
+    assert!(operation.block_transfer_challenge.is_none());
     operation.phase = StorageShrinkPhase::Copying;
     database
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Stopped)
         .await
         .unwrap();
 
+    operation = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    let challenge = operation.block_transfer_challenge;
+    assert_eq!(challenge.is_some(), external);
+    assert_eq!(
+        operation
+            .clone()
+            .status_for_storage_reader(true)
+            .block_transfer_challenge,
+        challenge
+    );
+    assert!(
+        operation
+            .clone()
+            .public_status()
+            .block_transfer_challenge
+            .is_none()
+    );
+    if external {
+        let mut stale = operation.clone();
+        stale.block_transfer_challenge = Some(Uuid::now_v7());
+        assert!(matches!(
+            database
+                .save_storage_shrink(&stale, ShrinkWorkspaceUpdate::None)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+    }
     operation.phase = StorageShrinkPhase::Switching;
+    assert!(
+        operation
+            .clone()
+            .status_for_storage_reader(true)
+            .block_transfer_challenge
+            .is_none()
+    );
     for volume in [&mut operation.home, &mut operation.temporary] {
         volume.verified = true;
         volume.digest = Some("a".repeat(64));
