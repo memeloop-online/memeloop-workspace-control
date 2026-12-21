@@ -283,6 +283,10 @@ if __name__ == "__main__":
         os._exit(124)
     except BrokenPipeError:
         os._exit(1)
-    except (Exception, KeyboardInterrupt):
-        # Never echo input, lvs diagnostics, device paths or a traceback.
-        sys.exit("block transfer failed")
+    except (Exception, KeyboardInterrupt) as exc:
+        # Include the failed check, never its arguments, payload or LVM output.
+        import traceback
+        frames = traceback.extract_tb(exc.__traceback__)
+        frame = next(f for f in reversed(frames)
+                     if f.name != "require" and f.filename == send.__code__.co_filename)
+        sys.exit(f"block transfer failed: {type(exc).__name__} in {frame.name}:{frame.lineno}")

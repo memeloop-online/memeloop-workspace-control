@@ -313,7 +313,7 @@ class PlanTest(unittest.TestCase):
             )
             self.assertNotEqual(result.returncode, 0)
             self.assertEqual(result.stdout, b"")
-            self.assertEqual(result.stderr, b"block transfer failed\n")
+            self.assertRegex(result.stderr, rb"\Ablock transfer failed: ValueError in read_plan:\d+\n\Z")
 
 
 class DeviceTest(unittest.TestCase):
