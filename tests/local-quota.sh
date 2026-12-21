@@ -2,8 +2,16 @@
 # A host-side fixture acknowledges each setup before the provisioner binds the PVC.
 set -euo pipefail
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+test "${GITHUB_ACTIONS:-}" = true
 dir=$(mktemp -d "$RUNNER_TEMP/quota.XXXXXXXX")
 export KUBECONFIG="$dir/kubeconfig"
+kubectl() {
+  if [[ -n ${k3s_started:-} ]]; then
+    sudo "$dir/k3s" kubectl --kubeconfig "$KUBECONFIG" "$@"
+  else
+    command kubectl "$@"
+  fi
+}
 curl -fsSL --retry 3 -o "$dir/kind" https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64
 echo "eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa  $dir/kind" | sha256sum -c
 chmod +x "$dir/kind"
@@ -17,7 +25,12 @@ cleanup() {
     kubectl get events --field-selector type=Warning || true
     kubectl exec tenant-101 -- cat /sys/fs/cgroup/memory.events || true
   fi
-  "$dir/kind" delete cluster --name quota
+  if [[ -n ${k3s_started:-} ]]; then
+    kubectl delete pod tenant-102 tenant-103 tenant-103-seed --ignore-not-found --wait --timeout=45s || true
+    sudo systemctl stop mwc-quota-ci || true
+  else
+    "$dir/kind" delete cluster --name quota
+  fi
   sudo umount "$dir/volumes"
 }
 trap cleanup EXIT
@@ -163,16 +176,84 @@ kubectl exec tenant-102 -- sh -ec '
 '
 echo "Block/inode isolation and live quota growth passed; released tenant and neighbor writable"
 
-# Reuse the fixture for a dual-subPath workspace: one project-quota PVC shared
-# by home and temporary. Seed both directories before the workload mounts them.
-kubectl create -f - <<'EOF'
+# The nested Kind runtime cannot mount sysfs inside a Pod user namespace.
+# Run the static local PV case directly on the disposable runner, retaining
+# the same ext4 filesystem and neighbor. Never retry with hostUsers enabled.
+neighbor_pv=$(kubectl get pvc home-102 -o jsonpath='{.spec.volumeName}')
+read -r neighbor_project neighbor_path _ < "$dir/projects/$neighbor_pv"
+curl -fsSL --retry 3 -o "$dir/k3s" https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s
+echo "65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de  $dir/k3s" | sha256sum -c
+chmod +x "$dir/k3s"
+docker save -o "$dir/image.tar" mwc-quota:ci
+"$dir/kind" delete cluster --name quota
+export KUBECONFIG="$dir/k3s.yaml"
+sudo systemd-run --unit=mwc-quota-ci --property=Delegate=yes "$dir/k3s" server \
+  --data-dir "$dir/data" --write-kubeconfig "$KUBECONFIG" --node-name=mwc-quota-ci \
+  --prefer-bundled-bin --flannel-backend=host-gw --disable-network-policy \
+  --disable=coredns,local-storage,metrics-server,servicelb,traefik
+k3s_started=true
+for _ in {1..60}; do
+  if kubectl get node mwc-quota-ci >/dev/null 2>&1; then break; fi
+  sleep 1
+done
+kubectl wait --for=condition=Ready node/mwc-quota-ci --timeout=120s
+sudo env K3S_DATA_DIR="$dir/data" "$dir/k3s" ctr --address /run/k3s/containerd/containerd.sock \
+  --namespace k8s.io images import "$dir/image.tar"
+for id in 102 103; do
+  kubectl create -f - <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: {name: home-103}
+metadata: {name: home-$id}
 spec:
   accessModes: [ReadWriteOnce]
-  storageClassName: standard
+  storageClassName: ""
   resources: {requests: {storage: 64Mi}}
+EOF
+  uid=$(kubectl get pvc "home-$id" -o jsonpath='{.metadata.uid}')
+  pv=pvc-$uid
+  path=$neighbor_path
+  if [[ $id == 103 ]]; then
+    path=${pv}_default_home-103
+    sudo mkdir -m 0700 "$dir/volumes/$path"
+    echo 67108864 | sudo tee "$dir/volumes/.size-$pv" >/dev/null
+    bash tests/quota-host.sh assign "$dir/volumes" "$pv" home-103
+  fi
+  kubectl create -f - <<EOF
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: $pv}
+spec:
+  capacity: {storage: 64Mi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  storageClassName: ""
+  local: {path: "$dir/volumes/$path"}
+  claimRef: {name: home-$id, namespace: default, uid: "$uid"}
+  nodeAffinity:
+    required:
+      nodeSelectorTerms:
+      - matchExpressions: [{key: kubernetes.io/hostname, operator: In, values: [mwc-quota-ci]}]
+EOF
+done
+kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: tenant-102}
+spec:
+  hostUsers: false
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  automountServiceAccountToken: false
+  containers:
+  - name: user
+    image: mwc-quota:ci
+    imagePullPolicy: Never
+    command: ["sleep", "600"]
+    securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false}
+    volumeMounts: [{name: data, mountPath: /workspace}]
+  volumes:
+  - name: data
+    persistentVolumeClaim: {claimName: home-102}
 ---
 apiVersion: v1
 kind: Pod
@@ -194,15 +275,7 @@ spec:
   - name: shared
     persistentVolumeClaim: {claimName: home-103}
 EOF
-pv=pvc-$(kubectl get pvc home-103 -o jsonpath='{.metadata.uid}')
-for _ in {1..60}; do
-  [[ -f $dir/volumes/.size-$pv ]] && break
-  sleep 1
-done
-test -f "$dir/volumes/.size-$pv"
-test "$(kubectl get pvc home-103 -o jsonpath='{.status.phase}')" = Pending
-bash tests/quota-host.sh assign "$dir/volumes" "$pv" home-103
-kubectl wait --for=condition=Ready pod/tenant-103-seed --timeout=120s
+kubectl wait --for=condition=Ready pod/tenant-102 pod/tenant-103-seed --timeout=120s
 assert_userns() {
   test "$(kubectl get pod "$1" -o jsonpath='{.spec.hostUsers}')" = false
   for map in uid_map gid_map; do
@@ -210,6 +283,7 @@ assert_userns() {
   done
 }
 assert_userns tenant-103-seed
+assert_userns tenant-102
 # shellcheck disable=SC2016 # Expand inside tenant 103 seed.
 kubectl exec tenant-103-seed -- sh -ec '
   test "$(id -u):$(id -g)" = 1000:1000
@@ -230,8 +304,6 @@ kubectl exec tenant-103-seed -- sh -ec '
 '
 kubectl delete pod tenant-103-seed --wait=true --timeout=120s
 read -r shared_project shared_path _ < "$dir/projects/$pv"
-neighbor_pv=$(kubectl get pvc home-102 -o jsonpath='{.spec.volumeName}')
-read -r neighbor_project _ < "$dir/projects/$neighbor_pv"
 test "$shared_project" != "$neighbor_project"
 for subtree in home temporary; do
   test "$(sudo lsattr -pd "$dir/volumes/$shared_path/$subtree" | awk '{print $1}')" = "$shared_project"
