@@ -197,6 +197,7 @@ for _ in {1..60}; do
   sleep 1
 done
 kubectl wait --for=condition=Ready node/mwc-quota-ci --timeout=120s
+kubectl wait --for=create serviceaccount/default --timeout=90s
 sudo env K3S_DATA_DIR="$dir/data" "$dir/k3s" ctr --address /run/k3s/containerd/containerd.sock \
   --namespace k8s.io images import "$dir/image.tar"
 for id in 102 103; do
