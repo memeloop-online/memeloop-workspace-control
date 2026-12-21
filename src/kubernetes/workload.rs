@@ -146,6 +146,12 @@ fn pod_spec(
             ..Volume::default()
         });
     }
+    if shared_home_scratch_claim(workspace) {
+        if let Some(volumes) = spec.volumes.as_mut() {
+            volumes.retain(|volume| volume.name != "workspace-scratch");
+        }
+        rewrite_shared_claim_mounts(&mut spec, names);
+    }
     spec
 }
 
@@ -307,6 +313,46 @@ fn scratch_volume(workspace: &Workspace, names: &WorkspaceResourceNames) -> Volu
             read_only: Some(false),
         }),
         ..Volume::default()
+    }
+}
+
+fn shared_home_scratch_claim(workspace: &Workspace) -> bool {
+    let (Some(home), Some(scratch)) = (
+        workspace.home_volume_binding.as_ref(),
+        workspace.scratch_volume_binding.as_ref(),
+    ) else {
+        return false;
+    };
+    home.is_valid()
+        && scratch.is_valid()
+        && home.namespace == scratch.namespace
+        && home.claim_name == scratch.claim_name
+        && home.claim_uid == scratch.claim_uid
+}
+
+fn rewrite_shared_claim_mounts(spec: &mut PodSpec, names: &WorkspaceResourceNames) {
+    for container in spec
+        .init_containers
+        .iter_mut()
+        .flatten()
+        .chain(spec.containers.iter_mut())
+    {
+        for mount in container.volume_mounts.iter_mut().flatten() {
+            let (rename, prefix) = if mount.name == names.data_claim_template {
+                (false, "home")
+            } else if mount.name == "workspace-scratch" {
+                (true, "temporary")
+            } else {
+                continue;
+            };
+            if rename {
+                mount.name = names.data_claim_template.clone();
+            }
+            mount.sub_path = Some(match mount.sub_path.as_deref() {
+                Some(path) if !path.is_empty() => format!("{prefix}/{path}"),
+                _ => prefix.to_owned(),
+            });
+        }
     }
 }
 
