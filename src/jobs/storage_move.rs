@@ -89,6 +89,52 @@ impl WorkspaceReconcileHandler {
             .map_err(job_error)
     }
 
+    async fn prepare_local_project_move(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        provisioning: bool,
+    ) -> Result<(), JobHandlerError> {
+        if operation.project_idmap_max.is_none() {
+            let previous = operation.helper_pod_uids.len();
+            let result = self
+                .coordinator
+                .preflight_project_ids(workspace, operation)
+                .await;
+            if let Ok(Some(limit)) = &result {
+                operation.project_idmap_max = Some(*limit);
+                operation.move_seed_complete = true;
+            }
+            if previous != operation.helper_pod_uids.len() || operation.project_idmap_max.is_some()
+            {
+                self.database
+                    .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                    .await
+                    .map_err(job_error)?;
+            }
+            result.map_err(move_observation_error)?;
+            return pending("checking numeric ownership against both project ID mappings");
+        }
+        if !operation.helper_pod_uids.is_empty() {
+            if !self
+                .coordinator
+                .remove_shrink_helpers(workspace, operation)
+                .await
+                .map_err(job_error)?
+            {
+                return pending("unmounting project ID mapping probes");
+            }
+            operation.helper_pod_uids.clear();
+        }
+        if !provisioning {
+            self.coordinator
+                .observe_project_target(workspace, operation)
+                .await
+                .map_err(move_observation_error)?;
+        }
+        Ok(())
+    }
+
     pub(super) async fn prepare_storage_move(
         &self,
         workspace: &Workspace,
@@ -101,44 +147,8 @@ impl WorkspaceReconcileHandler {
                 .await?;
         }
         if operation.request.local_project().is_some() {
-            if operation.project_idmap_max.is_none() {
-                let previous = operation.helper_pod_uids.len();
-                let result = self
-                    .coordinator
-                    .preflight_project_ids(workspace, operation)
-                    .await;
-                if let Ok(Some(limit)) = &result {
-                    operation.project_idmap_max = Some(*limit);
-                    operation.move_seed_complete = true;
-                }
-                if previous != operation.helper_pod_uids.len()
-                    || operation.project_idmap_max.is_some()
-                {
-                    self.database
-                        .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
-                        .await
-                        .map_err(job_error)?;
-                }
-                result.map_err(move_observation_error)?;
-                return pending("checking numeric ownership against both project ID mappings");
-            }
-            if !operation.helper_pod_uids.is_empty() {
-                if !self
-                    .coordinator
-                    .remove_shrink_helpers(workspace, operation)
-                    .await
-                    .map_err(job_error)?
-                {
-                    return pending("unmounting project ID mapping probes");
-                }
-                operation.helper_pod_uids.clear();
-            }
-            if !provisioning {
-                self.coordinator
-                    .observe_project_target(workspace, operation)
-                    .await
-                    .map_err(move_observation_error)?;
-            }
+            self.prepare_local_project_move(workspace, operation, provisioning)
+                .await?;
         } else if operation.block_transfer.is_some() {
             if !self
                 .coordinator
