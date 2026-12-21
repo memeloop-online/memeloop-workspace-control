@@ -72,7 +72,7 @@ spec:
   - name: user
     image: mwc-quota:ci
     imagePullPolicy: Never
-    command: ["sleep", "600"]
+    command: ["sleep", "900"]
     securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false}
     resources: {limits: {ephemeral-storage: 16Mi, memory: 256Mi}}
     volumeMounts: [{name: home, mountPath: /workspace}]
@@ -162,3 +162,179 @@ kubectl exec tenant-102 -- sh -ec '
   test "$(cat /workspace/after-release)" = after-release
 '
 echo "Block/inode isolation and live quota growth passed; released tenant and neighbor writable"
+
+# Reuse the fixture for a dual-subPath workspace: one project-quota PVC shared
+# by home and temporary. Seed both directories before the workload mounts them.
+kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: home-103}
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: standard
+  resources: {requests: {storage: 64Mi}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: tenant-103-seed}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  automountServiceAccountToken: false
+  containers:
+  - name: user
+    image: mwc-quota:ci
+    imagePullPolicy: Never
+    command: ["sleep", "600"]
+    securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false}
+    resources: {limits: {ephemeral-storage: 16Mi, memory: 256Mi}}
+    volumeMounts: [{name: shared, mountPath: /seed}]
+  volumes:
+  - name: shared
+    persistentVolumeClaim: {claimName: home-103}
+EOF
+pv=pvc-$(kubectl get pvc home-103 -o jsonpath='{.metadata.uid}')
+for _ in {1..60}; do
+  [[ -f $dir/volumes/.size-$pv ]] && break
+  sleep 1
+done
+test -f "$dir/volumes/.size-$pv"
+test "$(kubectl get pvc home-103 -o jsonpath='{.status.phase}')" = Pending
+bash tests/quota-host.sh assign "$dir/volumes" "$pv" home-103
+kubectl wait --for=condition=Ready pod/tenant-103-seed --timeout=120s
+# shellcheck disable=SC2016 # Expand inside tenant 103 seed.
+kubectl exec tenant-103-seed -- sh -ec '
+  test "$(id -u):$(id -g)" = 1000:1000
+  cd /seed
+  mkdir home temporary
+  chmod 0750 home
+  chmod 0730 temporary
+  echo home-original > home/home.sentinel
+  echo temporary-original > temporary/temporary.sentinel
+  chmod 0600 home/home.sentinel
+  chmod 0640 temporary/temporary.sentinel
+  test "$(cat home/home.sentinel)" = home-original
+  test "$(cat temporary/temporary.sentinel)" = temporary-original
+  test "$(stat -c "%u:%g:%a" home)" = 1000:1000:750
+  test "$(stat -c "%u:%g:%a" temporary)" = 1000:1000:730
+  test "$(stat -c "%u:%g:%a" home/home.sentinel)" = 1000:1000:600
+  test "$(stat -c "%u:%g:%a" temporary/temporary.sentinel)" = 1000:1000:640
+'
+kubectl delete pod tenant-103-seed --wait=true --timeout=120s
+read -r shared_project shared_path _ < "$dir/projects/$pv"
+neighbor_pv=$(kubectl get pvc home-102 -o jsonpath='{.spec.volumeName}')
+read -r neighbor_project _ < "$dir/projects/$neighbor_pv"
+test "$shared_project" != "$neighbor_project"
+for subtree in home temporary; do
+  test "$(sudo lsattr -pd "$dir/volumes/$shared_path/$subtree" | awk '{print $1}')" = "$shared_project"
+done
+
+shared_pod() {
+  kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: tenant-103}
+spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 0
+  automountServiceAccountToken: false
+  containers:
+  - name: user
+    image: mwc-quota:ci
+    imagePullPolicy: Never
+    command: ["sleep", "600"]
+    securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false}
+    resources: {limits: {ephemeral-storage: 16Mi, memory: 256Mi}}
+    volumeMounts:
+    - {name: shared, mountPath: /workspace, subPath: home}
+    - {name: shared, mountPath: /temporary, subPath: temporary}
+  volumes:
+  - name: shared
+    persistentVolumeClaim: {claimName: home-103}
+EOF
+}
+shared_pod
+kubectl wait --for=condition=Ready pod/tenant-103 --timeout=120s
+
+pod_identity() {
+  kubectl get pod "$1" -o json | jq -er '
+    select(.status.phase=="Running" and (.status.containerStatuses|length)==1
+      and .status.containerStatuses[0].ready
+      and .status.containerStatuses[0].restartCount==0)
+    | "\(.metadata.uid):\(.status.containerStatuses[0].restartCount)"'
+}
+assert_shared_data() {
+  # shellcheck disable=SC2016 # Expand inside tenant 103.
+  kubectl exec tenant-103 -- sh -ec '
+    test "$(cat /workspace/home.sentinel)" = home-original
+    test "$(cat /temporary/temporary.sentinel)" = temporary-original
+    test "$(stat -c "%u:%g:%a" /workspace)" = 1000:1000:750
+    test "$(stat -c "%u:%g:%a" /temporary)" = 1000:1000:730
+    test "$(stat -c "%u:%g:%a" /workspace/home.sentinel)" = 1000:1000:600
+    test "$(stat -c "%u:%g:%a" /temporary/temporary.sentinel)" = 1000:1000:640
+  '
+}
+assert_shared_data
+test "$(kubectl exec tenant-103 -- id -u)" = 1000
+test "$(kubectl exec tenant-102 -- id -u)" = 1000
+shared_before=$(pod_identity tenant-103)
+neighbor_before=$(pod_identity tenant-102)
+
+# Each directory can use more than half of the original 64 MiB quota.
+# shellcheck disable=SC2016 # Expand inside tenant 103.
+kubectl exec tenant-103 -- sh -ec '
+  dd if=/dev/zero of=/workspace/over-half bs=1M count=36 conv=fsync 2>/dev/null
+  test "$(stat -c %s /workspace/over-half)" = 37748736
+  rm /workspace/over-half
+  dd if=/dev/zero of=/temporary/over-half bs=1M count=36 conv=fsync 2>/dev/null
+  test "$(stat -c %s /temporary/over-half)" = 37748736
+'
+
+# Keep temporary over half full and fill home until the shared quota rejects writes.
+# shellcheck disable=SC2016 # Expand inside tenant 103.
+kubectl exec tenant-103 -- sh -ec '
+  if err=$(dd if=/dev/zero of=/workspace/shared-fill bs=1M count=40 conv=fsync 2>&1); then
+    echo "home write unexpectedly succeeded past the shared quota"
+    exit 1
+  fi
+  echo "$err" | grep -i "quota exceeded"
+  test "$(stat -c %s /workspace/shared-fill)" -gt 16777216
+'
+shared_used_kb=$(kubectl exec tenant-103 -- du -sk /workspace /temporary |
+  awk '{total += $1} END {print total}')
+test "$shared_used_kb" -gt 49152
+test "$shared_used_kb" -le 65536
+
+# The same-UID neighbor uses a separate project quota and remains writable.
+# shellcheck disable=SC2016 # Expand inside tenant 102.
+kubectl exec tenant-102 -- sh -ec '
+  echo neighbor-while-shared-full > /workspace/neighbor-while-shared-full
+  test "$(cat /workspace/neighbor-while-shared-full)" = neighbor-while-shared-full
+'
+sleep 75
+test "$shared_before" = "$(pod_identity tenant-103)"
+test "$neighbor_before" = "$(pod_identity tenant-102)"
+
+# Removing the temporary test file frees the shared project quota for home.
+# shellcheck disable=SC2016 # Expand inside tenant 103.
+kubectl exec tenant-103 -- sh -ec '
+  test "$(stat -c %s /workspace/shared-fill)" -gt 16777216
+  rm /temporary/over-half
+  test ! -e /temporary/over-half
+  dd if=/dev/zero of=/workspace/after-free bs=1M count=32 conv=fsync 2>/dev/null
+  test "$(stat -c %s /workspace/after-free)" = 33554432
+'
+test "$shared_before" = "$(pod_identity tenant-103)"
+test "$neighbor_before" = "$(pod_identity tenant-102)"
+
+# Rebuild only the Pod; sentinels and permissions in both subPaths must survive.
+kubectl delete pod tenant-103 --wait=true --timeout=120s
+shared_pod
+kubectl wait --for=condition=Ready pod/tenant-103 --timeout=120s
+test "$(kubectl get pvc home-103 -o jsonpath='{.metadata.uid}')" = "${pv#pvc-}"
+test "$(kubectl get pvc home-103 -o jsonpath='{.spec.volumeName}')" = "$pv"
+rebuilt_identity=$(pod_identity tenant-103)
+test "${rebuilt_identity%%:*}" != "${shared_before%%:*}"
+assert_shared_data
+test "$neighbor_before" = "$(pod_identity tenant-102)"
+echo "Shared home/temporary quota, neighbor isolation, recovery and Pod rebuild passed"
