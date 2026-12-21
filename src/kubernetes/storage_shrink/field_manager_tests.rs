@@ -314,6 +314,7 @@ async fn online_move_rejects_scale_coowner_before_provisioning() {
     let mut operation = super::operation(&workspace);
     operation.resume = true;
     operation.request.move_to = Some(crate::storage::StorageMoveRequest {
+        local_project: None,
         node_pool: "development".into(),
         node_name: "east".into(),
     });
@@ -400,6 +401,7 @@ async fn external_block_wait_only_reads_the_pinned_secret_and_never_deletes_fail
     operation.actor_user_id = operator;
     operation.request.home_gib = None;
     operation.request.move_to = Some(crate::storage::StorageMoveRequest {
+        local_project: None,
         node_pool: "dev".into(),
         node_name: "east".into(),
     });

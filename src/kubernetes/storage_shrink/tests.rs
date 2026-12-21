@@ -16,6 +16,18 @@ mod field_manager;
 #[path = "workload_apply_tests.rs"]
 mod workload_apply;
 
+#[test]
+fn shared_capacity_requires_exact_requested_and_applied_bytes() {
+    let bytes = 80_u64 << 30;
+    assert!(scratch_capacity_matches(80, bytes, bytes, true));
+    for drift in [bytes - 1, bytes + 1] {
+        assert!(!scratch_capacity_matches(80, bytes, drift, true));
+        assert!(!scratch_capacity_matches(80, drift, bytes, true));
+    }
+    assert!(scratch_capacity_matches(80, bytes + 1, bytes, false));
+    assert!(!scratch_capacity_matches(80, bytes, bytes - 1, false));
+}
+
 pub(super) fn workspace() -> Workspace {
     let id = Uuid::now_v7();
     Workspace {

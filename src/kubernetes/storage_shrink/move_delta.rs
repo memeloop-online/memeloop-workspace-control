@@ -32,6 +32,8 @@ impl KubernetesCoordinator {
                         self.verify_move_destination_bindings(workspace, operation),
                         self.ensure_move_credentials(workspace, operation),
                     )?;
+                } else if operation.request.local_project().is_some() {
+                    self.observe_project_target(workspace, operation).await?;
                 }
                 Ok::<(), MoveError>(())
             },)?;

@@ -412,6 +412,7 @@ async fn authorize_move_target(
     workspace: &Workspace,
 ) -> (StorageMoveRequest, PutNodePool, WorkspacePlacement) {
     let target = StorageMoveRequest {
+        local_project: None,
         node_pool: "east".to_owned(),
         node_name: "east-one".to_owned(),
     };
@@ -447,6 +448,138 @@ async fn authorize_move_target(
         .await
         .unwrap();
     (target, pool, document.spec.placement)
+}
+
+#[tokio::test]
+async fn project_switch_pins_two_sources_and_commits_one_binding() {
+    let database = Database::connect("sqlite::memory:", "project-move".parse().unwrap())
+        .await
+        .unwrap();
+    let (database, stopped, actor) =
+        stopped_workspace_with_manual_nodes(database, &["east-one".into()]).await;
+    let (mut target, _, _) = authorize_move_target(&database, &stopped).await;
+    let home_uid = Uuid::now_v7().to_string();
+    let temporary_uid = Uuid::now_v7().to_string();
+    let mut resources = stopped.template.resources;
+    resources.disk_gib = 80;
+    let limit = crate::quota::QuotaResources::for_workspace(resources, 0);
+    database
+        .set_organization_quota(stopped.organization_id, limit, 7)
+        .await
+        .unwrap();
+    database
+        .set_user_quota(stopped.owner_id, limit, 7)
+        .await
+        .unwrap();
+    let mut shared = binding("shared", 80);
+    shared.claim_uid = Uuid::now_v7().to_string();
+    target.local_project = Some(LocalProjectTarget {
+        source_home_uid: home_uid.clone(),
+        source_temporary_uid: temporary_uid.clone(),
+        claim_name: shared.claim_name.clone(),
+        claim_uid: shared.claim_uid.clone(),
+        pv_name: "local".into(),
+        pv_uid: "local-uid".into(),
+        path: "/projects/a".into(),
+    });
+    let request = StorageShrinkRequest {
+        home_gib: Some(80),
+        temporary_storage_gib: None,
+        expected_generation: stopped.generation,
+        reclaim_source: false,
+        move_to: Some(target),
+        upgrade_scratch_runtime: false,
+    };
+    let mut over = request.clone();
+    over.home_gib = Some(81);
+    assert!(matches!(
+        database
+            .enqueue_storage_shrink(stopped.id, over, actor, 8)
+            .await,
+        Err(StorageError::Quota(crate::quota::QuotaError::Exceeded {
+            resource: "disk_gib",
+            ..
+        }))
+    ));
+    let mut op = database
+        .enqueue_storage_shrink(stopped.id, request, actor, 8)
+        .await
+        .unwrap();
+    move_volume_bindings(&stopped, &mut op);
+    op.home.source.as_mut().unwrap().claim_uid = home_uid;
+    op.temporary.source.as_mut().unwrap().claim_uid = temporary_uid;
+    for v in [&mut op.home, &mut op.temporary] {
+        v.target_gib = Some(80);
+        v.destination = Some(shared.clone());
+        v.destination_volume = None;
+    }
+    op.move_seed_complete = true;
+    database
+        .save_storage_shrink(&op, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let mut changed = op.clone();
+    changed
+        .request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap()
+        .pv_uid = "other".into();
+    assert!(
+        database
+            .save_storage_shrink(&changed, ShrinkWorkspaceUpdate::None)
+            .await
+            .is_err()
+    );
+    op.phase = StorageShrinkPhase::Stopping;
+    database
+        .save_storage_shrink(&op, ShrinkWorkspaceUpdate::Stopping)
+        .await
+        .unwrap();
+    op.phase = StorageShrinkPhase::Copying;
+    database
+        .save_storage_shrink(&op, ShrinkWorkspaceUpdate::Stopped)
+        .await
+        .unwrap();
+    op.home.verified = true;
+    op.home.digest = Some("a".repeat(64));
+    assert!(validate_move_pair(&op).is_err());
+    op.temporary.verified = true;
+    op.temporary.digest = Some("b".repeat(64));
+    let mut wrong = op.clone();
+    wrong.temporary.source = wrong.home.source.clone();
+    assert!(validate_move_pair(&wrong).is_err());
+    wrong = op.clone();
+    wrong.temporary.destination = Some(binding("other", 80));
+    assert!(validate_move_pair(&wrong).is_err());
+    wrong = op.clone();
+    wrong.temporary.target_gib = Some(79);
+    assert!(validate_move_pair(&wrong).is_err());
+    op.phase = StorageShrinkPhase::Switching;
+    database
+        .save_storage_shrink(&op, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    op.switched = true;
+    op.phase = StorageShrinkPhase::Resuming;
+    database
+        .save_storage_shrink(&op, ShrinkWorkspaceUpdate::Switch)
+        .await
+        .unwrap();
+    let current = database.get_workspace(stopped.id).await.unwrap();
+    assert_eq!(current.template.resources.disk_gib, 80);
+    assert_eq!(current.template.storage_policy.temporary_storage_gib, 80);
+    assert_eq!(current.home_volume_binding, Some(shared.clone()));
+    assert_eq!(current.scratch_volume_binding, Some(shared));
+    assert!(
+        database
+            .save_storage_shrink(&op, ShrinkWorkspaceUpdate::Switch)
+            .await
+            .is_err()
+    );
 }
 
 async fn assert_atomic_node_move(database: Database) -> Database {
@@ -1296,6 +1429,7 @@ async fn scratch_runtime_upgrade_requires_a_supported_workspace_and_an_unmixed_r
         },
         StorageShrinkRequest {
             move_to: Some(StorageMoveRequest {
+                local_project: None,
                 node_pool: "east".to_owned(),
                 node_name: "east".to_owned(),
             }),

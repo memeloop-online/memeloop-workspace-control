@@ -20,6 +20,7 @@ fn fixture() -> (StorageShrinkOperation, Secret, Value) {
             home_gib: None,
             temporary_storage_gib: None,
             move_to: Some(StorageMoveRequest {
+                local_project: None,
                 node_pool: "dev".into(),
                 node_name: "east".into(),
             }),

@@ -2427,6 +2427,8 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
     let stateful_set = resources.stateful_set.spec.unwrap();
     assert!(stateful_set.volume_claim_templates.is_none());
     let pod = stateful_set.template.spec.unwrap();
+    assert_eq!(pod.host_users, Some(false));
+    assert_eq!(separate_pod.host_users, None);
     let volumes = pod.volumes.as_ref().unwrap();
     assert!(
         volumes
@@ -2497,4 +2499,15 @@ fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts()
         }
     }
     assert_eq!(home_mounts, 1);
+    let mut drifted = workspace.clone();
+    drifted.scratch_volume_binding.as_mut().unwrap().claim_uid = "other".into();
+    assert!(builder().build(&drifted).is_err());
+    let mut drifted = workspace;
+    drifted
+        .scratch_volume_binding
+        .as_mut()
+        .unwrap()
+        .capacity_gib += 1;
+    drifted.template.storage_policy.temporary_storage_gib += 1;
+    assert!(builder().build(&drifted).is_err());
 }

@@ -266,7 +266,11 @@ fn render_pod<'a>(
             volumes.push(
                 json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name}}),
             );
-            mounts.push(json!({"name":role,"mountPath":format!("/{role}-volume")}));
+            let mut mount = json!({"name":role,"mountPath":format!("/{role}-volume")});
+            if operation.request.local_project().is_some() {
+                mount["subPath"] = json!(role);
+            }
+            mounts.push(mount);
         } else {
             volumes.push(json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name,"readOnly":true}}));
             mounts.push(json!({"name":role,"mountPath":format!("/{role}-volume"),"readOnly":true}));
@@ -289,10 +293,14 @@ fn render_pod<'a>(
     if !env.is_empty() {
         container["env"] = json!(env);
     }
-    serde_json::from_value(json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{
+    let mut manifest = json!({"apiVersion":"v1","kind":"Pod","metadata":metadata,"spec":{
         "restartPolicy":"Never", "activeDeadlineSeconds":86400, "terminationGracePeriodSeconds":1,
         "nodeSelector":selector, "automountServiceAccountToken":false, "enableServiceLinks":false,
         "securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},
         "containers":[container], "volumes":volumes
-    }})).map_err(safe_error)
+    }});
+    if importing && operation.request.local_project().is_some() {
+        manifest["spec"]["hostUsers"] = json!(false);
+    }
+    serde_json::from_value(manifest).map_err(safe_error)
 }

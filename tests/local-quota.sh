@@ -178,6 +178,7 @@ apiVersion: v1
 kind: Pod
 metadata: {name: tenant-103-seed}
 spec:
+  hostUsers: false
   restartPolicy: Never
   terminationGracePeriodSeconds: 0
   automountServiceAccountToken: false
@@ -202,6 +203,13 @@ test -f "$dir/volumes/.size-$pv"
 test "$(kubectl get pvc home-103 -o jsonpath='{.status.phase}')" = Pending
 bash tests/quota-host.sh assign "$dir/volumes" "$pv" home-103
 kubectl wait --for=condition=Ready pod/tenant-103-seed --timeout=120s
+assert_userns() {
+  test "$(kubectl get pod "$1" -o jsonpath='{.spec.hostUsers}')" = false
+  for map in uid_map gid_map; do
+    kubectl exec "$1" -- cat "/proc/self/$map" | awk '$1 == 0 && $2 > 0 && $3 > 1000 {mapped=1} END {exit !mapped}'
+  done
+}
+assert_userns tenant-103-seed
 # shellcheck disable=SC2016 # Expand inside tenant 103 seed.
 kubectl exec tenant-103-seed -- sh -ec '
   test "$(id -u):$(id -g)" = 1000:1000
@@ -227,6 +235,7 @@ read -r neighbor_project _ < "$dir/projects/$neighbor_pv"
 test "$shared_project" != "$neighbor_project"
 for subtree in home temporary; do
   test "$(sudo lsattr -pd "$dir/volumes/$shared_path/$subtree" | awk '{print $1}')" = "$shared_project"
+  test "$(sudo stat -c '%u:%g' "$dir/volumes/$shared_path/$subtree/$subtree.sentinel")" = 1000:1000
 done
 
 shared_pod() {
@@ -235,6 +244,7 @@ apiVersion: v1
 kind: Pod
 metadata: {name: tenant-103}
 spec:
+  hostUsers: false
   restartPolicy: Never
   terminationGracePeriodSeconds: 0
   automountServiceAccountToken: false
@@ -264,6 +274,7 @@ pod_identity() {
     | "\(.metadata.uid):\(.status.containerStatuses[0].restartCount)"'
 }
 assert_shared_data() {
+  assert_userns tenant-103
   # shellcheck disable=SC2016 # Expand inside tenant 103.
   kubectl exec tenant-103 -- sh -ec '
     test "$(cat /workspace/home.sentinel)" = home-original

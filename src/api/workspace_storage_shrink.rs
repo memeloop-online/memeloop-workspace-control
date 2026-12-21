@@ -67,7 +67,7 @@ fn authorize_status(
             op.workspace_id == workspace.id
                 && op.actor_user_id == actor.user_id
                 && op.request.move_to.is_some()
-                && op.block_transfer.is_some()
+                && (op.block_transfer.is_some() || op.request.local_project().is_some())
         });
     if !initiating_operator {
         authorize(actor, workspace, false)?;
@@ -267,7 +267,7 @@ fn authorize_create(
     workspace: &Workspace,
     request: &StorageShrinkRequest,
 ) -> Result<(), ApiError> {
-    if request.upgrade_scratch_runtime {
+    if request.upgrade_scratch_runtime || request.local_project().is_some() {
         return may_operate_storage(actor)
             .then_some(())
             .ok_or(ApiError::Forbidden);
@@ -426,12 +426,45 @@ mod tests {
             expected_generation: 1,
             reclaim_source: false,
             move_to: Some(StorageMoveRequest {
+                local_project: None,
                 node_pool: "east".into(),
                 node_name: "east-one".into(),
             }),
             upgrade_scratch_runtime: false,
         };
         (workspace, actor, request)
+    }
+
+    #[test]
+    fn static_project_requires_unrestricted_system_operator() {
+        let (workspace, mut actor, mut request) = move_fixture();
+        assert!(authorize_create(&actor, &workspace, &request).is_ok());
+        request.move_to.as_mut().unwrap().local_project =
+            Some(crate::storage::LocalProjectTarget {
+                source_home_uid: Uuid::now_v7().to_string(),
+                source_temporary_uid: Uuid::now_v7().to_string(),
+                claim_name: "shared".into(),
+                claim_uid: Uuid::now_v7().to_string(),
+                pv_name: "local".into(),
+                pv_uid: "p".into(),
+                path: "/projects/a".into(),
+            });
+        assert!(authorize_create(&actor, &workspace, &request).is_err());
+        actor.system_admin = true;
+        actor.api_key_scopes = vec![ApiKeyScope::ManageSystem];
+        assert!(authorize_create(&actor, &workspace, &request).is_ok());
+        assert!(request.validate(&workspace).is_ok());
+        actor.allowed_template_ids = Some(vec![workspace.template_id.unwrap()]);
+        assert!(authorize_create(&actor, &workspace, &request).is_err());
+        request
+            .move_to
+            .as_mut()
+            .unwrap()
+            .local_project
+            .as_mut()
+            .unwrap()
+            .path = "/projects/../other".into();
+        assert!(request.validate(&workspace).is_err());
     }
 
     #[test]

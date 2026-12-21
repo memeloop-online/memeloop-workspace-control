@@ -213,6 +213,14 @@ impl ResourceBuilder {
             if binding.claim_name.trim().is_empty() || binding.claim_uid.trim().is_empty() {
                 return Err(BuildError::InvalidHomeVolumeIdentity);
             }
+            if let Some(scratch) = &workspace.scratch_volume_binding
+                && (scratch.claim_name == binding.claim_name
+                    || scratch.claim_uid == binding.claim_uid)
+                && scratch != binding
+            {
+                // A partial alias must not fall back to two unrestricted root mounts.
+                return Err(BuildError::InvalidScratchVolumeBinding);
+            }
             if binding.capacity_gib == 0
                 || binding.capacity_gib != workspace.template.resources.disk_gib
                 || binding

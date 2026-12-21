@@ -102,11 +102,11 @@ pub use workspace_storage_shrink::StorageVolumeIdentity;
 pub(crate) use workspace_storage_shrink::{
     BlockTransfer, ShrinkWorkspaceUpdate, StorageMaintenanceAccess,
 };
-pub(crate) use workspace_storage_shrink::{StorageMoveProgress, StorageMoveProgressStage};
 pub use workspace_storage_shrink::{
-    StorageMoveRequest, StorageShrinkOperation, StorageShrinkPhase, StorageShrinkRequest,
-    StorageShrinkVolume,
+    LocalProjectTarget, StorageMoveRequest, StorageShrinkOperation, StorageShrinkPhase,
+    StorageShrinkRequest, StorageShrinkVolume,
 };
+pub(crate) use workspace_storage_shrink::{StorageMoveProgress, StorageMoveProgressStage};
 pub use workspace_store::{
     AdmittedWorkspaceCreation, CreateWorkspace, WorkspacePage, WorkspaceSearch, WorkspaceSort,
     WorkspaceUsageSummary,
