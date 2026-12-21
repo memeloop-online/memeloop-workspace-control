@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+set -euo pipefail
+test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+export LC_ALL=C
+dir=$(sudo mktemp -d /run/mwc-project.XXXXXXXX)
+mount=$dir/parent/disk
+sudo mkdir -p "$mount"
+sudo truncate -s 256M "$dir/image"
+sudo mkfs.ext4 -q -O project,quota -E quotatype=prjquota "$dir/image"
+sudo mount -o loop "$dir/image" "$mount"
+trap 'sudo umount "$mount"' EXIT
+
+a=$(uuidgen)
+b=$(uuidgen)
+slot=$mount/.mwc-projects/$a
+pv=$slot/volume
+project() {
+  sudo python3 -I project.py "$1" --tenant-userns --mount "$mount" --range 20000 20003 \
+    --workspace "$2" --kib "$3" --inodes "$4" "${@:5}"
+}
+reject() {
+  if "$@"; then
+    echo "expected refusal" >&2
+    exit 1
+  fi
+}
+tenant() {
+  sudo python3 -I ci-tenant.py "$mount/.mwc-projects/$1/volume" "${3:-isolated}" "$2"
+}
+
+reject project apply "$a" 8192 16
+sudo test ! -e "$mount/.mwc-projects"
+sudo umount "$mount"
+sudo mount -o loop,prjquota "$dir/image" "$mount"
+reject sudo python3 -I project.py apply --mount "$mount" --range 20000 20003 \
+  --workspace "$a" --kib 8192 --inodes 16
+sudo chmod 1777 "$dir/parent"
+reject project apply "$a" 8192 16
+sudo chmod 755 "$dir/parent"
+sudo chown 1000 "$dir/parent"
+reject project apply "$a" 8192 16
+sudo chown 0 "$dir/parent"
+sudo ln -s parent "$dir/alias"
+reject project apply "$a" 8192 16 --mount "$dir/alias/disk"
+sudo test ! -e "$mount/.mwc-projects"
+reject project verify "$a" 8192 16
+sudo mkdir "$mount/.mwc-projects"
+reject project apply "$a" 8192 16
+sudo rmdir "$mount/.mwc-projects"
+reject project apply "$a" 8192 16 --mount "$dir"
+reject project apply "$a" 8192 16 --workspace ../escape
+sudo mkdir "$mount/foreign"
+sudo chattr -p 20000 +P "$mount/foreign"
+sudo setquota -P 20001 0 1024 0 8 "$mount"
+identity=$(project apply "$a" 8192 16)
+jq -e --arg a "$a" --arg mount "$mount" '
+  .projectID == 20002 and .workspaceUUID == $a and
+  .requiredPodSpec.hostUsers == false and
+  .relativePath == (".mwc-projects/" + $a + "/volume") and
+  .capacityKiB == 8192 and .inodeLimit == 16 and
+  (.filesystemUUID | length == 36) and (tostring | contains($mount) | not)
+' <<<"$identity"
+test "$identity" = "$(project apply "$a" 8192 16)"
+test "$identity" = "$(project verify "$a" 8192 16)"
+sudo mkdir "$mount/.mwc-projects/$b"
+reject project apply "$b" 8192 16
+sudo rmdir "$mount/.mwc-projects/$b"
+reject project apply "$a" 8192 16 --range 20000 30000
+reject project apply "$a" 4096 16
+reject project apply "$a" 8192 15
+
+# Simulate interruption after setting quota but before tagging all directories.
+pending() {
+  local data
+  data=$(sudo jq "$1" "$slot/record")
+  echo "$data" | sudo tee "$slot/record" >/dev/null
+}
+pending '.pending = .limits | .limits = null'
+sudo chattr -p 0 -P "$pv/temporary"
+reject project verify "$a" 8192 16
+sudo touch "$pv/temporary/keep"
+reject project apply "$a" 8192 16
+sudo test -f "$pv/temporary/keep"
+sudo lsattr -pd "$pv/temporary" | awk '$1 != 0 || $2 ~ /P/ {exit 1}'
+sudo unlink "$pv/temporary/keep"
+
+# Two retries for one unfinished allocation race two creates for its neighbor.
+pids=()
+for workspace in "$a" "$b" "$a" "$b"; do
+  project apply "$workspace" 8192 16 | jq -e --arg a "$a" --arg w "$workspace" \
+    '.workspaceUUID == $w and .projectID == (if $w == $a then 20002 else 20003 end)' &
+  pids+=("$!")
+done
+for pid in "${pids[@]}"; do wait "$pid"; done
+test "$identity" = "$(project verify "$a" 8192 16)"
+project verify "$b" 8192 16
+reject project apply "$(uuidgen)" 8192 16
+
+# Never trust chattr's exit code alone. Compare actual IDs and charged blocks
+# after writes; the initial-userns control may escape on owner-writable inodes.
+for mode in control isolated; do
+  tenant "$b" '
+    mkdir home/sub
+    touch temporary/file
+    chattr -P home/sub || echo "inheritance change denied"
+    chattr -p 0 temporary/file || echo "project change denied"
+    dd if=/dev/zero of=home/sub/new bs=1M count=1 conv=fsync status=none
+    dd if=/dev/zero of=temporary/file bs=1M count=1 conv=fsync status=none
+  ' "$mode"
+  other=$mount/.mwc-projects/$b/volume
+  read -r sub flags _ < <(sudo lsattr -pd "$other/home/sub")
+  read -r inherited _ < <(sudo lsattr -p "$other/home/sub/new")
+  read -r changed _ < <(sudo lsattr -p "$other/temporary/file")
+  read -r kib files < <(sudo repquota -Pnv -O csv "$mount" |
+    awk -F, '$1=="#20003" {print $4, $8}')
+  echo "$mode: flags=$flags new=$inherited file=$changed charged=$kib KiB/$files inodes"
+  test "$sub" = 20003
+  charged=0
+  for id in "$inherited" "$changed"; do
+    if [[ $id == 20003 ]]; then ((charged+=1)); else test "$id" = 0; fi
+  done
+  (( files == 4 + charged && kib >= charged * 1024 && kib < (charged + 1) * 1024 ))
+  if [[ $mode == isolated ]]; then
+    [[ $flags == *P* && $charged == 2 ]]
+  elif [[ $flags != *P* || $charged != 2 ]]; then
+    echo 'Initial namespace unsafe: UID 1000 changed inheritance or escaped accounting'
+  fi
+  tenant "$b" 'rm home/sub/new temporary/file; rmdir home/sub' "$mode"
+done
+
+# shellcheck disable=SC2016 # Expand in the tenant shell.
+tenant "$a" '
+  chattr -P home || echo "inheritance change denied"
+  chattr -p 0 temporary || echo "project change denied"
+  dd if=/dev/zero of=home/data bs=1M count=5 conv=fsync status=none
+  if err=$(dd if=/dev/zero of=temporary/fill bs=1M count=5 conv=fsync 2>&1); then exit 1; fi
+  grep -qi "quota exceeded" <<<"$err"
+  rm temporary/fill
+  touch temporary/{1..12}
+  if err=$(touch home/extra 2>&1); then exit 1; fi
+  grep -qi "quota exceeded" <<<"$err"
+'
+tenant "$b" 'echo neighbor > temporary/check'
+project verify "$a" 8192 16
+pending '.pending = [16384, 32]'
+sudo setquota -P 20002 0 16384 0 32 "$mount"
+reject project verify "$a" 16384 32
+project apply "$a" 16384 32 &
+retry=$!
+project apply "$a" 16384 32
+wait "$retry"
+project apply "$a" 24576 48
+project verify "$a" 24576 48
+# shellcheck disable=SC2016 # Expand in the tenant shell.
+tenant "$a" '
+  test "$(stat -c %s home/data)" = 5242880
+  dd if=/dev/zero of=temporary/grow bs=1M count=14 conv=fsync status=none
+  touch home/extra
+'
+tenant "$b" 'grep -qx neighbor temporary/check'
+
+sudo chattr -P "$pv/home"
+reject project apply "$a" 32768 64
+sudo chattr +P "$pv/home"
+sudo mv "$pv/home" "$pv/saved"
+sudo ln -s "$mount/foreign" "$pv/home"
+reject project apply "$a" 32768 64
+sudo unlink "$pv/home"
+sudo mv "$pv/saved" "$pv/home"
+project verify "$a" 24576 48
+sudo setquota -P 20002 0 32768 0 64 "$mount"
+reject project verify "$a" 24576 48
+reject project apply "$a" 32768 64
+project verify "$b" 8192 16

@@ -1,0 +1,249 @@
+#!/usr/bin/env python3
+"""Prepare or verify one shared ext4 project for a static local PV."""
+
+import argparse
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+from uuid import UUID
+
+
+def require(ok, message):
+    if not ok:
+        sys.exit(message)
+
+
+def run(*args):
+    result = subprocess.run(args, capture_output=True, text=True)
+    require(not result.returncode and not result.stderr, f"{args[0]} failed")
+    return result.stdout.strip()
+
+
+def attributes(path):
+    project, flags, _ = run("lsattr", "-pd", path).split(maxsplit=2)
+    return int(project), "P" in flags
+
+
+def directory(path, device, owners=(0,)):
+    info = path.lstat()
+    require(stat.S_ISDIR(info.st_mode) and info.st_dev == device
+            and info.st_uid == info.st_gid and info.st_uid in owners
+            and (info.st_uid or not info.st_mode & 0o022),
+            "unexpected directory, filesystem or permissions")
+    return info.st_ino
+
+
+def trusted_mount(mount):
+    require(mount.anchor == "/" and mount != Path("/") and ".." not in mount.parts,
+            "use a canonical non-root mount point")
+    # Check from / down before opening, locking or resolving anything below it.
+    for path in (*reversed(mount.parents), mount):
+        info = path.lstat()
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o022,
+                "mount and ancestors must be root-owned directories without group/other write")
+
+
+def filesystem(mount):
+    info = json.loads(run("findmnt", "-JR", "-M", mount, "-o",
+                          "TARGET,FSTYPE,FSROOT,SOURCE,OPTIONS"))["filesystems"]
+    require(len(info) == 1 and info[0]["fstype"] == "ext4" and info[0]["fsroot"] == "/"
+            and {"rw", "prjquota"} <= set(info[0]["options"].split(",")),
+            "expected a writable ext4 mount with prjquota")
+    require(not any(Path(child["target"]).is_relative_to(mount / ".mwc-projects")
+                    for child in info[0].get("children", [])), "nested mount in project store")
+    source = Path(info[0]["source"])
+    require(source.is_block_device() and source.stat().st_rdev == mount.stat().st_dev,
+            "mount device mismatch")
+    return str(UUID(run("blkid", "-p", "-s", "UUID", "-o", "value", source)))
+
+
+def quotas(mount):
+    # Numeric CSV includes projects with limits but no usage (-v).
+    header, *rows = run("repquota", "-Pnv", "-O", "csv", mount).splitlines()
+    require(header.startswith("Project,BlockStatus,FileStatus,"), "no project report")
+    result = {}
+    for row in rows:
+        name, _, _, blocks, soft, hard, _, files, isoft, ihard, _ = row.split(",")
+        require(name.startswith("#"), "unexpected project report")
+        result[int(name[1:])] = [int(v) for v in (hard, ihard, soft, isoft, blocks, files)]
+    require(0 in result, "incomplete project report")
+    return result
+
+
+def save(parent, data):
+    with tempfile.NamedTemporaryFile(dir=parent, delete=False) as out:
+        out.write(json.dumps(data).encode())
+        out.flush()
+        os.fsync(out)
+    os.replace(out.name, parent / "record")
+    with directory_fd(parent) as fd:
+        os.fsync(fd)
+
+
+@contextmanager
+def directory_fd(path):
+    fd = os.open(path, os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def load(parent, device):
+    directory(parent, device)
+    record = parent / "record"
+    info = record.lstat()
+    require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and not info.st_mode & 0o077,
+            "unsafe allocation record")
+    return json.loads(record.read_text())
+
+
+def create(parent, name, data, volume=False):
+    # Publish the record and exact directory identities together. An interrupted
+    # staging directory has neither a project nor a quota and is never adopted.
+    stage = Path(tempfile.mkdtemp(dir=parent, prefix=".stage-"))
+    if volume:
+        paths = volume_paths(stage)
+        for path in paths:
+            path.mkdir()
+        data["inodes"] = [p.stat().st_ino for p in paths]
+    save(stage, data)
+    stage.rename(parent / name)
+    with directory_fd(parent) as fd:
+        os.fsync(fd)
+
+
+def volume_paths(slot):
+    pv = slot / "volume"
+    return pv, pv / "home", pv / "temporary"
+
+
+def inspect(slot, entry, report):
+    project = entry["project"]
+    paths = volume_paths(slot)
+    device = slot.stat().st_dev
+    fresh = entry["limits"] is None
+    child_owners = (0, 1000) if fresh else (1000,)
+    inodes = [directory(paths[0], device)]
+    inodes.extend(directory(p, device, child_owners) for p in paths[1:])
+    require(inodes == entry["inodes"], "volume directory replaced")
+
+    hard, ihard, soft, isoft, blocks, files = report.get(project, [0] * 6)
+    require(not soft and not isoft, "unexpected soft limits")
+    current = [hard, ihard]
+    require(current == (entry["limits"] or [0, 0]) or current == entry.get("pending"),
+            "quota drift")
+    if fresh:
+        pv, home, temporary = paths
+        require(set(pv.iterdir()) == {home, temporary} and not any(home.iterdir())
+                and not any(temporary.iterdir()), "unpublished volume is not empty")
+        attrs = [attributes(p) for p in paths]
+        require(all(pid in (0, project) for pid, _ in attrs)
+                and files == sum(pid == project for pid, _ in attrs)
+                and (files or not blocks), "project already in use")
+    else:
+        require(all(attributes(p) == (project, True) for p in paths),
+                "project or inheritance drift")
+        require(files >= len(paths), "missing project accounting")
+    return current
+
+
+def reconcile(slot, entry, mount, limits, apply, report):
+    current = inspect(slot, entry, report)
+    if "pending" not in entry and entry["limits"] == limits:
+        return
+    require(apply, "allocation incomplete or limits differ")
+    require(entry.get("pending", limits) == limits, "retry the original pending apply")
+    require(all(new >= old for new, old in zip(limits, current)), "cannot shrink quotas")
+    if "pending" not in entry:
+        entry["pending"] = limits
+        save(slot, entry)
+    project = entry["project"]
+    if current != limits:
+        run("setquota", "-P", str(project), "0", str(limits[0]), "0", str(limits[1]), mount)
+    if entry["limits"] is None:
+        paths = volume_paths(slot)
+        for path in paths:
+            run("chattr", "-p", str(project), "+P", path)
+        for path in paths[1:]:
+            os.chown(path, 1000, 1000)
+        paths[0].chmod(0o755)
+    entry["limits"] = entry.pop("pending")
+    inspect(slot, entry, quotas(mount))
+    save(slot, entry)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("action", choices=["apply", "verify"])
+    parser.add_argument("--mount", type=Path, required=True)
+    parser.add_argument("--range", nargs=2, type=int, metavar=("FIRST", "LAST"), required=True)
+    parser.add_argument("--workspace", type=UUID, required=True)
+    parser.add_argument("--kib", type=int, required=True)
+    parser.add_argument("--inodes", type=int, required=True)
+    parser.add_argument("--tenant-userns", action="store_true", required=True,
+                        help="confirm all tenant writers run in non-initial user namespaces")
+    args = parser.parse_args()
+    first, last = args.range
+    mount, workspace = args.mount, str(args.workspace)
+    limits = [args.kib, args.inodes]
+    require(os.geteuid() == 0, "run as root")
+    trusted_mount(mount)
+    require(0 < first <= last < 2**32 - 1 and args.workspace.int
+            and 3 <= args.inodes < 2**63 and 3 * mount.stat().st_blksize // 1024 <= args.kib < 2**53,
+            "invalid range, UUID or limits (allow for three directories)")
+    apply = args.action == "apply"
+    root = mount / ".mwc-projects"
+    slot = root / workspace
+    with directory_fd(mount) as fd:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        fs = filesystem(mount)
+        device = mount.stat().st_dev
+        require(attributes(mount) == (0, False), "mount root inherits a project")
+        policy = {"filesystem": fs, "range": args.range}
+        report = quotas(mount)
+        if apply and not root.exists():
+            create(mount, root.name, policy)
+        require(load(root, device) == policy and attributes(root) == (0, False),
+                "filesystem, range or store attributes changed")
+        entries = {}
+        reserved = set()
+        for child in root.iterdir():
+            if child.name == "record" or child.name.startswith(".stage-"):
+                continue
+            item = load(child, device)
+            project = item["project"]
+            require(item["workspace"] == child.name and first <= project <= last
+                    and project not in reserved, "conflicting allocation records")
+            reserved.add(project)
+            entries[child.name] = item
+        if workspace not in entries:
+            require(apply, "workspace not allocated")
+            project = next((p for p in range(first, last + 1)
+                            if p not in reserved and not any(report.get(p, ()))), None)
+            require(project is not None, "project range exhausted")
+            item = {"workspace": workspace, "project": project, "limits": None, "pending": limits}
+            create(root, workspace, item, volume=True)
+            entries[workspace] = item
+        entry = entries[workspace]
+        reconcile(slot, entry, mount, limits, apply, report)
+        print(json.dumps({"filesystemUUID": fs, "workspaceUUID": workspace,
+                          "requiredPodSpec": {"hostUsers": False},
+                          "projectID": entry["project"], "capacityKiB": args.kib,
+                          "inodeLimit": args.inodes,
+                          "relativePath": str((slot / "volume").relative_to(mount))}))
+
+
+if __name__ == "__main__":
+    os.umask(0o077)
+    os.environ.update(LC_ALL="C", PATH="/usr/sbin:/usr/bin:/sbin:/bin")
+    try:
+        main()
+    except (OSError, ValueError, KeyError, TypeError, IndexError) as error:
+        sys.exit(f"cannot verify filesystem or project records ({type(error).__name__})")
