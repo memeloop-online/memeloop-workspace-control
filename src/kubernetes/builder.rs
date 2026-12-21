@@ -194,7 +194,7 @@ impl ResourceBuilder {
             workspace_config: workspace_config(
                 &names,
                 &labels,
-                WorkspacePod::from_template(&workspace.template),
+                WorkspacePod::from_workspace(workspace),
             ),
             ssh_identity: resource_helpers::ssh_identity(&names, &labels, None),
             web_shell_ingress,

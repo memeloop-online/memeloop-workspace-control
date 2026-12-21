@@ -324,6 +324,10 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) move_seed_complete: bool,
+    /// Inclusive numeric ID ceiling actually tested on both project subpaths.
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) project_idmap_max: Option<u32>,
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_cutover_deadline: Option<i64>,
@@ -1015,6 +1019,16 @@ impl StorageShrinkOperation {
     ) -> Result<Self, StorageError> {
         let mut recorded = self.clone();
         let previous: Self = serde_json::from_str(previous_json)?;
+        if self.project_idmap_max != previous.project_idmap_max
+            && !(previous.project_idmap_max.is_none()
+                && self.request.local_project().is_some()
+                && previous.phase == StorageShrinkPhase::Queued
+                && self.phase == StorageShrinkPhase::Queued
+                && self.project_idmap_max.is_some_and(|max| max >= 65535)
+                && matches!(update, ShrinkWorkspaceUpdate::None))
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if (previous.request.local_project().is_some() || self.request.local_project().is_some())
             && (previous.request != self.request
                 || self.block_transfer.is_some()
@@ -1069,6 +1083,12 @@ impl StorageShrinkOperation {
         let freezing = previous.phase == StorageShrinkPhase::Queued
             && self.phase == StorageShrinkPhase::Stopping
             && matches!(update, ShrinkWorkspaceUpdate::Stopping);
+        if freezing
+            && self.request.local_project().is_some()
+            && previous.project_idmap_max.is_none()
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if self.request != previous.request
             || self.move_placement != previous.move_placement
             || self.move_node_selector != previous.move_node_selector
@@ -1372,6 +1392,7 @@ impl StorageShrinkOperation {
             block_transfer_challenge: None,
             move_seeds: BTreeMap::new(),
             move_seed_complete: false,
+            project_idmap_max: None,
             move_cutover_deadline: None,
             scratch_layout_token: None,
             scratch_layout_restored: false,
@@ -1650,6 +1671,9 @@ fn validate_move_pair(operation: &StorageShrinkOperation) -> Result<(), StorageE
     let invalid = || StorageError::InvalidWorkspaceStorageMove;
     if operation.request.local_project().is_some() {
         operation.validate_project_bindings()?;
+        if operation.project_idmap_max.is_none() {
+            return Err(invalid());
+        }
         if [&operation.home, &operation.temporary].iter().any(|v| {
             !v.verified
                 || v.digest

@@ -45,7 +45,7 @@ pub(super) fn stateful_set(
 ) -> StatefulSet {
     let names = &runtime.resources;
     let stable_labels = builder.labels(workspace.id);
-    let pod = WorkspacePod::from_template(&workspace.template);
+    let pod = WorkspacePod::from_workspace(workspace);
     let containers = containers(builder, pod, workspace, names, &runtime.route_key);
     StatefulSet {
         metadata: namespaced_metadata(&names.stateful_set, &runtime.namespace, labels),
@@ -146,7 +146,7 @@ fn pod_spec(
             ..Volume::default()
         });
     }
-    if shared_home_scratch_claim(workspace) {
+    if pod.shared_claim {
         // Project inheritance can be changed by file owners in the initial
         // user namespace. This covers init, workspace and sidecar containers.
         spec.host_users = Some(false);

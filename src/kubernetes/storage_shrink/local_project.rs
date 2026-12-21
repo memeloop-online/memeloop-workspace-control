@@ -80,10 +80,19 @@ impl KubernetesCoordinator {
                         .get(&name)
                         .is_some_and(|uid| pod.metadata.uid.as_ref() == Some(uid))
             });
-            if operation.phase != crate::storage::StorageShrinkPhase::Copying
-                || spec.host_users != Some(false)
-                || !pinned_importer
-            {
+            let allowed = match operation.phase {
+                crate::storage::StorageShrinkPhase::Queued => {
+                    let name = project_ids::probe_name(operation, true);
+                    pod.metadata.name.as_ref() == Some(&name)
+                        && operation
+                            .helper_pod_uids
+                            .get(&name)
+                            .is_some_and(|uid| pod.metadata.uid.as_ref() == Some(uid))
+                }
+                crate::storage::StorageShrinkPhase::Copying => pinned_importer,
+                _ => false,
+            };
+            if !allowed || spec.host_users != Some(false) {
                 return Err("shared project claim has an unexpected consumer".into());
             }
         }

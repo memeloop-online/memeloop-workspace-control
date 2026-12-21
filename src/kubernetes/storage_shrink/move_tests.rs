@@ -44,6 +44,7 @@ fn operation(with_tmp: bool) -> StorageShrinkOperation {
 fn project_delta_mounts_only_the_role_subdirectory_on_import() {
     use super::super::move_manifests::{DeltaVolume, delta_move_pod};
     let mut op = operation(true);
+    op.project_idmap_max = Some(262143);
     op.request.move_to.as_mut().unwrap().local_project = Some(crate::storage::LocalProjectTarget {
         source_home_uid: "uid-home-source".into(),
         source_temporary_uid: "uid-temporary-source".into(),
@@ -69,7 +70,11 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
             };
             let pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role).unwrap();
             let spec = pod.spec.as_ref().unwrap();
-            assert_eq!(spec.host_users, (side == Side::Import).then_some(false));
+            assert_eq!(spec.host_users, Some(side == Side::Export));
+            assert_eq!(
+                spec.containers[0].command.as_ref().unwrap().last().unwrap(),
+                "262143"
+            );
             if side == Side::Import {
                 validate_helper_spec(&pod, &pod).unwrap();
                 for host_users in [None, Some(true)] {

@@ -299,8 +299,21 @@ fn render_pod<'a>(
         "securityContext":{"runAsUser":0,"runAsGroup":0,"seccompProfile":{"type":"RuntimeDefault"}},
         "containers":[container], "volumes":volumes
     }});
-    if importing && operation.request.local_project().is_some() {
-        manifest["spec"]["hostUsers"] = json!(false);
+    if operation.request.local_project().is_some() {
+        let limit = operation
+            .project_idmap_max
+            .ok_or("missing project mapping proof")?;
+        if script != "storage_delta.py" {
+            return Err("local project requires the verified file delta".into());
+        }
+        manifest["spec"]["hostUsers"] = json!(!importing);
+        manifest["spec"]["containers"][0]["command"] = json!([
+            "/usr/bin/python3",
+            "-I",
+            "-c",
+            super::project_ids::GUARD,
+            limit.to_string()
+        ]);
     }
     serde_json::from_value(manifest).map_err(safe_error)
 }

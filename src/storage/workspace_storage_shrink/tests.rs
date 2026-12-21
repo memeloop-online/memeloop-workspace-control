@@ -514,11 +514,28 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
         v.destination_volume = None;
     }
     op.move_seed_complete = true;
+    let mut unprobed = op.clone();
+    unprobed.phase = StorageShrinkPhase::Stopping;
+    assert!(
+        database
+            .save_storage_shrink(&unprobed, ShrinkWorkspaceUpdate::Stopping)
+            .await
+            .is_err()
+    );
+    op.project_idmap_max = Some(262143);
     database
         .save_storage_shrink(&op, ShrinkWorkspaceUpdate::None)
         .await
         .unwrap();
     let mut changed = op.clone();
+    changed.project_idmap_max = Some(524287);
+    assert!(
+        database
+            .save_storage_shrink(&changed, ShrinkWorkspaceUpdate::None)
+            .await
+            .is_err()
+    );
+    changed = op.clone();
     changed
         .request
         .move_to

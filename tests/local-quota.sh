@@ -26,7 +26,7 @@ cleanup() {
     kubectl exec tenant-101 -- cat /sys/fs/cgroup/memory.events || true
   fi
   if [[ -n ${k3s_started:-} ]]; then
-    kubectl delete pod tenant-102 tenant-103 tenant-103-seed --ignore-not-found --wait --timeout=45s || true
+    kubectl delete pod tenant-102 tenant-103 tenant-103-seed idmap-regression --ignore-not-found --wait --timeout=45s || true
     sudo systemctl stop mwc-quota-ci || true
   else
     "$dir/kind" delete cluster --name quota
@@ -184,9 +184,13 @@ read -r neighbor_project neighbor_path _ < "$dir/projects/$neighbor_pv"
 curl -fsSL --retry 3 -o "$dir/k3s" https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s
 echo "65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de  $dir/k3s" | sha256sum -c
 chmod +x "$dir/k3s"
-docker save -o "$dir/image.tar" mwc-quota:ci
+docker build -t mwc-idmap:ci images/storage-shrink
+docker save -o "$dir/image.tar" mwc-quota:ci mwc-idmap:ci
 "$dir/kind" delete cluster --name quota
 export KUBECONFIG="$dir/k3s.yaml"
+mkdir -p "$dir/data/agent/etc/kubelet.conf.d"
+printf '%s\n' 'apiVersion: kubelet.config.k8s.io/v1beta1' 'kind: KubeletConfiguration' \
+  'userNamespaces:' '  idsPerPod: 262144' > "$dir/data/agent/etc/kubelet.conf.d/90-userns.conf"
 sudo systemd-run --unit=mwc-quota-ci --property=Delegate=yes "$dir/k3s" server \
   --data-dir "$dir/data" --write-kubeconfig "$KUBECONFIG" --node-name=mwc-quota-ci \
   --prefer-bundled-bin --flannel-backend=host-gw --disable-network-policy \
@@ -200,7 +204,8 @@ kubectl wait --for=condition=Ready node/mwc-quota-ci --timeout=120s
 kubectl wait --for=create serviceaccount/default --timeout=90s
 sudo env K3S_DATA_DIR="$dir/data" "$dir/k3s" ctr --address /run/k3s/containerd/containerd.sock \
   --namespace k8s.io images import "$dir/image.tar"
-for id in 102 103; do
+# 104 is a separate scratch project used only as rsync's source fixture.
+for id in 102 104 103; do
   kubectl create -f - <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
@@ -213,11 +218,11 @@ EOF
   uid=$(kubectl get pvc "home-$id" -o jsonpath='{.metadata.uid}')
   pv=pvc-$uid
   path=$neighbor_path
-  if [[ $id == 103 ]]; then
-    path=${pv}_default_home-103
+  if [[ $id != 102 ]]; then
+    path=${pv}_default_home-$id
     sudo mkdir -m 0700 "$dir/volumes/$path"
     echo 67108864 | sudo tee "$dir/volumes/.size-$pv" >/dev/null
-    bash tests/quota-host.sh assign "$dir/volumes" "$pv" home-103
+    bash tests/quota-host.sh assign "$dir/volumes" "$pv" "home-$id"
   fi
   kubectl create -f - <<EOF
 apiVersion: v1
@@ -310,6 +315,54 @@ for subtree in home temporary; do
   test "$(sudo lsattr -pd "$dir/volumes/$shared_path/$subtree" | awk '{print $1}')" = "$shared_project"
   test "$(sudo stat -c '%u:%g' "$dir/volumes/$shared_path/$subtree/$subtree.sentinel")" = 1000:1000
 done
+
+# Test the actual controller guard and image's rsync/proof on an idmapped local
+# PV. Check from the host too: two overflow IDs must not masquerade as equality.
+kubectl create configmap idmap-ci --from-file=src/kubernetes/storage_shrink/project_ids.py \
+  --from-file=tests/project-idmap-ci.py
+kubectl create -f - <<'EOF'
+apiVersion: v1
+kind: Pod
+metadata: {name: idmap-regression}
+spec:
+  restartPolicy: Never
+  hostUsers: false
+  automountServiceAccountToken: false
+  containers:
+  - name: migrate
+    image: mwc-idmap:ci
+    imagePullPolicy: Never
+    command: ["/usr/bin/python3", "-I", "/checks/project-idmap-ci.py"]
+    securityContext:
+      runAsUser: 0
+      allowPrivilegeEscalation: false
+      readOnlyRootFilesystem: true
+      capabilities: {drop: ["ALL"], add: ["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}
+    volumeMounts:
+    - {name: checks, mountPath: /checks, readOnly: true}
+    - {name: scratch, mountPath: /tmp}
+    - {name: fixture, mountPath: /fixture}
+    - {name: shared, mountPath: /home-volume, subPath: home}
+    - {name: shared, mountPath: /temporary-volume, subPath: temporary}
+  volumes:
+  - {name: checks, configMap: {name: idmap-ci}}
+  - {name: scratch, emptyDir: {medium: Memory}}
+  - {name: fixture, persistentVolumeClaim: {claimName: home-104}}
+  - {name: shared, persistentVolumeClaim: {claimName: home-103}}
+EOF
+if ! kubectl wait --for=jsonpath='{.status.phase}'=Succeeded pod/idmap-regression --timeout=100s; then
+  kubectl logs idmap-regression
+  exit 1
+fi
+high="$dir/volumes/$shared_path/temporary/build-cache/state/layer"
+test "$(sudo stat -c '%u:%g' "$high")" = 165535:231072
+test "$(sudo lsattr -pd "$high" | awk '{print $1}')" = "$shared_project"
+sudo python3 -I -c '
+import runpy, sys
+guard = runpy.run_path("src/kubernetes/storage_shrink/project_ids.py")
+assert guard["check"]("source", sys.argv[1:]) == 240001
+' "$dir/volumes/$shared_path/home" "$dir/volumes/$shared_path/temporary"
+kubectl delete pod idmap-regression --wait=true --timeout=60s
 
 shared_pod() {
   kubectl create -f - <<'EOF'

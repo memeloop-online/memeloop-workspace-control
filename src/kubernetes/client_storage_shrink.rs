@@ -33,6 +33,8 @@ mod block_transfer;
 mod local_project;
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
+#[path = "storage_shrink/project_ids.rs"]
+mod project_ids;
 pub(super) use move_controller::topolvm_node;
 #[path = "storage_shrink/move_delta.rs"]
 mod move_delta;
@@ -1533,7 +1535,10 @@ impl KubernetesCoordinator {
             {
                 return Ok(false);
             }
-            return self.remove_move_support(workspace, operation).await;
+            let removed = self.remove_move_support(workspace, operation).await?;
+            if !removed || operation.request.local_project().is_none() {
+                return Ok(removed);
+            }
         }
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
@@ -1751,7 +1756,7 @@ fn validate_helper_spec(actual: &Pod, desired: &Pod) -> Result<(), String> {
             .as_ref()
             .is_some_and(|containers| !containers.is_empty())
         || actual_spec.automount_service_account_token != Some(false)
-        || desired_spec.host_users == Some(false) && actual_spec.host_users != Some(false)
+        || desired_spec.host_users.is_some() && actual_spec.host_users != desired_spec.host_users
         || actual_spec.volumes != desired_spec.volumes
         || actual_spec.security_context != desired_spec.security_context
         || actual_spec.host_network.unwrap_or(false)

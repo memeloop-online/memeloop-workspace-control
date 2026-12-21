@@ -8,11 +8,13 @@ use k8s_openapi::{
     apimachinery::pkg::api::resource::Quantity,
 };
 
-use super::resource_helpers::mount;
+use super::{resource_helpers::mount, workspace_pod::WorkspacePod};
 
 pub(super) const ENDPOINT: &str = "tcp://127.0.0.1:1234";
 pub(super) const SCRATCH_VOLUME: &str = "workspace-scratch";
-pub(super) const CACHE_SUB_PATH: &str = "build-cache";
+// The pinned image runs as user (1000). Reserve that ID for inner root.
+pub(super) const SUBORDINATE_IDS: &str = "user:1:999\nuser:1001:64535\n";
+pub(super) const ID_FILES: [&str; 2] = ["subuid", "subgid"];
 pub(super) const CONFIG: &str = r#"root = "/var/lib/mwc-buildkit/state"
 [grpc]
   address = ["tcp://127.0.0.1:1234"]
@@ -32,13 +34,25 @@ pub(super) const CONFIG: &str = r#"root = "/var/lib/mwc-buildkit/state"
   enabled = false
 "#;
 
-fn buildkit_tmp_mount() -> VolumeMount {
-    cache_mount("/tmp", "build-cache/tmp")
-}
-
-pub(super) fn container(enabled: bool, image: &str, cpu_request_millis: u64) -> Option<Container> {
-    if !enabled {
+pub(super) fn container(pod: WorkspacePod<'_>, image: &str) -> Option<Container> {
+    if !pod.has_buildkit() {
         return None;
+    }
+    let cpu_request_millis = pod.cpu_request_millis(250);
+    let cache = pod.buildkit_cache();
+    let mut mounts = vec![
+        cache_mount("/var/lib/mwc-buildkit", cache),
+        // Override the image VOLUME so CRI cannot allocate a node-local volume.
+        cache_mount("/home/user/.local/share/buildkit", cache),
+        cache_mount("/tmp", &format!("{cache}/tmp")),
+        mount("workspace-config", "/etc/workspace-platform", true),
+    ];
+    if pod.shared_claim {
+        for file in ID_FILES {
+            let mut mapping = mount("workspace-config", &format!("/etc/{file}"), true);
+            mapping.sub_path = Some(format!("buildkit-{file}"));
+            mounts.push(mapping);
+        }
     }
     let workers = ExecAction {
         command: Some(vec![
@@ -83,13 +97,7 @@ pub(super) fn container(enabled: bool, image: &str, cpu_request_millis: u64) -> 
             limits: Some(quantities("4", "4Gi", "1Gi")),
             ..ResourceRequirements::default()
         }),
-        volume_mounts: Some(vec![
-            cache_mount("/var/lib/mwc-buildkit", CACHE_SUB_PATH),
-            // Override the rootless image's VOLUME so CRI cannot allocate a node-local volume.
-            cache_mount("/home/user/.local/share/buildkit", CACHE_SUB_PATH),
-            buildkit_tmp_mount(),
-            mount("workspace-config", "/etc/workspace-platform", true),
-        ]),
+        volume_mounts: Some(mounts),
         security_context: Some(security_context()),
         ..Container::default()
     })
