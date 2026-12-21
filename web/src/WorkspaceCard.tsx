@@ -60,6 +60,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     }
   };
   const running = workspace.state === "ready";
+  const inspect = running && processInspectionAllowed(runtime, canConnect, !!workspace.restricted_ssh);
   const stopped = workspace.state === "stopped";
   const actualNode = stopped ? null : runtime?.node_name;
   const transition = busyAction ? { action: busyAction, label: actionProgressLabel(busyAction) } : workspaceTransition(workspace.state);
@@ -70,8 +71,8 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     shortId={workspace.short_id}
     state={workspace.state}
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
-    alert={<WorkspaceDiagnostics api={api} runtime={runtime} id={workspace.id}
-      inspect={running && processInspectionAllowed(runtime, canConnect, !!workspace.restricted_ssh)}
+    alert={<WorkspaceDiagnostics key={`${workspace.id}:${inspect}`} api={api} runtime={runtime} id={workspace.id}
+      inspect={inspect}
       refresh={() => onRequestRuntime(workspace.id)}
       events={() => { if (detailView !== "events") toggleDetail("events"); }}
       settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined} />}

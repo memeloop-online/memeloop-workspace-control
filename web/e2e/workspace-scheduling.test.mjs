@@ -232,7 +232,7 @@ test("workspace event log preserves native identity and distinguishes local limi
   } finally { await browser.close(); }
 });
 
-test("process diagnostics samples a supported ready workspace and recovers after one collection failure", { timeout: 90_000 }, async () => {
+test("process diagnostics samples a supported ready workspace and recovers from repeated collection failures", { timeout: 90_000 }, async () => {
   const messages = JSON.parse(await readFile(new URL("../src/locales/en.json", import.meta.url), "utf8"));
   const processId = "scheduling-process";
   const processName = "Process diagnostics workspace";
@@ -282,7 +282,7 @@ test("process diagnostics samples a supported ready workspace and recovers after
       if (request.method() === "GET" && url.pathname === processRuntimePath) {
         if (url.searchParams.get("processes") !== "true") return route.fulfill({ json: processRuntime });
         processRequests += 1;
-        if (processRequests === 1) {
+        if (processRequests === 1 || processRequests === 3) {
           return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "collector unavailable" }) });
         }
         return route.fulfill({ json: { ...processRuntime, top_processes: processRows } });
@@ -299,20 +299,28 @@ test("process diagnostics samples a supported ready workspace and recovers after
     await summary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
     const inspect = summary.getByRole("button", { name: messages.diagnosticActionInspectProcesses, exact: true });
     await inspect.waitFor();
+    const retry = summary.getByRole("button", { name: messages.retryProcessSampling, exact: true });
+    assert.equal(await retry.isVisible(), false, "retry is hidden before a sampling failure");
     const isProcessRequest = (request) => {
       const url = new URL(request.url());
       return url.pathname === processRuntimePath && url.searchParams.get("processes") === "true";
     };
-    const firstSample = page.waitForRequest(isProcessRequest);
+    const nextProcessSample = () => page.waitForResponse((response) => isProcessRequest(response.request()));
+    const firstSample = nextProcessSample();
     await inspect.click();
-    await firstSample;
+    assert.equal((await firstSample).status(), 500);
     await summary.getByText(messages.topProcessesUnavailable, { exact: true }).waitFor();
+    await retry.waitFor({ state: "visible" });
     assert.equal(await summary.getByRole("table").count(), 0);
-    const retrySample = page.waitForRequest(isProcessRequest);
-    await inspect.click();
-    await retrySample;
+    const retrySample = nextProcessSample();
+    await retry.click();
+    assert.equal((await retrySample).status(), 200);
     const table = summary.getByRole("table");
     await table.waitFor();
+    const caption = table.locator("caption");
+    const sampledCaption = await caption.innerText();
+    const sampledRows = await table.locator("tbody").innerText();
+    assert.match(sampledCaption, /\d{1,2}:\d{2}/, "successful sample shows its sampling time");
     assert.equal(await table.locator("tbody tr").count(), processRows.length);
     const tableText = await table.innerText();
     assert.match(tableText, /\b4242\b/);
@@ -323,6 +331,26 @@ test("process diagnostics samples a supported ready workspace and recovers after
     assert.match(tableText, /\b64 MiB\b/);
     assert.equal(await summary.getByText(messages.topProcessesUnavailable, { exact: true }).count(), 0);
     assert.equal(processRequests, 2);
+    assert.equal(await retry.isVisible(), false, "retry is hidden after a successful sample");
+    const secondFailureSample = nextProcessSample();
+    await inspect.click();
+    assert.equal((await secondFailureSample).status(), 500);
+    await summary.getByText(messages.topProcessesUnavailable, { exact: true }).waitFor();
+    await retry.waitFor({ state: "visible" });
+    assert.equal(await table.isVisible(), true, "old successful table remains visible after a later failure");
+    assert.equal(await caption.innerText(), sampledCaption, "old sampling time remains visible after a later failure");
+    assert.equal(await table.locator("tbody").innerText(), sampledRows, "old process rows remain visible after a later failure");
+    assert.equal(processRequests, 3);
+    const recoveredSample = nextProcessSample();
+    await retry.click();
+    assert.equal((await recoveredSample).status(), 200);
+    await retry.waitFor({ state: "hidden" });
+    await summary.getByText(messages.topProcessesUnavailable, { exact: true }).waitFor({ state: "hidden" });
+    await inspect.click({ trial: true });
+    await table.waitFor();
+    assert.equal(await table.locator("tbody").innerText(), sampledRows);
+    assert.equal(await retry.isVisible(), false, "retry is hidden after recovery");
+    assert.equal(processRequests, 4);
     assert.deepEqual(unexpected, [], "process inspection: unexpected requests");
     assert.deepEqual(errors, [], "process inspection: browser errors");
     await context.close();

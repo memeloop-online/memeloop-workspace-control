@@ -34,7 +34,6 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
     setOpen(true);
     setBusy(true);
     setError("");
-    setSnapshot(undefined);
     try {
       const result = await api.workspaceRuntimeProcesses(id);
       if (!result.top_processes) setError(t("topProcessesUnavailable"));
@@ -48,12 +47,11 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
 
   async function recheck() {
     setBusy(true);
-    setSnapshot(undefined);
-    setError("");
     try { await refresh(); } finally { setBusy(false); }
   }
 
   const run = { inspect_processes: sample, resource_settings: settings ?? recheck, view_events: events, refresh: recheck }[target];
+  const retrySample = inspect && open && !!error;
   return <>
     {(primary || sshTimeout) && <MessageBar intent="warning">
       <MessageBarBody>
@@ -61,9 +59,9 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
           t(diagnosticFactKey(f.code), { percent: f.percent == null ? "—" : Math.round(f.percent) })
         ).join(" · ")}
       </MessageBarBody>
-      <Button size="small" disabled={busy} onClick={() => void run()}>
+      {!(retrySample && run === sample) && <Button size="small" disabled={busy} onClick={() => void run()}>
         {t(diagnosticTargetLabelKey(target))}
-      </Button>
+      </Button>}
     </MessageBar>}
     <div className={styles.toolbarGroup}>
       <Button size="small" appearance="subtle" aria-expanded={open} onClick={() => {
@@ -72,7 +70,7 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
       }}>{t("diagnostics")}</Button>
       {open && <>
         {(!primary && !sshTimeout || run !== recheck) && <Button size="small" disabled={busy} onClick={() => void recheck()}>{t("retryRuntime")}</Button>}
-        {inspect && run !== sample && <Button size="small" disabled={busy} onClick={() => void sample()}>{t("diagnosticActionInspectProcesses")}</Button>}
+        {inspect && !error && run !== sample && <Button size="small" disabled={busy} onClick={() => void sample()}>{t("diagnosticActionInspectProcesses")}</Button>}
         <Button size="small" onClick={events}>{t("diagnosticActionViewEvents")}</Button>
       </>}
     </div>
@@ -81,7 +79,10 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
         {t(runtime?.ssh_endpoint_health === "available" ? "sshProbeAvailable" :
           runtime?.ssh_endpoint_health === "unavailable" ? "diagnosticSshTimeout" : "sshProbeUnknown")}
       </Text>}
-      {inspect && error && <Text>{error}</Text>}
+      {retrySample && <div className={styles.toolbarGroup}>
+        <Text>{error}</Text>
+        <Button size="small" disabled={busy} onClick={() => void sample()}>{t("retryProcessSampling")}</Button>
+      </div>}
       {inspect && snapshot && (snapshot.rows.length ? <table>
         <caption>{t("topProcesses")} · {snapshot.time}</caption>
         <thead><tr><th>{t("processPid")}</th><th>{t("name")}</th><th>RSS</th></tr></thead>
