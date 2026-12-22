@@ -9,6 +9,8 @@ on:
       - 'src/kubernetes/storage_shrink/project_ids.*'
       - 'images/storage-shrink/storage_delta.py'
       - 'tests/quota-host.sh'
+      - 'scripts/local-project/project.py'
+      - 'scripts/local-project/provision.py'
 permissions:
   contents: read
 jobs:

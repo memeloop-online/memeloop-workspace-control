@@ -181,8 +181,11 @@ def reconcile(slot, entry, mount, limits, apply, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["apply", "verify"])
+    parser.add_argument("action", choices=["apply", "verify", "bind"])
+    parser.add_argument("--namespace-uid", type=UUID)
+    parser.add_argument("--claim-uid", type=UUID)
     parser.add_argument("--mount", type=Path, required=True)
+    parser.add_argument("--filesystem-uuid", type=UUID)
     parser.add_argument("--range", nargs=2, type=int, metavar=("FIRST", "LAST"), required=True)
     parser.add_argument("--workspace", type=UUID, required=True)
     parser.add_argument("--kib", type=int, required=True)
@@ -199,11 +202,15 @@ def main():
             and 3 <= args.inodes < 2**63 and 3 * mount.stat().st_blksize // 1024 <= args.kib < 2**53,
             "invalid range, UUID or limits (allow for three directories)")
     apply = args.action == "apply"
+    if args.action == "bind":
+        require(args.namespace_uid and args.claim_uid, "binding needs namespace and PVC UIDs")
     root = mount / ".mwc-projects"
     slot = root / workspace
     with directory_fd(mount) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
         fs = filesystem(mount)
+        if args.filesystem_uuid:
+            require(fs == str(args.filesystem_uuid), "unexpected filesystem UUID")
         device = mount.stat().st_dev
         require(attributes(mount) == (0, False), "mount root inherits a project")
         policy = {"filesystem": fs, "range": args.range}
@@ -229,10 +236,23 @@ def main():
                             if p not in reserved and not any(report.get(p, ()))), None)
             require(project is not None, "project range exhausted")
             item = {"workspace": workspace, "project": project, "limits": None, "pending": limits}
+            if args.namespace_uid:
+                item["namespaceUID"] = str(args.namespace_uid)
             create(root, workspace, item, volume=True)
             entries[workspace] = item
         entry = entries[workspace]
+        if args.namespace_uid:
+            require(entry.get("namespaceUID") == str(args.namespace_uid),
+                    "project was not allocated for this namespace")
+            require("claimUID" not in entry or entry["claimUID"] == str(args.claim_uid),
+                    "retained project belongs to a different PVC")
+            if args.action == "verify" and args.claim_uid:
+                require("claimUID" in entry, "existing PV has no recorded binding")
         reconcile(slot, entry, mount, limits, apply, report)
+        # Persist before publishing the PV. A replacement PVC cannot inherit retained data.
+        if args.action == "bind" and "claimUID" not in entry:
+            entry["claimUID"] = str(args.claim_uid)
+            save(slot, entry)
         print(json.dumps({"filesystemUUID": fs, "workspaceUUID": workspace,
                           "requiredPodSpec": {"hostUsers": False},
                           "projectID": entry["project"], "capacityKiB": args.kib,
