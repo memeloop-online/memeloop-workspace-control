@@ -534,7 +534,7 @@ async fn online_project_stop_requires_both_recorded_clones_and_completed_seed() 
             )
             .is_ok()
     };
-    queued.move_seed_complete = true; // Legacy ID-only probe.
+    queued.move_seed_complete = true; // Earlier controllers marked the ID probe as a seed.
     assert!(!can_stop(&queued));
     queued
         .move_seeds
