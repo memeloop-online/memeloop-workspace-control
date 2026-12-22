@@ -26,10 +26,14 @@ cleanup() {
     kubectl exec tenant-101 -- cat /sys/fs/cgroup/memory.events || true
   fi
   if [[ -n ${k3s_started:-} ]]; then
-    kubectl delete pod tenant-102 tenant-103 tenant-103-seed idmap-regression --ignore-not-found --wait --timeout=45s || true
+    kubectl delete pod tenant-102 tenant-103 tenant-103-seed idmap-regression provisioned --ignore-not-found --wait --timeout=45s || true
     sudo systemctl stop mwc-quota-ci || true
   else
     "$dir/kind" delete cluster --name quota
+  fi
+  if [[ -n ${project_mount:-} ]]; then
+    sudo umount "$project_mount"
+    sudo rmdir "$project_mount"
   fi
   sudo umount "$dir/volumes"
 }
@@ -365,10 +369,10 @@ assert guard["check"]("source", sys.argv[1:]) == 240001
 kubectl delete pod idmap-regression --wait=true --timeout=60s
 
 shared_pod() {
-  kubectl create -f - <<'EOF'
+  kubectl create -f - <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: tenant-103}
+metadata: {name: ${1:-tenant-103}}
 spec:
   hostUsers: false
   restartPolicy: Never
@@ -386,7 +390,7 @@ spec:
     - {name: shared, mountPath: /temporary, subPath: temporary}
   volumes:
   - name: shared
-    persistentVolumeClaim: {claimName: home-103}
+    persistentVolumeClaim: {claimName: ${2:-home-103}}
 EOF
 }
 shared_pod
@@ -475,3 +479,50 @@ test "${rebuilt_identity%%:*}" != "${shared_before%%:*}"
 assert_shared_data
 test "$neighbor_before" = "$(pod_identity tenant-102)"
 echo "Shared home/temporary quota, neighbor isolation, recovery and Pod rebuild passed"
+
+# Exercise the administrator's actual provisioning command against the same K3s.
+project_mount=$(sudo mktemp -d /mnt/mwc-project.XXXXXXXX)
+truncate -s 2G "$dir/project.img"
+mkfs.ext4 -q -O project,quota -E quotatype=prjquota "$dir/project.img"
+sudo mount -o loop,prjquota "$dir/project.img" "$project_mount"
+fs_uuid=$(sudo findmnt -no UUID --mountpoint "$project_mount")
+test -n "$fs_uuid"
+provision() {
+  sudo env KUBECONFIG="$KUBECONFIG" python3 -I scripts/local-project/provision.py \
+    --mount "$project_mount" --filesystem-uuid "$1" --node mwc-quota-ci \
+    --namespace "${2:-default}" --range 20000 29999 --workspace 4975e189-4555-4732-b765-8c57324a9a8a \
+    --gib 1 --inodes 10000 --tenant-userns
+}
+if provision 00000000-0000-0000-0000-000000000001; then
+  echo "Accepted an unrelated filesystem UUID"
+  exit 1
+fi
+test ! -e "$project_mount/.mwc-projects"
+target=$(provision "$fs_uuid")
+claim=$(jq -er .claim_name <<<"$target")
+volume=$(jq -er .pv_name <<<"$target")
+kubectl get pv "$volume" -o json | jq -e --argjson target "$target" '
+  .metadata.uid == $target.pv_uid and .spec.local.path == $target.path and
+  .spec.persistentVolumeReclaimPolicy == "Retain" and
+  .spec.claimRef.uid == $target.claim_uid and .status.phase == "Bound"'
+shared_pod provisioned "$claim"
+kubectl wait --for=condition=Ready pod/provisioned --timeout=90s
+kubectl exec provisioned -- sh -ec 'echo home >/workspace/probe; echo tmp >/temporary/probe'
+kubectl delete pod provisioned --wait --timeout=90s
+repeat=$(provision "$fs_uuid")
+jq -e --argjson first "$target" '
+  .claim_uid == $first.claim_uid and .pv_uid == $first.pv_uid and .path == $first.path' <<<"$repeat"
+path=$(jq -er .path <<<"$repeat")
+test "$(sudo cat "$path/home/probe")" = home
+test "$(sudo cat "$path/temporary/probe")" = tmp
+kubectl delete pvc "$claim" --wait --timeout=60s
+kubectl delete pv "$volume" --wait --timeout=60s
+kubectl create namespace other-tenant
+for namespace in other-tenant default; do
+  if provision "$fs_uuid" "$namespace"; then
+    echo "Retained data was reissued to a different PVC"
+    exit 1
+  fi
+  test -z "$(kubectl get pvc -n "$namespace" "$claim" --ignore-not-found -o name)"
+done
+test "$(sudo cat "$path/home/probe")" = home

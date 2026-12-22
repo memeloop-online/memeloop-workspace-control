@@ -41,3 +41,49 @@ sudo python3 -I project.py apply  "${args[@]}" --kib 100663296 --inodes 500000
 三个目录的身份和继承标志，以及项目计费与限额；不遍历租户文件，也不能发现
 交付后其他管理员在别处复用同一个 ID。发生漂移时先检查挂载、记录及
 `repquota -Pnv`，不要删除记录重建。配额是上限，不预留物理空间。
+
+## 一条命令预配静态 local PV/PVC
+
+`provision.py` 只由管理员在目标节点上以 root 执行，需要同目录的
+`project.py`、`kubectl`、可用的 `KUBECONFIG`，以及已挂载的 ext4 `prjquota`
+文件系统。它在分配前核对文件系统 UUID，分配时记录 namespace UID，
+发布 PV 前用 `project.py bind` 锁定 PVC UID。即便删除 PV 和 PVC，也不会
+把保留数据自动交给新 PVC。已由旧工具手动创建的目录不自动接管。
+节点名须与 Kubernetes Node 的 hostname 标签一致，本机接口地址须匹配
+Node 的一个 `InternalIP`，因此也支持
+K3s `--node-name` 与宿主 hostname 不同的情况。
+
+```bash
+sudo env KUBECONFIG=/etc/rancher/k3s/k3s.yaml \
+  PATH=/usr/local/bin:/usr/bin:/bin \
+  python3 -I scripts/local-project/provision.py \
+  --node mwc-quota-ci --namespace default \
+  --mount /srv/workspaces \
+  --filesystem-uuid 00000000-0000-0000-0000-000000000000 \
+  --range 20000 29999 \
+  --workspace 4975e189-4555-4732-b765-8c57324a9a8a \
+  --gib 1 --inodes 10000 --tenant-userns
+```
+
+工具在指定 namespace 中固定创建名为 `mwc-project-<workspace>` 的 PVC
+和集群级 `mwc-project-pv-<workspace>` 的 PV；`--gib` 同时精确设置项目
+KiB 配额、PV capacity 和 PVC request（`<gib>Gi`）。PV 使用 `Retain`、
+`ReadWriteOnce`、`Filesystem`、`local.path`（项目 `volume` 目录）、
+`local.fsType: ext4`，并以 `kubernetes.io/hostname=<node>` 做节点亲和性。
+双向预绑定由 PVC 的 `volumeName` 和 PV 的 `claimRef`（显式
+`namespace`、`name`、真实 PVC `uid`）完成。
+
+工具只用 `kubectl create` 创建缺失对象，不 patch/apply Kubernetes 资源。
+已有 PVC/PV 必须逐项匹配当前参数（含真实 UID、namespace、容量、路径、
+`Retain` 和节点亲和性）；任一漂移都会在修改任何资源前拒绝。中断后以相同
+参数重跑可为未绑定的 PVC 补建 PV，并等待 PV/PVC 都为 `Bound`。
+
+成功时 stdout 只有一行 JSON，补充源卷 `source_home_uid` 和
+`source_temporary_uid` 后供 `move_to.local_project` 使用：
+
+```json
+{"claim_name":"mwc-project-<workspace>","claim_uid":"<actual-pvc-uid>","pv_name":"mwc-project-pv-<workspace>","pv_uid":"<actual-pv-uid>","path":"<mount>/.mwc-projects/<workspace>/volume"}
+```
+
+`Retain` 不会在删除 PVC/PV 时清理项目目录或配额记录；本工具也不删除或
+回收已有资源。仍须在调度/准入侧强制工作负载使用 `hostUsers: false`。
