@@ -35,6 +35,17 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<(), MoveError> {
+        self.check_project_target(workspace, operation, None)
+            .await?;
+        Ok(())
+    }
+
+    pub(super) async fn check_project_target(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        recovery: Option<(&StorageShrinkOperation, &str)>,
+    ) -> Result<BTreeMap<String, String>, MoveError> {
         operation.validate_project_bindings().map_err(safe_error)?;
         let target = operation
             .request
@@ -57,13 +68,29 @@ impl KubernetesCoordinator {
             binding,
             move_controller::move_target_node(operation)?,
         )?;
-        // Before stopping, reject a target still mounted by e.g. a staging Pod.
-        // During delta only the two pinned importer Pods may mount the claim.
+        // A staging Pod must relinquish the claim before either rsync pass.
         let pods = Api::<Pod>::namespaced(self.client.clone(), &binding.namespace)
             .list(&ListParams::default())
             .await
             .map_err(MoveError::Observe)?;
-        for pod in pods.items {
+        self.check_project_consumers(workspace, operation, recovery, pods.items)
+            .await
+    }
+
+    pub(super) async fn check_project_consumers(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        recovery: Option<(&StorageShrinkOperation, &str)>,
+        pods: Vec<Pod>,
+    ) -> Result<BTreeMap<String, String>, MoveError> {
+        let binding = operation
+            .home
+            .destination
+            .as_ref()
+            .ok_or("missing shared claim")?;
+        let mut recovered = BTreeMap::new();
+        for pod in pods {
             let Some(spec) = &pod.spec else { continue };
             if !spec.volumes.iter().flatten().any(|v| {
                 v.persistent_volume_claim
@@ -72,32 +99,46 @@ impl KubernetesCoordinator {
             }) {
                 continue;
             }
-            let pinned_importer = move_manifests::DeltaVolume::ALL.into_iter().any(|role| {
-                let name = role.resource_name(operation, move_manifests::Side::Import);
-                pod.metadata.name.as_ref() == Some(&name)
-                    && operation
-                        .helper_pod_uids
-                        .get(&name)
-                        .is_some_and(|uid| pod.metadata.uid.as_ref() == Some(uid))
-            });
-            let allowed = match operation.phase {
-                crate::storage::StorageShrinkPhase::Queued => {
-                    let name = project_ids::probe_name(operation, true);
-                    pod.metadata.name.as_ref() == Some(&name)
-                        && operation
-                            .helper_pod_uids
-                            .get(&name)
-                            .is_some_and(|uid| pod.metadata.uid.as_ref() == Some(uid))
-                }
-                crate::storage::StorageShrinkPhase::Copying => pinned_importer,
-                _ => false,
-            };
-            if !allowed || spec.host_users != Some(false) {
-                return Err("shared project claim has an unexpected consumer".into());
+            if project_consumer_allowed(operation, &pod) {
+                continue;
             }
+            let (seed, image) = recovery
+                .filter(|_| active_project_seed(operation))
+                .ok_or("shared project claim has an unexpected consumer")?;
+            self.recover_seed_importer(workspace, seed, image, pod, &mut recovered)
+                .await?;
         }
-        Ok(())
+        Ok(recovered)
     }
+}
+
+fn active_project_seed(op: &StorageShrinkOperation) -> bool {
+    op.phase == crate::storage::StorageShrinkPhase::Queued
+        && op.resume
+        && op.project_idmap_max.is_some()
+        && op.has_project_seed_clones()
+        && !op.move_seed_complete
+}
+
+pub(super) fn project_consumer_allowed(op: &StorageShrinkOperation, pod: &Pod) -> bool {
+    use crate::storage::StorageShrinkPhase::{Copying, Queued};
+    if pod.spec.as_ref().and_then(|s| s.host_users) != Some(false) {
+        return false;
+    }
+    let pinned = |name: String| {
+        pod.metadata.name.as_ref() == Some(&name)
+            && op
+                .helper_pod_uids
+                .get(&name)
+                .is_some_and(|uid| pod.metadata.uid.as_ref() == Some(uid))
+    };
+    if op.phase == Queued && op.project_idmap_max.is_none() {
+        return pinned(project_ids::probe_name(op, true));
+    }
+    (op.phase == Copying || active_project_seed(op))
+        && move_manifests::DeltaVolume::ALL
+            .into_iter()
+            .any(|role| pinned(role.resource_name(op, move_manifests::Side::Import)))
 }
 
 fn validate_local_pair(

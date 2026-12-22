@@ -40,9 +40,7 @@ fn operation(with_tmp: bool) -> StorageShrinkOperation {
     operation
 }
 
-#[test]
-fn project_delta_mounts_only_the_role_subdirectory_on_import() {
-    use super::super::move_manifests::{DeltaVolume, delta_move_pod};
+fn project_operation() -> StorageShrinkOperation {
     let mut op = operation(true);
     op.project_idmap_max = Some(262143);
     op.request.move_to.as_mut().unwrap().local_project = Some(crate::storage::LocalProjectTarget {
@@ -59,6 +57,84 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
         dest.claim_name = "shared".into();
         dest.claim_uid = "shared-uid".into();
     }
+    op
+}
+
+fn online_project_operation() -> StorageShrinkOperation {
+    use super::super::move_manifests::DeltaVolume;
+    let mut op = project_operation();
+    op.resume = true;
+    for role in DeltaVolume::ALL {
+        assert!(KubernetesCoordinator::seed_view(&op).is_err());
+        let mut clone = role.binding(&op).source.clone().unwrap();
+        clone.claim_name = format!("{}-clone", role.name());
+        clone.claim_uid = format!("uid-{}", clone.claim_name);
+        op.move_seeds.insert(role.name().into(), clone);
+    }
+    op
+}
+
+#[test]
+fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
+    use super::super::{
+        local_project::project_consumer_allowed,
+        move_manifests::{DeltaVolume, delta_move_pod},
+    };
+    use crate::storage::StorageShrinkPhase;
+    let mut op = online_project_operation();
+    let seed = KubernetesCoordinator::seed_view(&op).unwrap();
+    for role in DeltaVolume::ALL {
+        let clone = &seed.move_seeds[role.name()];
+        for side in Side::ALL {
+            let plan = MovePod {
+                side,
+                node: "chenhouse",
+                peer_ip: Some("10.0.0.1".parse().unwrap()),
+                image: "pin",
+                seed: false,
+            };
+            let mut pod = delta_move_pod(&seed, ObjectMeta::default(), &plan, role).unwrap();
+            let spec = pod.spec.as_ref().unwrap();
+            let args = spec.containers[0].args.as_ref().unwrap();
+            assert_eq!(args[3], clone.claim_uid);
+            assert_eq!(args[4], "shared-uid");
+            let final_pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role).unwrap();
+            assert!(validate_helper_spec(&pod, &final_pod).is_err());
+            if side == Side::Export {
+                let claim = spec
+                    .volumes
+                    .iter()
+                    .flatten()
+                    .find_map(|v| v.persistent_volume_claim.as_ref())
+                    .unwrap();
+                assert_eq!(claim.claim_name, clone.claim_name);
+                assert_eq!(claim.read_only, Some(true));
+                assert_eq!(spec.host_users, Some(true));
+                continue;
+            }
+            let name = role.resource_name(&op, side);
+            pod.metadata.uid = Some("pinned".into());
+            assert!(!project_consumer_allowed(&op, &pod));
+            op.helper_pod_uids.insert(name, "pinned".into());
+            assert!(project_consumer_allowed(&op, &pod));
+            let mut stopping = op.clone();
+            stopping.move_seed_complete = true;
+            assert!(!project_consumer_allowed(&stopping, &pod));
+            stopping.phase = StorageShrinkPhase::Stopping;
+            assert!(!project_consumer_allowed(&stopping, &pod));
+            pod.metadata.uid = Some("replacement".into());
+            assert!(!project_consumer_allowed(&op, &pod));
+            pod.metadata.uid = Some("pinned".into());
+            pod.spec.as_mut().unwrap().host_users = Some(true);
+            assert!(!project_consumer_allowed(&op, &pod));
+        }
+    }
+}
+
+#[test]
+fn project_delta_mounts_only_the_role_subdirectory_on_import() {
+    use super::super::move_manifests::{DeltaVolume, delta_move_pod};
+    let op = project_operation();
     for role in DeltaVolume::ALL {
         for side in [Side::Import, Side::Export] {
             let plan = MovePod {

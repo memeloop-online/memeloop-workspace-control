@@ -17,6 +17,15 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, MoveError> {
+        self.advance_delta_from(workspace, operation, None).await
+    }
+
+    pub(super) async fn advance_delta_from(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        seed: Option<&StorageShrinkOperation>,
+    ) -> Result<bool, MoveError> {
         let image = storage_shrink_image().map_err(safe_error)?;
         let target = move_target_node(operation)?.to_owned();
         let starting = DeltaVolume::ALL.into_iter().any(|volume| {
@@ -25,8 +34,13 @@ impl KubernetesCoordinator {
                     .helper_pod_uids
                     .contains_key(&volume.resource_name(operation, Side::Import))
         });
-        let (source, ()) =
+        let (source, recovered) =
             tokio::try_join!(self.storage_move_source_node(workspace, operation), async {
+                if starting && let Some(seed) = seed {
+                    return self
+                        .check_project_target(workspace, operation, Some((seed, &image)))
+                        .await;
+                }
                 if starting {
                     tokio::try_join!(
                         self.verify_move_destination_bindings(workspace, operation),
@@ -35,21 +49,33 @@ impl KubernetesCoordinator {
                 } else if operation.request.local_project().is_some() {
                     self.observe_project_target(workspace, operation).await?;
                 }
-                Ok::<(), MoveError>(())
+                Ok::<_, MoveError>(BTreeMap::new())
             },)?;
+        if starting && seed.is_some() {
+            let recovering = !recovered.is_empty();
+            operation.helper_pod_uids.extend(recovered);
+            self.ensure_move_credentials(workspace, operation).await?;
+            if recovering {
+                // Persist recovered receivers before any exporter can use their IPs.
+                return Ok(false);
+            }
+        }
 
+        // Always validate the original PV identities above. Only the Pod mounts,
+        // transport identities and paired proofs refer to the read-only clones.
+        let transfer = seed.unwrap_or(operation);
         let mut home_pins = BTreeMap::new();
         let mut temporary_pins = BTreeMap::new();
         let (home, temporary) = tokio::join!(
             self.advance_delta_volume(
-                DeltaPair::new(workspace, operation, DeltaVolume::Home),
+                DeltaPair::new(workspace, transfer, DeltaVolume::Home),
                 &source,
                 &target,
                 &image,
                 &mut home_pins,
             ),
             self.advance_delta_volume(
-                DeltaPair::new(workspace, operation, DeltaVolume::Temporary),
+                DeltaPair::new(workspace, transfer, DeltaVolume::Temporary),
                 &source,
                 &target,
                 &image,
@@ -71,6 +97,9 @@ impl KubernetesCoordinator {
 
         self.verify_move_destination_bindings(workspace, operation)
             .await?;
+        if seed.is_some() {
+            return Ok(true); // Only the stopped source can authorize cutover.
+        }
         operation.home.digest = Some(home);
         operation.home.verified = true;
         if let Some(temporary) = temporary {
@@ -78,6 +107,43 @@ impl KubernetesCoordinator {
             operation.temporary.verified = true;
         }
         Ok(true)
+    }
+
+    pub(super) async fn recover_seed_importer(
+        &self,
+        workspace: &Workspace,
+        seed: &StorageShrinkOperation,
+        image: &str,
+        pod: Pod,
+        pins: &mut BTreeMap<String, String>,
+    ) -> Result<(), MoveError> {
+        let unexpected = "shared project claim has an unexpected consumer";
+        let name = pod.metadata.name.as_ref().ok_or(unexpected)?;
+        let volume = DeltaVolume::ALL
+            .into_iter()
+            .find(|volume| &volume.resource_name(seed, Side::Import) == name)
+            .ok_or(unexpected)?;
+        if seed.helper_pod_uids.contains_key(name)
+            || seed
+                .helper_pod_uids
+                .contains_key(&volume.resource_name(seed, Side::Export))
+        {
+            return Err(unexpected.into());
+        }
+        self.ensure_delta_pod(
+            &DeltaPair::new(workspace, seed, volume),
+            &MovePod {
+                side: Side::Import,
+                node: move_target_node(seed)?,
+                image,
+                peer_ip: None,
+                seed: false,
+            },
+            Some(pod),
+            pins,
+        )
+        .await?;
+        Ok(())
     }
 
     async fn advance_delta_volume(

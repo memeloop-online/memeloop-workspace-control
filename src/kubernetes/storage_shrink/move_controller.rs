@@ -198,13 +198,7 @@ impl KubernetesCoordinator {
         self.observe_move_copy(workspace, operation, &image).await
     }
 
-    pub(crate) async fn copy_move_seed(
-        &self,
-        workspace: &Workspace,
-        operation: &mut StorageShrinkOperation,
-    ) -> Result<bool, MoveError> {
-        let source = self.storage_move_source_node(workspace, operation).await?;
-        let image = storage_shrink_image().map_err(safe_error)?;
+    fn seed_view(operation: &StorageShrinkOperation) -> Result<StorageShrinkOperation, MoveError> {
         let mut seed = operation.clone();
         for (role, volume) in [("home", &mut seed.home), ("temporary", &mut seed.temporary)] {
             if volume.source.is_some() {
@@ -219,6 +213,27 @@ impl KubernetesCoordinator {
                 );
             }
         }
+        Ok(seed)
+    }
+
+    pub(crate) async fn copy_move_seed(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<bool, MoveError> {
+        let mut seed = Self::seed_view(operation)?;
+        if operation.request.local_project().is_some() {
+            // WFFC clones may still be Pending until their exporters schedule.
+            for (_, volume) in selected_volumes(&seed) {
+                self.observe_shrink_claim(workspace, side_binding(Side::Export, volume)?, false)
+                    .await?;
+            }
+            return self
+                .advance_delta_from(workspace, operation, Some(&seed))
+                .await;
+        }
+        let source = self.storage_move_source_node(workspace, operation).await?;
+        let image = storage_shrink_image().map_err(safe_error)?;
         let ready =
             if selected_volumes(&seed).all(|(_, volume)| volume.destination_volume.is_some()) {
                 Ok(true)
