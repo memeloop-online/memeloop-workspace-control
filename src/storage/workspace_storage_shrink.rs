@@ -29,7 +29,7 @@ pub struct StorageMoveRequest {
     pub local_project: Option<LocalProjectTarget>,
 }
 
-/// Operator-prepared, exclusively handed off to the final file delta.
+/// Operator-prepared, exclusively handed off to the file migration helpers.
 /// `home_gib` is the shared capacity; both bindings refer to this one PVC.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -1011,6 +1011,10 @@ impl StorageShrinkOperation {
             .filter(|_| matches!(update, ShrinkWorkspaceUpdate::Switch))
     }
 
+    pub(crate) fn has_project_seed_clones(&self) -> bool {
+        self.move_seeds.contains_key("home") && self.move_seeds.contains_key("temporary")
+    }
+
     fn prepare_save(
         &self,
         workspace: &Workspace,
@@ -1085,7 +1089,8 @@ impl StorageShrinkOperation {
             && matches!(update, ShrinkWorkspaceUpdate::Stopping);
         if freezing
             && self.request.local_project().is_some()
-            && previous.project_idmap_max.is_none()
+            && (previous.project_idmap_max.is_none()
+                || previous.resume && !previous.has_project_seed_clones())
         {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }

@@ -450,8 +450,7 @@ async fn authorize_move_target(
     (target, pool, document.spec.placement)
 }
 
-#[tokio::test]
-async fn project_switch_pins_two_sources_and_commits_one_binding() {
+async fn project_move_fixture() -> (Database, Workspace, StorageShrinkOperation) {
     let database = Database::connect("sqlite::memory:", "project-move".parse().unwrap())
         .await
         .unwrap();
@@ -513,7 +512,48 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
         v.destination = Some(shared.clone());
         v.destination_volume = None;
     }
-    op.move_seed_complete = true;
+    (database, stopped, op)
+}
+
+#[tokio::test]
+async fn online_project_stop_requires_both_recorded_clones_and_completed_seed() {
+    let (database, workspace, mut queued) = project_move_fixture().await;
+    let mut ready = database.get_workspace(workspace.id).await.unwrap();
+    ready.state = WorkspaceState::Ready;
+    queued.resume = true;
+    queued.project_idmap_max = Some(262143);
+    let can_stop = |previous: &StorageShrinkOperation| {
+        let mut stopping = previous.clone();
+        stopping.phase = StorageShrinkPhase::Stopping;
+        stopping.move_cutover_deadline = Some(stopping.updated_at + 600);
+        stopping
+            .prepare_save(
+                &ready,
+                &serde_json::to_string(previous).unwrap(),
+                ShrinkWorkspaceUpdate::Stopping,
+            )
+            .is_ok()
+    };
+    queued.move_seed_complete = true; // Legacy ID-only probe.
+    assert!(!can_stop(&queued));
+    queued
+        .move_seeds
+        .insert("home".into(), binding("home-clone", 10));
+    assert!(!can_stop(&queued));
+    queued
+        .move_seeds
+        .insert("temporary".into(), binding("tmp-clone", 10));
+    queued.move_seed_complete = false;
+    assert!(!can_stop(&queued));
+    queued.move_seed_complete = true;
+    assert!(can_stop(&queued));
+    assert!(validate_move_pair(&queued).is_err());
+}
+
+#[tokio::test]
+async fn project_switch_pins_two_sources_and_commits_one_binding() {
+    let (database, stopped, mut op) = project_move_fixture().await;
+    let shared = op.home.destination.clone().unwrap();
     let mut unprobed = op.clone();
     unprobed.phase = StorageShrinkPhase::Stopping;
     assert!(

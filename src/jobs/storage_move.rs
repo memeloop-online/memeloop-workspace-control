@@ -56,8 +56,8 @@ impl WorkspaceReconcileHandler {
             return pending("waiting for the SSH Service entry node to be confirmed");
         }
         if operation.request.local_project().is_some() {
-            // No create, seed PVC or block receipt. The administrator has finished
-            // writing both subdirectories. Only the stopped delta can verify them.
+            // The administrator owns the single destination; only source clones
+            // are provisioned for an online project move.
             return self
                 .database
                 .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
@@ -93,7 +93,7 @@ impl WorkspaceReconcileHandler {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
-        provisioning: bool,
+        now: i64,
     ) -> Result<(), JobHandlerError> {
         if operation.project_idmap_max.is_none() {
             let previous = operation.helper_pod_uids.len();
@@ -103,7 +103,6 @@ impl WorkspaceReconcileHandler {
                 .await;
             if let Ok(Some(limit)) = &result {
                 operation.project_idmap_max = Some(*limit);
-                operation.move_seed_complete = true;
             }
             if previous != operation.helper_pod_uids.len() || operation.project_idmap_max.is_some()
             {
@@ -115,7 +114,7 @@ impl WorkspaceReconcileHandler {
             result.map_err(move_observation_error)?;
             return pending("checking numeric ownership against both project ID mappings");
         }
-        if !operation.helper_pod_uids.is_empty() {
+        if operation.move_seeds.is_empty() && !operation.helper_pod_uids.is_empty() {
             if !self
                 .coordinator
                 .remove_shrink_helpers(workspace, operation)
@@ -126,13 +125,18 @@ impl WorkspaceReconcileHandler {
             }
             operation.helper_pod_uids.clear();
         }
-        if !provisioning {
-            self.coordinator
-                .observe_project_target(workspace, operation)
-                .await
-                .map_err(move_observation_error)?;
+        if operation.resume {
+            // Older queued operations marked the ID probe itself as a seed.
+            if !operation.has_project_seed_clones() {
+                operation.move_seed_complete = false;
+            }
+            self.seed_running_storage_move(workspace, operation, now)
+                .await?;
         }
-        Ok(())
+        self.coordinator
+            .observe_project_target(workspace, operation)
+            .await
+            .map_err(move_observation_error)
     }
 
     pub(super) async fn prepare_storage_move(
@@ -147,7 +151,7 @@ impl WorkspaceReconcileHandler {
                 .await?;
         }
         if operation.request.local_project().is_some() {
-            self.prepare_local_project_move(workspace, operation, provisioning)
+            self.prepare_local_project_move(workspace, operation, now)
                 .await?;
         } else if operation.block_transfer.is_some() {
             if !self
@@ -308,10 +312,7 @@ impl WorkspaceReconcileHandler {
         operation: &StorageShrinkOperation,
     ) -> Result<bool, JobHandlerError> {
         let mut gone = true;
-        if operation.resume
-            && operation.block_transfer.is_none()
-            && operation.request.local_project().is_none()
-        {
+        if operation.resume && operation.block_transfer.is_none() {
             for role in ["home", "temporary"] {
                 if volume(operation, role).source.is_none() {
                     continue;

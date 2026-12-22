@@ -15,9 +15,140 @@ use tokio::{io::AsyncReadExt, net::TcpListener};
 
 use super::*;
 
+fn mock_coordinator(address: std::net::SocketAddr) -> KubernetesCoordinator {
+    KubernetesCoordinator::new(
+        crate::kubernetes::request_client(kube::Config::new(
+            format!("http://{address}").parse().unwrap(),
+        ))
+        .unwrap(),
+        crate::kubernetes::ResourceBuilder {
+            installation_id: "move-observation".parse().unwrap(),
+            ttyd_image: "example/ttyd:1".to_owned(),
+            buildkit_image: "moby/buildkit:test".to_owned(),
+            ttyd_mtls: None,
+            higress_namespace: "higress-system".to_owned(),
+            higress_pod_labels: BTreeMap::new(),
+            higress_source_cidrs: Vec::new(),
+            internet_egress: None,
+            jump_host_namespace: "access".to_owned(),
+            jump_host_pod_labels: BTreeMap::new(),
+            storage_class_name: None,
+            scratch_storage_class_name: "local-nvme-scratch".to_owned(),
+            web_shell_domain: None,
+            port_mapping_domain: None,
+            higress_gateway_name: "higress".to_owned(),
+            higress_https_section_name: "https".to_owned(),
+            internal_ssh_node_port_enabled: false,
+        },
+    )
+}
+
+#[tokio::test]
+async fn project_seed_recovers_only_the_exact_importer_after_create_before_save() {
+    use super::super::super::move_manifests::{DeltaVolume, delta_move_pod, delta_move_policy};
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = mock_coordinator(listener.local_addr().unwrap());
+    let workspace = super::super::super::tests::workspace();
+    let mut op = online_project_operation();
+    op.workspace_id = workspace.id;
+    let seed = KubernetesCoordinator::seed_view(&op).unwrap();
+    let role = DeltaVolume::Home;
+    let name = role.resource_name(&seed, Side::Import);
+    let image = "example/move:fixture";
+    let mut metadata = coordinator.move_metadata(&workspace, &seed, Side::Import);
+    metadata.uid = Some("policy-uid".into());
+    let policy = delta_move_policy(&seed, Side::Import, metadata.clone(), role).unwrap();
+    let path = format!(
+        "/apis/networking.k8s.io/v1/namespaces/{}/networkpolicies/{name}",
+        workspace.runtime.namespace()
+    );
+    let router = Router::new().fallback(move |method: Method, uri: Uri| {
+        assert_eq!(method, Method::GET);
+        assert_eq!(uri.path(), path);
+        let policy = policy.clone();
+        async move { Json(policy) }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    metadata.uid = Some("live-uid".into());
+    let pod = delta_move_pod(
+        &seed,
+        metadata,
+        &MovePod {
+            side: Side::Import,
+            node: "chenhouse",
+            image,
+            peer_ip: None,
+            seed: false,
+        },
+        role,
+    )
+    .unwrap();
+    let recovery = Some((&seed, image));
+    assert!(
+        coordinator
+            .check_project_consumers(&workspace, &op, None, vec![pod.clone()])
+            .await
+            .is_err()
+    );
+    let pins = coordinator
+        .check_project_consumers(&workspace, &op, recovery, vec![pod.clone()])
+        .await
+        .unwrap();
+    assert_eq!(pins, BTreeMap::from([(name, "live-uid".to_owned())]));
+    assert!(op.helper_pod_uids.is_empty());
+    for (pointer, value) in [
+        ("/metadata/name".to_owned(), json!("staging")),
+        ("/metadata/uid".to_owned(), Value::Null),
+        (
+            format!("/metadata/labels/{}", WORKSPACE_ID_LABEL.replace('/', "~1")),
+            json!("other"),
+        ),
+        (
+            format!("/metadata/labels/{}", OPERATION_LABEL.replace('/', "~1")),
+            json!("other"),
+        ),
+        ("/spec/hostUsers".into(), json!(true)),
+        ("/spec/containers/0/args/3".into(), json!("uid-home-source")),
+        (
+            "/spec/containers/0/volumeMounts/2/subPath".into(),
+            json!("temporary"),
+        ),
+        ("/spec/containers/0/image".into(), json!("other")),
+    ] {
+        let mut changed = json!(pod);
+        *changed.pointer_mut(&pointer).unwrap() = value;
+        let changed = serde_json::from_value(changed).unwrap();
+        assert!(
+            coordinator
+                .check_project_consumers(&workspace, &op, recovery, vec![changed])
+                .await
+                .is_err(),
+            "{pointer}"
+        );
+    }
+    op.helper_pod_uids = pins;
+    let persisted = KubernetesCoordinator::seed_view(&op).unwrap();
+    let mut replaced = pod.clone();
+    replaced.metadata.uid = Some("replacement".into());
+    assert!(
+        coordinator
+            .check_project_consumers(&workspace, &op, Some((&persisted, image)), vec![replaced])
+            .await
+            .is_err()
+    );
+    assert!(
+        coordinator
+            .check_project_consumers(&workspace, &op, None, vec![pod])
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    server.abort();
+}
+
 #[tokio::test]
 async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs() {
-    use crate::kubernetes::ResourceBuilder;
     use crate::storage::StorageShrinkPhase;
 
     let workspace = super::super::super::tests::workspace();
@@ -58,31 +189,7 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
         drop(interrupted);
         axum::serve(listener, router).await.unwrap();
     });
-    let coordinator = KubernetesCoordinator::new(
-        crate::kubernetes::request_client(kube::Config::new(
-            format!("http://{address}").parse().unwrap(),
-        ))
-        .unwrap(),
-        ResourceBuilder {
-            installation_id: "move-observation".parse().unwrap(),
-            ttyd_image: "example/ttyd:1".to_owned(),
-            buildkit_image: "moby/buildkit:test".to_owned(),
-            ttyd_mtls: None,
-            higress_namespace: "higress-system".to_owned(),
-            higress_pod_labels: BTreeMap::new(),
-            higress_source_cidrs: Vec::new(),
-            internet_egress: None,
-            jump_host_namespace: "access".to_owned(),
-            jump_host_pod_labels: BTreeMap::new(),
-            storage_class_name: None,
-            scratch_storage_class_name: "local-nvme-scratch".to_owned(),
-            web_shell_domain: None,
-            port_mapping_domain: None,
-            higress_gateway_name: "higress".to_owned(),
-            higress_https_section_name: "https".to_owned(),
-            internal_ssh_node_port_enabled: false,
-        },
-    );
+    let coordinator = mock_coordinator(address);
     let image = "example/move:fixture";
     let peer = "10.10.0.11".parse().unwrap();
     {
