@@ -9,6 +9,11 @@ import time
 from uuid import UUID
 
 
+# Keep these keys aligned with src/kubernetes.rs.
+OWNER_INSTALLATION_LABEL = "workspace.memeloop.dev/owner-installation"
+WORKSPACE_ID_LABEL = "workspace.memeloop.dev/workspace-id"
+
+
 def require(ok, message):
     if not ok:
         sys.exit(message)
@@ -34,9 +39,39 @@ def check(obj, desired):
         ref = actual.get("claimRef") or {}
         actual["claimRef"] = {key: ref.get(key) for key in desired["spec"]["claimRef"]}
     require(actual == desired["spec"], f"{kind} does not match the requested binding")
+    labels = meta.get("labels") or {}
+    for key, value in (desired["metadata"].get("labels") or {}).items():
+        require(labels.get(key) == value, f"{kind} label {key} does not match")
     require(obj.get("status", {}).get("phase") not in ("Lost", "Released", "Failed"),
             f"{kind} is no longer bindable")
     return meta["uid"]
+
+
+def workspace_labels(namespace, namespace_obj, workspace, installation_id):
+    stateful_set = f"w-{workspace.hex[-16:]}"
+    obj = kube("get", "statefulset", stateful_set, "--namespace", namespace,
+               "--ignore-not-found")
+    labels = (obj or {}).get("metadata", {}).get("labels") or {}
+    namespace_owner = (namespace_obj["metadata"].get("labels") or {}).get(
+        OWNER_INSTALLATION_LABEL)
+    if obj:
+        require(labels.get(WORKSPACE_ID_LABEL) == str(workspace),
+                f"StatefulSet {stateful_set} {WORKSPACE_ID_LABEL} does not match --workspace")
+        owner = labels.get(OWNER_INSTALLATION_LABEL)
+        require(owner, f"StatefulSet {stateful_set} is missing {OWNER_INSTALLATION_LABEL}")
+    elif installation_id:
+        owner = installation_id
+    elif namespace_owner:
+        owner = namespace_owner
+    else:
+        require(False, f"StatefulSet {stateful_set} not found; provide --installation-id")
+    if installation_id:
+        require(owner == installation_id,
+                "--installation-id does not match trusted workspace ownership")
+    if namespace_owner:
+        require(owner == namespace_owner,
+                f"namespace {OWNER_INSTALLATION_LABEL} does not match workspace ownership")
+    return {WORKSPACE_ID_LABEL: str(workspace), OWNER_INSTALLATION_LABEL: owner}
 
 
 def main():
@@ -50,6 +85,8 @@ def main():
     parser.add_argument("--gib", type=int, required=True)
     parser.add_argument("--inodes", type=int, required=True)
     parser.add_argument("--tenant-userns", action="store_true", required=True)
+    parser.add_argument("--installation-id",
+                        help="owner installation when no workspace StatefulSet exists")
     a = parser.parse_args()
     node = kube("get", "node", a.node)
     addresses = {entry["address"] for entry in node["status"]["addresses"]
@@ -57,7 +94,9 @@ def main():
     local = subprocess.check_output(["hostname", "-I"], text=True).split()
     require(node["metadata"]["labels"].get("kubernetes.io/hostname") == a.node
             and addresses.intersection(local), "target node does not match this host")
-    namespace_uid = kube("get", "namespace", a.namespace)["metadata"]["uid"]
+    namespace_obj = kube("get", "namespace", a.namespace)
+    namespace_uid = namespace_obj["metadata"]["uid"]
+    ownership = workspace_labels(a.namespace, namespace_obj, a.workspace, a.installation_id)
     claim = f"mwc-project-{a.workspace}"
     volume = f"mwc-project-pv-{a.workspace}"
     ns = ["--namespace", a.namespace]
@@ -85,7 +124,8 @@ def main():
     common = {"accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem", "storageClassName": ""}
     claim_meta = {"name": claim, "namespace": a.namespace}
     wanted_claim = {
-        "apiVersion": "v1", "kind": "PersistentVolumeClaim", "metadata": claim_meta,
+        "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {**claim_meta, "labels": ownership},
         "spec": {**common, "resources": {"requests": capacity}, "volumeName": volume},
     }
     if not pvc:

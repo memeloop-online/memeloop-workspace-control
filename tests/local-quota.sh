@@ -487,11 +487,13 @@ mkfs.ext4 -q -O project,quota -E quotatype=prjquota "$dir/project.img"
 sudo mount -o loop,prjquota "$dir/project.img" "$project_mount"
 fs_uuid=$(sudo findmnt -no UUID --mountpoint "$project_mount")
 test -n "$fs_uuid"
+workspace=4975e189-4555-4732-b765-8c57324a9a8a
+installation=mwc-quota-ci
 provision() {
   sudo env KUBECONFIG="$KUBECONFIG" python3 -I scripts/local-project/provision.py \
     --mount "$project_mount" --filesystem-uuid "$1" --node mwc-quota-ci \
-    --namespace "${2:-default}" --range 20000 29999 --workspace 4975e189-4555-4732-b765-8c57324a9a8a \
-    --gib 1 --inodes 10000 --tenant-userns
+    --namespace "${2:-default}" --range 20000 29999 --workspace "$workspace" \
+    --gib 1 --inodes 10000 --tenant-userns --installation-id "$installation"
 }
 if provision 00000000-0000-0000-0000-000000000001; then
   echo "Accepted an unrelated filesystem UUID"
@@ -501,6 +503,10 @@ test ! -e "$project_mount/.mwc-projects"
 target=$(provision "$fs_uuid")
 claim=$(jq -er .claim_name <<<"$target")
 volume=$(jq -er .pv_name <<<"$target")
+kubectl -n default get pvc "$claim" -o json | jq -e \
+  --arg workspace "$workspace" --arg installation "$installation" '
+    .metadata.labels["workspace.memeloop.dev/workspace-id"] == $workspace and
+    .metadata.labels["workspace.memeloop.dev/owner-installation"] == $installation'
 kubectl get pv "$volume" -o json | jq -e --argjson target "$target" '
   .metadata.uid == $target.pv_uid and .spec.local.path == $target.path and
   .spec.persistentVolumeReclaimPolicy == "Retain" and
