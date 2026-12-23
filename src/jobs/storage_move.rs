@@ -1,4 +1,5 @@
 use super::*;
+use crate::kubernetes::KubernetesCoordinator;
 
 const LIVE_CUTOVER_SECONDS: i64 = 10 * 60;
 
@@ -96,6 +97,9 @@ impl WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), JobHandlerError> {
         if operation.project_idmap_max.is_none() {
+            if operation.resume {
+                self.ensure_running_move_seeds(workspace, operation).await?;
+            }
             let previous = operation.helper_pod_uids.len();
             let result = self
                 .coordinator
@@ -114,7 +118,7 @@ impl WorkspaceReconcileHandler {
             result.map_err(move_observation_error)?;
             return pending("checking numeric ownership against both project ID mappings");
         }
-        if operation.move_seeds.is_empty() && !operation.helper_pod_uids.is_empty() {
+        if KubernetesCoordinator::project_probe_helpers_only(operation).map_err(job_error)? {
             if !self
                 .coordinator
                 .remove_shrink_helpers(workspace, operation)
@@ -124,6 +128,10 @@ impl WorkspaceReconcileHandler {
                 return pending("unmounting project ID mapping probes");
             }
             operation.helper_pod_uids.clear();
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error)?;
         }
         if operation.resume {
             // Older queued operations marked the ID probe itself as a seed.
@@ -224,6 +232,38 @@ impl WorkspaceReconcileHandler {
         pending("destination volumes are ready; stopping the source workspace")
     }
 
+    async fn ensure_running_move_seeds(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<(), JobHandlerError> {
+        for role in ["home", "temporary"] {
+            let Some(source) = volume(operation, role).source.as_ref() else {
+                continue;
+            };
+            if operation.move_seeds.contains_key(role) {
+                continue;
+            }
+            let seed = match self
+                .coordinator
+                .ensure_move_seed_claim(workspace, operation, role, source)
+                .await
+            {
+                Ok(seed) => seed,
+                Err(error) if error.retryable_observation() => {
+                    return pending("waiting for Kubernetes to confirm the move seed claim");
+                }
+                Err(error) => return Err(job_error(error)),
+            };
+            operation.move_seeds.insert(role.to_owned(), seed);
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error)?;
+        }
+        Ok(())
+    }
+
     async fn seed_running_storage_move(
         &self,
         workspace: &Workspace,
@@ -231,30 +271,7 @@ impl WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), JobHandlerError> {
         if !operation.move_seed_complete {
-            for role in ["home", "temporary"] {
-                if let Some(source) = volume(operation, role).source.as_ref()
-                    && !operation.move_seeds.contains_key(role)
-                {
-                    let seed = match self
-                        .coordinator
-                        .ensure_move_seed_claim(workspace, operation, role, source)
-                        .await
-                    {
-                        Ok(seed) => seed,
-                        Err(error) if error.retryable_observation() => {
-                            return pending(
-                                "waiting for Kubernetes to confirm the move seed claim",
-                            );
-                        }
-                        Err(error) => return Err(job_error(error)),
-                    };
-                    operation.move_seeds.insert(role.to_owned(), seed);
-                    self.database
-                        .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
-                        .await
-                        .map_err(job_error)?;
-                }
-            }
+            self.ensure_running_move_seeds(workspace, operation).await?;
             let previous = (
                 operation.helper_pod_uids.len(),
                 operation.home.destination_volume.clone(),
