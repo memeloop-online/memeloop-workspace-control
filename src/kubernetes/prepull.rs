@@ -135,6 +135,11 @@ async fn reconcile(
             }
         }
     }
+    remove_stale(sets, old).await;
+    Ok(())
+}
+
+async fn remove_stale(sets: &Api<DaemonSet>, old: BTreeMap<String, DaemonSet>) {
     for (name, ds) in old {
         let Some(uid) = ds.uid() else { continue };
         let params = DeleteParams::default().preconditions(Preconditions {
@@ -145,7 +150,6 @@ async fn reconcile(
             tracing::warn!(%error, %name, "prepull cleanup failed");
         }
     }
-    Ok(())
 }
 
 #[cfg(test)]
