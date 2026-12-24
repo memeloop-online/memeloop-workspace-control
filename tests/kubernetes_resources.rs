@@ -1913,16 +1913,15 @@ fn temporary_storage_uses_one_workspace_owned_claim_and_isolated_subpaths() {
     assert!(environment.iter().any(|variable| {
         variable.name == "MWC_HOME_RESERVE_MIB" && variable.value.as_deref() == Some("1024")
     }));
-    assert_eq!(
-        workspace_container
+    assert!(
+        !workspace_container
             .resources
             .as_ref()
             .unwrap()
             .limits
             .as_ref()
-            .unwrap()["ephemeral-storage"]
-            .0,
-        "2048Mi"
+            .unwrap()
+            .contains_key("ephemeral-storage")
     );
 
     let buildkit = pod
@@ -1941,16 +1940,15 @@ fn temporary_storage_uses_one_workspace_owned_claim_and_isolated_subpaths() {
             && mount.mount_path == "/tmp"
             && mount.sub_path.as_deref() == Some("build-cache/tmp")
     }));
-    assert_eq!(
-        buildkit
+    assert!(
+        !buildkit
             .resources
             .as_ref()
             .unwrap()
             .limits
             .as_ref()
-            .unwrap()["ephemeral-storage"]
-            .0,
-        "1Gi"
+            .unwrap()
+            .contains_key("ephemeral-storage")
     );
     assert_eq!(
         buildkit

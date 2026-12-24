@@ -17,7 +17,8 @@ use super::{
 
 mod support;
 
-use support::{env, injection_env_from, quantities, root_security_context, sshd_argument};
+pub(super) use support::quantities;
+use support::{env, injection_env_from, root_security_context, sshd_argument};
 
 const BOOTSTRAP: &str = "/etc/workspace-platform/mwc-workspace-bootstrap";
 const SCRATCH_ROOT: &str = "/var/lib/mwc/workspace-scratch";
@@ -126,7 +127,7 @@ impl<'a> WorkspacePod<'a> {
         quantities(
             format!("{}m", self.template.resources.cpu_millis),
             format!("{}Mi", self.template.resources.memory_mib),
-            (!self.quota_runtime()).then(|| "2048Mi".to_owned()),
+            None,
         )
     }
 
@@ -141,9 +142,6 @@ impl<'a> WorkspacePod<'a> {
         if self.quota_runtime() {
             // These two opt-in handlers place writable layers and CRI logs on
             // the scratch PVC. Their fail-closed wrapper reserves runtime-private/.
-            if let Some(limits) = container.resources.as_mut().and_then(|r| r.limits.as_mut()) {
-                limits.remove("ephemeral-storage");
-            }
             for mount in container.volume_mounts.iter_mut().flatten() {
                 if mount.name == buildkit::SCRATCH_VOLUME {
                     mount.sub_path = Some(match mount.sub_path.as_deref() {
