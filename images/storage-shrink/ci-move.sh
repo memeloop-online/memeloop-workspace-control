@@ -128,6 +128,7 @@ start_import() {
   if [[ $mode != --xfs-delta || $4 == home ]]; then mounts+=(-v "$temp/target-home:/home-volume"); fi
   if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/target-tmp:/temporary-volume"); fi
   docker run -d --name "$run-import" --network "$run" --read-only "${caps[@]}" \
+    -e "MWC_DELTA_QUICK=${quick_delta:-0}" \
     --tmpfs /tmp:rw,noexec,nosuid,mode=1777 \
     -v "$temp/import:/tls:ro" -v "$temp/import.json:/dev/termination-log" \
     "${mounts[@]}" \
@@ -152,6 +153,7 @@ start_export() {
   if [[ $mode != --xfs-delta || $4 == home ]]; then mounts+=(-v "$temp/source-home:/home-volume:ro"); fi
   if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/source-tmp:/temporary-volume:ro"); fi
   docker run -d --name "$run-export" --network "$run" --read-only "${caps[@]}" \
+    -e "MWC_DELTA_QUICK=${quick_delta:-0}" \
     -v "$temp/$role:/tls:ro" -v "$temp/export.json:/dev/termination-log" \
     "${mounts[@]}" \
     --entrypoint python3 "$image" -I "$@" >/dev/null
@@ -191,6 +193,8 @@ os.utime(path, ns=(meta.st_atime_ns, meta.st_mtime_ns))
 (root / "tree" / "renamed").unlink()
 PY
     for attempt in 1 2; do
+      # Repair identical-metadata changes first; exercise a seeded cutover next.
+      quick_delta=$((attempt - 1))
       args=("$operation" "$volume" "$source" "$target")
       ip="$(start_import "$delta" import "${args[@]}")"
       if [[ $volume:$attempt == home:1 ]]; then

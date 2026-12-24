@@ -290,6 +290,16 @@ fn render_pod<'a>(
     if plan.seed {
         env.push(json!({"name":"MWC_MOVE_SEED","value":"1"}));
     }
+    // Only a verified online project seed can skip rsync's second full read.
+    // The controller still compares the independent content proofs before switch.
+    if operation.request.local_project().is_some()
+        && operation.resume
+        && operation.move_seed_complete
+        && operation.phase == crate::storage::StorageShrinkPhase::Copying
+        && script == "storage_delta.py"
+    {
+        env.push(json!({"name":"MWC_DELTA_QUICK","value":"1"}));
+    }
     if !env.is_empty() {
         container["env"] = json!(env);
     }

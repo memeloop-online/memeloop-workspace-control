@@ -91,8 +91,10 @@ def compare(source, target, role, *, seed=False):
     return a == b, (time.monotonic_ns() - started) / 1e6
 
 
-def copy(source, target, *, delta=False, prepare_links=True):
+def copy(source, target, *, delta=False, quick=False, prepare_links=True):
     options = ["--checksum", "--delete", "--no-whole-file", "--stats"] if delta else []
+    if delta and quick:
+        options.remove("--checksum")
     started = time.monotonic_ns()
     if delta and prepare_links:
         groups = linked_names(target)
@@ -111,8 +113,50 @@ def copy(source, target, *, delta=False, prepare_links=True):
     return timings
 
 
+def quick_mode(base):
+    source, target = base / "quick-source-home", base / "quick-target-home"
+    source.mkdir()
+    target.mkdir()
+    changed = source / "changed"
+    changed.write_bytes(b"payload")
+    timestamp(changed)
+    copy(source, target)
+    changed.write_bytes(b"altered")
+    timestamp(changed, TIMESTAMP + 1)
+    assert changed.stat().st_size == (target / "changed").stat().st_size
+    assert changed.stat().st_mtime_ns != (target / "changed").stat().st_mtime_ns
+    quick = copy(source, target, delta=True, quick=True)
+    assert (target / "changed").read_bytes() == b"altered"
+    assert (target / "changed").stat().st_mtime_ns == changed.stat().st_mtime_ns
+    matched, quick["proof_ms"] = compare(source, target, "home")
+    assert matched, "quick mode did not copy a nanosecond timestamp change"
+    print(json.dumps({"phase": "quick-nanosecond-change", "volume": "home",
+                      "canonical_proof_equal": True, **quick}), flush=True)
+
+    changed.write_bytes(b"payload")
+    timestamp(changed, TIMESTAMP + 1)
+    assert (changed.stat().st_size, changed.stat().st_mtime_ns) == \
+        ((target / "changed").stat().st_size, (target / "changed").stat().st_mtime_ns)
+    assert changed.read_bytes() != (target / "changed").read_bytes()
+    quick = copy(source, target, delta=True, quick=True)
+    assert (target / "changed").read_bytes() == b"altered"
+    matched, quick["proof_ms"] = compare(source, target, "home")
+    assert not matched, "final canonical proof did not detect an untransferred content change"
+    print(json.dumps({"phase": "quick-identical-metadata", "volume": "home",
+                      "canonical_proof_equal": matched,
+                      "eligible_for_cutover": False, **quick}), flush=True)
+
+    checksum = copy(source, target, delta=True)
+    assert (target / "changed").read_bytes() == b"payload"
+    matched, checksum["proof_ms"] = compare(source, target, "home")
+    assert matched, "regular checksum mode did not copy a same-size-and-mtime change"
+    print(json.dumps({"phase": "checksum-identical-metadata", "volume": "home",
+                      "canonical_proof_equal": True, **checksum}), flush=True)
+
+
 def exercise(base):
     print(subprocess.check_output(["dpkg-query", "-W", "rsync"], text=True).strip(), flush=True)
+    quick_mode(base)
     for role in ("home", "tmp"):
         source, target = (base / f"{side}-{role}" for side in ("source", "target"))
         seed(source)
