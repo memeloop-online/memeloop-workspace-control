@@ -61,6 +61,22 @@ fn project_operation() -> StorageShrinkOperation {
     op
 }
 
+fn shared_project_operation() -> StorageShrinkOperation {
+    let mut op = project_operation();
+    let local = op
+        .request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap();
+    local.discard_temporary = true;
+    local.source_temporary_uid = local.source_home_uid.clone();
+    op.temporary.source = op.home.source.clone();
+    op
+}
+
 fn online_project_operation() -> StorageShrinkOperation {
     use super::super::move_manifests::DeltaVolume;
     let mut op = project_operation();
@@ -219,6 +235,62 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
                 assert!(mount.sub_path.is_none());
             }
         }
+    }
+}
+
+#[test]
+fn shared_project_delta_exports_only_the_home_subdirectory() {
+    use super::super::move_manifests::{DeltaVolume, delta_move_pod};
+    let mut op = shared_project_operation();
+    assert_eq!(
+        op.temporary.source.as_ref(),
+        op.home.source.as_ref(),
+        "the fixture must model one PVC shared by both workspace bindings"
+    );
+    let mut home_seed = op.home.source.clone().unwrap();
+    home_seed.claim_name = format!("{}-clone", home_seed.claim_name);
+    home_seed.claim_uid = format!("uid-{}", home_seed.claim_name);
+    op.move_seeds.insert("home".into(), home_seed.clone());
+    let seed = KubernetesCoordinator::seed_view(&op).unwrap();
+    assert!(seed.temporary.source.is_none());
+
+    for (operation, source_claim) in [(&seed, home_seed.claim_name.as_str()), (&op, "home-source")]
+    {
+        let pod = delta_move_pod(
+            operation,
+            ObjectMeta::default(),
+            &MovePod {
+                side: Side::Export,
+                node: "chenhouse",
+                peer_ip: Some("10.0.0.1".parse().unwrap()),
+                image: "pin",
+                seed: false,
+            },
+            DeltaVolume::Home,
+        )
+        .unwrap();
+        validate_helper_spec(&pod, &pod).unwrap();
+        let spec = pod.spec.as_ref().unwrap();
+        assert_eq!(spec.host_users, Some(true));
+        let claims: Vec<_> = spec
+            .volumes
+            .iter()
+            .flatten()
+            .filter_map(|volume| volume.persistent_volume_claim.as_ref())
+            .collect();
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].claim_name, source_claim);
+        assert_eq!(claims[0].read_only, Some(true));
+        let mount = spec.containers[0]
+            .volume_mounts
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|mount| mount.name == "home")
+            .unwrap();
+        assert_eq!(mount.mount_path, "/home-volume");
+        assert_eq!(mount.read_only, Some(true));
+        assert_eq!(mount.sub_path.as_deref(), Some("home"));
     }
 }
 

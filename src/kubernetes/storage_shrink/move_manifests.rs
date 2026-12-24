@@ -273,7 +273,12 @@ fn render_pod<'a>(
             mounts.push(mount);
         } else {
             volumes.push(json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name,"readOnly":true}}));
-            mounts.push(json!({"name":role,"mountPath":format!("/{role}-volume"),"readOnly":true}));
+            let mut mount =
+                json!({"name":role,"mountPath":format!("/{role}-volume"),"readOnly":true});
+            if operation.request.shared_source() {
+                mount["subPath"] = json!(role);
+            }
+            mounts.push(mount);
         }
     }
     let mut container = json!({
