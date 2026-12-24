@@ -41,10 +41,7 @@ pub(super) async fn fetch_workspace_runtime_details(
             Some(binding) => Some(bound_home_identity(client, &claims, binding).await?),
             None => None,
         };
-        let mut identities = storage_pvc_identities(&claims, workspace.id, installation_id);
-        if let Some(binding) = workspace.scratch_volume_binding.as_ref() {
-            identities.temporary = listed_bound_claim_identity(&claims, binding);
-        }
+        let mut identities = listed_storage_pvc_identities(&claims, workspace, installation_id);
         if let Some(identity) = bound_home {
             identities.persistent = identity;
         }
@@ -143,15 +140,15 @@ pub(super) fn listed_bound_claim_identity(
         .and_then(StorageIdentity::from_claim)
 }
 
-fn storage_pvc_identities(
+pub(super) fn listed_storage_pvc_identities(
     pvcs: &[PersistentVolumeClaim],
-    workspace_id: Uuid,
+    workspace: &Workspace,
     installation_id: &str,
 ) -> WorkspaceStoragePvcIdentities {
     let mut identities = WorkspaceStoragePvcIdentities::default();
     for pvc in pvcs {
         let labels = pvc.metadata.labels.as_ref();
-        if object_workspace_id(&pvc.metadata.labels) != Some(workspace_id)
+        if object_workspace_id(&pvc.metadata.labels) != Some(workspace.id)
             || !labels.is_some_and(|labels| {
                 labels
                     .get(OWNER_INSTALLATION_LABEL)
@@ -168,6 +165,11 @@ fn storage_pvc_identities(
             Some(STORAGE_ROLE_TEMPORARY) => identities.temporary = StorageIdentity::from_claim(pvc),
             _ => {}
         }
+    }
+    if shared_home_scratch_claim(workspace) {
+        identities.temporary = None;
+    } else if let Some(binding) = workspace.scratch_volume_binding.as_ref() {
+        identities.temporary = listed_bound_claim_identity(pvcs, binding);
     }
     identities
 }

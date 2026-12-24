@@ -46,20 +46,11 @@ impl Database {
     }
 
     pub async fn workspace_metrics(&self) -> Result<WorkspaceMetrics, StorageError> {
-        let sql = "SELECT w.owner_id, w.state, COUNT(*) AS workspace_count, \
-            CAST(SUM(w.cpu_millis) AS BIGINT) AS cpu_millis, \
-            CAST(SUM(w.memory_mib) AS BIGINT) AS memory_mib, \
-            CAST(SUM(w.gpu_count) AS BIGINT) AS gpu_count, \
-            CAST(SUM(w.disk_gib) AS BIGINT) AS disk_gib, \
-            CAST(SUM(CASE WHEN w.state IN ('provisioning', 'ready', 'starting', 'restarting', 'stopping', 'deleting') THEN w.temporary_storage_gib ELSE 0 END) AS BIGINT) AS temporary_storage_gib \
-            FROM workspaces w \
-            WHERE w.installation_id = {install} AND w.state <> 'deleted' \
-            GROUP BY w.owner_id, w.state ORDER BY w.owner_id, w.state";
         let rows = match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => sqlx::query(&sql.replace("{install}", "?1"))
+            } => sqlx::query(&workspace_metrics_sql(false))
                 .bind(installation_id.as_str())
                 .fetch_all(pool)
                 .await?
@@ -69,7 +60,7 @@ impl Database {
             Self::Postgres {
                 pool,
                 installation_id,
-            } => sqlx::query(&sql.replace("{install}", "$1"))
+            } => sqlx::query(&workspace_metrics_sql(true))
                 .bind(installation_id.as_str())
                 .fetch_all(pool)
                 .await?
@@ -78,6 +69,36 @@ impl Database {
                 .collect::<Result<Vec<_>, _>>()?,
         };
         Ok(aggregate_workspace_metrics(rows))
+    }
+}
+
+fn workspace_metrics_sql(postgres: bool) -> String {
+    let install = if postgres { "$1" } else { "?1" };
+    let temporary_storage = effective_temporary_storage_gib_sql(postgres);
+    format!(
+        "SELECT owner_id, state, COUNT(*) AS workspace_count, \
+         CAST(SUM(cpu_millis) AS BIGINT) AS cpu_millis, \
+         CAST(SUM(memory_mib) AS BIGINT) AS memory_mib, \
+         CAST(SUM(gpu_count) AS BIGINT) AS gpu_count, \
+         CAST(SUM(disk_gib) AS BIGINT) AS disk_gib, \
+         CAST(SUM(CASE WHEN state IN ('provisioning', 'ready', 'starting', 'restarting', 'stopping', 'deleting') THEN \
+             {temporary_storage} \
+         ELSE 0 END) AS BIGINT) AS temporary_storage_gib \
+         FROM workspaces \
+         WHERE installation_id = {install} AND state <> 'deleted' \
+         GROUP BY owner_id, state ORDER BY owner_id, state"
+    )
+}
+
+pub(super) fn effective_temporary_storage_gib_sql(postgres: bool) -> &'static str {
+    if postgres {
+        "CASE WHEN home_pvc_uid IS NOT NULL AND home_pvc_uid <> '' \
+         AND (scratch_volume_binding_json::jsonb ->> 'claim_uid') = home_pvc_uid \
+         THEN 0 ELSE temporary_storage_gib END"
+    } else {
+        "CASE WHEN home_pvc_uid IS NOT NULL AND home_pvc_uid <> '' \
+         AND json_extract(scratch_volume_binding_json, '$.claim_uid') = home_pvc_uid \
+         THEN 0 ELSE temporary_storage_gib END"
     }
 }
 

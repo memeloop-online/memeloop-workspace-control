@@ -19,7 +19,9 @@ pub(super) use crate::storage::RuntimeEventCategory;
 use crate::{
     auth::Permission,
     config::InstallationId,
-    kubernetes::{OWNER_INSTALLATION_LABEL, STORAGE_ROLE_LABEL, WORKSPACE_ID_LABEL},
+    kubernetes::{
+        OWNER_INSTALLATION_LABEL, STORAGE_ROLE_LABEL, WORKSPACE_ID_LABEL, shared_home_scratch_claim,
+    },
     quota::Resources,
     storage::WorkspaceRuntimeIncident,
     workspace_runtime::WORKSPACE_NAMESPACE,
@@ -346,9 +348,11 @@ fn index_storage_pvcs(
         }
     }
     for workspace in workspaces {
-        if let Some(binding) = workspace.scratch_volume_binding.as_ref() {
-            identities.entry(workspace.id).or_default().temporary =
-                details::listed_bound_claim_identity(pvcs, binding);
+        let entry = identities.entry(workspace.id).or_default();
+        if shared_home_scratch_claim(workspace) {
+            entry.temporary = None;
+        } else if let Some(binding) = workspace.scratch_volume_binding.as_ref() {
+            entry.temporary = details::listed_bound_claim_identity(pvcs, binding);
         }
     }
     identities
@@ -382,32 +386,25 @@ fn build_runtime_entries(
                 .storage_pvcs
                 .remove(&workspace_id)
                 .unwrap_or_default();
-            let scratch_backing = if storage_pvcs.temporary.is_some() {
-                StorageBacking::EphemeralVolume
-            } else {
-                kubernetes
-                    .scratch_backings
-                    .remove(&workspace_id)
-                    .unwrap_or(StorageBacking::Unknown)
-            };
+            let scratch_backing = kubernetes
+                .scratch_backings
+                .remove(&workspace_id)
+                .unwrap_or(StorageBacking::Unknown);
+            let (persistent_storage, temporary_storage) = storage_telemetry(
+                &workspace,
+                &storage_pvcs,
+                scratch_backing,
+                storage_metrics,
+                observed_now,
+            );
             WorkspaceRuntimeEntry {
                 workspace_id,
                 runtime: WorkspaceRuntimeStatus {
                     process_inspection_supported: inspector.is_some_and(|i| i.supports(&workspace)),
                     diagnostics: Vec::new(),
                     allocated: workspace.template.resources,
-                    persistent_storage: storage_metrics.telemetry(
-                        storage_pvcs.persistent.as_ref(),
-                        gibibytes(workspace.template.resources.disk_gib),
-                        StorageBacking::PersistentVolume,
-                        observed_now,
-                    ),
-                    temporary_storage: storage_metrics.telemetry(
-                        storage_pvcs.temporary.as_ref(),
-                        gibibytes(workspace.template.storage_policy.temporary_storage_gib),
-                        scratch_backing,
-                        observed_now,
-                    ),
+                    persistent_storage,
+                    temporary_storage,
                     metrics_available: !metrics.is_empty(),
                     ssh_endpoint_health: ssh_health.remove(&workspace_id).unwrap_or_default(),
                     node_name,
@@ -418,6 +415,47 @@ fn build_runtime_entries(
             }
         })
         .collect()
+}
+
+fn storage_telemetry(
+    workspace: &Workspace,
+    storage_pvcs: &WorkspaceStoragePvcIdentities,
+    scratch_backing: StorageBacking,
+    storage_metrics: &StorageMetricBatch,
+    observed_now: i64,
+) -> (StorageTelemetry, StorageTelemetry) {
+    let shared = shared_home_scratch_claim(workspace);
+    let temporary_identity = if shared {
+        None
+    } else {
+        storage_pvcs.temporary.as_ref()
+    };
+    let temporary_configured_bytes = if shared {
+        0
+    } else {
+        gibibytes(workspace.template.storage_policy.temporary_storage_gib)
+    };
+    let temporary_backing = if shared {
+        StorageBacking::PersistentVolume
+    } else if storage_pvcs.temporary.is_some() {
+        StorageBacking::EphemeralVolume
+    } else {
+        scratch_backing
+    };
+    (
+        storage_metrics.telemetry(
+            storage_pvcs.persistent.as_ref(),
+            gibibytes(workspace.template.resources.disk_gib),
+            StorageBacking::PersistentVolume,
+            observed_now,
+        ),
+        storage_metrics.telemetry(
+            temporary_identity,
+            temporary_configured_bytes,
+            temporary_backing,
+            observed_now,
+        ),
+    )
 }
 
 #[derive(Deserialize, IntoParams)]
@@ -494,28 +532,21 @@ pub(super) async fn get(
         }
         _ => None,
     };
+    let (persistent_storage, temporary_storage) = storage_telemetry(
+        &workspace,
+        &details.storage_pvcs,
+        details.scratch_backing,
+        &storage_metrics,
+        observed_now,
+    );
     let response = WorkspaceRuntimeResponse {
         top_processes,
         status: WorkspaceRuntimeStatus {
             process_inspection_supported: inspector.is_some(),
             diagnostics: Vec::new(),
             allocated: workspace.template.resources,
-            persistent_storage: storage_metrics.telemetry(
-                details.storage_pvcs.persistent.as_ref(),
-                gibibytes(workspace.template.resources.disk_gib),
-                StorageBacking::PersistentVolume,
-                observed_now,
-            ),
-            temporary_storage: storage_metrics.telemetry(
-                details.storage_pvcs.temporary.as_ref(),
-                gibibytes(workspace.template.storage_policy.temporary_storage_gib),
-                if details.storage_pvcs.temporary.is_some() {
-                    StorageBacking::EphemeralVolume
-                } else {
-                    details.scratch_backing
-                },
-                observed_now,
-            ),
+            persistent_storage,
+            temporary_storage,
             metrics_available: !details.metrics.is_empty(),
             ssh_endpoint_health: ssh_health(&state, &workspace, details.running_pod_uid.as_deref()),
             node_name: details.node_name,
