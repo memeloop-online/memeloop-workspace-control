@@ -209,9 +209,10 @@ fn probe_pod(
         if !target || role == "home" {
             volumes.push(json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name,"readOnly":(!target).then_some(true)}}));
         }
+        let sub_path = (target || op.request.shared_source()).then_some(role);
         mounts.push(
             json!({"name":if target {"home"} else {role}, "mountPath":format!("/{role}-volume"),
-            "readOnly":(!target).then_some(true), "subPath":target.then_some(role)}),
+            "readOnly":(!target).then_some(true), "subPath":sub_path}),
         );
     }
     spec.volumes = Some(serde_json::from_value(json!(volumes)).map_err(safe_error)?);

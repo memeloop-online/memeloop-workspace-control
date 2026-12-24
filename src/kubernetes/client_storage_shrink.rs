@@ -547,7 +547,9 @@ impl KubernetesCoordinator {
                 .source_volume
                 .as_ref()
                 .ok_or("source PV/CSI identity was not recorded")?;
-            sources.push((source, identity));
+            if !(discard && operation.request.shared_source()) {
+                sources.push((source, identity));
+            }
         }
         // Validate both destination bindings before initiating either deletion.
         let mut complete = true;
@@ -1052,13 +1054,7 @@ impl KubernetesCoordinator {
             self.client.clone(),
             workspace.runtime.namespace(),
         );
-        for binding in [
-            operation.home.source.as_ref(),
-            operation.temporary.source.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        {
+        for binding in operation.source_bindings() {
             let claim = self.shrink_claim(workspace, binding, true).await?;
             for owner in claim.metadata.owner_references.iter().flatten() {
                 let valid_pod = owner.kind == "Pod"
@@ -1118,13 +1114,7 @@ impl KubernetesCoordinator {
             {
                 return Ok(false);
             }
-            for binding in [
-                operation.home.source.as_ref(),
-                operation.temporary.source.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            {
+            for binding in operation.source_bindings() {
                 let claim = self.shrink_claim(workspace, binding, true).await?;
                 if claim
                     .metadata

@@ -517,6 +517,42 @@ async fn project_move_fixture() -> (Database, Workspace, StorageShrinkOperation)
 }
 
 #[tokio::test]
+async fn shared_source_moves_only_home_and_requires_one_exact_source_identity() {
+    let (_, _, mut op) = project_move_fixture().await;
+    let target = op
+        .request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap();
+    target.source_temporary_uid = target.source_home_uid.clone();
+    assert!(!target.valid());
+    target.discard_temporary = true;
+    assert!(target.valid());
+    op.temporary.source = op.home.source.clone();
+    assert!(op.validate_project_bindings().is_err());
+    op.temporary.source_volume = op.home.source_volume.clone();
+    op.validate_project_bindings().unwrap();
+    assert_eq!(op.source_bindings().count(), 1);
+    assert_eq!(op.copy_roles(), &["home"]);
+    let mut wrong = op.clone();
+    wrong.temporary.source.as_mut().unwrap().claim_name = "other".into();
+    assert!(wrong.validate_project_bindings().is_err());
+    let pv = op.home.source_volume.as_ref().unwrap();
+    op.request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap()
+        .pv_uid = pv.pv_uid.clone();
+    assert!(op.validate_project_bindings().is_err());
+}
+
+#[tokio::test]
 async fn online_project_stop_requires_both_recorded_clones_and_completed_seed() {
     let (database, workspace, mut queued) = project_move_fixture().await;
     let mut ready = database.get_workspace(workspace.id).await.unwrap();

@@ -57,7 +57,7 @@ impl LocalProjectTarget {
         .into_iter()
         .all(|uid| Uuid::parse_str(uid).is_ok_and(|id| id.to_string() == *uid))
             && !self.pv_uid.trim().is_empty()
-            && self.source_home_uid != self.source_temporary_uid
+            && (self.source_home_uid != self.source_temporary_uid || self.discard_temporary)
             && self.claim_uid != self.source_home_uid
             && self.claim_uid != self.source_temporary_uid
             && [&self.claim_name, &self.pv_name].iter().all(|name| {
@@ -108,6 +108,12 @@ impl StorageShrinkRequest {
     pub(crate) fn discard_temporary(&self) -> bool {
         self.local_project()
             .is_some_and(|target| target.discard_temporary)
+    }
+
+    pub(crate) fn shared_source(&self) -> bool {
+        self.local_project().is_some_and(|target| {
+            target.discard_temporary && target.source_home_uid == target.source_temporary_uid
+        })
     }
 
     pub(crate) fn local_project(&self) -> Option<&LocalProjectTarget> {
@@ -1025,6 +1031,15 @@ impl StorageShrinkOperation {
             .all(|role| self.move_seeds.contains_key(*role))
     }
 
+    pub(crate) fn source_bindings(&self) -> impl Iterator<Item = &WorkspaceHomeVolumeBinding> {
+        self.home.source.iter().chain(
+            self.temporary
+                .source
+                .iter()
+                .filter(|binding| Some(*binding) != self.home.source.as_ref()),
+        )
+    }
+
     pub(crate) fn copy_roles(&self) -> &'static [&'static str] {
         if self.request.discard_temporary() {
             &["home"]
@@ -1665,6 +1680,13 @@ impl StorageShrinkOperation {
         }
         let mut pvs = std::collections::BTreeSet::new();
         let mut handles = std::collections::BTreeSet::new();
+        let shared = self.request.shared_source();
+        if shared
+            && (self.home.source != self.temporary.source
+                || self.home.source_volume != self.temporary.source_volume)
+        {
+            return Err(invalid());
+        }
         for (volume, uid) in [
             (&self.home, &target.source_home_uid),
             (&self.temporary, &target.source_temporary_uid),
@@ -1675,15 +1697,14 @@ impl StorageShrinkOperation {
                 || source.claim_uid != *uid
                 || source.namespace != binding.namespace
                 || source.claim_name == binding.claim_name
-                || pv.csi_driver != "topolvm.io"
-                || pv.pv_uid.is_empty()
-                || pv.pv_uid == target.pv_uid
-                || pv.pv_name == target.pv_name
-                || !pvs.insert(&pv.pv_uid)
-                || pv.csi_volume_handle.is_empty()
-                || !handles.insert(&pv.csi_volume_handle)
                 || volume.destination_volume.is_some()
                 || volume.target_gib != Some(size)
+                || pv.csi_driver != "topolvm.io"
+                || pv.pv_uid.is_empty()
+                || pv.csi_volume_handle.is_empty()
+                || pv.pv_uid == target.pv_uid
+                || pv.pv_name == target.pv_name
+                || !shared && (!pvs.insert(&pv.pv_uid) || !handles.insert(&pv.csi_volume_handle))
             {
                 return Err(invalid());
             }
