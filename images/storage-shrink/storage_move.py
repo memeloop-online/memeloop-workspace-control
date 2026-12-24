@@ -135,7 +135,7 @@ def file_digest(path):
     return digest.hexdigest()
 
 
-def canonical_proof(root, claim_uid, *, seed=False):
+def canonical_proof(root, claim_uid, *, seed=False, selected=None):
     digest = hashlib.sha256()
     fields = ("mode", "ownership", "mtime", "xattrs", "links")
     categories = {name: hashlib.sha256() for name in ("paths", "metadata", "content", "root", *fields)}
@@ -146,6 +146,7 @@ def canonical_proof(root, claim_uid, *, seed=False):
     count = 0
     for relative, path, meta in entries(root):
         mode = meta.st_mode
+        read = selected is None or selected(count, relative, meta)
         xattrs = attributes(path)
         special = []
         first_link = relative
@@ -171,7 +172,11 @@ def canonical_proof(root, claim_uid, *, seed=False):
                 row.append(meta.st_size)
                 categories["sizes"].update(encoded(meta.st_size) + b"\n")
             else:
-                content = [meta.st_size, file_digest(path)]
+                # A skipped payload is distinct from every file digest, including
+                # that of an empty file. Always compare names, sizes and metadata.
+                # A later alias may be in a renamed subtree even if the first
+                # path is cold. Hash the inode once at its first occurrence.
+                content = [meta.st_size, file_digest(path) if read or meta.st_nlink > 1 else None]
                 row.extend(content)
                 categories["content"].update(encoded(content) + b"\n")
         digest.update(encoded(row) + b"\n")

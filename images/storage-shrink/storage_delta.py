@@ -75,10 +75,43 @@ async def prepare_target(reader, writer, root):
     split_stale_links(root, groups, source)
 
 
-async def describe_source(reader, writer, root):
+def changed_since_start(operation):
+    # Operation UUIDv7 is issued before the read-only snapshot. Include a clock
+    # skew margin, and include descendants of renamed/replaced directories.
+    uid = uuid.UUID(operation)
+    cutoff = ((uid.int >> 80) - 300_000) * 1_000_000 if uid.version == 7 else 0
+    subtree = None
+
+    def changed(index, name, meta):
+        nonlocal subtree
+        if subtree and name.startswith(subtree):
+            return True
+        subtree = None
+        if meta.st_ctime_ns < cutoff:
+            return False
+        if name and stat.S_ISDIR(meta.st_mode):
+            subtree = name + "/"
+        return True
+
+    return changed
+
+
+async def describe_source(reader, writer, root, operation):
     # A merge of two component-sorted streams: no peer-supplied path is opened
     # and the source does not retain a volume-sized table of inode identities.
-    walk = entries(root)
+    bitmap = bytearray()
+
+    def marked_entries():
+        changed = changed_since_start(operation)
+        for i, item in enumerate(entries(root)):
+            if QUICK:
+                if i % 8 == 0:
+                    bitmap.append(0)
+                if changed(i, item[0], item[2]):
+                    bitmap[-1] |= 1 << (i % 8)
+            yield item
+
+    walk = marked_entries()
     item = next(walk)
     while batch := await receive(reader):
         names = json.loads(batch)
@@ -93,6 +126,13 @@ async def describe_source(reader, writer, root):
                         if item and item[0] == name else (0, 0))
             ids.extend(INODE.pack(*identity))
         await send(writer, ids)
+    if QUICK:
+        # Ordinals in the canonical walk, never paths supplied by the peer.
+        for _ in walk:
+            pass
+        for i in range(0, len(bitmap), BLOCK):
+            await send(writer, bitmap[i:i + BLOCK])
+        await send(writer, b"")
 
 
 async def bridge(reader, writer, local_in, local_out, receiver=None):
@@ -128,7 +168,7 @@ async def bridge(reader, writer, local_in, local_out, receiver=None):
     return received
 
 
-async def wire(peer, identity, root):
+async def wire(peer, identity, root, operation):
     # This rsync transport process has no concurrent tasks until the bridge starts.
     connection = connect_export(str(ipaddress.ip_address(peer)))
     try:
@@ -142,7 +182,7 @@ async def wire(peer, identity, root):
     try:
         authenticate(writer.get_extra_info("ssl_object"), "import")
         await send(writer, identity)
-        await describe_source(reader, writer, root)
+        await describe_source(reader, writer, root, operation)
         loop = asyncio.get_running_loop()
         local_in = asyncio.StreamReader()
         await loop.connect_read_pipe(lambda: asyncio.StreamReaderProtocol(local_in), sys.stdin.buffer)
@@ -155,7 +195,7 @@ async def wire(peer, identity, root):
         await writer.wait_closed()
 
 
-async def import_volume(identity, root, progress=lambda stage: None):
+async def import_volume(identity, root, progress, bitmap):
     progress("connect")
     accepted = asyncio.get_running_loop().create_future()
 
@@ -182,6 +222,9 @@ async def import_volume(identity, root, progress=lambda stage: None):
             raise ValueError("unexpected transfer identity")
         progress("hardlinks")
         await prepare_target(reader, writer, root)
+        if QUICK:
+            while block := await receive(reader):
+                bitmap.extend(block)
         # No module, shell, remotely provided argv, or remotely chosen root.
         progress("rsync")
         receiver = await asyncio.create_subprocess_exec(
@@ -204,17 +247,18 @@ async def import_volume(identity, root, progress=lambda stage: None):
 def main():
     role, operation, volume, source_uid, target_uid, *extra = sys.argv[1:]
     ids = [str(uuid.UUID(value)) for value in (operation, source_uid, target_uid)]
-    identity = encoded(["MWC-DELTA-QUICK-1" if QUICK else "MWC-DELTA-1", volume, *ids])
+    identity = encoded(["MWC-DELTA-QUICK-2" if QUICK else "MWC-DELTA-1", volume, *ids])
     root = ROOTS[volume]
     if role == "wire":
         # rsync appends its suggested remote command/arguments. Nothing from
         # those arguments is executed or sent to the peer.
-        asyncio.run(wire(extra[0], identity, root))
+        asyncio.run(wire(extra[0], identity, root, operation))
         return
     progress = progress_reporter(ids[0], role, volume)
     evidence = {}
+    bitmap = bytearray()
     if role == "import" and not extra:
-        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root, progress))
+        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root, progress, bitmap))
         progress("sync")
         subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
     elif role == "export" and len(extra) == 1:
@@ -226,7 +270,13 @@ def main():
     else:
         raise ValueError("unexpected helper arguments")
     progress("proof")
-    proof = canonical_proof(root, ids[1 if role == "export" else 2])
+    selected = None
+    if QUICK:
+        def marked(index, name, meta):
+            return bitmap[index // 8] & (1 << (index % 8))
+        selected = changed_since_start(operation) if role == "export" else marked
+        evidence["proof_kind"] = "seeded_delta"
+    proof = canonical_proof(root, ids[1 if role == "export" else 2], selected=selected)
     # Intentionally not the offline controller's cutover evidence schema.
     TERMINATION.write_bytes(encoded({**evidence, "kind": "delta-volume", "operation_id": ids[0],
                                      "role": role, "volume": volume,
