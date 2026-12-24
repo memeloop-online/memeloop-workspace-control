@@ -42,13 +42,13 @@ def directory(path, device, owners=(0,)):
 def volume_root(path, device):
     info = path.lstat()
     mode = stat.S_IMODE(info.st_mode)
-    legacy = info.st_uid == 0 and info.st_gid in (0, 1000) and not mode & 0o022
+    owner_writable_only = info.st_uid == 0 and info.st_gid in (0, 1000) and not mode & 0o022
     # Kubelet accepts 0:1000 02770 for fsGroup 1000 without recursing, and
     # older 0:0 0755 roots may already have been changed to 0:1000 02775.
     # The safe 0:1000 pre-chmod state remains retryable after an interrupted apply.
     fs_group = info.st_uid == 0 and info.st_gid == 1000 and mode in (0o2770, 0o2775)
     require(stat.S_ISDIR(info.st_mode) and info.st_dev == device
-            and (legacy or fs_group),
+            and (owner_writable_only or fs_group),
             "unexpected project volume root, filesystem or permissions")
     return info.st_ino
 
