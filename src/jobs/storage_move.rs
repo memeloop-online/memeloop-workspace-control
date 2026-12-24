@@ -237,7 +237,7 @@ impl WorkspaceReconcileHandler {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<(), JobHandlerError> {
-        for role in ["home", "temporary"] {
+        for &role in operation.copy_roles() {
             let Some(source) = volume(operation, role).source.as_ref() else {
                 continue;
             };
@@ -330,7 +330,7 @@ impl WorkspaceReconcileHandler {
     ) -> Result<bool, JobHandlerError> {
         let mut gone = true;
         if operation.resume && operation.block_transfer.is_none() {
-            for role in ["home", "temporary"] {
+            for &role in operation.copy_roles() {
                 if volume(operation, role).source.is_none() {
                     continue;
                 }

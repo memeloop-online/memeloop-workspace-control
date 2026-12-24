@@ -475,6 +475,7 @@ async fn project_move_fixture() -> (Database, Workspace, StorageShrinkOperation)
     target.local_project = Some(LocalProjectTarget {
         source_home_uid: home_uid.clone(),
         source_temporary_uid: temporary_uid.clone(),
+        discard_temporary: false,
         claim_name: shared.claim_name.clone(),
         claim_uid: shared.claim_uid.clone(),
         pv_name: "local".into(),
@@ -604,6 +605,22 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
     op.home.verified = true;
     op.home.digest = Some("a".repeat(64));
     assert!(validate_move_pair(&op).is_err());
+    let mut home_only = op.clone();
+    home_only
+        .request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap()
+        .discard_temporary = true;
+    assert!(validate_move_pair(&home_only).is_ok());
+    home_only.home.verified = false;
+    assert!(validate_move_pair(&home_only).is_err());
+    home_only.home.verified = true;
+    home_only.temporary.source = home_only.home.source.clone();
+    assert!(validate_move_pair(&home_only).is_err());
     op.temporary.verified = true;
     op.temporary.digest = Some("b".repeat(64));
     let mut wrong = op.clone();

@@ -221,6 +221,7 @@ mod tests {
         let target = LocalProjectTarget {
             source_home_uid: "h".into(),
             source_temporary_uid: "t".into(),
+            discard_temporary: false,
             claim_name: "shared".into(),
             claim_uid: "c".into(),
             pv_name: "local".into(),

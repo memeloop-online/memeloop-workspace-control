@@ -11,6 +11,11 @@ use super::{
     *,
 };
 
+fn needs_copy(op: &StorageShrinkOperation, volume: DeltaVolume) -> bool {
+    volume.binding(op).source.is_some()
+        && !(volume == DeltaVolume::Temporary && op.request.discard_temporary())
+}
+
 impl KubernetesCoordinator {
     pub(crate) async fn advance_move_delta(
         &self,
@@ -29,7 +34,7 @@ impl KubernetesCoordinator {
         let image = storage_shrink_image().map_err(safe_error)?;
         let target = move_target_node(operation)?.to_owned();
         let starting = DeltaVolume::ALL.into_iter().any(|volume| {
-            volume.binding(operation).source.is_some()
+            needs_copy(operation, volume)
                 && !operation
                     .helper_pod_uids
                     .contains_key(&volume.resource_name(operation, Side::Import))
@@ -91,7 +96,7 @@ impl KubernetesCoordinator {
             return Ok(false);
         };
         let temporary = temporary?;
-        if operation.temporary.source.is_some() && temporary.is_none() {
+        if needs_copy(operation, DeltaVolume::Temporary) && temporary.is_none() {
             return Ok(false);
         }
 
@@ -154,7 +159,7 @@ impl KubernetesCoordinator {
         image: &str,
         pins: &mut BTreeMap<String, String>,
     ) -> Result<Option<String>, MoveError> {
-        if pair.volume.binding(pair.operation).source.is_none() {
+        if !needs_copy(pair.operation, pair.volume) {
             return Ok(None);
         }
         let pods = Api::<Pod>::namespaced(self.client.clone(), pair.workspace.runtime.namespace());

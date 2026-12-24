@@ -36,6 +36,9 @@ pub struct StorageMoveRequest {
 pub struct LocalProjectTarget {
     pub source_home_uid: String,
     pub source_temporary_uid: String,
+    /// Start with an empty temporary directory. Never discard Home or remove a source claim.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discard_temporary: bool,
     pub claim_name: String,
     pub claim_uid: String,
     pub pv_name: String,
@@ -102,6 +105,11 @@ pub struct StorageShrinkRequest {
 }
 
 impl StorageShrinkRequest {
+    pub(crate) fn discard_temporary(&self) -> bool {
+        self.local_project()
+            .is_some_and(|target| target.discard_temporary)
+    }
+
     pub(crate) fn local_project(&self) -> Option<&LocalProjectTarget> {
         self.move_to.as_ref()?.local_project.as_ref()
     }
@@ -1012,7 +1020,17 @@ impl StorageShrinkOperation {
     }
 
     pub(crate) fn has_project_seed_clones(&self) -> bool {
-        self.move_seeds.contains_key("home") && self.move_seeds.contains_key("temporary")
+        self.copy_roles()
+            .iter()
+            .all(|role| self.move_seeds.contains_key(*role))
+    }
+
+    pub(crate) fn copy_roles(&self) -> &'static [&'static str] {
+        if self.request.discard_temporary() {
+            &["home"]
+        } else {
+            &["home", "temporary"]
+        }
     }
 
     fn project_ready_to_stop(&self) -> bool {
@@ -1681,12 +1699,15 @@ fn validate_move_pair(operation: &StorageShrinkOperation) -> Result<(), StorageE
         if operation.project_idmap_max.is_none() {
             return Err(invalid());
         }
-        if [&operation.home, &operation.temporary].iter().any(|v| {
+        let missing_proof = |v: &StorageShrinkVolume| {
             !v.verified
                 || v.digest
                     .as_ref()
                     .is_none_or(|d| d.len() != 64 || !d.bytes().all(|b| b.is_ascii_hexdigit()))
-        }) {
+        };
+        if missing_proof(&operation.home)
+            || (!operation.request.discard_temporary() && missing_proof(&operation.temporary))
+        {
             return Err(invalid());
         }
         return Ok(());
