@@ -85,6 +85,9 @@ export const useWorkspaceStyles = makeStyles({
   createCard: { display: "grid", gap: tokens.spacingVerticalL, padding: tokens.spacingHorizontalL, borderRadius: tokens.borderRadiusLarge, border: `${tokens.strokeWidthThin} solid ${tokens.colorBrandStroke1}`, backgroundColor: tokens.colorNeutralBackground2 },
   formGrid: { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: tokens.spacingVerticalL, "@media (max-width: 680px)": { gridTemplateColumns: "1fr" } },
   formWide: { gridColumn: "1 / -1" },
+  storageDetails: {
+    "& summary": { width: "fit-content", minHeight: "28px", alignContent: "center", cursor: "pointer" },
+  },
   templateSummary: { display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: tokens.spacingVerticalS, margin: 0, padding: tokens.spacingHorizontalM, borderRadius: tokens.borderRadiusMedium, backgroundColor: tokens.colorNeutralBackground1, "@media (max-width: 680px)": { gridTemplateColumns: "1fr" } },
   summaryItem: { display: "grid", gap: tokens.spacingVerticalXXS, minWidth: 0 },
   summaryLabel: { color: tokens.colorNeutralForeground3 },
