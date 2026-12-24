@@ -320,6 +320,11 @@ fn scratch_volume(workspace: &Workspace, names: &WorkspaceResourceNames) -> Volu
 }
 
 pub(crate) fn shared_home_scratch_claim(workspace: &Workspace) -> bool {
+    // StatefulSet-generated claims have no explicit binding. The persisted
+    // template determines the mount layout before the scheduler binds the PVC.
+    if workspace.template.storage_policy.temporary_storage_gib == 0 {
+        return true;
+    }
     let (Some(home), Some(scratch)) = (
         workspace.home_volume_binding.as_ref(),
         workspace.scratch_volume_binding.as_ref(),

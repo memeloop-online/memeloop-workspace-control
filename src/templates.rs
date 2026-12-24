@@ -120,13 +120,11 @@ pub enum EgressPolicy {
     InternetOnly,
 }
 
-/// Bounded, Pod-lifetime storage for data that can be regenerated safely.
-///
-/// Home uses its own durable PVC. Temporary storage sizes become CSI PVC requests.
+/// The Home capacity is the entire storage budget when no extra PVC is requested.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkspaceStoragePolicy {
-    /// Total high-speed, Pod-lifetime storage reserved for regenerable workspace data.
+    /// Extra scratch PVC capacity. Zero shares Home using separate subdirectories.
     pub temporary_storage_gib: u64,
     /// Whether this workspace Home uses Longhorn live replication.
     pub use_longhorn: bool,
@@ -143,7 +141,7 @@ impl Default for WorkspaceStoragePolicy {
 
 impl WorkspaceStoragePolicy {
     fn validate(self) -> Result<(), TemplateError> {
-        if !(1..=MAX_VOLUME_GIB).contains(&self.temporary_storage_gib) {
+        if self.temporary_storage_gib > MAX_VOLUME_GIB {
             return Err(TemplateError::StoragePolicy);
         }
         Ok(())

@@ -222,7 +222,7 @@ fn storage_policy_requires_positive_signed_byte_capacity_and_valid_placement() {
         },
     );
     spec.storage_policy.temporary_storage_gib = 0;
-    assert_eq!(spec.validate(), Err(TemplateError::StoragePolicy));
+    assert_eq!(spec.validate(), Ok(()));
 
     spec.storage_policy = WorkspaceStoragePolicy::default();
     spec.storage_policy.temporary_storage_gib = 8_589_934_591;

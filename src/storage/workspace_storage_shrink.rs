@@ -121,6 +121,11 @@ impl StorageShrinkRequest {
     }
 
     pub fn validate(&self, workspace: &Workspace) -> Result<(), StorageError> {
+        // The two-volume copy path would treat the PVC root as Home and
+        // write back a nested layout. It requires independent source volumes.
+        if workspace.template.storage_policy.temporary_storage_gib == 0 {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if self.upgrade_scratch_runtime {
             if self.move_to.is_some()
                 || self.home_gib.is_some()

@@ -143,8 +143,10 @@ impl ResourceBuilder {
         let (web_shell_ingress, web_shell_envoy_filter) =
             self.web_shell_resources(&names, &labels, web_shell);
         Ok(DesiredResources {
-            scratch_claim: (replicas > 0 && workspace.scratch_volume_binding.is_none())
-                .then(|| workload::scratch_claim(self, &names, &stable_labels, workspace)),
+            scratch_claim: (replicas > 0
+                && workspace.scratch_volume_binding.is_none()
+                && !workload::shared_home_scratch_claim(workspace))
+            .then(|| workload::scratch_claim(self, &names, &stable_labels, workspace)),
             namespace: Namespace {
                 metadata: ObjectMeta {
                     name: Some(workspace.runtime.namespace().to_owned()),
