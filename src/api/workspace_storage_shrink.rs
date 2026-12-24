@@ -443,6 +443,7 @@ mod tests {
             Some(crate::storage::LocalProjectTarget {
                 source_home_uid: Uuid::now_v7().to_string(),
                 source_temporary_uid: Uuid::now_v7().to_string(),
+                discard_temporary: false,
                 claim_name: "shared".into(),
                 claim_uid: Uuid::now_v7().to_string(),
                 pv_name: "local".into(),

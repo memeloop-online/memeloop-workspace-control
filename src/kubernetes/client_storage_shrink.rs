@@ -503,18 +503,27 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<bool, String> {
-        let mut complete = true;
-        for (selected, current) in [
-            (&operation.home, workspace.home_volume_binding.as_ref()),
+        let discard_temporary = operation.request.discard_temporary();
+        if discard_temporary {
+            operation.validate_project_bindings().map_err(safe_error)?;
+        }
+        let mut sources = Vec::new();
+        for (selected, current, discard) in [
+            (
+                &operation.home,
+                workspace.home_volume_binding.as_ref(),
+                false,
+            ),
             (
                 &operation.temporary,
                 workspace.scratch_volume_binding.as_ref(),
+                discard_temporary,
             ),
         ] {
             if selected.target_gib.is_none() {
                 continue;
             }
-            if !selected.verified || selected.destination.is_none() {
+            if !selected.verified && !discard {
                 return Err(
                     "reclamation requires checksum-verified destination bindings".to_owned(),
                 );
@@ -538,6 +547,11 @@ impl KubernetesCoordinator {
                 .source_volume
                 .as_ref()
                 .ok_or("source PV/CSI identity was not recorded")?;
+            sources.push((source, identity));
+        }
+        // Validate both destination bindings before initiating either deletion.
+        let mut complete = true;
+        for (source, identity) in sources {
             complete &= self
                 .delete_shrink_claim(workspace, source, identity)
                 .await?;

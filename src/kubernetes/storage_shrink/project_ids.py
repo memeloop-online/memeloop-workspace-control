@@ -94,6 +94,14 @@ def check(side, roots):
 def main():
     mode, *args = sys.argv[1:]
     roots = {"home": "/home-volume", "temporary": "/temporary-volume"}
+    if mode == "source-home" and not args:
+        mode = "source"
+        del roots["temporary"]
+    if mode == "target-empty" and not args:
+        with os.scandir(roots["temporary"]) as entries:
+            if next(entries, None) is not None:
+                raise ValueError("expected an empty temporary directory")
+        mode = "target"
     if mode in ("source", "target") and not args:
         Path("/dev/termination-log").write_text(str(check(mode, roots.values())))
         return

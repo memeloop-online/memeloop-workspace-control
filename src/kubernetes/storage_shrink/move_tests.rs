@@ -46,6 +46,7 @@ fn project_operation() -> StorageShrinkOperation {
     op.request.move_to.as_mut().unwrap().local_project = Some(crate::storage::LocalProjectTarget {
         source_home_uid: "uid-home-source".into(),
         source_temporary_uid: "uid-temporary-source".into(),
+        discard_temporary: false,
         claim_name: "shared".into(),
         claim_uid: "shared-uid".into(),
         pv_name: "local".into(),
@@ -72,6 +73,30 @@ fn online_project_operation() -> StorageShrinkOperation {
         op.move_seeds.insert(role.name().into(), clone);
     }
     op
+}
+
+#[test]
+fn home_only_project_seed_needs_no_temporary_clone() {
+    let mut op = online_project_operation();
+    op.move_seeds.remove("temporary");
+    assert!(!op.has_project_seed_clones());
+    assert!(KubernetesCoordinator::seed_view(&op).is_err());
+    op.request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap()
+        .discard_temporary = true;
+    assert!(op.has_project_seed_clones());
+    let seed = KubernetesCoordinator::seed_view(&op).unwrap();
+    assert_eq!(seed.home.source.as_ref(), op.move_seeds.get("home"));
+    assert!(seed.temporary.source.is_none());
+    assert!(op.temporary.source.is_some());
+    op.move_seeds.remove("home");
+    assert!(!op.has_project_seed_clones());
+    assert!(KubernetesCoordinator::seed_view(&op).is_err());
 }
 
 #[test]

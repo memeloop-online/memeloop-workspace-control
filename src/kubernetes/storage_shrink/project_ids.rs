@@ -42,7 +42,7 @@ impl KubernetesCoordinator {
                 &image,
             )?;
             if !importing && op.resume {
-                for role in ["home", "temporary"] {
+                for &role in op.copy_roles() {
                     let seed = op
                         .move_seeds
                         .get(role)
@@ -172,10 +172,19 @@ fn probe_pod(
         "-c".into(),
         GUARD.into(),
     ]);
-    container.args = Some(vec![if target { "target" } else { "source" }.into()]);
+    let mode = match (target, op.request.discard_temporary()) {
+        (true, true) => "target-empty",
+        (false, true) => "source-home",
+        (true, false) => "target",
+        (false, false) => "source",
+    };
+    container.args = Some(vec![mode.into()]);
     let mut mounts = Vec::new();
     let mut volumes = Vec::new();
     for (role, volume) in [("home", &op.home), ("temporary", &op.temporary)] {
+        if !target && !op.copy_roles().contains(&role) {
+            continue;
+        }
         let binding = if target {
             volume
                 .destination

@@ -200,6 +200,11 @@ impl KubernetesCoordinator {
 
     fn seed_view(operation: &StorageShrinkOperation) -> Result<StorageShrinkOperation, MoveError> {
         let mut seed = operation.clone();
+        if operation.request.discard_temporary() {
+            // Only the transient seed view omits scratch. Keep both original
+            // identities on the operation for fencing, rollback and reclaim.
+            seed.temporary.source = None;
+        }
         for (role, volume) in [("home", &mut seed.home), ("temporary", &mut seed.temporary)] {
             if volume.source.is_some() {
                 // Seed proof binds only the independent clones. The original claims
