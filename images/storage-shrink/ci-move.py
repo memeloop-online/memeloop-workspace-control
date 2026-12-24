@@ -152,6 +152,21 @@ def synthetic_proof_differences(move, before, after):
     return sorted(diffs)
 
 
+def verify_encoding(move):
+    values = (
+        0, 1, -1, 31017, TIMESTAMP, FUTURE_XFS_MTIME,
+        True, False, None, 1.5, "", 'quote"backslash\\tab\t-\u96ea', "line\nfeed",
+        {}, [], {"user.mwc-ci": "707265736572766564"}, {"quote\"key": "value\\\t"},
+        [1], [2, "hardlink", "target"],
+        [stat.S_IFREG, 31017, 31018, TIMESTAMP,
+         {"user.mwc-ci": "707265736572766564"}, 2, "relative/path"],
+        ["", stat.S_IFDIR, 1000, 1000, TIMESTAMP, {}, []],
+    )
+    for value in values:
+        expected = json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+        assert move.encoded(value) == expected, value
+
+
 def verify_time32_tmp_mismatch(move, before, after, original, copy):
     assert original["entries"] == copy["entries"]
     assert original["sha256"] != copy["sha256"]
@@ -174,6 +189,7 @@ def verify(operation, source_home, source_tmp, target_home, target_tmp, *, time3
     spec = importlib.util.spec_from_file_location("move", "/usr/local/lib/mwc/storage_move.py")
     move = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(move)
+    verify_encoding(move)
     for volume, source_uid, target_uid, before, after in (
         ("home", source_home, target_home, Path("/proof/source-home"), HOME),
         ("temporary", source_tmp, target_tmp, Path("/proof/source-tmp"), TEMPORARY),
