@@ -128,7 +128,7 @@ impl WorkspaceReconcileHandler {
             self.coordinator
                 .reconcile_port_mappings(workspace, &port_mappings)
                 .await
-                .map_err(job_error)?;
+                .map_err(|error| reconcile_error_for_job(error, job, job_error))?;
         }
 
         let reconciled_at = unix_timestamp()?;
@@ -242,7 +242,7 @@ impl WorkspaceReconcileHandler {
         {
             Ok(()) => Ok(true),
             Err(ReconcileError::ScratchFallbackSuperseded) => Ok(false),
-            Err(error) => Err(reconcile_error(error)),
+            Err(error) => Err(reconcile_error_for_job(error, job, reconcile_error)),
         }
     }
 
@@ -264,7 +264,7 @@ impl WorkspaceReconcileHandler {
                     "temporary storage fallback preflight unavailable");
                 return Ok(ControlFlow::Continue(None));
             }
-            Err(error) => return Err(reconcile_error(error)),
+            Err(error) => return Err(reconcile_error_for_job(error, job, reconcile_error)),
         };
         match step {
             ScratchFallbackStep::Proceed => Ok(ControlFlow::Continue(None)),
@@ -1007,6 +1007,24 @@ fn reconcile_error(error: ReconcileError) -> JobHandlerError {
     }
 }
 
+fn reconcile_error_for_job(
+    error: ReconcileError,
+    job: &ClaimedJob,
+    fallback: fn(ReconcileError) -> JobHandlerError,
+) -> JobHandlerError {
+    if job.kind == "workspace_storage_shrink"
+        && matches!(
+            &error,
+            ReconcileError::Kubernetes(kube::Error::Api(status)) if status.code == 429
+        )
+    {
+        return JobHandlerError::Pending(
+            "Kubernetes is temporarily unavailable; retrying the workspace recovery".to_owned(),
+        );
+    }
+    fallback(error)
+}
+
 fn unix_timestamp() -> Result<i64, JobHandlerError> {
     let seconds = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1028,7 +1046,10 @@ mod tests {
         workspaces::AccessMode,
     };
 
-    use super::normalize_resolved_ssh_items;
+    use super::{
+        ClaimedJob, JobHandlerError, ReconcileError, job_error, normalize_resolved_ssh_items,
+        reconcile_error, reconcile_error_for_job,
+    };
 
     #[test]
     fn ssh_materialization_uses_the_runtime_home_and_ownership() {
@@ -1070,5 +1091,47 @@ mod tests {
         assert_eq!(item.owner.as_deref(), Some("node-dev"));
         assert_eq!(item.group.as_deref(), Some("node-dev"));
         assert!(!item.sensitive);
+    }
+
+    #[test]
+    fn migration_kubernetes_429_becomes_pending_without_changing_other_jobs() {
+        let status = |code: u16| {
+            serde_json::from_value(serde_json::json!({
+                "status": "Failure",
+                "code": code,
+                "reason": "TooManyRequests",
+                "message": "storage is (re)initializing, please try again later",
+            }))
+            .unwrap()
+        };
+        let job = |kind: &str| ClaimedJob {
+            id: uuid::Uuid::now_v7(),
+            kind: kind.to_owned(),
+            workspace_id: Some(uuid::Uuid::now_v7()),
+            payload: serde_json::json!({"operation_id": "operation"}),
+            attempts: 1,
+            lease_expires_at: 2,
+        };
+
+        let migration_429 = reconcile_error_for_job(
+            ReconcileError::Kubernetes(kube::Error::Api(Box::new(status(429)))),
+            &job("workspace_storage_shrink"),
+            reconcile_error,
+        );
+        assert!(matches!(migration_429, JobHandlerError::Pending(_)));
+
+        let reconcile_429 = reconcile_error_for_job(
+            ReconcileError::Kubernetes(kube::Error::Api(Box::new(status(429)))),
+            &job("reconcile_workspace"),
+            reconcile_error,
+        );
+        assert!(matches!(reconcile_429, JobHandlerError::Failed(_)));
+
+        let migration_403 = reconcile_error_for_job(
+            ReconcileError::Kubernetes(kube::Error::Api(Box::new(status(403)))),
+            &job("workspace_storage_shrink"),
+            job_error,
+        );
+        assert!(matches!(migration_403, JobHandlerError::Failed(_)));
     }
 }
