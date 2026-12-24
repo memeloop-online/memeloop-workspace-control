@@ -26,12 +26,13 @@ fn pvc_observation_uses_explicit_storage_role() {
         BTreeMap::from([
             (WORKSPACE_ID_LABEL.to_owned(), workspace_id.to_string()),
             (STORAGE_ROLE_LABEL.to_owned(), role.to_owned()),
+            (OWNER_INSTALLATION_LABEL.to_owned(), "test".to_owned()),
         ])
     };
     let pvc = |name: &str, role: &str| PersistentVolumeClaim {
         metadata: ObjectMeta {
             name: Some(name.to_owned()),
-            namespace: Some("workspaces".to_owned()),
+            namespace: Some(WORKSPACE_NAMESPACE.to_owned()),
             labels: Some(labels(role)),
             ..ObjectMeta::default()
         },
@@ -80,7 +81,7 @@ fn pvc_observation_uses_explicit_storage_role() {
         runtime: Default::default(),
         home_volume_binding: None,
         scratch_volume_binding: Some(crate::workspaces::WorkspaceHomeVolumeBinding {
-            namespace: "workspaces".into(),
+            namespace: WORKSPACE_NAMESPACE.into(),
             claim_name: "current-scratch".into(),
             claim_uid: "current-uid".into(),
             capacity_gib: 10,
@@ -105,6 +106,48 @@ fn pvc_observation_uses_explicit_storage_role() {
             StorageIdentity::from_claim(&active)
         );
     }
+    let home_identity = StorageIdentity::from_claim(&pvc("home", STORAGE_ROLE_HOME));
+    let temporary_identity = StorageIdentity::from_claim(&active);
+    let metrics = StorageMetricBatch::with_usage(&[("home", 95), ("current-scratch", 95)]);
+    let dual_ids = WorkspaceStoragePvcIdentities {
+        persistent: home_identity,
+        temporary: temporary_identity,
+    };
+    let (persistent, temporary) = storage_telemetry(
+        &workspace,
+        &dual_ids,
+        StorageBacking::Unknown,
+        &metrics,
+        1_100,
+    );
+    assert_eq!(persistent.used_bytes, Some(95));
+    assert_eq!(temporary.used_bytes, Some(95));
+    assert_eq!(temporary.configured_bytes, gibibytes(10));
+
+    let shared_binding = crate::workspaces::WorkspaceHomeVolumeBinding {
+        namespace: WORKSPACE_NAMESPACE.into(),
+        claim_name: "current-scratch".into(),
+        claim_uid: "current-uid".into(),
+        capacity_gib: 10,
+    };
+    let mut shared = workspace.clone();
+    shared.home_volume_binding = Some(shared_binding.clone());
+    shared.scratch_volume_binding = Some(shared_binding);
+    let indexed = index_storage_pvcs(std::slice::from_ref(&active), std::slice::from_ref(&shared));
+    assert!(indexed[&workspace_id].temporary.is_none());
+    let listed =
+        details::listed_storage_pvc_identities(std::slice::from_ref(&active), &shared, "test");
+    assert!(listed.temporary.is_none());
+    let (persistent, temporary) =
+        storage_telemetry(&shared, &dual_ids, StorageBacking::Unknown, &metrics, 1_100);
+    assert_eq!(persistent.used_bytes, Some(95));
+    assert_eq!(temporary.configured_bytes, 0);
+    assert_eq!(temporary.used_bytes, None);
+    assert!(matches!(
+        temporary.coverage,
+        StorageTelemetryCoverage::Unavailable
+    ));
+    assert!(temporary.pressure.is_none());
     workspace.scratch_volume_binding.as_mut().unwrap().claim_uid = "mismatched-uid".into();
     let indexed = index_storage_pvcs(&[active, retained], &[workspace]);
     assert!(indexed[&workspace_id].temporary.is_none());

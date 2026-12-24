@@ -22,6 +22,7 @@ use memeloop_workspace_control::{
         WorkspaceSort,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
+    workspace_runtime::WORKSPACE_NAMESPACE,
     workspaces::{AccessMode, WorkspaceAction, WorkspaceObservation},
 };
 use serde_json::{Value, json};
@@ -205,6 +206,58 @@ async fn seeded_workspace(
         .await
         .unwrap()
         .id
+}
+
+async fn bind_workspace_storage(
+    database: &Database,
+    workspace_id: Uuid,
+    home: Option<(&str, &str, u64)>,
+    scratch: Option<(&str, &str, u64)>,
+) {
+    let (home_namespace, home_name, home_uid, home_capacity) = match home {
+        Some((claim_name, claim_uid, capacity_gib)) => (
+            Some(WORKSPACE_NAMESPACE),
+            Some(claim_name),
+            Some(claim_uid),
+            Some(i64::try_from(capacity_gib).unwrap()),
+        ),
+        None => (None, None, None, None),
+    };
+    let scratch_json = scratch.map(|(claim_name, claim_uid, capacity_gib)| {
+        json!({
+            "namespace": WORKSPACE_NAMESPACE,
+            "claim_name": claim_name,
+            "claim_uid": claim_uid,
+            "capacity_gib": capacity_gib,
+        })
+        .to_string()
+    });
+    match database {
+        Database::Sqlite { pool, .. } => {
+            sqlx::query("UPDATE workspaces SET home_pvc_namespace = ?1, home_pvc_name = ?2, home_pvc_uid = ?3, home_pvc_capacity_gib = ?4, scratch_volume_binding_json = ?5 WHERE id = ?6")
+                .bind(home_namespace)
+                .bind(home_name)
+                .bind(home_uid)
+                .bind(home_capacity)
+                .bind(scratch_json.as_deref())
+                .bind(workspace_id.to_string())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+        Database::Postgres { pool, .. } => {
+            sqlx::query("UPDATE workspaces SET home_pvc_namespace = $1, home_pvc_name = $2, home_pvc_uid = $3, home_pvc_capacity_gib = $4, scratch_volume_binding_json = $5 WHERE id = $6")
+                .bind(home_namespace)
+                .bind(home_name)
+                .bind(home_uid)
+                .bind(home_capacity)
+                .bind(scratch_json.as_deref())
+                .bind(workspace_id.to_string())
+                .execute(pool)
+                .await
+                .unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -1097,6 +1150,140 @@ async fn workspace_usage_summary_aggregates_in_sql_and_honors_template_scope() {
 }
 
 #[tokio::test]
+async fn storage_summaries_count_a_shared_claim_only_as_home_storage() {
+    let (_, database, admin_id) = test_app().await;
+    let (organization_id, template_id) =
+        seeded_organization(&database, admin_id, "Shared claim summary", 10).await;
+    let shared = database
+        .create_workspace(
+            CreateWorkspace {
+                organization_id,
+                owner_id: admin_id,
+                name: "shared".to_owned(),
+                template_id,
+                resources: None,
+                temporary_storage_gib: Some(20),
+                use_longhorn: false,
+                organization_injection_refs: None,
+                user_injection_refs: None,
+            },
+            true,
+            admin_id,
+            11,
+        )
+        .await
+        .unwrap()
+        .id;
+    let dual = seeded_workspace(
+        &database,
+        organization_id,
+        admin_id,
+        template_id,
+        "dual",
+        12,
+    )
+    .await;
+    let home_only = seeded_workspace(
+        &database,
+        organization_id,
+        admin_id,
+        template_id,
+        "home-only",
+        13,
+    )
+    .await;
+    bind_workspace_storage(
+        &database,
+        shared,
+        Some(("shared-claim", "shared-pvc-uid", 20)),
+        Some(("shared-claim", "shared-pvc-uid", 20)),
+    )
+    .await;
+    bind_workspace_storage(
+        &database,
+        home_only,
+        Some(("home-only-claim", "home-only-uid", 20)),
+        None,
+    )
+    .await;
+    bind_workspace_storage(
+        &database,
+        dual,
+        Some(("dual-home", "dual-home-uid", 20)),
+        Some(("dual-scratch", "dual-scratch-uid", 10)),
+    )
+    .await;
+
+    let expected = QuotaResources {
+        cpu_millis: 3_000,
+        memory_mib: 6_144,
+        gpu_count: 0,
+        disk_gib: 60,
+        temporary_storage_gib: 20,
+    };
+    let summary = database
+        .workspace_usage_summary(organization_id, None)
+        .await
+        .unwrap();
+    assert_eq!(summary.total_count, 3);
+    assert_eq!(summary.active_count, 3);
+    assert_eq!(summary.requested, expected);
+
+    let page = database
+        .list_workspaces_page(
+            organization_id,
+            Some(10),
+            None,
+            WorkspaceSearch::default(),
+            WorkspaceSort::Newest,
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.total_count, 3);
+    assert_eq!(page.requested, expected);
+    assert_eq!(page.temporary_requested_gib, 20);
+
+    let metrics = database.workspace_metrics().await.unwrap();
+    assert_eq!(metrics.states.get("provisioning"), Some(&3));
+    assert_eq!(metrics.users.len(), 1);
+    assert_eq!(metrics.users[0].user_id, admin_id);
+    assert_eq!(metrics.users[0].resources, expected);
+
+    let shared_workspace = database.get_workspace(shared).await.unwrap();
+    assert_eq!(
+        shared_workspace
+            .template
+            .storage_policy
+            .temporary_storage_gib,
+        20
+    );
+    assert_eq!(
+        shared_workspace.home_volume_binding,
+        shared_workspace.scratch_volume_binding
+    );
+    assert!(shared_workspace.scratch_volume_binding.is_some());
+    let dual_workspace = database.get_workspace(dual).await.unwrap();
+    assert_eq!(
+        dual_workspace.template.storage_policy.temporary_storage_gib,
+        10
+    );
+    assert_ne!(
+        dual_workspace
+            .home_volume_binding
+            .as_ref()
+            .map(|binding| &binding.claim_uid),
+        dual_workspace
+            .scratch_volume_binding
+            .as_ref()
+            .map(|binding| &binding.claim_uid)
+    );
+    let home_only_workspace = database.get_workspace(home_only).await.unwrap();
+    assert!(home_only_workspace.home_volume_binding.is_some());
+    assert!(home_only_workspace.scratch_volume_binding.is_none());
+}
+
+#[tokio::test]
 async fn organization_usage_summary_requires_workspace_read_access() {
     let (app, database, admin_id) = test_app().await;
     let (allowed_organization_id, _) =
@@ -1533,17 +1720,34 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
         .unwrap();
     let (organization_id, template_id) =
         seeded_organization(&database, admin.user_id, "PostgreSQL summary", 10).await;
+    let mut workspace_ids = Vec::new();
     for (name, now) in [("alpha-first", 10), ("beta", 20), ("alpha-second", 30)] {
-        seeded_workspace(
-            &database,
-            organization_id,
-            admin.user_id,
-            template_id,
-            name,
-            now,
-        )
-        .await;
+        workspace_ids.push(
+            seeded_workspace(
+                &database,
+                organization_id,
+                admin.user_id,
+                template_id,
+                name,
+                now,
+            )
+            .await,
+        );
     }
+    bind_workspace_storage(
+        &database,
+        workspace_ids[0],
+        Some(("shared-pg", "shared-pg-uid", 20)),
+        Some(("shared-pg", "shared-pg-uid", 20)),
+    )
+    .await;
+    bind_workspace_storage(
+        &database,
+        workspace_ids[1],
+        Some(("dual-home-pg", "dual-home-pg-uid", 20)),
+        Some(("dual-scratch-pg", "dual-scratch-pg-uid", 10)),
+    )
+    .await;
 
     let hidden_template = database
         .create_workspace_template(
@@ -1604,7 +1808,7 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
             memory_mib: 4_096,
             gpu_count: 0,
             disk_gib: 40,
-            temporary_storage_gib: 20,
+            temporary_storage_gib: 10,
         }
     );
     assert_eq!(page.state_counts.get("provisioning"), Some(&2));
@@ -1691,10 +1895,24 @@ async fn postgres_workspace_page_summary_matches_the_filtered_collection() {
             memory_mib: 6_144,
             gpu_count: 0,
             disk_gib: 60,
-            temporary_storage_gib: 30,
+            temporary_storage_gib: 20,
         }
     );
     assert_eq!(summary.state_counts.get("provisioning"), Some(&3));
+
+    let metrics = database.workspace_metrics().await.unwrap();
+    assert_eq!(metrics.states.get("provisioning"), Some(&4));
+    assert_eq!(metrics.users.len(), 1);
+    assert_eq!(
+        metrics.users[0].resources,
+        QuotaResources {
+            cpu_millis: 3_300,
+            memory_mib: 6_656,
+            gpu_count: 0,
+            disk_gib: 65,
+            temporary_storage_gib: 30,
+        }
+    );
 
     drop(database);
     sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))

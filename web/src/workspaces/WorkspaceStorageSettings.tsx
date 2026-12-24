@@ -14,6 +14,7 @@ import {
   storageShrinkInFlight, storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
+import { sharedHomeScratchClaim } from "./workspaceStorage";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -84,8 +85,10 @@ export function WorkspaceStorageSettings({
     : null;
   const originalHome = workspace.resources.disk_gib;
   const originalTemporary = workspace.storage_policy.temporary_storage_gib;
+  const sharedStorage = sharedHomeScratchClaim(workspace);
   const parsedHome = parseGiBTarget(home ?? "");
-  const parsedTemporary = parseGiBTarget(temporary ?? "");
+  // A shared claim has one capacity; the temporary volume is never adjusted on its own.
+  const parsedTemporary = sharedStorage ? undefined : parseGiBTarget(temporary ?? "");
   const nextHome = parsedHome ?? originalHome;
   const nextTemporary = parsedTemporary ?? originalTemporary;
   const homeChanged = nextHome !== originalHome;
@@ -235,18 +238,18 @@ export function WorkspaceStorageSettings({
       placement={placement} value={locationDraft} disabled={busy || recovering || !eligible}
       onChange={setLocation} onRetry={onNodePoolsRetry} />}
     <div className={styles.formGrid}>
-      <Field label={t("workspaceHomeStorageGiB")} validationState={homeError ? "error" : homeFitWarning ? "warning" : undefined}
+      <Field label={t(sharedStorage ? "workspaceStorageGiB" : "workspaceHomeStorageGiB")} validationState={homeError ? "error" : homeFitWarning ? "warning" : undefined}
         validationMessage={homeError ?? (homeFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
-        hint={`${t("workspaceStorageCurrent", { size: originalHome })} · ${t("workspaceHomeStorageHelp")}`}>
+        hint={`${t("workspaceStorageCurrent", { size: originalHome })} · ${t(sharedStorage ? "workspaceStorageSharedHelp" : "workspaceHomeStorageHelp")}`}>
         <Input type="number" disabled={homeFieldDisabled} placeholder={String(originalHome)} value={home ?? String(originalHome)}
           contentAfter="GiB" onChange={(_, data) => setHome(data.value)} />
       </Field>
-      <Field label={t("workspaceTemporaryStorageGiB")} validationState={temporaryError ? "error" : temporaryFitWarning ? "warning" : undefined}
+      {!sharedStorage && <Field label={t("workspaceTemporaryStorageGiB")} validationState={temporaryError ? "error" : temporaryFitWarning ? "warning" : undefined}
         validationMessage={temporaryError ?? (temporaryFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
         hint={`${t("workspaceStorageCurrent", { size: originalTemporary })} · ${t("workspaceStorageTmpPurpose")}`}>
         <Input type="number" disabled={temporaryFieldDisabled} placeholder={String(originalTemporary)} value={temporary ?? String(originalTemporary)}
           contentAfter="GiB" onChange={(_, data) => setTemporary(data.value)} />
-      </Field>
+      </Field>}
     </div>
     {moveTo && !recovering && <Caption1>
       {source && <>{source} → </>}{moveTo.node_name}

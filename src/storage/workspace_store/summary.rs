@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use sqlx::Row;
 use uuid::Uuid;
 
-use crate::quota::QuotaResources;
+use crate::{quota::QuotaResources, storage::metrics_store::effective_temporary_storage_gib_sql};
 
 use super::{Database, StorageError, template_filter_sql};
 
@@ -84,6 +84,10 @@ fn usage_states_sql(filter: &str, postgres: bool) -> String {
             value.to_owned()
         }
     };
+    let temporary_storage = cast(&format!(
+        "COALESCE(SUM({}), 0)",
+        effective_temporary_storage_gib_sql(postgres)
+    ));
     format!(
         "SELECT state, {total_count} AS workspace_count, {cpu_millis} AS cpu_millis, \
          {memory_mib} AS memory_mib, {gpu_count} AS gpu_count, {disk_gib} AS disk_gib, \
@@ -94,7 +98,7 @@ fn usage_states_sql(filter: &str, postgres: bool) -> String {
         memory_mib = cast("COALESCE(SUM(memory_mib), 0)"),
         gpu_count = cast("COALESCE(SUM(gpu_count), 0)"),
         disk_gib = cast("COALESCE(SUM(disk_gib), 0)"),
-        temporary_storage_gib = cast("COALESCE(SUM(temporary_storage_gib), 0)"),
+        temporary_storage_gib = temporary_storage,
     )
 }
 

@@ -14,6 +14,7 @@ import { formatBytes, ResourceMeter, WorkspaceStatusCard } from "./shared";
 import { aggregateRuntimeUsage, formatCpuMillis, formatMemoryMiB, parseCpuMillis, parseMemoryMiB, usagePercent } from "./workspaceMetrics";
 import { StorageMeter } from "./workspaces/StorageMeter";
 import { WorkspaceMoveProgress } from "./workspaces/WorkspaceMoveProgress";
+import { sharedHomeScratchClaim } from "./workspaces/workspaceStorage";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { containerNameLabelKey, containerStateLabelKey, formatDurationSeconds, startupStageLabelKey } from "./workspaceStartup";
 import { eventPresentationKeys, eventSchedulingPresentationKeys } from "./workspaceEvents";
@@ -153,6 +154,7 @@ function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; 
   const cpuLimit = `${resources.cpu_millis}m`;
   const memoryLimit = formatMemoryMiB(resources.memory_mib);
   const configured = t("configuredAllocation");
+  const sharedStorage = sharedHomeScratchClaim(workspace);
   const scratchReleased = stopped && !workspace.scratch_volume_binding;
   const configuredResource = (label: string, value: string, caption: string) => <div className={styles.meter}>
     <div className={styles.meterHeader}><Text>{label}</Text><Text className={styles.meterValue}>{value}</Text></div>
@@ -166,11 +168,16 @@ function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; 
       <ResourceMeter label="CPU" actual={formatCpuMillis(usage.cpuMillis)} requested={cpuLimit} percent={usagePercent(usage.cpuMillis, resources.cpu_millis)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
       <ResourceMeter label={t("memory")} actual={formatMemoryMiB(usage.memoryMiB)} requested={memoryLimit} percent={usagePercent(usage.memoryMiB, resources.memory_mib)} unavailableLabel={t("metricsUnavailable")} usageOfLimitLabel={t("usageOfLimit")} />
     </>}
-    <StorageMeter label={t("persistentDisk")} telemetry={runtime?.persistent_storage} configuredGiB={resources.disk_gib} locale={locale}
-      configuredCaption={stopped ? t("configuredCapacity") : undefined} />
-    <StorageMeter label={t("temporaryStorage")} telemetry={scratchReleased ? undefined : runtime?.temporary_storage}
-      configuredGiB={workspace.storage_policy.temporary_storage_gib} locale={locale}
-      configuredCaption={scratchReleased ? t("temporaryStorageReleased") : stopped ? t("configuredCapacity") : undefined} />
+    {sharedStorage
+      ? <StorageMeter label={t("workspaceStorage")} telemetry={runtime?.persistent_storage} configuredGiB={resources.disk_gib} locale={locale}
+        configuredCaption={stopped ? t("configuredCapacity") : undefined} />
+      : <>
+        <StorageMeter label={t("persistentDisk")} telemetry={runtime?.persistent_storage} configuredGiB={resources.disk_gib} locale={locale}
+          configuredCaption={stopped ? t("configuredCapacity") : undefined} />
+        <StorageMeter label={t("temporaryStorage")} telemetry={scratchReleased ? undefined : runtime?.temporary_storage}
+          configuredGiB={workspace.storage_policy.temporary_storage_gib} locale={locale}
+          configuredCaption={scratchReleased ? t("temporaryStorageReleased") : stopped ? t("configuredCapacity") : undefined} />
+      </>}
     {resources.gpu_count > 0 && configuredResource("GPU", `${resources.gpu_count} GPU`, stopped ? configured : `${configured} · ${t("gpuTelemetryUnavailable")}`)}
   </>;
 }

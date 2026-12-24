@@ -9,19 +9,17 @@ use super::query::{ScalarSample, client, promql_label_value, query_scalar};
 #[derive(Debug, Clone)]
 struct MetricScope {
     matcher: String,
-    installation_matcher: String,
     restricted: bool,
     impossible: bool,
 }
 
 impl MetricScope {
     fn new(installation_id: &str, organization_id: Uuid, template_ids: Option<&[Uuid]>) -> Self {
-        let installation_matcher = format!(
-            "label_workspace_memeloop_dev_owner_installation=\"{}\"",
-            promql_label_value(installation_id),
-        );
         let mut labels = vec![
-            installation_matcher.clone(),
+            format!(
+                "label_workspace_memeloop_dev_owner_installation=\"{}\"",
+                promql_label_value(installation_id),
+            ),
             format!("label_workspace_memeloop_dev_organization_id=\"{organization_id}\""),
         ];
         let (restricted, impossible) = match template_ids {
@@ -41,7 +39,6 @@ impl MetricScope {
         };
         Self {
             matcher: labels.join(","),
-            installation_matcher,
             restricted,
             impossible,
         }
@@ -67,18 +64,6 @@ impl MetricScope {
             self.matcher,
         )
     }
-
-    fn temporary_pvc_labels(&self) -> String {
-        let claims = format!(
-            "max by(namespace,persistentvolumeclaim,label_workspace_memeloop_dev_workspace_id) (kube_persistentvolumeclaim_labels{{{},label_workspace_memeloop_dev_storage_role=\"temporary\"}})",
-            self.installation_matcher,
-        );
-        let visible_workspaces = format!(
-            "max by(label_workspace_memeloop_dev_workspace_id) (kube_pod_labels{{{}}})",
-            self.matcher,
-        );
-        format!("({claims} and on(label_workspace_memeloop_dev_workspace_id) {visible_workspaces})",)
-    }
 }
 
 struct QueryExpressions {
@@ -92,6 +77,7 @@ struct QueryExpressions {
     pvcs: String,
     temporary: String,
     temporary_pvcs: String,
+    expected_temporary_pvcs: String,
 }
 
 impl QueryExpressions {
@@ -124,13 +110,16 @@ impl QueryExpressions {
         let pvcs = format!(
             "count({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {pvc_labels})"
         );
-        let temporary_pvc_labels = scope.temporary_pvc_labels();
+        let temporary_claims = format!(
+            "max by(namespace,persistentvolumeclaim) (max by(namespace,pod,persistentvolumeclaim) (kube_pod_spec_volumes_persistentvolumeclaims_info{{volume=\"workspace-scratch\"}}) and on(namespace,pod) {active_pods})"
+        );
         let temporary = format!(
-            "sum({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {temporary_pvc_labels})"
+            "sum({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {temporary_claims})"
         );
         let temporary_pvcs = format!(
-            "count({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {temporary_pvc_labels})"
+            "count({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {temporary_claims}) or vector(0)"
         );
+        let expected_temporary_pvcs = format!("count({temporary_claims}) or vector(0)");
         Self {
             cpu,
             memory,
@@ -142,6 +131,7 @@ impl QueryExpressions {
             pvcs,
             temporary,
             temporary_pvcs,
+            expected_temporary_pvcs,
         }
     }
 }
@@ -177,6 +167,7 @@ pub(super) async fn collect(
         pvcs,
         temporary,
         temporary_pvcs,
+        expected_temporary_pvcs,
     ) = tokio::join!(
         query_scalar(&client, base_url, &queries.cpu, observability),
         query_scalar(&client, base_url, &queries.memory, observability),
@@ -193,6 +184,12 @@ pub(super) async fn collect(
         query_scalar(&client, base_url, &queries.pvcs, observability),
         query_scalar(&client, base_url, &queries.temporary, observability),
         query_scalar(&client, base_url, &queries.temporary_pvcs, observability,),
+        query_scalar(
+            &client,
+            base_url,
+            &queries.expected_temporary_pvcs,
+            observability,
+        ),
     );
 
     assemble_metrics(
@@ -207,6 +204,7 @@ pub(super) async fn collect(
         pvcs,
         temporary,
         temporary_pvcs,
+        expected_temporary_pvcs,
         expected_active,
         expected_pvcs,
     )
@@ -254,6 +252,7 @@ fn assemble_metrics(
     pvcs: Option<ScalarSample>,
     temporary: Option<ScalarSample>,
     temporary_pvcs: Option<ScalarSample>,
+    expected_temporary_pvcs: Option<ScalarSample>,
     expected_active: u64,
     expected_pvcs: u64,
 ) -> OrganizationMetrics {
@@ -274,10 +273,13 @@ fn assemble_metrics(
         .and_then(sample_count)
         .is_some_and(|count| count == expected_pvcs);
     let temporary_pvc_count_complete = active_complete
-        && temporary_pvcs
-            .as_ref()
-            .and_then(sample_count)
-            .is_some_and(|count| count == expected_active);
+        && match (
+            expected_temporary_pvcs.as_ref().and_then(sample_count),
+            temporary_pvcs.as_ref().and_then(sample_count),
+        ) {
+            (Some(expected), Some(count)) => count == expected,
+            _ => false,
+        };
     let template_labels_complete = if restricted {
         active_complete && pvc_count_complete
     } else {
@@ -353,16 +355,18 @@ mod tests {
                 .disk
                 .contains("label_workspace_memeloop_dev_storage_role=\"home\"")
         );
-        assert!(
-            queries
-                .temporary
-                .contains("label_workspace_memeloop_dev_storage_role=\"temporary\"")
-        );
-        assert!(
-            queries
-                .temporary
-                .contains("and on(label_workspace_memeloop_dev_workspace_id)")
-        );
+        let temporary_mounts = "max by(namespace,persistentvolumeclaim) (max by(namespace,pod,persistentvolumeclaim) (kube_pod_spec_volumes_persistentvolumeclaims_info{volume=\"workspace-scratch\"}) and on(namespace,pod)";
+        for query in [
+            &queries.temporary,
+            &queries.temporary_pvcs,
+            &queries.expected_temporary_pvcs,
+        ] {
+            assert!(query.contains(temporary_mounts));
+            assert!(!query.contains("kube_persistentvolumeclaim_labels"));
+            assert!(!query.contains("label_workspace_memeloop_dev_workspace_id"));
+        }
+        assert!(queries.expected_temporary_pvcs.contains("or vector(0)"));
+        assert!(queries.temporary_pvcs.contains("or vector(0)"));
     }
 
     fn sample(value: f64) -> Option<ScalarSample> {
@@ -386,6 +390,7 @@ mod tests {
             sample(1.0),
             sample(456.0),
             sample(1.0),
+            sample(2.0),
             2,
             1,
         );
@@ -410,6 +415,7 @@ mod tests {
             sample(123.0),
             sample(0.0),
             sample(456.0),
+            sample(1.0),
             sample(1.0),
             1,
             1,
@@ -436,6 +442,7 @@ mod tests {
             sample(1.0),
             sample(456.0),
             sample(1.0),
+            sample(1.0),
             1,
             1,
         );
@@ -457,10 +464,52 @@ mod tests {
             sample(1.0),
             sample(456.0),
             sample(1.0),
+            sample(1.0),
             1,
             1,
         );
         assert_eq!(metrics.temporary_bytes, None);
         assert!(!metrics.temporary_storage_complete);
+    }
+
+    #[test]
+    fn temporary_pvc_coverage_excludes_shared_workspaces() {
+        let mixed = assemble_metrics(
+            false,
+            sample(1000.0),
+            sample(2.0),
+            sample(2.0),
+            sample(2.0),
+            sample(2.0),
+            sample(2.0),
+            sample(123.0),
+            sample(2.0),
+            sample(456.0),
+            sample(1.0),
+            sample(1.0),
+            2,
+            2,
+        );
+        assert_eq!(mixed.temporary_bytes, Some(456));
+        assert!(mixed.temporary_storage_complete);
+
+        let shared_only = assemble_metrics(
+            false,
+            sample(1000.0),
+            sample(2.0),
+            sample(1.0),
+            sample(1.0),
+            sample(1.0),
+            sample(1.0),
+            sample(123.0),
+            sample(1.0),
+            None,
+            sample(0.0),
+            sample(0.0),
+            1,
+            1,
+        );
+        assert_eq!(shared_only.temporary_bytes, None);
+        assert!(shared_only.temporary_storage_complete);
     }
 }

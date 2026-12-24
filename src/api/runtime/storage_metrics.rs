@@ -209,6 +209,28 @@ impl StorageMetricBatch {
             backing,
         }
     }
+
+    #[cfg(test)]
+    pub(super) fn with_usage(samples: &[(&str, u64)]) -> Self {
+        let sample = |value| {
+            Some(Sample {
+                value,
+                observed_at: 1_000,
+            })
+        };
+        Self {
+            enabled: true,
+            volumes: samples
+                .iter()
+                .map(|(name, used)| {
+                    (
+                        (WORKSPACE_NAMESPACE.to_owned(), (*name).to_owned()),
+                        [sample(*used), sample(100), sample(100 - *used)],
+                    )
+                })
+                .collect(),
+        }
+    }
 }
 
 fn storage_pressure(used_percent: f64) -> StoragePressure {

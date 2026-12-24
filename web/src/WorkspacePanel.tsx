@@ -16,6 +16,7 @@ import { workspacesWithDiagnostics } from "./workspaceDiagnostics";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 import { WorkspaceCreationForm } from "./workspaces/WorkspaceCreationForm";
 import { availableReferenceKeys, creationReferenceChoices } from "./workspaces/workspaceCreationReferences";
+import { storageDraftsAfterEdit, type StorageDrafts } from "./workspaces/workspaceStorage";
 import type { NodePoolCatalogStatus } from "./forms/WorkspaceLocationPicker";
 import { WorkspaceStats } from "./workspaces/WorkspaceStats";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
@@ -50,7 +51,9 @@ export function WorkspacePanel(props: Props) {
   const [nodePoolsRetry, setNodePoolsRetry] = useState(0);
   const [location, setLocation] = useState<WorkspaceLocationChoice>({});
   const [resourceDraft, setResourceDraft] = useState<Record<keyof Resources, string> | null>(null);
+  const [storageTotalGiB, setStorageTotalGiB] = useState("");
   const [temporaryStorageGiB, setTemporaryStorageGiB] = useState("");
+  const [storageTotalLocked, setStorageTotalLocked] = useState(false);
   const [useLonghorn, setUseLonghorn] = useState(false);
   const [organizationInjections, setOrganizationInjections] = useState<StoredInjection[]>([]);
   const [userInjections, setUserInjections] = useState<StoredInjection[]>([]);
@@ -279,6 +282,7 @@ export function WorkspacePanel(props: Props) {
       || resources.disk_gib < 1
       || resources.gpu_count < 0
     )) return props.onError(t("workspaceResourcesInvalid"));
+    if (resources && (storageTotalGiB.trim() === "" || !Number.isSafeInteger(Number(storageTotalGiB)))) return props.onError(t("workspaceStorageTotalInvalid"));
     const temporaryStorage = Number(temporaryStorageGiB);
     if (!Number.isInteger(temporaryStorage) || temporaryStorage < 1 || temporaryStorage > MAX_VOLUME_GIB) return props.onError(t("workspaceTemporaryStorageInvalid"));
     const command: CreateWorkspace = {
@@ -357,11 +361,33 @@ export function WorkspacePanel(props: Props) {
       disk_gib: String(resources.disk_gib),
       gpu_count: String(resources.gpu_count),
     } : null);
+    setStorageTotalGiB(template ? String(template.resources.disk_gib + template.storage_policy.temporary_storage_gib) : "");
     setTemporaryStorageGiB(template ? String(template.storage_policy.temporary_storage_gib) : "");
+    setStorageTotalLocked(false);
+  }
+
+  function applyStorageDrafts(next: StorageDrafts) {
+    setResourceDraft((current) => current ? { ...current, disk_gib: next.disk } : current);
+    setTemporaryStorageGiB(next.temporary);
+    setStorageTotalGiB(next.total);
+    setStorageTotalLocked(next.totalLocked);
+  }
+
+  function storageDrafts(): StorageDrafts {
+    return { disk: resourceDraft?.disk_gib ?? "", temporary: temporaryStorageGiB, total: storageTotalGiB, totalLocked: storageTotalLocked };
   }
 
   function updateResource(key: keyof Resources, value: string) {
+    if (key === "disk_gib") return applyStorageDrafts(storageDraftsAfterEdit(storageDrafts(), "disk", value));
     setResourceDraft((current) => current ? { ...current, [key]: value } : current);
+  }
+
+  function updateTemporaryStorage(value: string) {
+    applyStorageDrafts(storageDraftsAfterEdit(storageDrafts(), "temporary", value));
+  }
+
+  function updateStorageTotal(value: string) {
+    applyStorageDrafts(storageDraftsAfterEdit(storageDrafts(), "total", value));
   }
 
   // A settings save returns the authoritative workspace; swap it into the page
@@ -461,7 +487,7 @@ export function WorkspacePanel(props: Props) {
   const styles = useWorkspaceStyles();
   return <Page title={t("workspaces")} wide actions={canCreate ? <Button appearance="primary" icon={<AddRegular />} aria-expanded={showCreate} onClick={() => setShowCreate((current) => !current)}>{t("newWorkspace")}</Button> : undefined}>
     <WorkspaceStats summary={usageSummaryOrganization === props.organizationId ? usageSummary : null} quota={quota} stale={usageSummaryStale} />
-    {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} location={location} resourceDraft={resourceDraft} temporaryStorageGiB={temporaryStorageGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={creationReferences.organization} userInjections={creationReferences.user} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onLocationChange={setLocation} onNodePoolsRetry={retryNodePools} onResourceChange={updateResource} onTemporaryStorageChange={setTemporaryStorageGiB} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
+    {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} location={location} resourceDraft={resourceDraft} storageTotalGiB={storageTotalGiB} temporaryStorageGiB={temporaryStorageGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={creationReferences.organization} userInjections={creationReferences.user} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onLocationChange={setLocation} onNodePoolsRetry={retryNodePools} onResourceChange={updateResource} onStorageTotalChange={updateStorageTotal} onTemporaryStorageChange={updateTemporaryStorage} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
     <div className={styles.filters}><Field className={styles.searchField} label={t("searchWorkspaces")}><Input type="search" contentBefore={<SearchRegular aria-hidden="true" />} contentAfter={search ? <Button appearance="transparent" size="small" icon={<DismissRegular aria-hidden="true" />} aria-label={t("clearSearch")} onClick={() => setSearch("")} /> : undefined} value={search} onChange={(_, data) => setSearch(data.value)} placeholder={t("searchWorkspacesHint")} /></Field><Field className={styles.sortField} label={t("sortWorkspaces")}><Dropdown value={sort === "newest" ? t("sortNewestFirst") : t("sortOldestFirst")} selectedOptions={[sort]} onOptionSelect={(_, data) => { if (data.optionValue === "newest" || data.optionValue === "oldest") setSort(data.optionValue); }}><Option value="newest" text={t("sortNewestFirst")}>{t("sortNewestFirst")}</Option><Option value="oldest" text={t("sortOldestFirst")}>{t("sortOldestFirst")}</Option></Dropdown></Field><div className={styles.pagination} role="group" aria-label={t("workspacePagination")}><Button icon={<ChevronLeftRegular />} aria-label={t("previousPage")} disabled={page <= 1 || loading} onClick={() => void previousPage()}>{t("previousPage")}</Button><Text className={styles.paginationStatus} role="status">{t("workspacePageStatus")} {page}</Text><Button icon={<ChevronRightRegular />} iconPosition="after" aria-label={t("nextPage")} disabled={!nextCursor || loading} onClick={() => void nextPage()}>{t("nextPage")}</Button></div></div>
     {runtimeError && workspaces.length > 0 && <MessageBar intent="warning"><MessageBarBody>{runtimeHasData ? t("runtimeDataStale", { message: runtimeError }) : t("runtimeDataUnavailable", { message: runtimeError })}</MessageBarBody><Button appearance="subtle" onClick={() => setRuntimeRetry((value) => value + 1)}>{t("retryRuntime")}</Button></MessageBar>}
     {affected.length > 0 && <MessageBar intent="warning">

@@ -523,6 +523,10 @@ test("workspace creation offers automatic, pool and node placement without waiti
     {
       const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools });
       await chooseTemplate(templates[0].name);
+      const storageTotal = page.getByRole("spinbutton", { name: messages.workspaceStorageTotalGiB, exact: true });
+      await storageTotal.waitFor();
+      assert.equal(await storageTotal.inputValue(), "30", "the total combines the persistent disk and the temporary volume");
+      await page.getByText(messages.workspaceStorageDetails, { exact: true }).click();
       const temporaryStorage = page.getByRole("spinbutton", { name: messages.workspaceTemporaryStorageGiB, exact: true });
       const homeStorage = page.getByRole("spinbutton", { name: messages.diskSizeGib, exact: true });
       const longhorn = page.getByRole("checkbox", { name: messages.workspaceUseLonghorn, exact: true });
@@ -548,15 +552,19 @@ test("workspace creation offers automatic, pool and node placement without waiti
       assert.equal(await location.innerText(), pools[0].display_name, "a branch can be selected as an entire pool");
       await temporaryStorage.fill("12");
       await homeStorage.fill("27");
+      assert.equal(await storageTotal.inputValue(), "39", "editing a volume updates the combined total");
       await chooseTemplate(templates[1].name);
       assert.equal(await temporaryStorage.inputValue(), "4");
       assert.equal(await homeStorage.inputValue(), "20");
+      assert.equal(await storageTotal.inputValue(), "24");
       assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault, "switching the template resets the location choice");
       await chooseTemplate(templates[0].name);
       assert.equal(await temporaryStorage.inputValue(), "10");
       assert.equal(await homeStorage.inputValue(), "20");
+      assert.equal(await storageTotal.inputValue(), "30");
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Payment development");
       await temporaryStorage.fill("12");
+      assert.equal(await storageTotal.inputValue(), "32");
       const firstPost = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const defaultPayload = (await firstPost).postDataJSON();
@@ -571,6 +579,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
       await temporaryStorage.waitFor({ state: "hidden" });
       await page.getByRole("button", { name: messages.newWorkspace, exact: true }).click();
       await chooseTemplate(templates[0].name);
+      await page.getByText(messages.workspaceStorageDetails, { exact: true }).click();
       await longhorn.waitFor();
       assert.equal(await longhorn.isChecked(), false, "a fresh form starts with the local Home default");
       await longhorn.check();
@@ -584,12 +593,14 @@ test("workspace creation offers automatic, pool and node placement without waiti
       assert.equal(await location.innerText(), pools[1].display_name);
       await page.getByRole("spinbutton", { name: messages.cpuLimitMillis, exact: true }).fill(String(creationResources.cpu_millis + 1));
       await page.getByRole("spinbutton", { name: messages.memoryLimitMib, exact: true }).fill(String(creationResources.memory_mib + 1));
+      await storageTotal.fill("33");
+      assert.equal(await homeStorage.inputValue(), "23", "editing the total adjusts the persistent disk");
       const secondPost = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const selectedPayload = (await secondPost).postDataJSON();
       assert.equal(selectedPayload.node_pool, pools[1].name);
       assert.equal(Object.hasOwn(selectedPayload, "node_name"), false);
-      assert.deepEqual(selectedPayload.resources, { ...creationResources, cpu_millis: creationResources.cpu_millis + 1, memory_mib: creationResources.memory_mib + 1 });
+      assert.deepEqual(selectedPayload.resources, { ...creationResources, cpu_millis: creationResources.cpu_millis + 1, memory_mib: creationResources.memory_mib + 1, disk_gib: 23 });
       assert.equal(Object.hasOwn(selectedPayload, "temporary_storage_gib"), false, "unchanged capacity inherits the template");
       assert.equal(selectedPayload.use_longhorn, true, "the checked box reaches the create command");
       await temporaryStorage.waitFor({ state: "hidden" });
