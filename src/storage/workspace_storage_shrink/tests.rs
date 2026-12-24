@@ -32,6 +32,43 @@ async fn stopped_workspace_with_manual_nodes(
     database: Database,
     manual_nodes: &[String],
 ) -> (Database, Workspace, Uuid) {
+    stopped_with_storage(database, manual_nodes, None).await
+}
+
+#[tokio::test]
+async fn native_shared_layout_survives_reload_and_rejects_root_home_adoption() {
+    let database = Database::connect("sqlite::memory:", "shared-test".parse().unwrap())
+        .await
+        .unwrap();
+    let (db, ws, admin) = stopped_with_storage(database, &[], Some(0)).await;
+    let current = db.get_workspace(ws.id).await.unwrap();
+    assert_eq!(current.template.storage_policy.temporary_storage_gib, 0);
+    assert!(matches!(
+        db.bind_workspace_home_volume(
+            ws.id,
+            &binding("legacy", 60),
+            current.generation,
+            admin,
+            9,
+            false
+        )
+        .await,
+        Err(StorageError::WorkspaceHomePvcUpdateConflict)
+    ));
+    assert!(
+        db.get_workspace(ws.id)
+            .await
+            .unwrap()
+            .home_volume_binding
+            .is_none()
+    );
+}
+
+async fn stopped_with_storage(
+    database: Database,
+    manual_nodes: &[String],
+    temporary_storage_gib: Option<u64>,
+) -> (Database, Workspace, Uuid) {
     database.migrate().await.unwrap();
     database
         .upsert_image_policy(WORKSPACE_IMAGE, true, 1)
@@ -96,7 +133,7 @@ async fn stopped_workspace_with_manual_nodes(
                 name: "Stopped storage shrink".to_owned(),
                 template_id: template.id,
                 resources: None,
-                temporary_storage_gib: None,
+                temporary_storage_gib,
                 use_longhorn: false,
                 organization_injection_refs: None,
                 user_injection_refs: None,

@@ -156,7 +156,8 @@ impl WorkspaceReconcileHandler {
         workspace: &Workspace,
         job: &ClaimedJob,
     ) -> Result<bool, JobHandlerError> {
-        let fallback_enabled = self.coordinator.scratch_fallback_enabled();
+        let fallback_enabled = self.coordinator.scratch_fallback_enabled()
+            && !crate::kubernetes::shared_home_scratch_claim(workspace);
         // Only queued reconciles can be stale during a scratch claim replacement.
         // A migration owns the current operation across stop, resume and rollback.
         if job.kind == "reconcile_workspace"

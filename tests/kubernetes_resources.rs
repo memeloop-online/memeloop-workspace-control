@@ -2398,6 +2398,69 @@ fn explicitly_bound_scratch_keeps_its_claim_without_allocating_a_default_claim()
 }
 
 #[test]
+fn zero_extra_storage_uses_one_dynamic_home_claim_across_restarts() {
+    for buildkit in [false, true] {
+        let mut ws = workspace(WorkspaceState::Provisioning);
+        ws.template.resources.disk_gib = 30;
+        ws.template.storage_policy.temporary_storage_gib = 0;
+        ws.template.buildkit = buildkit;
+        let names = runtime_names(&ws);
+        for state in [
+            WorkspaceState::Provisioning,
+            WorkspaceState::Stopped,
+            WorkspaceState::Starting,
+        ] {
+            ws.state = state;
+            ws.generation += 1;
+            let desired = builder().build(&ws).unwrap();
+            assert!(desired.scratch_claim.is_none());
+            let set = desired.stateful_set.spec.unwrap();
+            let claims = set.volume_claim_templates.unwrap();
+            assert_eq!(claims.len(), 1);
+            assert_eq!(
+                claims[0].metadata.name.as_ref(),
+                Some(&names.resources.data_claim_template)
+            );
+            let requests = claims[0]
+                .spec
+                .as_ref()
+                .unwrap()
+                .resources
+                .as_ref()
+                .unwrap()
+                .requests
+                .as_ref()
+                .unwrap();
+            assert_eq!(requests["storage"].0, "30Gi");
+            let pod = set.template.spec.unwrap();
+            assert_eq!(pod.host_users, Some(false));
+            assert!(
+                pod.volumes
+                    .iter()
+                    .flatten()
+                    .all(|v| v.name != "workspace-scratch")
+            );
+            let mounts = pod
+                .containers
+                .iter()
+                .find(|c| c.name == "workspace")
+                .unwrap()
+                .volume_mounts
+                .as_ref()
+                .unwrap();
+            for subpath in ["home", "temporary/tmp"] {
+                assert!(
+                    mounts
+                        .iter()
+                        .any(|m| m.name == names.resources.data_claim_template
+                            && m.sub_path.as_deref() == Some(subpath))
+                );
+            }
+        }
+    }
+}
+
+#[test]
 fn shared_home_and_scratch_claim_uses_one_volume_and_isolates_container_mounts() {
     let mut workspace = workspace(WorkspaceState::Ready);
     workspace.template.buildkit = true;

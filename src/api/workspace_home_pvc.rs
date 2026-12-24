@@ -150,6 +150,7 @@ async fn bind(
             workspace.state,
             WorkspaceState::Stopped | WorkspaceState::Ready | WorkspaceState::Failed
         ) || workspace.generation != generation
+            || crate::kubernetes::shared_home_scratch_claim(&workspace)
         {
             return Err(StorageError::WorkspaceHomePvcUpdateConflict.into());
         }

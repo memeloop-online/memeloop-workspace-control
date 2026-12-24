@@ -180,7 +180,9 @@ fn ensure_stopped_at_generation(
     workspace: &Workspace,
     expected_generation: u64,
 ) -> Result<(), StorageError> {
-    (workspace.state == WorkspaceState::Stopped && workspace.generation == expected_generation)
+    (workspace.state == WorkspaceState::Stopped
+        && workspace.generation == expected_generation
+        && workspace.template.storage_policy.temporary_storage_gib != 0)
         .then_some(())
         .ok_or(StorageError::WorkspaceTemporaryStorageUpdateConflict)
 }
