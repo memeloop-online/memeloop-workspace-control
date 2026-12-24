@@ -39,6 +39,29 @@ def directory(path, device, owners=(0,)):
     return info.st_ino
 
 
+def volume_root(path, device):
+    info = path.lstat()
+    mode = stat.S_IMODE(info.st_mode)
+    owner_writable_only = info.st_uid == 0 and info.st_gid in (0, 1000) and not mode & 0o022
+    # Kubelet accepts 0:1000 02770 for fsGroup 1000 without recursing, and
+    # older 0:0 0755 roots may already have been changed to 0:1000 02775.
+    # The safe 0:1000 pre-chmod state remains retryable after an interrupted apply.
+    fs_group = info.st_uid == 0 and info.st_gid == 1000 and mode in (0o2770, 0o2775)
+    require(stat.S_ISDIR(info.st_mode) and info.st_dev == device
+            and (owner_writable_only or fs_group),
+            "unexpected project volume root, filesystem or permissions")
+    return info.st_ino
+
+
+def normalize_volume_root(path):
+    info = path.lstat()
+    if (info.st_uid, info.st_gid, stat.S_IMODE(info.st_mode)) == (0, 1000, 0o2770):
+        return
+    if (info.st_uid, info.st_gid) != (0, 1000):
+        os.chown(path, 0, 1000)
+    path.chmod(0o2770)
+
+
 def trusted_mount(mount):
     require(mount.anchor == "/" and mount != Path("/") and ".." not in mount.parts,
             "use a canonical non-root mount point")
@@ -130,7 +153,7 @@ def inspect(slot, entry, report):
     device = slot.stat().st_dev
     fresh = entry["limits"] is None
     child_owners = (0, 1000) if fresh else (1000,)
-    inodes = [directory(paths[0], device)]
+    inodes = [volume_root(paths[0], device)]
     inodes.extend(directory(p, device, child_owners) for p in paths[1:])
     require(inodes == entry["inodes"], "volume directory replaced")
 
@@ -157,6 +180,8 @@ def inspect(slot, entry, report):
 def reconcile(slot, entry, mount, limits, apply, report):
     current = inspect(slot, entry, report)
     if "pending" not in entry and entry["limits"] == limits:
+        if apply:
+            normalize_volume_root(volume_paths(slot)[0])
         return
     require(apply, "allocation incomplete or limits differ")
     require(entry.get("pending", limits) == limits, "retry the original pending apply")
@@ -173,7 +198,7 @@ def reconcile(slot, entry, mount, limits, apply, report):
             run("chattr", "-p", str(project), "+P", path)
         for path in paths[1:]:
             os.chown(path, 1000, 1000)
-        paths[0].chmod(0o755)
+    normalize_volume_root(volume_paths(slot)[0])
     entry["limits"] = entry.pop("pending")
     inspect(slot, entry, quotas(mount))
     save(slot, entry)
