@@ -191,6 +191,10 @@ impl Database {
             ($pool:expr, $installation:expr, $decode:ident, $lock:expr, $event:ident) => {{
                 let (mut tx, mut workspace, yaml) =
                     locked_workspace!($pool, $installation, id, $decode, $lock);
+                let shared = crate::kubernetes::shared_home_scratch_claim(&workspace);
+                if shared && matches!(growth.volume, GrowthVolume::TemporaryStorage) {
+                    return Err(StorageError::WorkspaceStorageGrowthConflict);
+                }
                 let current = growth.volume.capacity(&workspace);
                 if current == growth.requested_gib {
                     return Ok(());
@@ -215,6 +219,12 @@ impl Database {
                         return Err(StorageError::WorkspaceStorageGrowthConflict);
                     }
                     binding.capacity_gib = growth.requested_gib;
+                }
+                // Explicit aliases must stay identical across restarts. Dynamic
+                // single-claim workspaces have no scratch binding to mirror.
+                if shared && workspace.scratch_volume_binding.is_some() {
+                    workspace.scratch_volume_binding = workspace.home_volume_binding.clone();
+                    snapshot.spec.storage_policy.temporary_storage_gib = growth.requested_gib;
                 }
                 let yaml = snapshot.to_yaml().map_err(|_| StorageError::InvalidWorkspace)?;
                 workspace.template = snapshot.spec;
@@ -297,6 +307,8 @@ impl StorageGrowth {
         if workspace.state != WorkspaceState::Ready
             || workspace.generation != generation
             || self.volume.capacity(workspace) != self.previous_gib
+            || (matches!(self.volume, GrowthVolume::TemporaryStorage)
+                && crate::kubernetes::shared_home_scratch_claim(workspace))
         {
             return Err(StorageError::WorkspaceStorageGrowthConflict);
         }

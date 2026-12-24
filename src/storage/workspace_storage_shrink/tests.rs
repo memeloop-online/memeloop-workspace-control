@@ -683,13 +683,43 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
     assert_eq!(current.template.resources.disk_gib, 80);
     assert_eq!(current.template.storage_policy.temporary_storage_gib, 80);
     assert_eq!(current.home_volume_binding, Some(shared.clone()));
-    assert_eq!(current.scratch_volume_binding, Some(shared));
+    assert_eq!(current.scratch_volume_binding, Some(shared.clone()));
     assert!(
         database
             .save_storage_shrink(&op, ShrinkWorkspaceUpdate::Switch)
             .await
             .is_err()
     );
+    use crate::{
+        kubernetes::storage_growth::{GrowthClaim, GrowthVolume},
+        storage::workspace_storage_growth::StorageGrowth,
+    };
+    let mut growth = StorageGrowth {
+        claim: GrowthClaim {
+            name: shared.claim_name,
+            uid: shared.claim_uid,
+        },
+        volume: GrowthVolume::TemporaryStorage,
+        previous_gib: 80,
+        requested_gib: 90,
+        rejection: None,
+    };
+    assert!(matches!(
+        database
+            .apply_storage_growth(current.id, &growth, 100)
+            .await,
+        Err(StorageError::WorkspaceStorageGrowthConflict)
+    ));
+    growth.volume = GrowthVolume::Home;
+    database
+        .apply_storage_growth(current.id, &growth, 101)
+        .await
+        .unwrap();
+    let grown = database.get_workspace(current.id).await.unwrap();
+    assert_eq!(grown.template.resources.disk_gib, 90);
+    assert_eq!(grown.template.storage_policy.temporary_storage_gib, 90);
+    assert_eq!(grown.home_volume_binding, grown.scratch_volume_binding);
+    assert_eq!(grown.home_volume_binding.unwrap().capacity_gib, 90);
 }
 
 async fn assert_atomic_node_move(database: Database) -> Database {
