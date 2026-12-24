@@ -60,8 +60,15 @@ updates each selected volume from its original claim. Both sides bind their mTLS
 operation, Home or TMP, and the expected source and destination claim UIDs. The
 receiver can only run rsync against that fixed local root. The source must be
 immutable or fenced and mounted read-only, and the seeded destination must be
-exclusive. The helper reconciles stale hard links, applies a checksum delta,
-and reports each side's full canonical proof. The controller accepts cutover only
+exclusive. The helper reconciles stale hard links. For an online project move,
+the snapshot copy is fully checked while the workspace is running. The final
+rsync pass compares sizes and nanosecond mtimes. Both ends compare all metadata
+and hash payloads selected by source ctime since operation creation (UUIDv7,
+with five minutes of clock margin), including changed directory subtrees.
+The receiver uses a bitmap indexed by canonical walk order, not remote paths.
+This assumes synchronized clocks and exclusive ownership of the seeded target;
+it does not detect subsequent silent corruption of unchanged target payloads.
+Other delta copies use checksum mode and full payload proofs. The controller accepts cutover only
 after both sides agree for every selected volume and the cutover window is still open.
 
 The existing GitHub Actions helper verification steps also exercise the direct

@@ -173,6 +173,38 @@ wait_role() {
 
 if [[ $mode == --xfs-delta ]]; then
   delta=/usr/local/lib/mwc/storage_delta.py
+  docker run --rm -i --network none --entrypoint python3 "$image" - <<'PY'
+import os, sys, tempfile, uuid
+from pathlib import Path
+from unittest.mock import patch
+sys.path.insert(0, "/usr/local/lib/mwc")
+import storage_move as move
+from storage_delta import changed_since_start
+
+with tempfile.TemporaryDirectory() as directory:
+    path = Path(directory) / "file"
+    path.write_bytes(b"before")
+    stamp = path.stat().st_mtime_ns
+    def proof(start_ms):
+        op = uuid.UUID(int=(start_ms << 80) | (7 << 76) | (2 << 62))
+        return move.canonical_proof(directory, "home", selected=changed_since_start(str(op)))
+    with patch.object(move, "file_digest", side_effect=AssertionError("read cold payload")):
+        proof(stamp // 1_000_000 + 600_000)
+    before = proof(stamp // 1_000_000)
+    path.write_bytes(b"edited")
+    os.utime(path, ns=(stamp, stamp))
+    assert before["sha256"] != proof(stamp // 1_000_000)["sha256"]
+    nested = Path(directory) / "renamed"
+    nested.mkdir()
+    os.link(path, nested / "alias")
+    def mixed():
+        return move.canonical_proof(directory, "home",
+                                    selected=lambda i, name, meta: name.startswith("renamed/"))
+    before = mixed()
+    path.write_bytes(b"before")
+    os.utime(path, ns=(stamp, stamp))
+    assert before["sha256"] != mixed()["sha256"]
+PY
   for volume in home temporary; do
     source=$source_home target=$target_home directory=$temp/source-home
     if [[ $volume == temporary ]]; then source=$source_tmp target=$target_tmp directory=$temp/source-tmp; fi
@@ -224,6 +256,7 @@ for role, uid in (("import", target), ("export", source)):
     assert (receipt["kind"], receipt["operation_id"], receipt["role"], receipt["volume"]) == (
         "delta-volume", op, role, volume)
     proof = receipt["proof"]
+    assert (receipt.get("proof_kind") == "seeded_delta") == (attempt == "2")
     assert proof.pop("claim_uid") == uid
     proofs.append(proof)
     logs = subprocess.run(["docker", "logs", f"{run}-{role}"], check=True,
@@ -243,7 +276,7 @@ for role, uid in (("import", target), ("export", source)):
         wire_bytes = receipt["rsync_received_bytes"]
         assert 0 < wire_bytes < 1 << 20, wire_bytes  # 4 MiB of existing incompressible data
 assert proofs[0] == proofs[1]
-print(f"Authenticated {volume} delta {attempt}: equal complete proofs, {wire_bytes} rsync bytes.")
+print(f"Authenticated {volume} delta {attempt}: matching proofs, {wire_bytes} rsync bytes.")
 PY
       docker rm "$run-import" "$run-export" >/dev/null
     done
