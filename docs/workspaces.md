@@ -84,7 +84,7 @@ Templates define a class of workspaces. Key fields of `spec`:
 | `workspace_user` / `workspace_home` | In-container user and home path. |
 | `codex_daemon_uid` | Optional numeric UID of `workspace_user` in the image. Gives Codex a private 1 MiB socket mount independent of ordinary temporary storage. For Restricted SSH use its fixed UID `1000`. |
 | `buildkit` | Enable an in-workspace BuildKit daemon for image builds. It starts alongside SSH and reports its own health. |
-| `storage_policy.temporary_storage_gib` | Total temporary-storage capacity. |
+| `storage_policy.temporary_storage_gib` | Temporary-storage capacity in GiB. `0` shares the Home volume (single-volume layout); the default is a separate 10 GiB scratch PVC. |
 | `cluster_access` | Whether the workspace receives Kubernetes API credentials. |
 | `egress_policy` | `unrestricted` or `internet_only` network egress. |
 | `runtime_class_name` | Optional Kubernetes RuntimeClass (for example a sandboxed runtime). |
@@ -95,23 +95,40 @@ Update a template with `PUT /api/v1/templates/{template_id}`. Delete it when no 
 
 ## Storage
 
-MWC separates durable user data from regenerable data:
+The single-disk creation form combines the template's capacities. For example,
+20 GiB of Home plus 10 GiB of scratch becomes a single 30 GiB disk. To request
+this layout through the API, set `resources.disk_gib` to the total and
+`temporary_storage_gib` to `0`. Omitting the override inherits the template.
 
 - **Durable home** — a persistent volume mounted at the template's
-  `workspace_home`. It survives stop/start and is sized independently.
+  `workspace_home`. It survives stop/start.
 - **Temporary storage** — `temporary_storage_gib` sizes the scratch PVC used by
-  `TMPDIR`, `/tmp`, `/var/tmp`, `/run/lock`, build output and shared build caches. Filesystem
-  capacity is enforced by the storage class. When the class supports expansion,
-  the workspace storage settings can grow the disk without restarting. Shrinking
-  pauses a running workspace to copy the data, then starts it again.
+  `TMPDIR`, `/tmp`, `/var/tmp`, `/run/lock`, build output and build caches
+  shared across builds. The default policy reserves a separate 10 GiB PVC;
+  setting it to `0` instead places Home and temporary data on one shared
+  volume in separate `home/` and `temporary/` directories. A shared volume is
+  counted once in usage summaries and quotas. Filesystem capacity is enforced
+  by the storage class. When the class supports expansion, the workspace
+  storage settings can grow the disk without restarting. Shrinking pauses a
+  running workspace to copy the data, then starts it again. The two-volume
+  shrink/move workflow rejects templates with zero extra storage. Existing
+  explicitly bound shared volumes can use a Home-only project migration.
 
 On the standard container runtime, writes outside these volumes and container
-logs use node storage. Exceeding the workspace container's separate 2 GiB local
-storage limit can cause Kubernetes to evict the Pod even if both disks have
-space. On nodes configured for `mwc-native` or `mwc-runsc`, the workspace's
-writable layer and logs use its temporary disk. Writes that reach that disk's
-capacity get a filesystem error. Kubernetes can still evict Pods for pressure on
-the node itself, such as a full image filesystem.
+logs use node storage. The workspace container carries a separate local
+`ephemeral-storage` request (512 MiB) and limit (2 GiB); the optional BuildKit
+sidecar has its own request (256 MiB) and limit (1 GiB). Exceeding a
+container's limit can make the kubelet evict the Pod even if Home has space.
+A memory limit can instead cause an out-of-memory kill. On nodes configured for `mwc-native` or
+`mwc-runsc`, the workspace's writable layer and logs use its temporary disk
+instead and the fixed container limit is dropped. Writes that fill that disk
+are rejected with a filesystem error; a full disk does not by itself evict the
+Pod, but Kubernetes can still evict for pressure on the node itself, such as
+a full image filesystem.
+
+A planned release removes the fixed 2 GiB/1 GiB `ephemeral-storage` limits so
+requests only guide scheduling. Until that release ships, the limits above
+apply. Node disk pressure can evict Pods before and after the change.
 
 ## Placement and node pools
 

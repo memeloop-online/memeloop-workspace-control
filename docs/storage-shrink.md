@@ -11,7 +11,10 @@ shrink it and keep the files on it. The control plane creates smaller
 claims, stops the workspace, copies the contents offline, verifies the
 replacement, and atomically exchanges the bindings. A workspace that was
 originally Ready is restored; one that was stopped stays stopped. Both durable
-Home and CSI temporary storage can be shrunk.
+Home and CSI temporary storage can be shrunk. Workspaces created with
+`temporary_storage_gib: 0` share a single volume for Home and temporary data;
+the two-volume copy path requires independent source volumes, so shrink and
+move requests for these workspaces are rejected, including Home-only moves.
 
 ## Enable the feature
 
@@ -106,6 +109,15 @@ within the same ten-minute cutover window. If the window expires, the controller
 starts the workspace on its original volumes and cleans unused replacements
 afterwards. This limits when a cutover may occur; it cannot guarantee when an
 unavailable cluster will let the source start.
+
+Existing workspaces with two explicit bindings pointing to the same source
+volume can use a Home-only project move with `discard_temporary: true`.
+This exports only `home/` and pins the shared source once. It does not apply to
+workspaces created with `temporary_storage_gib: 0`. Online project moves fully
+verify the snapshot copy while the workspace runs. During downtime the final
+pass compares all paths, sizes and metadata, but hashes only selected contents:
+files changed since operation creation (by source change time with a clock
+margin), changed directory subtrees and hardlink contents.
 
 An administrator upgrading the workspace's temporary storage runtime on the
 same node can reuse an existing XFS claim in the configured managed scratch

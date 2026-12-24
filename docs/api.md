@@ -98,9 +98,10 @@ clients can safely retry on network failure.
 
 System administrators can resize a stopped workspace's temporary storage with
 `PUT /api/v1/workspaces/{workspace_id}/temporary-storage`, providing
-`temporary_storage_gib` (1–2,048) and `expected_generation`. Include an
-`Idempotency-Key`; the accepted snapshot and accounting update are reconciled
-on the next start.
+`temporary_storage_gib` (a positive whole number of GiB whose byte count
+fits in a signed 64-bit integer) and
+`expected_generation`. Include an `Idempotency-Key`; the accepted snapshot and
+accounting update are reconciled on the next start.
 
 ## Adopt or bind an existing workspace Home PVC
 
