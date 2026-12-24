@@ -1,0 +1,194 @@
+use std::{collections::BTreeMap, time::Duration};
+
+use k8s_openapi::api::apps::v1::DaemonSet;
+use kube::{
+    Api, Client, ResourceExt,
+    api::{DeleteParams, ListParams, PostParams, Preconditions},
+};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::sync::watch;
+
+use crate::{
+    storage::{Database, NodePool},
+    templates::WorkspaceTemplateSpec,
+    workspace_runtime::WORKSPACE_NAMESPACE,
+};
+
+const OWNER: &str = "workspace.memeloop.dev/prepull";
+
+pub async fn run(
+    client: Client,
+    db: Database,
+    ttyd: String,
+    buildkit: String,
+    mut stop: watch::Receiver<bool>,
+) {
+    let sets = Api::<DaemonSet>::namespaced(client, WORKSPACE_NAMESPACE);
+    let mut interval = tokio::time::interval(Duration::from_secs(60));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = interval.tick() => {
+                if let Err(error) = reconcile(&sets, &db, &ttyd, &buildkit).await {
+                    tracing::warn!(%error, "workspace image prepull failed");
+                }
+            }
+        }
+    }
+}
+
+fn plan(
+    templates: &[WorkspaceTemplateSpec],
+    pools: &[NodePool],
+    ttyd: &str,
+    buildkit: &str,
+) -> BTreeMap<String, Vec<Value>> {
+    let mut images = BTreeMap::<String, Vec<Value>>::new();
+    for pool in pools.iter().filter(|p| p.enabled) {
+        let mut terms: Vec<_> = pool
+            .placement
+            .selector
+            .iter()
+            .map(|(k, v)| json!({"key":k,"operator":"In","values":[v]}))
+            .collect();
+        if !pool.placement.required_hosts.is_empty() {
+            terms.push(json!({"key":"kubernetes.io/hostname","operator":"In",
+                              "values":pool.placement.required_hosts}));
+        }
+        if terms.is_empty() {
+            terms.push(json!({"key":"kubernetes.io/os","operator":"In","values":["linux"]}));
+        }
+        let term = json!({"matchExpressions":terms});
+        for template in templates
+            .iter()
+            .filter(|t| t.prepull_image && t.placement.allowed_node_pools.contains(&pool.name))
+        {
+            let mut add = |image: &str| {
+                let selectors = images.entry(image.to_owned()).or_default();
+                if !selectors.contains(&term) {
+                    selectors.push(term.clone());
+                }
+            };
+            add(&template.image);
+            add(ttyd);
+            if template.buildkit {
+                add(buildkit);
+            }
+        }
+    }
+    images
+}
+
+fn manifest(owner: &str, image: &str, terms: Vec<Value>) -> Result<DaemonSet, serde_json::Error> {
+    let hash = format!(
+        "{:x}",
+        Sha256::digest(json!([owner, image, terms]).to_string())
+    );
+    let name = format!("mwc-prepull-{}", &hash[..24]);
+    let labels = json!({(OWNER):owner,"app.kubernetes.io/name":name});
+    serde_json::from_value(json!({
+        "apiVersion":"apps/v1","kind":"DaemonSet",
+        "metadata":{"name":name,"labels":labels},
+        "spec":{"selector":{"matchLabels":labels},"template":{"metadata":{"labels":labels},
+          "spec":{"automountServiceAccountToken":false,"enableServiceLinks":false,
+            "terminationGracePeriodSeconds":1,
+            "affinity":{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":terms}}},
+            "containers":[{"name":"cache","image":image,"imagePullPolicy":"Always",
+              "command":["/bin/sh","-c","exec sleep 2147483647"],
+              "securityContext":{"runAsNonRoot":true,"runAsUser":65534,"allowPrivilegeEscalation":false,
+                "readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"]},"seccompProfile":{"type":"RuntimeDefault"}},
+              "resources":{"requests":{"cpu":"1m","memory":"2Mi"},"limits":{"cpu":"20m","memory":"16Mi"}}
+            }]
+          }
+        }}
+    }))
+}
+
+async fn reconcile(
+    sets: &Api<DaemonSet>,
+    db: &Database,
+    ttyd: &str,
+    buildkit: &str,
+) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+    let owner = db.installation_id().as_str();
+    let templates = db.prepull_templates().await?;
+    let pools = db.list_node_pools().await?;
+    let selector = format!("{OWNER}={owner}");
+    let mut old: BTreeMap<_, _> = sets
+        .list(&ListParams::default().labels(&selector))
+        .await?
+        .into_iter()
+        .filter(|ds| ds.name_any().starts_with("mwc-prepull-"))
+        .map(|ds| (ds.name_any(), ds))
+        .collect();
+    for (image, terms) in plan(&templates, &pools, ttyd, buildkit) {
+        let desired = manifest(owner, &image, terms)?;
+        if old.remove(&desired.name_any()).is_none() {
+            match sets.create(&PostParams::default(), &desired).await {
+                Ok(_) => (),
+                Err(kube::Error::Api(e)) if e.code == 409 => (),
+                Err(error) => {
+                    tracing::warn!(%error, name=%desired.name_any(), "prepull creation failed")
+                }
+            }
+        }
+    }
+    for (name, ds) in old {
+        let Some(uid) = ds.uid() else { continue };
+        let params = DeleteParams::default().preconditions(Preconditions {
+            uid: Some(uid),
+            resource_version: ds.resource_version(),
+        });
+        if let Err(error) = sets.delete(&name, &params).await {
+            tracing::warn!(%error, %name, "prepull cleanup failed");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{quota::Resources, workspaces::AccessMode};
+
+    #[test]
+    fn only_enabled_templates_and_pools_follow_current_images() {
+        let mut template = WorkspaceTemplateSpec::standard(
+            "repo:v1",
+            AccessMode::Internal,
+            Resources {
+                cpu_millis: 1000,
+                memory_mib: 2048,
+                disk_gib: 20,
+                gpu_count: 0,
+            },
+        );
+        let mut pools = [NodePool {
+            name: "default".into(),
+            display_name: "Default".into(),
+            enabled: true,
+            placement: Default::default(),
+            created_at: 0,
+            updated_at: 0,
+        }];
+        let build = |ts: &[WorkspaceTemplateSpec], ps: &[NodePool]| plan(ts, ps, "tty", "kit");
+        assert!(build(&[template.clone()], &pools).is_empty());
+        template.prepull_image = true;
+        let first = build(&[template.clone(), template.clone()], &pools);
+        assert_eq!(first.len(), 2);
+        assert_eq!(first["repo:v1"].len(), 1);
+        template.image = "repo:v2".into();
+        template.buildkit = true;
+        let second = build(&[template.clone()], &pools);
+        assert!(!second.contains_key("repo:v1"));
+        assert!(second.contains_key("kit"));
+        let ds = manifest("test", "repo:v2", second["repo:v2"].clone()).unwrap();
+        let pod = ds.spec.unwrap().template.spec.unwrap();
+        assert_eq!(pod.automount_service_account_token, Some(false));
+        assert_eq!(pod.containers[0].image.as_deref(), Some("repo:v2"));
+        pools[0].enabled = false;
+        assert!(build(&[template], &pools).is_empty());
+    }
+}

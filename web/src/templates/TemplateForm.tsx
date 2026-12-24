@@ -18,7 +18,7 @@ import { AllowedNodePoolsPicker, NodePoolSelect } from "../forms/NodePoolPicker"
 import type { TemplateDraft } from "./templateDraft";
 import type { AccessMode, AvailableNodePool, EgressPolicy } from "../types";
 
-export function TemplateForm({ draft, setDraft, canGrantClusterAccess, nodePools, nodePoolsError, saving, t, styles }: { draft: TemplateDraft; setDraft: (value: TemplateDraft) => void; canGrantClusterAccess: boolean; nodePools: AvailableNodePool[]; nodePoolsError: boolean; saving: boolean; t: ReturnType<typeof useI18n>["t"]; styles: ReturnType<typeof useAdminStyles> }) {
+export function TemplateForm({ draft, setDraft, canManageSystem, nodePools, nodePoolsError, saving, t, styles }: { draft: TemplateDraft; setDraft: (value: TemplateDraft) => void; canManageSystem: boolean; nodePools: AvailableNodePool[]; nodePoolsError: boolean; saving: boolean; t: ReturnType<typeof useI18n>["t"]; styles: ReturnType<typeof useAdminStyles> }) {
   return <div className={styles.formGrid}>
     <Field label={t("templateName")} hint={t("templateNameHelp")} required><Input value={draft.name} onChange={(event) => setDraft({ ...draft, name: event.target.value })} /></Field>
     <Field className={styles.full} label={t("allowedOciImage")} hint={t("templateImageHelp")} required><Input value={draft.image} onChange={(event) => setDraft({ ...draft, image: event.target.value })} placeholder="registry/image@sha256:…" /></Field>
@@ -56,7 +56,8 @@ export function TemplateForm({ draft, setDraft, canGrantClusterAccess, nodePools
         </Field>
       </div>
     </fieldset>
-    <Field className={styles.full} hint={t("maintenanceAccessHelp")}><Checkbox checked={draft.clusterAccess} disabled={!canGrantClusterAccess} onChange={(_, data) => setDraft({ ...draft, clusterAccess: Boolean(data.checked) })} label={t("maintenanceAccess")} /></Field>
+    <Field className={styles.full} hint={!canManageSystem && draft.prepullImage ? t("prepullRequiresSystemAdmin") : t("prepullImageHelp")}><Checkbox checked={draft.prepullImage} disabled={!canManageSystem} onChange={(_, data) => setDraft({ ...draft, prepullImage: Boolean(data.checked) })} label={t("prepullImage")} /></Field>
+    <Field className={styles.full} hint={t("maintenanceAccessHelp")}><Checkbox checked={draft.clusterAccess} disabled={!canManageSystem} onChange={(_, data) => setDraft({ ...draft, clusterAccess: Boolean(data.checked) })} label={t("maintenanceAccess")} /></Field>
     <fieldset className={`${styles.full} ${styles.group}`}>
       <legend className={styles.groupLegend}><Text weight="semibold">{t("browserDesktop")}</Text></legend>
       <div className={styles.formGrid}>

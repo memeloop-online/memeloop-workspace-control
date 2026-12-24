@@ -263,6 +263,13 @@ async fn kubernetes_runtime(
     info!(refreshed, "existing workspace network policies refreshed");
     let observations = WorkspaceObservations::new(database.clone(), config.installation_id.clone())
         .with_job_wakeup(job_wakeup);
+    let prepull = memeloop_workspace_control::kubernetes::prepull::run(
+        client.clone(),
+        database.clone(),
+        builder.ttyd_image.clone(),
+        builder.buildkit_image.clone(),
+        shutdown.clone(),
+    );
     let handler = WorkspaceReconcileHandler::new(
         database.clone(),
         workspace_cipher,
@@ -279,6 +286,7 @@ async fn kubernetes_runtime(
     let bootstrap_shutdown = shutdown.clone();
     let background_handle = tokio::spawn(async move {
         tokio::join!(
+            prepull,
             async move {
                 tokio::select! {
                     () = wait_for_shutdown(bootstrap_shutdown) => {},

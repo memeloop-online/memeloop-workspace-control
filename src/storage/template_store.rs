@@ -117,6 +117,49 @@ impl Database {
         decode_optional_template(row)
     }
 
+    pub(crate) async fn prepull_templates(
+        &self,
+    ) -> Result<Vec<WorkspaceTemplateSpec>, StorageError> {
+        let images: std::collections::HashSet<_> = self
+            .list_image_policies()
+            .await?
+            .into_iter()
+            .filter(|p| {
+                p.enabled && p.contract_version == super::image_policy_store::IMAGE_CONTRACT_VERSION
+            })
+            .map(|p| p.image)
+            .collect();
+        let query = "SELECT template_yaml FROM workspace_templates WHERE installation_id = $1 AND enabled = 1";
+        let documents: Vec<String> = match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => {
+                sqlx::query_scalar(query)
+                    .bind(installation_id.as_str())
+                    .fetch_all(pool)
+                    .await?
+            }
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => {
+                sqlx::query_scalar(query)
+                    .bind(installation_id.as_str())
+                    .fetch_all(pool)
+                    .await?
+            }
+        };
+        let mut templates = Vec::new();
+        for yaml in documents {
+            let spec = parse_catalog_document(&yaml)?.spec;
+            if spec.prepull_image && images.contains(&spec.image) {
+                templates.push(spec);
+            }
+        }
+        Ok(templates)
+    }
+
     pub async fn create_workspace_template(
         &self,
         command: CreateWorkspaceTemplate,
@@ -309,6 +352,9 @@ fn ensure_template_access(
         None => return Err(StorageError::TemplateNotFound),
     }?;
     ensure_cluster_access(&template.template, allow_cluster_access)?;
+    if template.template.prepull_image && !allow_cluster_access {
+        return Err(StorageError::PrivilegedTemplateForbidden);
+    }
     Ok(template)
 }
 
