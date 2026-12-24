@@ -94,6 +94,23 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
                 seed: false,
             };
             let mut pod = delta_move_pod(&seed, ObjectMeta::default(), &plan, role).unwrap();
+            let quick = |pod: &Pod| {
+                pod.spec.as_ref().unwrap().containers[0]
+                    .env
+                    .iter()
+                    .flatten()
+                    .any(|v| v.name == "MWC_DELTA_QUICK" && v.value.as_deref() == Some("1"))
+            };
+            assert!(!quick(&pod));
+            let mut copying = op.clone();
+            copying.phase = StorageShrinkPhase::Copying;
+            assert!(!quick(
+                &delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap()
+            ));
+            copying.move_seed_complete = true;
+            assert!(quick(
+                &delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap()
+            ));
             let spec = pod.spec.as_ref().unwrap();
             let args = spec.containers[0].args.as_ref().unwrap();
             assert_eq!(args[3], clone.claim_uid);

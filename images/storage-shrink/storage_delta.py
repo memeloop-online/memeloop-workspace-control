@@ -21,6 +21,8 @@ from storage_move import (BLOCK, PORT, READY, ROOTS, TERMINATION, authenticate,
 
 OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
            "--checksum", "--delete", "--no-whole-file", "--compress"]
+QUICK = os.environ.get("MWC_DELTA_QUICK") == "1"
+RSYNC_OPTIONS = [option for option in OPTIONS if not QUICK or option != "--checksum"]
 INODE = struct.Struct("!IQ")
 
 
@@ -183,7 +185,7 @@ async def import_volume(identity, root, progress=lambda stage: None):
         # No module, shell, remotely provided argv, or remotely chosen root.
         progress("rsync")
         receiver = await asyncio.create_subprocess_exec(
-            "rsync", "--server", *OPTIONS, ".", root + "/", stdin=subprocess.PIPE,
+            "rsync", "--server", *RSYNC_OPTIONS, ".", root + "/", stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             return await bridge(reader, writer, receiver.stdout, receiver.stdin, receiver)
@@ -202,7 +204,7 @@ async def import_volume(identity, root, progress=lambda stage: None):
 def main():
     role, operation, volume, source_uid, target_uid, *extra = sys.argv[1:]
     ids = [str(uuid.UUID(value)) for value in (operation, source_uid, target_uid)]
-    identity = encoded(["MWC-DELTA-1", volume, *ids])
+    identity = encoded(["MWC-DELTA-QUICK-1" if QUICK else "MWC-DELTA-1", volume, *ids])
     root = ROOTS[volume]
     if role == "wire":
         # rsync appends its suggested remote command/arguments. Nothing from
@@ -219,7 +221,7 @@ def main():
         peer = str(ipaddress.ip_address(extra[0]))
         shell = shlex.join([sys.executable, "-I", __file__, "wire", ids[0], volume, *ids[1:], peer])
         progress("rsync")
-        subprocess.run(["rsync", *OPTIONS, "-e", shell, "--", root + "/", "paired:."],
+        subprocess.run(["rsync", *RSYNC_OPTIONS, "-e", shell, "--", root + "/", "paired:."],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         raise ValueError("unexpected helper arguments")
