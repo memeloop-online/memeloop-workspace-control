@@ -97,10 +97,7 @@ pub(super) async fn authorize_creation(
     if !actor.allows(Permission::CreateWorkspace, command.organization_id) {
         return Err(ApiError::Forbidden);
     }
-    if !actor.may_use_template(command.template_id)
-        || actor.has_template_restriction()
-            && (command.resources.is_some() || command.temporary_storage_gib.is_some())
-    {
+    if !actor.may_use_template(command.template_id) {
         return Err(ApiError::Forbidden);
     }
     if command.owner_id != actor.user_id
@@ -121,6 +118,22 @@ pub(super) async fn authorize_creation(
     }
     if template.template.cluster_access && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
+    }
+    if actor.has_template_restriction()
+        && (command.resources.is_some() || command.temporary_storage_gib.is_some())
+    {
+        // Only the layout may change. Compare the entire resource vector
+        // against the admitted template's combined storage budget.
+        let mut exact = template.template.resources;
+        exact.disk_gib = exact
+            .disk_gib
+            .checked_add(template.template.storage_policy.temporary_storage_gib)
+            .ok_or(ApiError::Forbidden)?;
+        if command.temporary_storage_gib != Some(0)
+            || command.resources.unwrap_or(template.template.resources) != exact
+        {
+            return Err(ApiError::Forbidden);
+        }
     }
     state.check_workspace_cluster_access(template.template.cluster_access)?;
     Ok(template)

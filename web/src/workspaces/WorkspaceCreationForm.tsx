@@ -4,9 +4,7 @@ import { AddRegular } from "@fluentui/react-icons";
 import { CredentialReferencePicker } from "../forms/CredentialReferencePicker";
 import { WorkspaceLocationPicker, type NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
 import { useI18n } from "../i18n";
-import { MAX_VOLUME_GIB } from "../shared/volumeSize";
 import type { AvailableNodePool, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceTemplate } from "../types";
-import { syncedHomeFromTotal } from "./workspaceStorage";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -18,7 +16,6 @@ interface Props {
   location: WorkspaceLocationChoice;
   resourceDraft: Record<keyof Resources, string> | null;
   storageTotalGiB: string;
-  temporaryStorageGiB: string;
   useLonghorn: boolean;
   explicitInjectionRefs: boolean;
   organizationInjections: StoredInjection[];
@@ -32,7 +29,6 @@ interface Props {
   onNodePoolsRetry: () => void;
   onResourceChange: (key: keyof Resources, value: string) => void;
   onStorageTotalChange: (value: string) => void;
-  onTemporaryStorageChange: (value: string) => void;
   onUseLonghornChange: (value: boolean) => void;
   onReferenceModeChange: (explicit: boolean) => void;
   onOrganizationRefsChange: (keys: string[]) => void;
@@ -59,8 +55,7 @@ export function WorkspaceCreationForm(props: Props) {
       <WorkspaceLocationPicker key={selectedTemplate.id} pools={props.nodePools} status={props.nodePoolsStatus} placement={selectedTemplate.placement} value={props.location} onChange={props.onLocationChange} onRetry={props.onNodePoolsRetry} />
     </div>}
     {selectedTemplate && props.resourceDraft && <ResourceEditor template={selectedTemplate} resources={props.resourceDraft} onChange={props.onResourceChange} />}
-    {selectedTemplate && props.resourceDraft && <StorageEditor total={props.storageTotalGiB} disk={props.resourceDraft.disk_gib} temporary={props.temporaryStorageGiB}
-      onTotalChange={props.onStorageTotalChange} onDiskChange={(value) => props.onResourceChange("disk_gib", value)} onTemporaryChange={props.onTemporaryStorageChange} />}
+    {selectedTemplate && props.resourceDraft && <StorageEditor total={props.storageTotalGiB} onTotalChange={props.onStorageTotalChange} />}
     <Field className={styles.formWide} label={<InfoLabel info={t("workspaceUseLonghornHelp")}>{t("workspaceUseLonghorn")}</InfoLabel>}>
       <Checkbox aria-label={t("workspaceUseLonghorn")} checked={props.useLonghorn} onChange={(_, data) => props.onUseLonghornChange(data.checked === true)} />
     </Field>
@@ -109,39 +104,17 @@ function ResourceEditor({ template, resources, onChange }: { template: Workspace
   </div></Field></div>;
 }
 
-function StorageEditor({ total, disk, temporary, onTotalChange, onDiskChange, onTemporaryChange }: {
+function StorageEditor({ total, onTotalChange }: {
   total: string;
-  disk: string;
-  temporary: string;
   onTotalChange: (value: string) => void;
-  onDiskChange: (value: string) => void;
-  onTemporaryChange: (value: string) => void;
 }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const totalInvalid = total !== "" && !Number.isSafeInteger(Number(total));
-  const derivedDisk = syncedHomeFromTotal(total, temporary);
-  const totalTooSmall = !totalInvalid && derivedDisk !== null && Number(derivedDisk) < 1;
-  const totalError = totalInvalid ? t("workspaceStorageTotalInvalid") : totalTooSmall ? t("workspaceStorageTotalTooSmall", { temporary }) : undefined;
-  const diskInvalid = disk !== "" && (!Number.isSafeInteger(Number(disk)) || Number(disk) < 1);
-  const temporaryValue = Number(temporary);
-  const temporaryInvalid = temporary !== "" && (!Number.isSafeInteger(temporaryValue) || temporaryValue < 1 || temporaryValue > MAX_VOLUME_GIB);
   return <div className={styles.formWide}>
     <Field label={t("workspaceStorageTotalGiB")} hint={t("workspaceStorageTotalHelp")}
-      validationState={totalError ? "error" : undefined} validationMessage={totalError}>
+      validationState={totalInvalid ? "error" : undefined} validationMessage={totalInvalid ? t("workspaceStorageTotalInvalid") : undefined}>
       <Input type="number" required value={total} contentAfter="GiB" onChange={(_, data) => onTotalChange(data.value)} />
     </Field>
-    <details className={styles.storageDetails}>
-      <summary>{t("workspaceStorageDetails")}</summary>
-      <div className={styles.formGrid}>
-        <Field label={t("diskSizeGib")} validationState={diskInvalid ? "error" : undefined} validationMessage={diskInvalid ? t("workspaceResourcesInvalid") : undefined}>
-          <Input type="number" required value={disk} onChange={(_, data) => onDiskChange(data.value)} />
-        </Field>
-        <Field label={t("workspaceTemporaryStorageGiB")} hint={t("workspaceTemporaryStorageHelp")}
-          validationState={temporaryInvalid ? "error" : undefined} validationMessage={temporaryInvalid ? t("workspaceTemporaryStorageInvalid") : undefined}>
-          <Input type="number" required value={temporary} onChange={(_, data) => onTemporaryChange(data.value)} />
-        </Field>
-      </div>
-    </details>
   </div>;
 }

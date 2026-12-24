@@ -840,6 +840,26 @@ async fn template_restricted_key_filters_catalog_and_enforces_http_boundaries() 
         .await
         .unwrap();
     assert_eq!(overridden_scratch.status(), StatusCode::FORBIDDEN);
+    let mut combined = template_a.template.resources;
+    combined.disk_gib += template_a.template.storage_policy.temporary_storage_gib;
+    for (extra, expected) in [(1, StatusCode::FORBIDDEN), (0, StatusCode::CREATED)] {
+        let mut payload = workspace("combined", template_a.id);
+        payload["resources"] = json!(combined);
+        payload["resources"]["disk_gib"] = json!(combined.disk_gib + extra);
+        payload["temporary_storage_gib"] = json!(0);
+        let result = app
+            .clone()
+            .oneshot(request(
+                Method::POST,
+                "/api/v1/workspaces",
+                Some(&restricted.token),
+                Some(&format!("restricted-combined-{extra}")),
+                Some(payload),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(result.status(), expected);
+    }
     let action = app
         .clone()
         .oneshot(request(
