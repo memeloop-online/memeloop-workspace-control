@@ -86,8 +86,20 @@ def frames(stream):
         yield receive(stream, size)
 
 
+EMPTY_DICT = b"{}"
+EMPTY_LIST = b"[]"
+ENCODE = json.JSONEncoder(separators=(",", ":"), ensure_ascii=True).encode
+
+
 def encoded(value):
-    return json.dumps(value, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+    kind = type(value)
+    if kind is int:
+        return str(value).encode("ascii")
+    if kind is dict and not value:
+        return EMPTY_DICT
+    if kind is list and not value:
+        return EMPTY_LIST
+    return ENCODE(value).encode("ascii")
 
 
 def entries(root):
