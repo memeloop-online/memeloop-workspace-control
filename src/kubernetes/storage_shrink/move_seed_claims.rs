@@ -302,6 +302,6 @@ fn seed_source_identity(volume: &StorageShrinkVolume) -> Result<&StorageVolumeId
         .ok_or_else(|| "move seed requires a recorded TopoLVM source PV".into())
 }
 
-fn seed_claim_name(operation: &StorageShrinkOperation, role: &str) -> String {
+pub(super) fn seed_claim_name(operation: &StorageShrinkOperation, role: &str) -> String {
     format!("move-{}-{role}-seed", operation.id.simple())
 }

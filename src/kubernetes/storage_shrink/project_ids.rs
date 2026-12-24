@@ -1,5 +1,6 @@
 //! Pre-stop ownership check. The source sees native IDs but never writes.
 //! Only the isolated probe can write, and only to unnamed inodes.
+use super::move_seed_claims::seed_claim_name;
 use super::*;
 
 pub(super) const GUARD: &str = include_str!("project_ids.py");
@@ -40,6 +41,15 @@ impl KubernetesCoordinator {
                 &node,
                 &image,
             )?;
+            if !importing && op.resume {
+                for role in ["home", "temporary"] {
+                    let seed = op
+                        .move_seeds
+                        .get(role)
+                        .ok_or("online project source probe is missing its recorded move seed")?;
+                    self.observe_shrink_claim(workspace, seed, false).await?;
+                }
+            }
             let pod = match pods.get_opt(&name).await.map_err(MoveError::Observe)? {
                 Some(pod) => pod,
                 None if op.helper_pod_uids.contains_key(&name) => {
@@ -99,6 +109,32 @@ impl KubernetesCoordinator {
         };
         verified_limit(required, mapped).map(Some)
     }
+
+    pub(crate) fn project_probe_helpers_only(
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, &'static str> {
+        if operation.helper_pod_uids.is_empty() {
+            return Ok(false);
+        }
+        let source = probe_name(operation, false);
+        let target = probe_name(operation, true);
+        if !operation
+            .helper_pod_uids
+            .keys()
+            .any(|name| name == &source || name == &target)
+        {
+            return Ok(false);
+        }
+        if operation
+            .helper_pod_uids
+            .keys()
+            .all(|name| name == &source || name == &target)
+        {
+            Ok(true)
+        } else {
+            Err("project ID probes are mixed with move helpers")
+        }
+    }
 }
 
 fn verified_limit(required: u32, mapped: u32) -> Result<u32, MoveError> {
@@ -141,11 +177,26 @@ fn probe_pod(
     let mut volumes = Vec::new();
     for (role, volume) in [("home", &op.home), ("temporary", &op.temporary)] {
         let binding = if target {
-            &volume.destination
+            volume
+                .destination
+                .as_ref()
+                .ok_or("missing project probe binding")?
+        } else if op.resume {
+            let source = volume.source.as_ref().ok_or("missing Home source")?;
+            let seed = op
+                .move_seeds
+                .get(role)
+                .ok_or("online project source probe is missing its recorded move seed")?;
+            if !valid_source_probe_seed(op, role, source, seed) {
+                return Err("online project source probe move seed UID or binding changed".into());
+            }
+            seed
         } else {
-            &volume.source
+            volume
+                .source
+                .as_ref()
+                .ok_or("missing project probe binding")?
         };
-        let binding = binding.as_ref().ok_or("missing project probe binding")?;
         if !target || role == "home" {
             volumes.push(json!({"name":role,"persistentVolumeClaim":{"claimName":binding.claim_name,"readOnly":(!target).then_some(true)}}));
         }
@@ -159,9 +210,68 @@ fn probe_pod(
     Ok(pod)
 }
 
+fn valid_source_probe_seed(
+    op: &StorageShrinkOperation,
+    role: &str,
+    source: &WorkspaceHomeVolumeBinding,
+    seed: &WorkspaceHomeVolumeBinding,
+) -> bool {
+    let other = if role == "home" { "temporary" } else { "home" };
+    !seed.claim_name.is_empty()
+        && !seed.claim_uid.is_empty()
+        && seed.claim_name == seed_claim_name(op, role)
+        && seed.namespace == source.namespace
+        && seed.capacity_gib == source.capacity_gib
+        && seed.claim_name != source.claim_name
+        && seed.claim_uid != source.claim_uid
+        && op.home.destination.as_ref().is_none_or(|destination| {
+            seed.claim_name != destination.claim_name && seed.claim_uid != destination.claim_uid
+        })
+        && op.move_seeds.get(other).is_none_or(|other| {
+            seed.claim_name != other.claim_name && seed.claim_uid != other.claim_uid
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn probe_operation(resume: bool) -> StorageShrinkOperation {
+        use crate::storage::StorageShrinkRequest;
+        let mut op = StorageShrinkOperation::new(
+            uuid::Uuid::now_v7(),
+            StorageShrinkRequest {
+                expected_generation: 1,
+                home_gib: Some(80),
+                temporary_storage_gib: None,
+                reclaim_source: false,
+                move_to: None,
+                upgrade_scratch_runtime: false,
+            },
+            uuid::Uuid::now_v7(),
+            1,
+        );
+        let binding = |name: &str, uid: &str| WorkspaceHomeVolumeBinding {
+            namespace: crate::workspace_runtime::WORKSPACE_NAMESPACE.to_owned(),
+            claim_name: name.into(),
+            claim_uid: uid.into(),
+            capacity_gib: 80,
+        };
+        op.resume = resume;
+        op.home.source = Some(binding("source-home", "uid-source-home"));
+        op.temporary.source = Some(binding("source-tmp", "uid-source-tmp"));
+        op.home.destination = Some(binding("shared", "uid-shared"));
+        op.temporary.destination = op.home.destination.clone();
+        let home_seed = seed_claim_name(&op, "home");
+        let temporary_seed = seed_claim_name(&op, "temporary");
+        op.move_seeds
+            .insert("home".into(), binding(&home_seed, "uid-home-seed"));
+        op.move_seeds.insert(
+            "temporary".into(),
+            binding(&temporary_seed, "uid-temporary-seed"),
+        );
+        op
+    }
 
     #[test]
     fn extended_mapping_is_required_only_when_source_needs_it() {
@@ -217,5 +327,119 @@ mod tests {
                 assert_eq!(mount.sub_path.as_deref(), target.then_some(role));
             }
         }
+    }
+
+    #[test]
+    fn online_source_probe_mounts_recorded_read_only_seeds_and_offline_uses_sources() {
+        let online = probe_operation(true);
+        let home_seed = seed_claim_name(&online, "home");
+        let temporary_seed = seed_claim_name(&online, "temporary");
+        let pod = probe_pod(&online, ObjectMeta::default(), false, "node", "image").unwrap();
+        validate_helper_spec(&pod, &pod).unwrap();
+        let spec = pod.spec.unwrap();
+        assert_eq!(spec.host_users, Some(true));
+        let volumes = spec.volumes.unwrap();
+        assert_eq!(volumes.len(), 2);
+        let claims: Vec<_> = volumes
+            .iter()
+            .map(|volume| {
+                let claim = volume.persistent_volume_claim.as_ref().unwrap();
+                (claim.claim_name.as_str(), claim.read_only)
+            })
+            .collect();
+        assert_eq!(
+            claims,
+            [
+                (home_seed.as_str(), Some(true)),
+                (temporary_seed.as_str(), Some(true)),
+            ]
+        );
+        let mounts = spec.containers[0].volume_mounts.as_ref().unwrap();
+        for (mount, role) in mounts.iter().zip(["home", "temporary"]) {
+            assert_eq!(mount.read_only, Some(true));
+            assert_eq!(mount.mount_path, format!("/{role}-volume"));
+            assert!(mount.sub_path.is_none());
+        }
+
+        let mutations: [fn(&mut StorageShrinkOperation); 11] = [
+            |op| op.move_seeds.get_mut("home").unwrap().claim_uid = "uid-source-home".into(),
+            |op| op.move_seeds.get_mut("home").unwrap().claim_name = "source-home".into(),
+            |op| op.move_seeds.get_mut("home").unwrap().claim_uid = "uid-shared".into(),
+            |op| op.move_seeds.get_mut("home").unwrap().claim_name = "shared".into(),
+            |op| op.move_seeds.get_mut("temporary").unwrap().claim_name = "temporary-seed".into(),
+            |op| op.move_seeds.get_mut("temporary").unwrap().claim_uid = "uid-home-seed".into(),
+            |op| op.move_seeds.get_mut("temporary").unwrap().capacity_gib = 79,
+            |op| op.move_seeds.get_mut("temporary").unwrap().namespace = "other".into(),
+            |op| {
+                op.move_seeds
+                    .get_mut("temporary")
+                    .unwrap()
+                    .claim_uid
+                    .clear()
+            },
+            |op| {
+                op.move_seeds.remove("temporary");
+            },
+            |op| op.move_seeds.get_mut("home").unwrap().claim_uid = "uid-temporary-seed".into(),
+        ];
+        for mutate in mutations {
+            let mut invalid = online.clone();
+            mutate(&mut invalid);
+            assert!(probe_pod(&invalid, ObjectMeta::default(), false, "node", "image").is_err());
+        }
+
+        let offline = probe_operation(false);
+        let pod = probe_pod(&offline, ObjectMeta::default(), false, "node", "image").unwrap();
+        let volumes = pod.spec.unwrap().volumes.unwrap();
+        let claims: Vec<_> = volumes
+            .iter()
+            .map(|volume| {
+                let claim = volume.persistent_volume_claim.as_ref().unwrap();
+                (claim.claim_name.as_str(), claim.read_only)
+            })
+            .collect();
+        assert_eq!(
+            claims,
+            [("source-home", Some(true)), ("source-tmp", Some(true)),]
+        );
+    }
+
+    #[test]
+    fn probe_cleanup_requires_only_the_two_exact_probe_uids() {
+        let mut op = probe_operation(false);
+        assert_eq!(
+            KubernetesCoordinator::project_probe_helpers_only(&op),
+            Ok(false)
+        );
+        let source = probe_name(&op, false);
+        let target = probe_name(&op, true);
+        let genuine = format!("move-{}-delta-home-import", op.id.simple());
+
+        op.helper_pod_uids
+            .insert(source.clone(), "source-uid".into());
+        assert_eq!(
+            KubernetesCoordinator::project_probe_helpers_only(&op),
+            Ok(true)
+        );
+        op.helper_pod_uids
+            .insert(target.clone(), "target-uid".into());
+        assert_eq!(
+            KubernetesCoordinator::project_probe_helpers_only(&op),
+            Ok(true)
+        );
+
+        op.helper_pod_uids.clear();
+        op.helper_pod_uids
+            .insert(genuine.clone(), "genuine-uid".into());
+        assert_eq!(
+            KubernetesCoordinator::project_probe_helpers_only(&op),
+            Ok(false)
+        );
+
+        op.helper_pod_uids.insert(source, "source-uid".into());
+        assert_eq!(
+            KubernetesCoordinator::project_probe_helpers_only(&op),
+            Err("project ID probes are mixed with move helpers")
+        );
     }
 }
