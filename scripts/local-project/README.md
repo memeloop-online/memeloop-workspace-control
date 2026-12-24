@@ -34,8 +34,13 @@ sudo python3 -I project.py apply  "${args[@]}" --kib 100663296 --inodes 500000
 `relativePath` 拼到已核验的挂载点下，作为**一个**静态 PV 的 `local.path`；
 另行设置节点亲和性和 `Retain`。用 `workspaceUUID`、`projectID`、
 `capacityKiB`、`inodeLimit` 对账。不要把上级目录或记录交给租户。
-`home` 和 `temporary` 初始归 1000:1000，共用两个硬限额（含三个目录本身）。
-工作负载应以非特权身份使用这两个 subPath，不授予更改项目属性或绕过配额的权限。
+`volume` 根目录规范化为 `root:1000`、模式 `02770`，使 kubelet 的
+`fsGroup: 1000`/`OnRootMismatch` 检查根目录后跳过递归；`home` 和 `temporary`
+初始归 `1000:1000`，三个目录共用两个硬限额。`.mwc-projects` 和工作区槽位
+保持 root 所有且组/其他不可写。`verify` 兼容旧版 `root:root 0755` 与 kubelet
+改过的 `root:1000 02775`；显式 `apply` 会幂等规范化为 `root:1000 02770`，
+不改变 inode、配额或父目录权限。工作负载应以非特权身份使用这两个 subPath，
+不授予更改项目属性或绕过配额的权限。
 
 中断后以相同参数重跑 `apply`；仅在成功后交付卷。`verify` 只读检查记录、
 三个目录的身份和继承标志，以及项目计费与限额；不遍历租户文件，也不能发现

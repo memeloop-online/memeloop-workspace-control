@@ -62,6 +62,63 @@ jq -e --arg a "$a" --arg mount "$mount" '
 ' <<<"$identity"
 test "$identity" = "$(project apply "$a" 8192 16)"
 test "$identity" = "$(project verify "$a" 8192 16)"
+
+test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:1000:2770
+test "$(sudo stat -c '%u:%g' "$pv/home")" = 1000:1000
+test "$(sudo stat -c '%u:%g' "$pv/temporary")" = 1000:1000
+test "$(sudo stat -c '%u:%g:%a' "$slot")" = 0:0:700
+test "$(sudo stat -c '%u:%g:%a' "$mount/.mwc-projects")" = 0:0:700
+volume_inode=$(sudo stat -c '%i' "$pv")
+home_inode=$(sudo stat -c '%i' "$pv/home")
+temporary_inode=$(sudo stat -c '%i' "$pv/temporary")
+record=$(sudo jq -c '{workspace,project,limits,inodes}' "$slot/record")
+assert_normalized() {
+  test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:1000:2770
+  test "$(sudo stat -c '%u:%g' "$pv/home")" = 1000:1000
+  test "$(sudo stat -c '%u:%g' "$pv/temporary")" = 1000:1000
+  test "$(sudo stat -c '%u:%g:%a' "$slot")" = 0:0:700
+  test "$(sudo stat -c '%u:%g:%a' "$mount/.mwc-projects")" = 0:0:700
+  test "$(sudo stat -c '%i' "$pv")" = "$volume_inode"
+  test "$(sudo stat -c '%i' "$pv/home")" = "$home_inode"
+  test "$(sudo stat -c '%i' "$pv/temporary")" = "$temporary_inode"
+  test "$(sudo jq -c '{workspace,project,limits,inodes}' "$slot/record")" = "$record"
+  test "$(sudo repquota -Pnv -O csv "$mount" |
+    awk -F, '$1=="#20002" {print $6 ":" $10}')" = 8192:16
+}
+
+# Verify accepts prior provisioned roots read-only; explicit apply normalizes
+# them without changing inodes, quotas or the root-only parent directories.
+sudo chown 0:0 "$pv"
+sudo chmod 00755 "$pv"
+test "$identity" = "$(project verify "$a" 8192 16)"
+test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:0:755
+test "$identity" = "$(project apply "$a" 8192 16)"
+assert_normalized
+sudo chown 0:1000 "$pv"
+sudo chmod 2775 "$pv"
+test "$identity" = "$(project verify "$a" 8192 16)"
+test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:1000:2775
+test "$identity" = "$(project apply "$a" 8192 16)"
+assert_normalized
+sudo chown 0:1000 "$pv"
+sudo chmod 00755 "$pv"
+test "$identity" = "$(project verify "$a" 8192 16)"
+test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:1000:755
+test "$identity" = "$(project apply "$a" 8192 16)"
+assert_normalized
+volume_ctime=$(sudo stat -c '%z' "$pv")
+test "$identity" = "$(project apply "$a" 8192 16)"
+test "$(sudo stat -c '%z' "$pv")" = "$volume_ctime"
+assert_normalized
+sudo chmod 0770 "$mount/.mwc-projects"
+reject project apply "$a" 8192 16
+sudo chmod 0700 "$mount/.mwc-projects"
+assert_normalized
+sudo chmod 0770 "$slot"
+reject project apply "$a" 8192 16
+sudo chmod 0700 "$slot"
+assert_normalized
+
 sudo mkdir "$mount/.mwc-projects/$b"
 reject project apply "$b" 8192 16
 sudo rmdir "$mount/.mwc-projects/$b"
@@ -77,10 +134,13 @@ pending() {
 }
 pending '.pending = .limits | .limits = null'
 sudo chattr -p 0 -P "$pv/temporary"
+sudo chown 0:0 "$pv"
+sudo chmod 00755 "$pv"
 reject project verify "$a" 8192 16
 sudo touch "$pv/temporary/keep"
 reject project apply "$a" 8192 16
 sudo test -f "$pv/temporary/keep"
+test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:0:755
 sudo lsattr -pd "$pv/temporary" | awk '$1 != 0 || $2 ~ /P/ {exit 1}'
 sudo unlink "$pv/temporary/keep"
 
@@ -93,6 +153,7 @@ for workspace in "$a" "$b" "$a" "$b"; do
 done
 for pid in "${pids[@]}"; do wait "$pid"; done
 test "$identity" = "$(project verify "$a" 8192 16)"
+assert_normalized
 project verify "$b" 8192 16
 reject project apply "$(uuidgen)" 8192 16
 
