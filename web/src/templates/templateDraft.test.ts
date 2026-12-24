@@ -70,6 +70,23 @@ test("internet-only egress policy round-trips through template YAML", () => {
   assert.equal(templateDraftFromYaml(templateDraftToYaml(draft)).egressPolicy, "internet_only");
 });
 
+test("prepull image flag round-trips through template YAML and is omitted when disabled", () => {
+  const draft = { ...emptyTemplateDraft(), name: "prepull", prepullImage: true };
+  const yaml = templateDraftToYaml(draft);
+  assert.match(yaml, /prepull_image: true/u);
+  assert.deepEqual(templateDraftFromYaml(yaml), draft);
+  assert.doesNotMatch(templateDraftToYaml({ ...draft, prepullImage: false }), /prepull_image/u);
+});
+
+test("prepull image flag only accepts a YAML boolean and defaults to false", () => {
+  const yaml = templateDraftToYaml({ ...emptyTemplateDraft(), name: "prepull", prepullImage: true });
+  assert.equal(templateDraftFromYaml(yaml.replace("  prepull_image: true\n", "")).prepullImage, false);
+  assert.throws(
+    () => templateDraftFromYaml(yaml.replace("  prepull_image: true\n", "  prepull_image: \"false\"\n")),
+    /prepull_image/u,
+  );
+});
+
 test("node pool placement round-trips through template YAML", () => {
   const draft = {
     ...emptyTemplateDraft(),

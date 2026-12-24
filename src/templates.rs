@@ -33,6 +33,9 @@ pub struct WorkspaceTemplateMetadata {
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceTemplateSpec {
     pub image: String,
+    /// Keep the current image cached in the template's enabled node pools.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prepull_image: bool,
     pub access_mode: AccessMode,
     pub resources: Resources,
     pub pod_requests: PodResourceRequest,
@@ -331,6 +334,7 @@ impl WorkspaceTemplateSpec {
             codex_daemon_uid: None,
             workspace_home: "/workspace".to_owned(),
             buildkit: false,
+            prepull_image: false,
             restricted_ssh: false,
             storage_policy: WorkspaceStoragePolicy::default(),
             cluster_access: false,

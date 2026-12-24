@@ -22,6 +22,7 @@ export interface TemplateStoragePolicyDraft {
 export interface TemplateDraft {
   name: string;
   image: string;
+  prepullImage: boolean;
   accessMode: AccessMode;
   cpu: string;
   memory: string;
@@ -54,6 +55,7 @@ const TEMPLATE_FIELD_SCHEMA: TemplateFieldSchema = {
   metadata: { name: null },
   spec: {
     image: null,
+    prepull_image: null,
     access_mode: null,
     resources: {
       cpu_millis: null,
@@ -106,6 +108,7 @@ export function emptyTemplateDraft(): TemplateDraft {
   return {
     name: "",
     image: "",
+    prepullImage: false,
     accessMode: "internal",
     cpu: "2000",
     memory: "4096",
@@ -148,6 +151,7 @@ export function templateDraftToYaml(draft: TemplateDraft): string {
 
   const spec: Record<string, unknown> = {
     image: draft.image,
+    ...(draft.prepullImage ? { prepull_image: true } : {}),
     access_mode: draft.accessMode,
     resources: { cpu_millis: cpu, memory_mib: memory, gpu_count: gpu, disk_gib: disk },
     pod_requests: { cpu_millis: requestCpu, memory_mib: requestMemory },
@@ -215,6 +219,7 @@ export function templateDraftFromYaml(yaml: string): TemplateDraft {
   return {
     name: String(metadata.name),
     image: String(spec.image ?? ""),
+    prepullImage: parsePrepullImage(spec.prepull_image),
     accessMode: spec.access_mode === "public" ? "public" : "internal",
     cpu: numberText(resources.cpu_millis),
     memory: numberText(resources.memory_mib),
@@ -297,6 +302,14 @@ function parseStoragePolicy(value: unknown): WorkspaceStoragePolicy {
     temporary_storage_gib: Number(policy.temporary_storage_gib ?? DEFAULT_STORAGE_POLICY.temporary_storage_gib),
     use_longhorn: useLonghorn ?? DEFAULT_STORAGE_POLICY.use_longhorn,
   };
+}
+
+function parsePrepullImage(value: unknown): boolean {
+  if (value === undefined || value === null) return false;
+  if (typeof value !== "boolean") {
+    throw new Error("Invalid WorkspaceTemplate YAML: prepull_image must be a boolean");
+  }
+  return value;
 }
 
 function requiredRecord(value: unknown): Record<string, unknown> {

@@ -31,12 +31,12 @@ interface Props {
   api: ApiClient;
   organizationId: string;
   templates: WorkspaceTemplate[];
-  canGrantClusterAccess: boolean;
+  canManageSystem: boolean;
   onRefresh: () => Promise<void>;
   onError: (message: string) => void;
 }
 
-export function TemplateEditor({ api, organizationId, templates, canGrantClusterAccess, onRefresh, onError }: Props) {
+export function TemplateEditor({ api, organizationId, templates, canManageSystem, onRefresh, onError }: Props) {
   const { t } = useI18n();
   const styles = useAdminStyles();
   const manageButtonRef = useRef<HTMLButtonElement>(null);
@@ -199,7 +199,7 @@ export function TemplateEditor({ api, organizationId, templates, canGrantCluster
           </TabList>
           {mode === "yaml" ? <Field label={t("templateYaml")} hint={t("templateYamlHelp")}>
             <Textarea className={styles.yaml} spellCheck={false} value={yamlText} onChange={(event) => setYamlText(event.target.value)} />
-          </Field> : <TemplateForm draft={draft} setDraft={setDraft} canGrantClusterAccess={canGrantClusterAccess} nodePools={nodePools} nodePoolsError={nodePoolsError} saving={saving} t={t} styles={styles} />}
+          </Field> : <TemplateForm draft={draft} setDraft={setDraft} canManageSystem={canManageSystem} nodePools={nodePools} nodePoolsError={nodePoolsError} saving={saving} t={t} styles={styles} />}
           <AdminToolbar action={<div className={styles.actions}>
             <Button ref={manageButtonRef} type="button" disabled={!selected || saving} onClick={() => setManagingInjections(true)}>{t("manageTemplateInjections")}</Button>
             {selected && <Button type="button" appearance="secondary" disabled={saving} onClick={startNew}>{t("cancel")}</Button>}

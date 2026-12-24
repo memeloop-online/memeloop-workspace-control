@@ -124,7 +124,7 @@ pub(super) async fn create_template(
         return Err(ApiError::Forbidden);
     }
     let document = parse_template_yaml(&command.yaml)?;
-    if document.spec.cluster_access && !actor.may_manage_system() {
+    if (document.spec.cluster_access || document.spec.prepull_image) && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
     state.check_workspace_cluster_access(document.spec.cluster_access)?;
@@ -183,7 +183,14 @@ pub(super) async fn replace_template(
         return Err(ApiError::Forbidden);
     }
     let document = parse_template_yaml(&request.yaml)?;
-    if document.spec.cluster_access && !actor.may_manage_system() {
+    if (document.spec.cluster_access
+        || document.spec.prepull_image != current.template.prepull_image
+        || (document.spec.prepull_image
+            && (document.spec.image != current.template.image
+                || document.spec.buildkit != current.template.buildkit
+                || document.spec.placement != current.template.placement)))
+        && !actor.may_manage_system()
+    {
         return Err(ApiError::Forbidden);
     }
     state.check_workspace_cluster_access(document.spec.cluster_access)?;
@@ -241,7 +248,8 @@ pub(super) async fn delete_template(
         });
     if !allowed
         || actor.has_template_restriction()
-        || current.template.cluster_access && !actor.may_manage_system()
+        || (current.template.cluster_access || current.template.prepull_image)
+            && !actor.may_manage_system()
     {
         return Err(ApiError::Forbidden);
     }

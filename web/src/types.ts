@@ -210,6 +210,8 @@ export interface WorkspaceTemplate {
   organization_id: string | null;
   name: string;
   image: string;
+  /** Whether allowed node pools cache the template image; omitted values default to false. */
+  prepull_image?: boolean;
   access_mode: AccessMode;
   resources: Resources;
   pod_requests: PodResourceRequest;

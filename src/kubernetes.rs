@@ -61,3 +61,4 @@ pub const STORAGE_ROLE_LABEL: &str = "workspace.memeloop.dev/storage-role";
 pub const TEMPLATE_ID_LABEL: &str = "workspace.memeloop.dev/template-id";
 const COMPONENT_LABEL: &str = "app.kubernetes.io/component";
 const MANAGED_BY_LABEL: &str = "app.kubernetes.io/managed-by";
+pub mod prepull;
