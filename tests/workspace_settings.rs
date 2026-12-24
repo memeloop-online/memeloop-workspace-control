@@ -16,6 +16,7 @@ fn update(workspace: &Workspace, cpu_millis: u64) -> WorkspaceSettingsUpdate {
         cpu_millis,
         memory_mib: workspace.template.resources.memory_mib,
         gpu_count: workspace.template.resources.gpu_count,
+        buildkit: None,
         expected_generation: workspace.generation,
         allow_live_memory_increase: false,
         actor_user_id: workspace.owner_id,
@@ -324,11 +325,58 @@ async fn exercise(database: Database) {
         assert_eq!(snapshot(&database, updated.id).await, updated_yaml);
         assert_eq!(database.job_counts().await.unwrap().pending, jobs + 1);
     }
-    let starting = database
-        .request_workspace_action(updated.id, WorkspaceAction::Start, user.user_id, 25)
+    // Unspecified BuildKit keeps the snapshot value. A pure BuildKit switch still
+    // rolls the generation and enqueues reconciliation, but must not re-run quota
+    // admission after the quota has been lowered below the current resources.
+    let lowered = QuotaResources {
+        cpu_millis: 1_000,
+        ..quota
+    };
+    database
+        .set_organization_quota(organization.id, lowered, 25)
         .await
         .unwrap();
-    assert_eq!(starting.template, expected);
+    database
+        .set_user_quota(user.user_id, lowered, 25)
+        .await
+        .unwrap();
+    let mut infeasible = update(&updated, 3_000);
+    infeasible.name = "Quota still applies to resources".to_owned();
+    assert!(matches!(
+        database
+            .update_workspace_settings(updated.id, infeasible)
+            .await,
+        Err(StorageError::Quota(_))
+    ));
+    let unchanged = database
+        .update_workspace_settings(
+            updated.id,
+            update(&updated, updated.template.resources.cpu_millis),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unchanged.template, updated.template);
+    assert_eq!(unchanged.generation, updated.generation);
+    let mut buildkit = update(&unchanged, unchanged.template.resources.cpu_millis);
+    buildkit.buildkit = Some(!updated.template.buildkit);
+    let switched = database
+        .update_workspace_settings(unchanged.id, buildkit)
+        .await
+        .unwrap();
+    assert_eq!(switched.generation, unchanged.generation + 1);
+    assert_eq!(switched.template.buildkit, !updated.template.buildkit);
+    assert_eq!(database.job_counts().await.unwrap().pending, jobs + 2);
+    assert_eq!(
+        WorkspaceTemplateDocument::parse(&snapshot(&database, updated.id).await)
+            .unwrap()
+            .spec,
+        switched.template
+    );
+    let starting = database
+        .request_workspace_action(switched.id, WorkspaceAction::Start, user.user_id, 26)
+        .await
+        .unwrap();
+    assert_eq!(starting.template, switched.template);
 }
 
 #[tokio::test]

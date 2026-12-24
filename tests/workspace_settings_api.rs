@@ -184,6 +184,95 @@ fn request(token: &str, workspace: &Workspace, key: &str, input: &Value) -> Requ
         .unwrap()
 }
 
+#[tokio::test]
+async fn stopped_workspace_can_switch_buildkit_and_omission_preserves_it() {
+    let (app, database, workspace) = app(false).await;
+    let jobs = job_count(&database, &workspace).await;
+    let unchanged = settings(
+        &workspace,
+        "BuildKit unchanged",
+        workspace.template.resources.cpu_millis,
+    );
+    let (status, response) = body(
+        app.clone()
+            .oneshot(request(
+                ADMIN_TOKEN,
+                &workspace,
+                "buildkit-unchanged",
+                &unchanged,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["workspace"]["generation"], workspace.generation);
+    assert_eq!(
+        response["workspace"]["buildkit"],
+        json!(workspace.template.buildkit)
+    );
+    assert_eq!(job_count(&database, &workspace).await, jobs);
+
+    let current = database.get_workspace(workspace.id).await.unwrap();
+    let mut switched = settings(
+        &current,
+        "BuildKit disabled",
+        current.template.resources.cpu_millis,
+    );
+    switched["buildkit"] = json!(!current.template.buildkit);
+    let (status, response) = body(
+        app.clone()
+            .oneshot(request(
+                ADMIN_TOKEN,
+                &workspace,
+                "buildkit-switch",
+                &switched,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["workspace"]["generation"], current.generation + 1);
+    assert_eq!(
+        response["workspace"]["buildkit"],
+        json!(!current.template.buildkit)
+    );
+    assert_eq!(job_count(&database, &workspace).await, jobs + 1);
+    let persisted = database.get_workspace(workspace.id).await.unwrap();
+    assert_eq!(persisted.template.buildkit, !current.template.buildkit);
+}
+
+#[tokio::test]
+async fn ready_workspace_cannot_change_buildkit() {
+    let (app, database, workspace) = app(true).await;
+    let jobs = job_count(&database, &workspace).await;
+    let mut switched = settings(
+        &workspace,
+        "Must not persist",
+        workspace.template.resources.cpu_millis,
+    );
+    switched["buildkit"] = json!(!workspace.template.buildkit);
+    let ready_switch = switched.clone();
+    let (status, response) = body(
+        app.oneshot(request(
+            ADMIN_TOKEN,
+            &workspace,
+            "ready-buildkit-conflict",
+            &ready_switch,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{response}");
+    assert_eq!(
+        database.get_workspace(workspace.id).await.unwrap(),
+        workspace
+    );
+    assert_eq!(job_count(&database, &workspace).await, jobs);
+}
+
 async fn body(response: axum::response::Response) -> (StatusCode, Value) {
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();

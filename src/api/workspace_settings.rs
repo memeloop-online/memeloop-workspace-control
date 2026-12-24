@@ -28,6 +28,9 @@ pub(super) struct UpdateWorkspaceSettingsRequest {
     pub memory_mib: u64,
     pub gpu_count: u32,
     pub expected_generation: u64,
+    /// Stopped workspaces can enable or disable BuildKit; omission preserves it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buildkit: Option<bool>,
 }
 
 #[utoipa::path(
@@ -94,6 +97,7 @@ pub(super) async fn update(
                 cpu_millis: request.cpu_millis,
                 memory_mib: request.memory_mib,
                 gpu_count: request.gpu_count,
+                buildkit: request.buildkit,
                 expected_generation: request.expected_generation,
                 allow_live_memory_increase: state.workspace_live_memory_resize_supported(),
                 actor_user_id: actor.user_id,
