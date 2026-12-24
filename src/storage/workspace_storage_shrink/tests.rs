@@ -46,7 +46,7 @@ async fn native_shared_layout_survives_reload_and_rejects_root_home_adoption() {
     assert!(matches!(
         db.bind_workspace_home_volume(
             ws.id,
-            &binding("legacy", 60),
+            &binding("root-home", 60),
             current.generation,
             admin,
             9,

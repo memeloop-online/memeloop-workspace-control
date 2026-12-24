@@ -175,7 +175,7 @@ fn ensure_state(workspace: &Workspace, update: &BindingUpdate<'_>) -> Result<(),
     } else {
         workspace.state == WorkspaceState::Stopped
     };
-    // Legacy Home adoption mounts the PVC root, not the shared home/ subdirectory.
+    // Home adoption mounts the PVC root, not the shared home/ subdirectory.
     if !permitted_state
         || workspace.generation != update.expected_generation
         || crate::kubernetes::shared_home_scratch_claim(workspace)
