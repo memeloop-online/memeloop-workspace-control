@@ -58,8 +58,14 @@ HTTPS URL:
 
 How it works:
 
+- Copy or bookmark the stable `https_url`, not a one-time launch URL.
+  With `MWC_OIDC_ORIGIN` or, for non-SSO deployments, `MWC_PORT_LOGIN_ORIGIN`
+  set to the HTTPS console origin, opening
+  a link in a fresh browser takes you to MWC for sign-in and access checks,
+  then returns to the mapped path and query. The gateway forwards `Accept`
+  and Fetch Metadata to distinguish page navigation from API requests.
 - Each mapping receives a dedicated hostname
-  `p-<mapping-id>.<portMappingDomain>`, routed by the Higress gateway to a
+  `p-<subdomain>.<portMappingDomain>`, routed by the Higress gateway to a
   ClusterIP Service in front of the workspace. Mappings never use NodePort or
   hostPort.
 - The one-time launch URL performs a single browser exchange and then sets a

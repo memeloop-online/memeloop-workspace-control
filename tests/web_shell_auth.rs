@@ -161,6 +161,10 @@ async fn browser_access_tickets_are_scoped_and_consumed_once() {
     state.set_internal_auth_token(INTERNAL_TOKEN);
     let app = router(Arc::new(state.clone()));
     state.trust_internal_network();
+    let without_login_origin = internal_router(Arc::new(state.clone()));
+    state
+        .set_port_login_origin("https://mwc.example.com")
+        .unwrap();
     let internal_app = internal_router(Arc::new(state));
 
     let response = app
@@ -224,6 +228,7 @@ async fn browser_access_tickets_are_scoped_and_consumed_once() {
     let mapping_host = mapping.hostname("apps.example.com");
     let port_request = |uri: &str, cookie: Option<&str>| {
         let mut request = Request::get("/api/v1/internal/port-mappings/authorize")
+            .header("x-forwarded-method", "GET")
             .header("x-forwarded-host", &mapping_host)
             .header("x-forwarded-uri", uri);
         if let Some(cookie) = cookie {
@@ -238,7 +243,74 @@ async fn browser_access_tickets_are_scoped_and_consumed_once() {
         .unwrap();
     assert_eq!(denied.status(), StatusCode::UNAUTHORIZED);
 
+    let mut navigation = port_request("/docs/a?x=one%20two&y=1", None);
+    let mut unconfigured = port_request("/", None);
+    unconfigured
+        .headers_mut()
+        .insert("accept", "text/html".parse().unwrap());
+    assert_eq!(
+        without_login_origin
+            .oneshot(unconfigured)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::UNAUTHORIZED
+    );
+    navigation
+        .headers_mut()
+        .insert("accept", "text/html,application/xhtml+xml".parse().unwrap());
+    navigation
+        .headers_mut()
+        .insert("sec-fetch-mode", "navigate".parse().unwrap());
+    let login = internal_app.clone().oneshot(navigation).await.unwrap();
+    assert_eq!(login.status(), StatusCode::SEE_OTHER);
+    assert_eq!(login.headers()["cache-control"], "no-store");
+    assert_eq!(
+        login.headers()["location"],
+        format!(
+            "https://mwc.example.com/#mwc-port={}&workspace={}&next=%2Fdocs%2Fa%3Fx%3Done%2520two%26y%3D1",
+            mapping.id, workspace.id
+        )
+    );
+    for (key, value) in [
+        ("sec-fetch-mode", "cors"),
+        ("x-forwarded-method", "POST"),
+        ("sec-fetch-dest", "iframe"),
+        ("accept", "application/json,text/html;q=0"),
+    ] {
+        let mut request = port_request("/", None);
+        request
+            .headers_mut()
+            .insert("accept", "text/html".parse().unwrap());
+        request.headers_mut().insert(key, value.parse().unwrap());
+        assert_eq!(
+            internal_app
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     let bootstrap_uri = format!("/_mwc/bootstrap?ticket={}", mapping_ticket.ticket);
+    for bad in [
+        "%2F%2Fevil.example",
+        "%2F%5Cevil.example",
+        "https%3A%2F%2Fevil.example",
+        "%2F%0D%0A",
+    ] {
+        let request = port_request(&format!("{bootstrap_uri}&next={bad}"), None);
+        assert_eq!(
+            internal_app
+                .clone()
+                .oneshot(request)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     let unknown_host = internal_app
         .clone()
         .oneshot(
@@ -253,11 +325,14 @@ async fn browser_access_tickets_are_scoped_and_consumed_once() {
     assert_eq!(unknown_host.status(), StatusCode::UNAUTHORIZED);
     let bootstrap = internal_app
         .clone()
-        .oneshot(port_request(&bootstrap_uri, None))
+        .oneshot(port_request(
+            &format!("{bootstrap_uri}&next=%2Fdocs%2Fa%3Fx%3D1"),
+            None,
+        ))
         .await
         .unwrap();
     assert_eq!(bootstrap.status(), StatusCode::SEE_OTHER);
-    assert_eq!(bootstrap.headers()["location"], "/");
+    assert_eq!(bootstrap.headers()["location"], "/docs/a?x=1");
     let cookie = bootstrap.headers()["set-cookie"]
         .to_str()
         .unwrap()
@@ -266,6 +341,20 @@ async fn browser_access_tickets_are_scoped_and_consumed_once() {
         .unwrap()
         .to_owned();
     assert!(cookie.starts_with("__Host-mwc-port-session="));
+    let another = database
+        .issue_port_mapping_ticket(&mapping, user.user_id, now)
+        .await
+        .unwrap();
+    let fresh = internal_app
+        .clone()
+        .oneshot(port_request(
+            &format!("/_mwc/bootstrap?ticket={}", another.ticket),
+            Some(&cookie),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(fresh.status(), StatusCode::SEE_OTHER);
+    assert_eq!(fresh.headers()["location"], "/");
 
     let replay = internal_app
         .clone()

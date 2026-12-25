@@ -363,6 +363,8 @@ fn app_state(
                 })?,
             )
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error))?;
+    } else if let Ok(origin) = std::env::var("MWC_PORT_LOGIN_ORIGIN") {
+        state.set_port_login_origin(&origin)?;
     }
     if diagnostics_enabled {
         state.enable_diagnostics();

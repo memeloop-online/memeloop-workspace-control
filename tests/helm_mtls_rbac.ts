@@ -33,6 +33,17 @@ for (const rendered of [enabled, disabled]) {
     match_rule_path: "/",
     match_rule_type: "prefix",
   }], "custom mapping labels require authentication without intercepting other services sharing the suffix");
+  const service = rule.config.http_service;
+  assert.equal(service.endpoint_mode, "forward_auth", "Higress must supply the original X-Forwarded-Method");
+  assert.deepEqual(service.authorization_request.allowed_headers,
+    ["cookie", "accept", "sec-fetch-mode", "sec-fetch-dest"].map((exact) => ({ exact })));
+  assert.deepEqual(service.authorization_response.allowed_client_headers,
+    ["content-type", "set-cookie", "location", "cache-control", "referrer-policy"].map((exact) => ({ exact })));
+
+  const controlPlane = rendered.flatMap((document) => document.spec?.template?.spec?.containers ?? [])
+    .find((container) => container.name === "control-plane");
+  assert.equal(controlPlane?.env.find((entry) => entry.name === "MWC_PORT_LOGIN_ORIGIN")?.value,
+    "https://workspaces.example.com");
 }
 for (const document of [...enabled, ...disabled]) {
   if (document.kind === "ClusterRole") {

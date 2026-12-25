@@ -84,11 +84,16 @@ spec:
             with_request_body: false
             allowed_headers:
               - exact: cookie
+              - exact: accept
+              - exact: sec-fetch-mode
+              - exact: sec-fetch-dest
           authorization_response:
             allowed_client_headers:
               - exact: content-type
               - exact: set-cookie
               - exact: location
+              - exact: cache-control
+              - exact: referrer-policy
 {{- end }}
 {{- if .Values.public.apiDomain }}
 ---
