@@ -1,0 +1,40 @@
+# Example only. Install supply.py with the existing-claim versions of provision.py
+# and project.py in a root-owned directory. Replace all site-specific values.
+# Linux root is for ext4 project quotas, NOT a Kubernetes administrator.
+# Use a separate, root-only, self-contained kubeconfig per node. Client cert CN:
+# mwc-supply:mwc-dev:memeloop-workspace-control:chenhouse (no privileged groups).
+# Namespace Role: list pods, get/list PVCs, get apps/statefulsets.
+# ClusterRole: get only the named namespace, node and storageclass (resourceNames
+# per resource); get/create PVs. Also allow selfsubjectreviews and
+# selfsubjectaccessreviews (normally system:basic-user). No update/delete rights.
+# RBAC cannot restrict PV create by fields. Require admission to constrain PVs to
+# this class, node, ext4 path, Retain and claimRef/UID. Restrict workload writes
+# to trusted controllers and enforce hostUsers:false for ALL writers, even later.
+# Use the existing filesystem's UUID and reserved ID range. Blocks follow the
+# Home request; choose inodes/GiB for this filesystem and keep it stable on retry.
+[Unit]
+Description=Supply retained local MWC projects for scheduled Home claims
+Wants=network-online.target
+After=network-online.target
+RequiresMountsFor=/srv/mwc-projects
+
+[Service]
+Type=exec
+User=root
+UMask=0077
+LoadCredential=kubeconfig:/etc/mwc-project-supply/chenhouse.kubeconfig
+ExecStart=/usr/bin/python3 -I /opt/mwc/local-project/supply.py \
+    --kubeconfig %d/kubeconfig --namespace memeloop-workspace-control \
+    --installation-id mwc-dev --node chenhouse --storage-class mwc-local-project \
+    --mount /srv/mwc-projects --filesystem-uuid 00000000-0000-0000-0000-000000000000 \
+    --range 20000 29999 --inodes-per-gib 65536 --tenant-userns
+Restart=on-failure
+RestartSec=15s
+NoNewPrivileges=yes
+ProtectHome=yes
+ProtectSystem=strict
+ReadWritePaths=/srv/mwc-projects
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target
