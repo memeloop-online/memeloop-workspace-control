@@ -1,0 +1,15 @@
+# Non-default class for MWC single-volume workspaces only. List only nodes with
+# a matching supply service, ext4 prjquota and user-namespace support.
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: mwc-local-project
+provisioner: workspace.memeloop.dev/local-project
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+allowVolumeExpansion: false
+allowedTopologies:
+  - matchLabelExpressions:
+      - key: kubernetes.io/hostname
+        values:
+          - chenhouse

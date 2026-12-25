@@ -127,3 +127,14 @@ PVC 的 `volumeName`。确认双方 `Bound` 后返回与静态模式相同的 JS
 不会借重试扩容。已有 PV 必须与记录、路径、节点和绑定一致。原 PVC 被替换、
 节点改选或身份不符时停止，不把保留目录交给新请求。未发布的分配也不会自动
 清理；若原请求已取消，保留记录和配额供管理员核查，不能直接删除记录复用 ID。
+
+## 节点自动供应（可选）
+
+`supply.py` 只处理选中本节点的待绑定 Home PVC。先按 `mwc-project-supply.service`
+中的权限说明准备节点专用凭据及 PV 准入规则，限定卷路径、节点、存储类、命名空间、
+绑定身份和 Retain 策略。使用实际挂载 UUID、预留项目 ID 区间和 inode 密度替换示例值。
+将三个 Python 脚本置于示例指定的 root 管理目录，配置并启动服务。
+
+`storage-class.example.yaml` 不会改动集群默认类。先验证测试工作区的供应、重试和
+额度，再通过 `workspace.sharedStorageClassByNodePool` 仅为已部署供应器的节点池选择
+`mwc-local-project`。同池所有可调度节点均须能供应该类。存量卷和停机工作区不自动回收。

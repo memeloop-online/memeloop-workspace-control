@@ -18,6 +18,7 @@ jobs:
       - working-directory: scripts/local-project
         run: |
           python3 -m py_compile project.py ci-tenant.py
+          python3 -m unittest test_supply
           shellcheck integration.sh
           sudo apt-get update -qq
           sudo apt-get install -y --no-install-recommends quota
