@@ -93,15 +93,12 @@ fn sshd_set_env_quotes_spaces_and_quotation_marks() {
 }
 
 #[test]
-fn scratch_capacity_does_not_inflate_local_ephemeral_storage_limits() {
+fn workspace_disk_size_never_adds_a_node_storage_eviction_limit() {
     let mut template = template();
     template.storage_policy.temporary_storage_gib = 256;
 
     let limits = WorkspacePod::from_template(&template).resource_limits();
-    assert_eq!(
-        limits.get("ephemeral-storage"),
-        Some(&Quantity("2048Mi".to_owned()))
-    );
+    assert!(!limits.contains_key("ephemeral-storage"));
 }
 
 #[test]
@@ -122,8 +119,7 @@ fn only_explicit_quota_handlers_move_container_budgets_to_scratch() {
             let pod = WorkspacePod::from_template(&template);
             let quota = matches!(runtime, Some("mwc-native" | "mwc-runsc"));
             let limits = pod.resource_limits();
-            let ephemeral = (!quota).then(|| Quantity("2048Mi".to_owned()));
-            assert_eq!(limits.get("ephemeral-storage"), ephemeral.as_ref());
+            assert!(!limits.contains_key("ephemeral-storage"));
             assert_eq!(limits.get("cpu"), Some(&Quantity("1000m".to_owned())));
             assert_eq!(limits.get("memory"), Some(&Quantity("1024Mi".to_owned())));
             assert_eq!(
@@ -161,27 +157,13 @@ fn only_explicit_quota_handlers_move_container_budgets_to_scratch() {
                     let path = mount.sub_path.as_deref().unwrap_or("");
                     assert_eq!(path == "data" || path.starts_with("data/"), quota);
                 }
-                if quota {
-                    assert!(
-                        !container
-                            .resources
-                            .as_ref()
-                            .and_then(|r| r.limits.as_ref())
-                            .is_some_and(|limits| limits.contains_key("ephemeral-storage"))
-                    );
-                } else if container.name == "buildkitd" {
-                    assert_eq!(
-                        container
-                            .resources
-                            .as_ref()
-                            .unwrap()
-                            .limits
-                            .as_ref()
-                            .unwrap()
-                            .get("ephemeral-storage"),
-                        Some(&Quantity("1Gi".to_owned()))
-                    );
-                }
+                assert!(
+                    !container
+                        .resources
+                        .as_ref()
+                        .and_then(|r| r.limits.as_ref())
+                        .is_some_and(|limits| limits.contains_key("ephemeral-storage"))
+                );
             }
         }
     }

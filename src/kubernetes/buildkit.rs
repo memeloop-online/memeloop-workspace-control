@@ -1,14 +1,12 @@
-use std::collections::BTreeMap;
-
-use k8s_openapi::{
-    api::core::v1::{
-        AppArmorProfile, Container, EnvVar, ExecAction, Probe, ResourceRequirements,
-        SeccompProfile, SecurityContext, VolumeMount,
-    },
-    apimachinery::pkg::api::resource::Quantity,
+use k8s_openapi::api::core::v1::{
+    AppArmorProfile, Container, EnvVar, ExecAction, Probe, ResourceRequirements, SeccompProfile,
+    SecurityContext, VolumeMount,
 };
 
-use super::{resource_helpers::mount, workspace_pod::WorkspacePod};
+use super::{
+    resource_helpers::mount,
+    workspace_pod::{WorkspacePod, quantities},
+};
 
 pub(super) const ENDPOINT: &str = "tcp://127.0.0.1:1234";
 pub(super) const SCRATCH_VOLUME: &str = "workspace-scratch";
@@ -90,11 +88,11 @@ pub(super) fn container(pod: WorkspacePod<'_>, image: &str) -> Option<Container>
         }),
         resources: Some(ResourceRequirements {
             requests: Some(quantities(
-                &format!("{cpu_request_millis}m"),
+                format!("{cpu_request_millis}m"),
                 "512Mi",
-                "256Mi",
+                Some("256Mi".to_owned()),
             )),
-            limits: Some(quantities("4", "4Gi", "1Gi")),
+            limits: Some(quantities("4", "4Gi", None)),
             ..ResourceRequirements::default()
         }),
         volume_mounts: Some(mounts),
@@ -111,17 +109,6 @@ fn cache_mount(path: &str, sub_path: &str) -> VolumeMount {
         read_only: Some(false),
         ..VolumeMount::default()
     }
-}
-
-fn quantities(cpu: &str, memory: &str, ephemeral: &str) -> BTreeMap<String, Quantity> {
-    BTreeMap::from([
-        ("cpu".to_owned(), Quantity(cpu.to_owned())),
-        ("memory".to_owned(), Quantity(memory.to_owned())),
-        (
-            "ephemeral-storage".to_owned(),
-            Quantity(ephemeral.to_owned()),
-        ),
-    ])
 }
 
 fn env(name: &str, value: &str) -> EnvVar {

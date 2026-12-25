@@ -27,7 +27,7 @@ pub(super) fn injection_env_from(names: &WorkspaceResourceNames) -> Vec<EnvFromS
     ]
 }
 
-pub(super) fn quantities(
+pub(in crate::kubernetes) fn quantities(
     cpu: impl Into<String>,
     memory: impl Into<String>,
     ephemeral: Option<String>,
