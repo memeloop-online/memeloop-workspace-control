@@ -1,4 +1,4 @@
-use std::fmt::Debug;
+use std::{collections::BTreeMap, fmt::Debug};
 
 use k8s_openapi::api::{
     apps::v1::StatefulSet,
@@ -48,6 +48,7 @@ pub struct KubernetesCoordinator {
     pub(super) builder: ResourceBuilder,
     pub(super) workspace_cluster_access: bool,
     storage_move_source_node_snat: bool,
+    shared_storage_class_by_node_pool: BTreeMap<String, String>,
     scratch_fallback: Option<scratch_fallback::ScratchFallback>,
 }
 
@@ -58,6 +59,7 @@ impl KubernetesCoordinator {
             builder,
             workspace_cluster_access: true,
             storage_move_source_node_snat: false,
+            shared_storage_class_by_node_pool: BTreeMap::new(),
             scratch_fallback: None,
         }
     }
@@ -79,6 +81,14 @@ impl KubernetesCoordinator {
 
     pub fn with_storage_move_source_node_snat(mut self, enabled: bool) -> Self {
         self.storage_move_source_node_snat = enabled;
+        self
+    }
+
+    pub fn with_shared_storage_class_by_node_pool(
+        mut self,
+        classes: BTreeMap<String, String>,
+    ) -> Self {
+        self.shared_storage_class_by_node_pool = classes;
         self
     }
 

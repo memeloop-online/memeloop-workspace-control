@@ -57,7 +57,7 @@ pub enum TtydMtlsConfigError {
     InvalidClientSecretNamespace,
 }
 
-fn valid_dns_subdomain(value: &str) -> bool {
+pub(super) fn valid_dns_subdomain(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 253
         && value.split('.').all(|part| {

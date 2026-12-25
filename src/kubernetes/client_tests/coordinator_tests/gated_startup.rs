@@ -9,6 +9,7 @@ mod bootstrap_conflict;
 mod disabled_identity_overlap;
 mod injection_updates;
 mod namespace_plan_overlap;
+mod pool_storage;
 mod prerequisite_overlap;
 mod route_overlap;
 mod scratch;

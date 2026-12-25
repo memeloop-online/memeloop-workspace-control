@@ -398,9 +398,10 @@ jobs:
             --set sqlite.existingClaim=control-plane-data \
             --set serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,workspace.liveMemoryResize=true \
             --set workspace.storageClassName=home,workspace.scratchStorageClassName=scratch \
+            --set workspace.sharedStorageClassByNodePool.a=home,workspace.sharedStorageClassByNodePool.b=project \
             --set jumpHost.enabled=false \
             --set autoscaling.enabled=false)
-          grep -Fq 'resourceNames: ["home","scratch"]' <<<"${rendered_existing_claim}"
+          grep -Fq 'resourceNames: ["home","scratch","project"]' <<<"${rendered_existing_claim}"
           grep -Fq 'resources: ["pods/resize"]' <<<"${rendered_existing_claim}"
           grep -q '^            claimName: "control-plane-data"$' <<<"${rendered_existing_claim}"
           if grep -q '^  volumeClaimTemplates:$' <<<"${rendered_existing_claim}"; then

@@ -17,6 +17,7 @@ use uuid::Uuid;
 use super::super::{
     DesiredResources, InjectionMaterialization,
     bootstrap_refresh::{RESTRICTED_SSH, WORKSPACE_BOOTSTRAP},
+    shared_home_scratch_claim,
 };
 use super::{
     FIELD_MANAGER, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
@@ -636,6 +637,9 @@ impl KubernetesCoordinator {
         let names = &runtime_names.resources;
         let apply = PatchParams::apply(FIELD_MANAGER);
         let stateful_sets = Api::<StatefulSet>::namespaced(self.client.clone(), namespace_name);
+        let persistent_volume_claims =
+            Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace_name);
+        let pvc_name = names.data_pvc_ordinal_zero();
         let mut stateful_set = desired.clone();
         if let Some(intent) = scratch_start {
             intent.verify_set(existing)?;
@@ -659,6 +663,33 @@ impl KubernetesCoordinator {
             preserve_claim_storage_classes(&mut stateful_set, existing);
             self.preserve_expanded_home_template(workspace, &mut stateful_set, existing)
                 .await?;
+        } else if workspace.home_volume_binding.is_none()
+            && shared_home_scratch_claim(workspace)
+            && !workspace.template.storage_policy.use_longhorn
+            && let Some(class) = self
+                .shared_storage_class_by_node_pool
+                .get(&workspace.node_pool)
+        {
+            // A retained ordinal-zero PVC can outlive its StatefulSet. Its class wins
+            // even while Pending; only seed the pool class on first provisioning.
+            let template = stateful_set
+                .spec
+                .as_mut()
+                .and_then(|spec| spec.volume_claim_templates.as_mut())
+                .and_then(|claims| {
+                    claims.iter_mut().find(|claim| {
+                        claim.metadata.name.as_ref() == Some(&names.data_claim_template)
+                    })
+                })
+                .and_then(|claim| claim.spec.as_mut())
+                .ok_or(ReconcileError::RuntimeIdentityMismatch)?;
+            if let Some(claim) = persistent_volume_claims.get_opt(&pvc_name).await? {
+                self.builder
+                    .verify_delete_ownership(&claim.metadata, workspace_id)?;
+                template.storage_class_name = claim.spec.and_then(|spec| spec.storage_class_name);
+            } else if workspace.state == WorkspaceState::Provisioning {
+                template.storage_class_name = Some(class.clone());
+            }
         }
         self.verify_home_volume_binding(workspace).await?;
         sync_offline_memory_limit(
@@ -686,9 +717,6 @@ impl KubernetesCoordinator {
             }
             return Err(error.into());
         }
-        let persistent_volume_claims =
-            Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace_name);
-        let pvc_name = names.data_pvc_ordinal_zero();
         if workspace.home_volume_binding.is_none()
             && let Some(existing) = persistent_volume_claims.get_opt(&pvc_name).await?
         {
