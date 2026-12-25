@@ -23,6 +23,7 @@ on:
       - '.github/workflows/online-workspace-move.yml'
       - 'tests/online-workspace-move/**'
       - 'src/jobs/storage_move.rs'
+      - 'src/jobs/storage_shrink.rs'
       - 'src/kubernetes/storage_shrink/move_*.rs'
 
 permissions:

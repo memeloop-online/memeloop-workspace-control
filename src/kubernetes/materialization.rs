@@ -33,6 +33,22 @@ impl InjectionMaterialization {
     pub(crate) fn compressed_config_files(&self) -> Result<ConfigMap, MaterializationError> {
         dictionary::compress(&self.file_config_map)
     }
+
+    pub(super) fn is_config_file_key(&self, key: &str) -> bool {
+        let Some(index) = key.strip_prefix("file-").and_then(|s| s.parse().ok()) else {
+            return false;
+        };
+        // File slots use the original resolved order, including environment and secret entries.
+        key == file_data_key(index)
+            && self
+                .provenance
+                .get(index)
+                .is_some_and(|entry| entry.kind == InjectionKind::ConfigFile && !entry.sensitive)
+    }
+}
+
+fn file_data_key(index: usize) -> String {
+    format!("file-{index:04}")
 }
 
 #[derive(Debug, Serialize)]
@@ -150,7 +166,7 @@ impl MaterializedData {
     ) -> Result<(), MaterializationError> {
         let item = &resolved.item;
         validate_absolute_path(&item.target)?;
-        let data_key = format!("file-{index:04}");
+        let data_key = file_data_key(index);
         let use_secret = item.sensitive || item.kind == InjectionKind::SecretFile;
         if use_secret {
             self.secret_files

@@ -1,10 +1,15 @@
 use super::*;
+use crate::injections::{
+    InjectionItem, InjectionKind, InjectionScope, InjectionValue, ResolvedInjection,
+};
 use crate::kubernetes::bootstrap_refresh::{RESTRICTED_SSH, WORKSPACE_BOOTSTRAP};
 
 #[derive(Clone, Copy)]
 enum Recovery {
     Owned,
     Restricted,
+    InjectedFile,
+    MixedFileFields,
     CurrentScript,
     MixedFields,
     ForeignReplacement,
@@ -13,10 +18,12 @@ enum Recovery {
 }
 
 #[tokio::test]
-async fn bootstrap_conflict_recovery_requires_owned_unchanged_config_and_no_other_conflicts() {
+async fn config_conflict_recovery_requires_owned_unchanged_config_and_no_other_conflicts() {
     for recovery in [
         Recovery::Owned,
         Recovery::Restricted,
+        Recovery::InjectedFile,
+        Recovery::MixedFileFields,
         Recovery::CurrentScript,
         Recovery::MixedFields,
         Recovery::ForeignReplacement,
@@ -25,7 +32,7 @@ async fn bootstrap_conflict_recovery_requires_owned_unchanged_config_and_no_othe
     ] {
         let (result, attempts) = reconcile_conflicting_workspace_config(recovery).await;
         match recovery {
-            Recovery::Owned | Recovery::Restricted => {
+            Recovery::Owned | Recovery::Restricted | Recovery::InjectedFile => {
                 result.unwrap();
                 assert_eq!(attempts, 5);
             }
@@ -36,6 +43,7 @@ async fn bootstrap_conflict_recovery_requires_owned_unchanged_config_and_no_othe
             Recovery::OtherField
             | Recovery::StaleVersion
             | Recovery::CurrentScript
+            | Recovery::MixedFileFields
             | Recovery::MixedFields => {
                 assert!(
                     matches!(result, Err(ReconcileError::Kubernetes(kube::Error::Api(status))) if status.code == 409)
@@ -57,16 +65,22 @@ async fn reconcile_conflicting_workspace_config(
     recovery: Recovery,
 ) -> (Result<(), ReconcileError>, usize) {
     let mut workspace = workspace(workspace_id());
-    workspace.state = WorkspaceState::Provisioning;
+    let injected = matches!(recovery, Recovery::InjectedFile | Recovery::MixedFileFields);
+    workspace.state = if injected {
+        WorkspaceState::Restarting
+    } else {
+        WorkspaceState::Provisioning
+    };
     workspace.template.restricted_ssh =
         matches!(recovery, Recovery::Restricted | Recovery::MixedFields);
     let mock = Arc::new(GateMock::default());
     let builder = coordinator(mock.clone()).builder;
-    let name = builder
-        .runtime_names(&workspace)
-        .unwrap()
-        .resources
-        .workspace_config;
+    let names = builder.runtime_names(&workspace).unwrap().resources;
+    let name = if injected {
+        names.files_config_map
+    } else {
+        names.workspace_config
+    };
     let path = format!(
         "/api/v1/namespaces/{}/configmaps/{name}",
         workspace.runtime.namespace()
@@ -85,10 +99,56 @@ async fn reconcile_conflicting_workspace_config(
             Ok(config_response(request, recovery, attempt, &name).await)
         }
     });
-    let result = KubernetesCoordinator::new(kube::Client::new(service, "default"), builder)
-        .reconcile(&workspace)
-        .await;
+    let coordinator = KubernetesCoordinator::new(kube::Client::new(service, "default"), builder);
+    let result = if injected {
+        restart_with_config_files(&coordinator, &workspace).await
+    } else {
+        coordinator.reconcile(&workspace).await
+    };
     (result, attempts.load(Ordering::SeqCst))
+}
+
+async fn restart_with_config_files(
+    coordinator: &KubernetesCoordinator,
+    workspace: &Workspace,
+) -> Result<(), ReconcileError> {
+    let files = (0..=10)
+        .map(|i| ResolvedInjection {
+            source: InjectionScope::User,
+            item: InjectionItem {
+                key: format!("config-{i}"),
+                kind: InjectionKind::ConfigFile,
+                target: format!("/workspace/config-{i}"),
+                value: InjectionValue::Utf8("rolled back".into()),
+                sensitive: false,
+                locked: false,
+                version: 1,
+                file_mode: None,
+                owner: None,
+                group: None,
+                template_selector: None,
+                labels: BTreeMap::new(),
+            },
+        })
+        .collect::<Vec<_>>();
+    let injections = coordinator
+        .builder
+        .materialize_injections(
+            workspace.id,
+            &workspace.short_id,
+            &workspace.runtime,
+            &files,
+        )
+        .unwrap();
+    let identity = coordinator.builder.build(workspace).unwrap().ssh_identity;
+    coordinator
+        .reconcile_with_injections(
+            workspace,
+            &crate::workspaces::ResolvedPlacement::default(),
+            injections,
+            identity,
+        )
+        .await
 }
 
 async fn config_response(
@@ -97,10 +157,10 @@ async fn config_response(
     attempt: usize,
     name: &str,
 ) -> Response<Body> {
-    let (key, script) = if matches!(recovery, Recovery::Restricted | Recovery::MixedFields) {
-        RESTRICTED_SSH
-    } else {
-        WORKSPACE_BOOTSTRAP
+    let (key, expected) = match recovery {
+        Recovery::InjectedFile | Recovery::MixedFileFields => ("file-0010", "rolled back"),
+        Recovery::Restricted | Recovery::MixedFields => RESTRICTED_SSH,
+        _ => WORKSPACE_BOOTSTRAP,
     };
     if matches!(attempt, 0 | 2) {
         assert_eq!(request.method(), Method::GET);
@@ -113,9 +173,9 @@ async fn config_response(
             return config_metadata(name, owner);
         }
         let current = if matches!(recovery, Recovery::CurrentScript) {
-            script
+            expected
         } else {
-            "old script"
+            "manually patched"
         };
         return json_response(
             StatusCode::OK,
@@ -123,7 +183,7 @@ async fn config_response(
                 "apiVersion":"v1", "kind":"ConfigMap",
                 "metadata":{"name":name, "uid":"owned-config-uid", "resourceVersion":"7",
                     "labels":ownership_labels(owner, workspace_id())},
-                "data":{(key):current}
+                "data":{(key):current, "injection-layout":"old layout"}
             }),
         );
     }
@@ -154,17 +214,25 @@ async fn config_response(
         patch["metadata"]["resourceVersion"].as_str(),
         (attempt != 1).then_some("7")
     );
-    assert_eq!(patch["data"][key].as_str(), Some(script));
+    assert_eq!(patch["data"][key].as_str(), Some(expected));
     assert!(patch["data"].get("port-mappings.json").is_none());
 
-    if attempt == 4 && matches!(recovery, Recovery::Owned | Recovery::Restricted) {
+    if attempt == 4
+        && matches!(
+            recovery,
+            Recovery::Owned | Recovery::Restricted | Recovery::InjectedFile
+        )
+    {
         return config_metadata(name, "public-a");
     }
     let causes = if attempt == 4 {
         vec![] // The API rejected the resourceVersion before saving.
     } else {
-        let mut causes =
-            vec![json!({"reason":"FieldManagerConflict", "field":format!(".data.{key}")})];
+        let mut causes = vec![json!({"reason":"FieldManagerConflict",
+            "message":"conflict with \"kubectl-patch\"","field":format!(".data.{key}")})];
+        if attempt == 3 && matches!(recovery, Recovery::MixedFileFields) {
+            causes.push(json!({"reason":"FieldManagerConflict","field":".data.injection-layout"}));
+        }
         if attempt == 3 && matches!(recovery, Recovery::OtherField | Recovery::MixedFields) {
             let unrelated = json!({"reason":"FieldManagerConflict", "field":".data.sshd_config"});
             if matches!(recovery, Recovery::OtherField) {

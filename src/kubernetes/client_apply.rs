@@ -512,40 +512,43 @@ impl KubernetesCoordinator {
                 &desired.ssh_identity,
                 workspace_id,
             ),
-            self.apply_workspace_config(
+            self.apply_generated_config(
                 &config_maps,
                 &names.workspace_config,
                 &desired.workspace_config,
                 workspace_id,
+                ConfigFields::Bootstrap,
             ),
         )?;
         Ok(())
     }
 
-    async fn apply_workspace_config(
+    async fn apply_generated_config(
         &self,
         maps: &Api<ConfigMap>,
         name: &str,
         desired: &ConfigMap,
         workspace_id: Uuid,
-    ) -> Result<(), ReconcileError> {
+        fields: ConfigFields<'_>,
+    ) -> Result<Option<String>, ReconcileError> {
         match self.apply_owned(maps, name, desired, workspace_id).await {
-            Ok(_) => Ok(()),
-            Err(error) if is_bootstrap_conflict(&error, desired, None) => {
+            Err(error) if fields.can_recover(&error, desired, None) => {
                 // Keep the rare recovery future off the joined startup stack.
-                Box::pin(self.recover_bootstrap_field(maps, name, desired, workspace_id)).await
+                Box::pin(self.recover_config_fields(maps, name, desired, workspace_id, fields))
+                    .await
             }
-            Err(error) => Err(error),
+            result => result,
         }
     }
 
-    async fn recover_bootstrap_field(
+    async fn recover_config_fields(
         &self,
         maps: &Api<ConfigMap>,
         name: &str,
         desired: &ConfigMap,
         workspace_id: Uuid,
-    ) -> Result<(), ReconcileError> {
+        fields: ConfigFields<'_>,
+    ) -> Result<Option<String>, ReconcileError> {
         let Some(existing) =
             observe_request(workspace_id, "ConfigMap", name, "get", maps.get_opt(name)).await?
         else {
@@ -577,19 +580,19 @@ impl KubernetesCoordinator {
         .await
         .map_err(ReconcileError::from);
         match checked {
-            Ok(_) => return Ok(()),
-            Err(error) if is_bootstrap_conflict(&error, &desired, Some(&existing)) => {}
+            Ok(applied) => return Ok(applied.metadata.resource_version),
+            Err(error) if fields.can_recover(&error, &desired, Some(&existing)) => {}
             Err(error) => return Err(error),
         }
-        observe_request(
+        let applied = observe_request(
             workspace_id,
             "ConfigMap",
             name,
-            "recover_bootstrap_field",
+            "recover_config_fields",
             maps.patch_metadata(name, &apply.force(), &patch),
         )
         .await?;
-        Ok(())
+        Ok(applied.metadata.resource_version)
     }
 
     async fn apply_workspace_services(
@@ -1005,11 +1008,12 @@ impl KubernetesCoordinator {
                 &materialization.environment_config_map,
                 workspace_id,
             ),
-            self.apply_owned(
+            self.apply_generated_config(
                 &config_maps,
                 &names.files_config_map,
                 file_config_map,
                 workspace_id,
+                ConfigFields::InjectedFiles(materialization),
             ),
         )?;
         // Use server revisions rather than putting hashes of secret values in Pod metadata.
@@ -1056,38 +1060,49 @@ impl KubernetesCoordinator {
     }
 }
 
-fn is_bootstrap_conflict(
-    error: &ReconcileError,
-    desired: &ConfigMap,
-    existing: Option<&ConfigMap>,
-) -> bool {
-    let ReconcileError::Kubernetes(kube::Error::Api(status)) = error else {
-        return false;
-    };
-    status.code == 409
-        && status.details.as_ref().is_some_and(|details| {
-            !details.causes.is_empty()
-                && details.causes.iter().all(|cause| {
-                    let Some(key) = cause.field.strip_prefix(".data.") else {
-                        return false;
-                    };
-                    cause.reason == "FieldManagerConflict"
-                        && [WORKSPACE_BOOTSTRAP.0, RESTRICTED_SSH.0].contains(&key)
-                        && desired
+#[derive(Clone, Copy)]
+enum ConfigFields<'a> {
+    Bootstrap,
+    InjectedFiles(&'a InjectionMaterialization),
+}
+
+impl ConfigFields<'_> {
+    fn can_recover(
+        self,
+        error: &ReconcileError,
+        desired: &ConfigMap,
+        existing: Option<&ConfigMap>,
+    ) -> bool {
+        let ReconcileError::Kubernetes(kube::Error::Api(status)) = error else {
+            return false;
+        };
+        let (Some(details), Some(data)) = (&status.details, &desired.data) else {
+            return false;
+        };
+        status.code == 409
+            && !details.causes.is_empty()
+            && details.causes.iter().all(|cause| {
+                let Some(key) = cause.field.strip_prefix(".data.") else {
+                    return false;
+                };
+                let Some(required) = data.get(key) else {
+                    return false;
+                };
+                let generated = match self {
+                    Self::Bootstrap => [WORKSPACE_BOOTSTRAP.0, RESTRICTED_SSH.0].contains(&key),
+                    Self::InjectedFiles(inputs) => inputs.is_config_file_key(key),
+                };
+                cause.reason == "FieldManagerConflict"
+                    && generated
+                    && existing.is_none_or(|existing| {
+                        existing
                             .data
                             .as_ref()
                             .and_then(|data| data.get(key))
-                            .is_some_and(|required| {
-                                existing.is_none_or(|existing| {
-                                    existing
-                                        .data
-                                        .as_ref()
-                                        .and_then(|data| data.get(key))
-                                        .is_some_and(|current| current != required)
-                                })
-                            })
-                })
-        })
+                            .is_some_and(|current| current != required)
+                    })
+            })
+    }
 }
 
 fn claim_labels_need_update(
