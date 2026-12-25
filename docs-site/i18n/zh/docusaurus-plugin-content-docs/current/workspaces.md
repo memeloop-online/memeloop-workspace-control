@@ -41,7 +41,7 @@ sidebar_position: 3
 | `resources` / `pod_requests` | CPU、内存、GPU 与磁盘配额。 |
 | `workspace_user` / `workspace_home` | 容器内用户与 Home 路径。 |
 | `buildkit` | 启用工作区内 BuildKit 守护进程用于镜像构建。 |
-| `storage_policy.temporary_storage_gib` | 临时存储总容量。 |
+| `storage_policy.temporary_storage_gib` | 临时存储容量（GiB）。`0` 表示与 Home 共享单卷；默认是独立的 10 GiB 临时 PVC。 |
 | `cluster_access` | 工作区是否获得 Kubernetes API 凭据。 |
 | `egress_policy` | 网络出口策略：`unrestricted` 或 `internet_only`。 |
 | `runtime_class_name` | 可选的 Kubernetes RuntimeClass（例如沙箱运行时）。 |
@@ -52,14 +52,34 @@ sidebar_position: 3
 
 ## 存储
 
-MWC 将持久用户数据与可再生数据分离：
+单盘创建页会把模板中的两项容量相加。例如，20 GiB 主目录和 10 GiB 临时空间合并为
+一块 30 GiB 磁盘。通过 API 创建时，将 `resources.disk_gib` 设为总容量，
+`temporary_storage_gib` 设为 `0`。省略覆盖值时沿用模板配置。
 
 - **持久 Home** —— 挂载在模板 `workspace_home` 的持久卷。它在停止/启动后
-  保留，容量独立设置。
+  保留。
 - **临时存储** —— 配置临时 StorageClass 后，`temporary_storage_gib` 成为
-  Pod 持有的通用临时 PVC `workspace-scratch` 的容量请求。所选存储类应提供
-  硬容量约束；容器还保留较小的本地 `ephemeral-storage` 请求与限制，避免
-  可写层或日志压力悄悄消耗 PVC 容量。
+  独立临时卷的容量请求，供 `TMPDIR`、
+  `/tmp`、`/var/tmp`、`/run/lock`、构建产物和跨构建共享的构建缓存使用。
+  默认策略申请独立的 10 GiB PVC；设为 `0` 则改为 Home 与临时数据共享
+  同一个卷，分别以 `home/` 和 `temporary/` 子目录隔离，共享卷在用量
+  汇总和配额中只计量一次。容量由存储类硬性约束。存储类支持扩容时，可在
+  工作区存储设置中不重启扩容。缩容会暂停运行中的工作区复制数据，然后
+  重新启动。额外容量为零的新工作区不能使用双卷缩容和迁移流程。
+  已显式绑定同一源卷的存量工作区支持仅迁移 Home 到项目配额目录。
+
+在标准容器 runtime 上，卷外写入和容器日志占用节点存储。主容器另有独立的
+本地 `ephemeral-storage` request（512 MiB）和 limit（2 GiB）；可选的
+BuildKit sidecar 有自己的 request（256 MiB）和 limit（1 GiB）。即使 Home
+还有空间，超过本地存储上限也可能导致 kubelet 驱逐 Pod。内存超限则可能
+导致进程被终止（OOM）。在配置为 `mwc-native` 或
+`mwc-runsc` 的节点上，工作区可写层和日志改写到其临时盘，容器固定上限
+随之移除。写满该盘的写入只会收到文件系统错误，盘满本身不会驱逐 Pod；
+但节点自身压力（例如镜像文件系统写满）仍可能导致 Kubernetes 驱逐。
+
+后续版本计划移除主容器和 BuildKit 的固定 2 GiB/1 GiB `ephemeral-storage`
+limit，request 仅用于调度。在该版本发布前，上述上限仍然有效；无论变更
+与否，节点磁盘压力都可能驱逐 Pod。
 
 ## 调度与节点池
 
