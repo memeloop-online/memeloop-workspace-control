@@ -114,7 +114,9 @@ api workspaces -H 'Idempotency-Key: move-workspace' -d \
   "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile pub "$dir/client.pub" \
     '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker",
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
-        value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}')" > "$dir/created.json"
+        value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1},
+        {key:"ci-recovery-config",kind:"config_file",target:"/workspace/ci-recovery.conf",
+        value:{encoding:"utf8",value:"ci-recovery-original"},sensitive:false,locked:false,version:1}]}')" > "$dir/created.json"
 id=$(jq -er .workspace.id "$dir/created.json")
 pod="w-$(jq -er .workspace.short_id "$dir/created.json")-0"
 shrink="workspaces/$id/storage-shrink"
@@ -234,6 +236,14 @@ for scenario in "${scenarios[@]}" completed; do
   done
   exec_workspace 'for d in /workspace /tmp; do grep -Fx before "$d/move-marker"; printf "%s\n" "$1" >> "$d/move-marker"; done; sync' sh "$op"
   if [[ $scenario == denied ]]; then
+    # Reproduce a field-manager conflict on the original workspace before
+    # rollback. Modify only the fixture's generated non-secret file slot.
+    files="${pod%-0}-files-config"
+    w get configmap "$files" -o json | jq -e \
+      '.data | with_entries(select(.value == "ci-recovery-original")) | select(length == 1)' \
+      > "$dir/original-injected-files.json"
+    w patch configmap "$files" --type=merge --field-manager=kubectl-patch \
+      -p "$(jq -c '{data:map_values(. + "\n")}' "$dir/original-injected-files.json")"
     # Reject only this operation's final Home exporter. Allow the seed, all
     # source restarts, and all subsequent operations on the same workspace.
     jq -n --arg name "$prefix-delta-home-export" --arg ns "$ns" '
@@ -275,6 +285,10 @@ YAML
   jq -e --arg op "$op" --arg outcome "$outcome" '.id==$op and .phase==$outcome' "$dir/operation.json" >/dev/null
   await_ready
   check_original_ssh "$scenario"
+  if [[ $scenario == denied ]]; then
+    w get configmap "$files" -o json | jq -e --slurpfile original "$dir/original-injected-files.json" \
+      '.data[$original[0] | keys[0]] == "ci-recovery-original"' >/dev/null
+  fi
   printf '%s\n' "$((SECONDS-resumed))" > "$dir/evidence/$scenario-controller-resume-to-ssh-seconds"
   exec_workspace 'for d in /workspace /tmp; do grep -Fx "$1" "$d/move-marker"; done' sh "$op"
   if [[ $outcome == failed ]]; then

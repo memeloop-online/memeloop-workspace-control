@@ -1,6 +1,6 @@
 use crate::{
     jobs::JobHandlerError,
-    kubernetes::{ShrinkPodProof, ShrinkPodStage},
+    kubernetes::{MoveError, ShrinkPodProof, ShrinkPodStage},
     storage::{
         ClaimedJob, NewJob, ShrinkWorkspaceUpdate, StorageError, StorageShrinkOperation,
         StorageShrinkPhase, StorageShrinkVolume,
@@ -12,12 +12,28 @@ use super::{WorkspaceReconcileHandler, job_error, reconcile_error, unix_timestam
 
 #[path = "storage_move.rs"]
 mod storage_move;
+#[cfg(test)]
+#[path = "storage_move_tests.rs"]
+mod storage_move_tests;
 
-pub(super) fn move_observation_error(error: crate::kubernetes::MoveError) -> JobHandlerError {
+pub(super) fn move_observation_error(error: MoveError) -> JobHandlerError {
     if error.retryable_observation() {
         JobHandlerError::Pending(
             "Kubernetes temporarily unavailable while observing the storage move".into(),
         )
+    } else {
+        job_error(error)
+    }
+}
+
+fn cutover_observation_error(
+    operation: &StorageShrinkOperation,
+    error: MoveError,
+) -> JobHandlerError {
+    // handle_storage_shrink checks this durable deadline before every attempt.
+    // A lost PATCH/DELETE response is not a failed observation.
+    if operation.move_cutover_deadline.is_some() && matches!(error, MoveError::Observe(_)) {
+        move_observation_error(error)
     } else {
         job_error(error)
     }
@@ -311,7 +327,7 @@ impl WorkspaceReconcileHandler {
             .coordinator
             .stop_for_storage_shrink(workspace, operation)
             .await
-            .map_err(job_error)?
+            .map_err(|error| cutover_observation_error(operation, error))?
         {
             return pending("waiting for workspace Pod termination and volume exclusivity");
         }
@@ -509,7 +525,7 @@ impl WorkspaceReconcileHandler {
             .coordinator
             .remove_shrink_helpers(workspace, operation)
             .await
-            .map_err(job_error)?
+            .map_err(|error| cutover_observation_error(operation, error))?
         {
             return pending("unmounting copy/verification Pods before the atomic binding exchange");
         }
@@ -536,7 +552,7 @@ impl WorkspaceReconcileHandler {
             .coordinator
             .stop_for_storage_shrink(workspace, operation)
             .await
-            .map_err(job_error)?
+            .map_err(|error| cutover_observation_error(operation, error))?
         {
             return pending("waiting for exclusive offline claims before switching");
         }
@@ -756,12 +772,13 @@ impl WorkspaceReconcileHandler {
             self.coordinator
                 .stop_for_storage_shrink(workspace, operation)
                 .await
+                .map_err(job_error)?
         } else {
             self.coordinator
                 .scratch_runtime_upgrade_offline(workspace, operation)
                 .await
-        }
-        .map_err(job_error)?;
+                .map_err(job_error)?
+        };
         if !offline {
             return pending(
                 "waiting for exclusive access to restore the original temporary layout",

@@ -198,7 +198,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         name: &str,
-    ) -> Result<Option<ShrinkWorkload>, String> {
+    ) -> Result<Option<ShrinkWorkload>, MoveError> {
         let request = axum::http::Request::get(format!(
             "/apis/apps/v1/namespaces/{}/statefulsets/{name}",
             workspace.runtime.namespace()
@@ -208,7 +208,7 @@ impl KubernetesCoordinator {
         let current = match self.client.request::<serde_json::Value>(request).await {
             Ok(current) => current,
             Err(kube::Error::Api(error)) if error.code == 404 => return Ok(None),
-            Err(error) => return Err(safe_error(error)),
+            Err(error) => return Err(MoveError::Observe(error)),
         };
         let set = serde_json::from_value(current.clone()).map_err(safe_error)?;
         Ok(Some(ShrinkWorkload { set, current }))
@@ -218,7 +218,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         apply: &serde_json::Value,
-    ) -> Result<(), String> {
+    ) -> Result<(), MoveError> {
         let name = apply["metadata"]["name"]
             .as_str()
             .ok_or("workspace apply name is missing")?;
@@ -229,7 +229,7 @@ impl KubernetesCoordinator {
                 &Patch::Apply(apply),
             )
             .await
-            .map_err(safe_error)?;
+            .map_err(MoveError::Write)?;
         Ok(())
     }
 
@@ -1003,7 +1003,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, MoveError> {
         let names = self
             .builder
             .runtime_names(workspace)
@@ -1046,7 +1046,7 @@ impl KubernetesCoordinator {
         let pod = pods
             .get_opt(&names.pod_ordinal_zero())
             .await
-            .map_err(safe_error)?;
+            .map_err(MoveError::Observe)?;
         if let Some(pod) = &pod {
             self.shrink_owned(&pod.metadata, workspace)?;
         }
@@ -1055,7 +1055,7 @@ impl KubernetesCoordinator {
             workspace.runtime.namespace(),
         );
         for binding in operation.source_bindings() {
-            let claim = self.shrink_claim(workspace, binding, true).await?;
+            let claim = self.observe_shrink_claim(workspace, binding, true).await?;
             for owner in claim.metadata.owner_references.iter().flatten() {
                 let valid_pod = owner.kind == "Pod"
                     && pod.as_ref().is_some_and(|pod| {
@@ -1070,11 +1070,11 @@ impl KubernetesCoordinator {
                 if !valid_pod && !valid_set {
                     return Err(
                         "source claim has an unrelated owner; refusing to change GC ownership"
-                            .to_owned(),
+                            .into(),
                     );
                 }
             }
-            claims.patch(&binding.claim_name, &PatchParams::default(), &Patch::Merge(&json!({"metadata": {"uid": binding.claim_uid, "resourceVersion": claim.metadata.resource_version, "ownerReferences": [], "annotations": {"workspace.memeloop.dev/retained-storage-shrink": operation.id.to_string()}}}))).await.map_err(safe_error)?;
+            claims.patch(&binding.claim_name, &PatchParams::default(), &Patch::Merge(&json!({"metadata": {"uid": binding.claim_uid, "resourceVersion": claim.metadata.resource_version, "ownerReferences": [], "annotations": {"workspace.memeloop.dev/retained-storage-shrink": operation.id.to_string()}}}))).await.map_err(MoveError::Write)?;
         }
         Ok(true)
     }
@@ -1083,7 +1083,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, MoveError> {
         let names = self
             .builder
             .runtime_names(workspace)
@@ -1115,14 +1115,14 @@ impl KubernetesCoordinator {
                 return Ok(false);
             }
             for binding in operation.source_bindings() {
-                let claim = self.shrink_claim(workspace, binding, true).await?;
+                let claim = self.observe_shrink_claim(workspace, binding, true).await?;
                 if claim
                     .metadata
                     .owner_references
                     .as_ref()
                     .is_some_and(|owners| !owners.is_empty())
                 {
-                    return Err("source claim regained a GC owner; refusing to stop".to_owned());
+                    return Err("source claim regained a GC owner; refusing to stop".into());
                 }
             }
             if set.spec.as_ref().and_then(|spec| spec.replicas) != Some(0) {
@@ -1131,7 +1131,8 @@ impl KubernetesCoordinator {
                 return Ok(false);
             }
         }
-        self.migration_claims_detached(workspace, operation).await
+        self.observe_migration_claims_detached(workspace, operation)
+            .await
     }
 
     async fn migration_claims_detached(
@@ -1139,11 +1140,21 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<bool, String> {
+        Ok(self
+            .observe_migration_claims_detached(workspace, operation)
+            .await?)
+    }
+
+    async fn observe_migration_claims_detached(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, MoveError> {
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let list = pods
             .list(&ListParams::default())
             .await
-            .map_err(safe_error)?;
+            .map_err(MoveError::Observe)?;
         for pod in list.items {
             let is_helper = pod
                 .metadata
@@ -1179,9 +1190,7 @@ impl KubernetesCoordinator {
                 })
             });
             if mounts_source && !owns_workspace {
-                return Err(
-                    "another Pod mounts a migration claim; refusing offline copy".to_owned(),
-                );
+                return Err("another Pod mounts a migration claim; refusing offline copy".into());
             }
             if owns_workspace || mounts_source {
                 return Ok(false);
@@ -1461,7 +1470,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, MoveError> {
         if operation.block_transfer.is_some() {
             return Ok(true); // No controller-managed transfer Pods or credentials.
         }
@@ -1475,8 +1484,9 @@ impl KubernetesCoordinator {
         operation: &StorageShrinkOperation,
     ) -> Result<bool, String> {
         let restore = ShrinkPodStage::RestoreLayout.pod_name(operation, "temporary");
-        self.remove_shrink_helpers_except(workspace, operation, Some(&restore))
-            .await
+        Ok(self
+            .remove_shrink_helpers_except(workspace, operation, Some(&restore))
+            .await?)
     }
 
     async fn remove_shrink_helpers_except(
@@ -1484,13 +1494,13 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
         keep: Option<&str>,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, MoveError> {
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let selector = format!("{OPERATION_LABEL}={}", operation.id);
         let list = pods
             .list(&ListParams::default().labels(&selector))
             .await
-            .map_err(safe_error)?;
+            .map_err(MoveError::Observe)?;
         let mut removed = false;
         for pod in list.items {
             if keep.is_some_and(|name| pod.metadata.name.as_deref() == Some(name)) {
@@ -1509,7 +1519,7 @@ impl KubernetesCoordinator {
                 .get(name)
                 .is_some_and(|expected| pod.metadata.uid.as_ref() != Some(expected))
             {
-                return Err("helper Pod UID changed before cleanup".to_owned());
+                return Err("helper Pod UID changed before cleanup".into());
             }
             removed = true;
             if pod.metadata.deletion_timestamp.is_some() {
@@ -1522,7 +1532,9 @@ impl KubernetesCoordinator {
                 }),
                 ..DeleteParams::default()
             };
-            pods.delete(name, &parameters).await.map_err(safe_error)?;
+            pods.delete(name, &parameters)
+                .await
+                .map_err(MoveError::Write)?;
         }
         if removed {
             return Ok(false);
@@ -1547,7 +1559,7 @@ impl KubernetesCoordinator {
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let name = format!("shrink-{}", operation.id.simple());
-        if let Some(policy) = policies.get_opt(&name).await.map_err(safe_error)? {
+        if let Some(policy) = policies.get_opt(&name).await.map_err(MoveError::Observe)? {
             if policy.metadata.deletion_timestamp.is_some() {
                 return Ok(false);
             }
@@ -1559,7 +1571,7 @@ impl KubernetesCoordinator {
                 .and_then(|labels| labels.get(OPERATION_LABEL))
                 != Some(&operation.id.to_string())
             {
-                return Err("helper NetworkPolicy ownership changed before cleanup".to_owned());
+                return Err("helper NetworkPolicy ownership changed before cleanup".into());
             }
             policies
                 .delete(
@@ -1573,7 +1585,7 @@ impl KubernetesCoordinator {
                     },
                 )
                 .await
-                .map_err(safe_error)?;
+                .map_err(MoveError::Write)?;
             return Ok(false);
         }
         Ok(true)
