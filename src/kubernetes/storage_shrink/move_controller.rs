@@ -426,17 +426,7 @@ impl KubernetesCoordinator {
         Ok(pod)
     }
 
-    pub(crate) async fn verify_move_destination_bindings(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-    ) -> Result<(), String> {
-        Ok(self
-            .observe_move_destination_bindings(workspace, operation)
-            .await?)
-    }
-
-    pub(super) async fn observe_move_destination_bindings(
+    pub(crate) async fn observe_move_destination_bindings(
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
@@ -616,20 +606,20 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<(), String> {
+    ) -> Result<(), MoveError> {
         // Kubernetes errors on Secret objects may contain request/serialized data.
-        // Report only the operation and the failing step, never the API body.
+        // MoveError displays only the operation and HTTP status, never the API body.
         let secrets = Api::<Secret>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let importer = Side::Import.resource_name(operation);
         let exporter = Side::Export.resource_name(operation);
         let (import, export) =
             tokio::try_join!(secrets.get_opt(&importer), secrets.get_opt(&exporter))
-                .map_err(|_| "could not read storage move credentials")?;
+                .map_err(MoveError::Observe)?;
         match (import, export) {
             (Some(import), Some(export)) => {
                 self.validate_move_metadata(workspace, operation, Side::Import, &import.metadata)?;
                 self.validate_move_metadata(workspace, operation, Side::Export, &export.metadata)?;
-                validate_move_secret_pair(&import, &export)
+                Ok(validate_move_secret_pair(&import, &export)?)
             }
             (None, None) if operation.helper_pod_uids.is_empty() => {
                 let credentials = issue_move_certs().await?;
@@ -650,7 +640,7 @@ impl KubernetesCoordinator {
             }
             _ => Err(
                 "storage move certificate pair is incomplete; restart the move after cleanup"
-                    .to_owned(),
+                    .into(),
             ),
         }
     }
@@ -659,35 +649,31 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, MoveError> {
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let secrets = Api::<Secret>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let mut gone = true;
         for side in Side::ALL {
             let name = side.resource_name(operation);
-            if let Some(policy) = policies.get_opt(&name).await.map_err(safe_error)? {
+            if let Some(policy) = policies.get_opt(&name).await.map_err(MoveError::Observe)? {
                 gone = false;
                 if policy.metadata.deletion_timestamp.is_none() {
                     self.validate_move_metadata(workspace, operation, side, &policy.metadata)?;
                     policies
                         .delete(&name, &move_delete_params(policy.metadata))
                         .await
-                        .map_err(safe_error)?;
+                        .map_err(MoveError::Write)?;
                 }
             }
-            if let Some(secret) = secrets
-                .get_opt(&name)
-                .await
-                .map_err(|_| "could not locate storage move credentials for cleanup")?
-            {
+            if let Some(secret) = secrets.get_opt(&name).await.map_err(MoveError::Observe)? {
                 gone = false;
                 if secret.metadata.deletion_timestamp.is_none() {
                     self.validate_move_metadata(workspace, operation, side, &secret.metadata)?;
                     secrets
                         .delete(&name, &move_delete_params(secret.metadata))
                         .await
-                        .map_err(|_| "could not remove storage move credentials")?;
+                        .map_err(MoveError::Write)?;
                 }
             }
         }

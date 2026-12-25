@@ -3,20 +3,17 @@ use crate::{
     crypto::EnvelopeCipher,
     kubernetes::{KubernetesCoordinator, ResourceBuilder},
     quota::Resources,
-    storage::{Database, StorageMoveRequest, StorageShrinkRequest},
+    storage::{Database, StorageMoveRequest, StorageShrinkRequest, StorageVolumeIdentity},
     templates::WorkspaceTemplateSpec,
     workspace_runtime::{WorkspaceRuntimeIdentity, workspace_short_id_for},
-    workspaces::AccessMode,
+    workspaces::{AccessMode, WorkspaceHomeVolumeBinding},
 };
 use axum::{
     body::Body,
     http::{Request, Response},
 };
 use serde_json::json;
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 fn online_move() -> StorageShrinkOperation {
@@ -79,7 +76,7 @@ fn cutover_retries_only_transient_reads_with_a_deadline() {
 }
 
 #[tokio::test]
-async fn disconnected_stop_and_switch_reads_keep_the_original_cutover_window() {
+async fn transient_stop_and_switch_reads_keep_the_original_cutover_window() {
     let mut operation = online_move();
     let mut workspace = Workspace {
         id: operation.workspace_id,
@@ -127,28 +124,38 @@ async fn disconnected_stop_and_switch_reads_keep_the_original_cutover_window() {
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
     };
-    let first_get = Arc::new(AtomicBool::new(true));
+    let fault = Arc::new(Mutex::new((String::new(), None::<u16>)));
+    let injected = fault.clone();
     let service = tower::service_fn(move |request: Request<kube::client::Body>| {
-        let first = first_get.swap(false, Ordering::Relaxed);
+        let (target, status) = injected.lock().unwrap().clone();
         async move {
             assert_eq!(request.method(), "GET");
-            if request.uri().path().contains("/statefulsets/") {
-                if first {
+            let path = request.uri().path();
+            let code = if path.contains(&target) {
+                let Some(code) = status else {
                     return Err(std::io::Error::other("client error (SendRequest)"));
-                }
-                // A removed StatefulSet still requires the post-stop mount check.
-                let missing = json!({
+                };
+                code
+            } else if path.ends_with("/pods") {
+                200
+            } else {
+                // Earlier cleanup steps have already removed their objects.
+                404
+            };
+            let body = if code == 200 {
+                json!({"apiVersion":"v1", "kind":"PodList", "metadata":{}, "items":[]})
+            } else {
+                json!({
                     "apiVersion":"v1", "kind":"Status", "status":"Failure",
-                    "reason":"NotFound", "message":"gone", "code":404
-                });
-                return Ok(Response::builder()
-                    .status(404)
-                    .header("content-type", "application/json")
-                    .body(Body::from(missing.to_string()))
-                    .unwrap());
-            }
-            assert!(request.uri().path().ends_with("/pods"));
-            Err(std::io::Error::other("client error (SendRequest)"))
+                    "reason": if code == 404 { "NotFound" } else { "Test" },
+                    "message":"private", "code":code
+                })
+            };
+            Ok(Response::builder()
+                .status(code)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap())
         }
     });
     let handler = WorkspaceReconcileHandler::new(
@@ -159,7 +166,8 @@ async fn disconnected_stop_and_switch_reads_keep_the_original_cutover_window() {
         builder.clone(),
         KubernetesCoordinator::new(kube::Client::new(service, "default"), builder),
     );
-    for now in [101, 699] {
+    for (now, target) in [(101, "/statefulsets/"), (699, "/pods")] {
+        *fault.lock().unwrap() = (target.into(), None);
         let result = handler
             .advance_stopping(&workspace, &mut operation, now)
             .await;
@@ -174,15 +182,50 @@ async fn disconnected_stop_and_switch_reads_keep_the_original_cutover_window() {
     }
     operation.phase = StorageShrinkPhase::Switching;
     workspace.state = WorkspaceState::Stopped;
-    let result = handler
-        .advance_switching(&workspace, &mut operation, 699)
-        .await;
+    let binding = |name: &str| WorkspaceHomeVolumeBinding {
+        namespace: workspace.runtime.namespace().into(),
+        claim_name: name.into(),
+        claim_uid: format!("uid-{name}"),
+        capacity_gib: 10,
+    };
+    operation.home.source = Some(binding("source"));
+    operation.home.destination = Some(binding("destination"));
+    operation.home.destination_volume = Some(StorageVolumeIdentity {
+        pv_name: "destination-pv".into(),
+        pv_uid: "destination-pv-uid".into(),
+        csi_driver: "topolvm.io".into(),
+        csi_volume_handle: "destination-lv".into(),
+        storage_class_name: "local".into(),
+        longhorn_namespace: None,
+        longhorn_volume_uid: None,
+    });
+    let policy = format!("/networkpolicies/move-{}-import", operation.id.simple());
+    for (target, status) in [
+        ("/pods", None),
+        ("-delta-home-import", Some(503)),
+        (policy.as_str(), Some(429)),
+        ("/secrets/", None),
+        ("/persistentvolumeclaims/destination", Some(503)),
+    ] {
+        *fault.lock().unwrap() = (target.into(), status);
+        let result = handler
+            .advance_switching(&workspace, &mut operation, 699)
+            .await;
+        assert!(
+            matches!(
+                online_move_retry_result(&operation, result),
+                Err(JobHandlerError::PendingCutover {
+                    checkpoint: None,
+                    message,
+                }) if message.contains("temporarily unavailable")
+            ),
+            "{target}"
+        );
+    }
+    *fault.lock().unwrap() = ("/secrets/".into(), Some(403));
     assert!(matches!(
-        online_move_retry_result(&operation, result),
-        Err(JobHandlerError::PendingCutover {
-            checkpoint: None,
-            ..
-        })
+        handler.advance_switching(&workspace, &mut operation, 699).await,
+        Err(JobHandlerError::Failed(message)) if message.contains("403") && !message.contains("private")
     ));
     assert_eq!(operation.phase, StorageShrinkPhase::Switching);
     assert!(!operation.switched);
@@ -190,4 +233,12 @@ async fn disconnected_stop_and_switch_reads_keep_the_original_cutover_window() {
     assert_eq!(operation.updated_at, 100);
     assert_eq!(operation.move_cutover_deadline, Some(700));
     assert!(operation.move_cutover_expired(700));
+
+    operation.resume = false;
+    operation.move_cutover_deadline = None;
+    *fault.lock().unwrap() = ("/persistentvolumeclaims/destination".into(), Some(503));
+    assert!(matches!(
+        handler.advance_switching(&workspace, &mut operation, 699).await,
+        Err(JobHandlerError::Failed(message)) if message.contains("503")
+    ));
 }

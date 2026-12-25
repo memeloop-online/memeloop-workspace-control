@@ -570,9 +570,9 @@ impl WorkspaceReconcileHandler {
                     .map_err(move_observation_error)?;
             } else {
                 self.coordinator
-                    .verify_move_destination_bindings(workspace, operation)
+                    .observe_move_destination_bindings(workspace, operation)
                     .await
-                    .map_err(job_error)?;
+                    .map_err(|error| cutover_observation_error(operation, error))?;
             }
             if operation.move_cutover_expired(unix_timestamp()?) {
                 return Err(job_error(
