@@ -66,13 +66,20 @@ compares paths, sizes, metadata and links after the receiver syncs. It does not
 reread all file contents to compute a second SHA-256. These `seed_metadata`
 receipts can never authorize cutover. Without `MWC_MOVE_SEED=1`, or with an
 older helper that ignores it, this copy retains the full proof. Both ends must
-agree on the proof kind, entry count and digest. The final
-rsync pass compares sizes and nanosecond mtimes. Both ends compare all metadata
-and hash payloads selected by source ctime since operation creation (UUIDv7,
-with five minutes of clock margin), including changed directory subtrees.
-The receiver uses a bitmap indexed by canonical walk order, not remote paths.
-This assumes synchronized clocks and exclusive ownership of the seeded target;
-it does not detect subsequent silent corruption of unchanged target payloads.
+agree on the seed proof kind, entry count and digest.
+
+Only after a verified online project seed, `MWC_DELTA_QUICK=1` uses rsync
+`--delete` with size and nanosecond mtime checks and normal transfer checksums.
+During hard-link preparation the source also selects files and subtrees with
+ctime since operation creation (UUIDv7, allowing five minutes of clock skew).
+For a matching size and mtime the receiver invalidates only the target mtime
+so rsync still uses the existing basis and restores the source timestamp.
+Both helpers independently hash the exporter-to-importer rsync stream. The
+`seeded_transfer` receipt carries `transfer_sha256` after successful rsync
+and receiver sync, not a filesystem digest or entry count. There is no second
+offline tree walk. The original remains read-only and retained for later
+verification. This relies on synchronized clocks and exclusive target ownership;
+silent corruption of unchanged target payloads is not detected at cutover.
 Other delta copies use checksum mode and full payload proofs. The controller accepts cutover only
 after both sides agree for every selected volume and the cutover window is still open.
 

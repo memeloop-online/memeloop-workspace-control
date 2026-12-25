@@ -1,5 +1,6 @@
 """One fenced source and one exclusive, seeded destination. Not a cutover API."""
 import asyncio
+import hashlib
 import ipaddress
 import json
 import os
@@ -17,7 +18,8 @@ import uuid
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from delta_links import linked_names, split_stale_links
 from storage_move import (BLOCK, PORT, READY, ROOTS, TERMINATION, authenticate,
-                          canonical_proof, connect_export, encoded, entries, role_name, tls_context)
+                          canonical_proof, connect_export, encoded, entries, open_parent,
+                          role_name, tls_context)
 
 OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
            "--checksum", "--delete", "--no-whole-file", "--compress"]
@@ -64,32 +66,52 @@ async def prepare_target(reader, writer, root):
     groups = linked_names(root)
     names = sorted((name for group in groups for name in group), key=lambda n: n.split("/"))
     source = {}
+    aliases = set(names) if QUICK else set()
+    deferred = []
+
+    async def changes():
+        while block := await receive(reader):
+            for candidate in json.loads(block):
+                if candidate[0] in aliases:
+                    deferred.append(candidate)
+                else:
+                    force_delta(root, *candidate)
+
     # Even 32 maximally JSON-escaped Linux paths fit within one transfer frame.
     for i in range(0, len(names), 32):
         batch = names[i:i + 32]
         await send(writer, encoded(batch))
+        if QUICK:
+            await changes()
         identities = INODE.iter_unpack(await receive(reader))
         for name, identity in zip(batch, identities, strict=True):
             if identity[0]:
                 source[name] = identity
     await send(writer, b"")
     split_stale_links(root, groups, source)
+    if QUICK:
+        # Invalidate each alias only after it has its own correct basis.
+        for candidate in deferred:
+            force_delta(root, *candidate)
+        aliases.clear()
+        await changes()
 
 
 def changed_since_start(operation):
-    # Operation UUIDv7 is issued before the read-only snapshot. Include a clock
-    # skew margin, and include descendants of renamed/replaced directories.
+    # Operation UUIDv7 predates the snapshot. Allow five minutes of clock skew.
     uid = uuid.UUID(operation)
     cutoff = ((uid.int >> 80) - 300_000) * 1_000_000 if uid.version == 7 else 0
     subtree = None
 
-    def changed(index, name, meta):
+    def changed(name, meta):
         nonlocal subtree
         if subtree and name.startswith(subtree):
             return True
         subtree = None
         if meta.st_ctime_ns < cutoff:
             return False
+        # A replaced subtree can have old children even if a later sibling
+        # edit also advanced the directory's mtime.
         if name and stat.S_ISDIR(meta.st_mode):
             subtree = name + "/"
         return True
@@ -97,23 +119,41 @@ def changed_since_start(operation):
     return changed
 
 
+def force_delta(root, name, size, mtime):
+    # Only invalidate a quick-check match on the exclusive destination. Keep
+    # the basis for rsync's block delta and let -a restore the exact timestamp.
+    # A missing path or a replaced symlink ancestor is already a normal delta.
+    try:
+        parent, leaf = open_parent(root, name)
+        try:
+            meta = os.stat(leaf, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISREG(meta.st_mode) and (meta.st_size, meta.st_mtime_ns) == (size, mtime):
+                os.utime(leaf, ns=(meta.st_atime_ns, 0 if mtime else 1_000_000_000),
+                         dir_fd=parent, follow_symlinks=False)
+        finally:
+            os.close(parent)
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+
+
 async def describe_source(reader, writer, root, operation):
     # A merge of two component-sorted streams: no peer-supplied path is opened
     # and the source does not retain a volume-sized table of inode identities.
-    bitmap = bytearray()
-
-    def marked_entries():
+    async def marked_entries():
+        recent = []
         changed = changed_since_start(operation)
-        for i, item in enumerate(entries(root)):
-            if QUICK:
-                if i % 8 == 0:
-                    bitmap.append(0)
-                if changed(i, item[0], item[2]):
-                    bitmap[-1] |= 1 << (i % 8)
-            yield item
+        for name, path, meta in entries(root):
+            if QUICK and changed(name, meta) and stat.S_ISREG(meta.st_mode):
+                recent.append((name, meta.st_size, meta.st_mtime_ns))
+                if len(recent) == 32:
+                    await send(writer, encoded(recent))
+                    recent.clear()
+            yield name, path, meta
+        if recent:
+            await send(writer, encoded(recent))
 
     walk = marked_entries()
-    item = next(walk)
+    item = await anext(walk)
     while batch := await receive(reader):
         names = json.loads(batch)
         if not isinstance(names, list) or not 1 <= len(names) <= 32:
@@ -122,25 +162,26 @@ async def describe_source(reader, writer, root, operation):
         for name in names:
             key = name.split("/")
             while item and item[0].split("/") < key:
-                item = next(walk, None)
+                item = await anext(walk, None)
             identity = ((stat.S_IFMT(item[2].st_mode), item[2].st_ino)
                         if item and item[0] == name else (0, 0))
             ids.extend(INODE.pack(*identity))
+        if QUICK:
+            await send(writer, b"")
         await send(writer, ids)
     if QUICK:
-        # Ordinals in the canonical walk, never paths supplied by the peer.
-        for _ in walk:
+        async for _ in walk:
             pass
-        for i in range(0, len(bitmap), BLOCK):
-            await send(writer, bitmap[i:i + BLOCK])
         await send(writer, b"")
 
 
-async def bridge(reader, writer, local_in, local_out, receiver=None):
+async def bridge(reader, writer, local_in, local_out, receiver=None, digest=None):
     received = 0
 
     async def outgoing():
         while data := await local_in.read(BLOCK):
+            if digest is not None and receiver is None:
+                digest.update(data)
             await send(writer, data)
         if receiver is not None and await receiver.wait() != 0:
             raise ValueError("receiver failed")
@@ -149,6 +190,8 @@ async def bridge(reader, writer, local_in, local_out, receiver=None):
     async def incoming():
         nonlocal received
         while data := await receive(reader):
+            if digest is not None and receiver is not None:
+                digest.update(data)
             local_out.write(data)
             await local_out.drain()
             received += len(data)
@@ -190,13 +233,17 @@ async def wire(peer, identity, root, operation):
         transport, protocol = await loop.connect_write_pipe(asyncio.streams.FlowControlMixin,
                                                             sys.stdout.buffer)
         local_out = asyncio.StreamWriter(transport, protocol, None, loop)
-        await bridge(reader, writer, local_in, local_out)
+        digest = hashlib.sha256() if QUICK else None
+        await bridge(reader, writer, local_in, local_out, digest=digest)
+        if QUICK:
+            # The parent publishes a valid receipt only after its rsync succeeds.
+            TERMINATION.write_text(digest.hexdigest())
     finally:
         writer.close()
         await writer.wait_closed()
 
 
-async def import_volume(identity, root, progress, bitmap):
+async def import_volume(identity, root, progress, proof):
     progress("connect")
     accepted = asyncio.get_running_loop().create_future()
 
@@ -223,16 +270,17 @@ async def import_volume(identity, root, progress, bitmap):
             raise ValueError("unexpected transfer identity")
         progress("hardlinks")
         await prepare_target(reader, writer, root)
-        if QUICK:
-            while block := await receive(reader):
-                bitmap.extend(block)
         # No module, shell, remotely provided argv, or remotely chosen root.
         progress("rsync")
         receiver = await asyncio.create_subprocess_exec(
             "rsync", "--server", *RSYNC_OPTIONS, ".", root + "/", stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
-            return await bridge(reader, writer, receiver.stdout, receiver.stdin, receiver)
+            digest = hashlib.sha256() if QUICK else None
+            received = await bridge(reader, writer, receiver.stdout, receiver.stdin, receiver, digest)
+            if QUICK:
+                proof["transfer_sha256"] = digest.hexdigest()
+            return received
         except BaseException:
             try:
                 os.killpg(receiver.pid, signal.SIGKILL)
@@ -250,7 +298,7 @@ def main():
     ids = [str(uuid.UUID(value)) for value in (operation, source_uid, target_uid)]
     if SEED and QUICK:
         raise ValueError("a seed must use checksum rsync")
-    protocol = "MWC-DELTA-QUICK-2" if QUICK else "MWC-DELTA-1"
+    protocol = "MWC-DELTA-QUICK-3" if QUICK else "MWC-DELTA-1"
     identity = encoded(["MWC-DELTA-SEED-1" if SEED else protocol, volume, *ids])
     root = ROOTS[volume]
     if role == "wire":
@@ -260,9 +308,9 @@ def main():
         return
     progress = progress_reporter(ids[0], role, volume)
     evidence = {}
-    bitmap = bytearray()
+    proof = {}
     if role == "import" and not extra:
-        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root, progress, bitmap))
+        evidence["rsync_received_bytes"] = asyncio.run(import_volume(identity, root, progress, proof))
         progress("sync")
         subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
     elif role == "export" and len(extra) == 1:
@@ -274,17 +322,19 @@ def main():
     else:
         raise ValueError("unexpected helper arguments")
     progress("proof")
-    selected = None
     if SEED:
         # The clone is immutable. Rely on checksum rsync for payloads, then
         # independently compare the complete tree's metadata after sync.
         evidence["proof_kind"] = "seed_metadata"
-    elif QUICK:
-        def marked(index, name, meta):
-            return bitmap[index // 8] & (1 << (index % 8))
-        selected = changed_since_start(operation) if role == "export" else marked
-        evidence["proof_kind"] = "seeded_delta"
-    proof = canonical_proof(root, ids[1 if role == "export" else 2], seed=SEED, selected=selected)
+    claim_uid = ids[1 if role == "export" else 2]
+    if QUICK:
+        # This proves a paired transfer, not a post-copy filesystem comparison.
+        if role == "export":
+            proof["transfer_sha256"] = TERMINATION.read_text()
+        proof["claim_uid"] = claim_uid
+        evidence["proof_kind"] = "seeded_transfer"
+    else:
+        proof = canonical_proof(root, claim_uid, seed=SEED)
     # Intentionally not the offline controller's cutover evidence schema.
     TERMINATION.write_bytes(encoded({**evidence, "kind": "delta-volume", "operation_id": ids[0],
                                      "role": role, "volume": volume,
