@@ -650,12 +650,7 @@ impl KubernetesCoordinator {
         if let Some(existing) = existing {
             self.builder
                 .verify_delete_ownership(&existing.metadata, workspace_id)?;
-            verify_unpersisted_home(
-                workspace,
-                existing,
-                &names.data_claim_template,
-                &names.data_pvc_ordinal_zero(),
-            )?;
+            verify_unpersisted_home(workspace, existing, &names.data_claim_template, &pvc_name)?;
             if existing.metadata.deletion_timestamp.is_some() {
                 return Err(ReconcileError::StatefulSetRecreationPending);
             }
@@ -663,33 +658,15 @@ impl KubernetesCoordinator {
             preserve_claim_storage_classes(&mut stateful_set, existing);
             self.preserve_expanded_home_template(workspace, &mut stateful_set, existing)
                 .await?;
-        } else if workspace.home_volume_binding.is_none()
-            && shared_home_scratch_claim(workspace)
-            && !workspace.template.storage_policy.use_longhorn
-            && let Some(class) = self
-                .shared_storage_class_by_node_pool
-                .get(&workspace.node_pool)
-        {
-            // A retained ordinal-zero PVC can outlive its StatefulSet. Its class wins
-            // even while Pending; only seed the pool class on first provisioning.
-            let template = stateful_set
-                .spec
-                .as_mut()
-                .and_then(|spec| spec.volume_claim_templates.as_mut())
-                .and_then(|claims| {
-                    claims.iter_mut().find(|claim| {
-                        claim.metadata.name.as_ref() == Some(&names.data_claim_template)
-                    })
-                })
-                .and_then(|claim| claim.spec.as_mut())
-                .ok_or(ReconcileError::RuntimeIdentityMismatch)?;
-            if let Some(claim) = persistent_volume_claims.get_opt(&pvc_name).await? {
-                self.builder
-                    .verify_delete_ownership(&claim.metadata, workspace_id)?;
-                template.storage_class_name = claim.spec.and_then(|spec| spec.storage_class_name);
-            } else if workspace.state == WorkspaceState::Provisioning {
-                template.storage_class_name = Some(class.clone());
-            }
+        } else {
+            self.select_shared_claim_storage_class(
+                workspace,
+                &mut stateful_set,
+                &persistent_volume_claims,
+                &names.data_claim_template,
+                &pvc_name,
+            )
+            .await?;
         }
         self.verify_home_volume_binding(workspace).await?;
         sync_offline_memory_limit(
@@ -717,31 +694,8 @@ impl KubernetesCoordinator {
             }
             return Err(error.into());
         }
-        if workspace.home_volume_binding.is_none()
-            && let Some(existing) = persistent_volume_claims.get_opt(&pvc_name).await?
-        {
-            self.builder
-                .verify_delete_ownership(&existing.metadata, workspace_id)?;
-            let claim_labels = desired
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.volume_claim_templates.as_ref())
-                .and_then(|claims| claims.first())
-                .and_then(|claim| claim.metadata.labels.as_ref());
-            if claim_labels_need_update(&existing, claim_labels) {
-                // StatefulSet-created claims already carry these labels. Avoid an unnecessary
-                // write while the scheduler is updating the claim during VolumeBinding.
-                persistent_volume_claims
-                    .patch(
-                        &pvc_name,
-                        &PatchParams::default(),
-                        &Patch::Merge(&serde_json::json!({
-                            "metadata": {"labels": claim_labels}
-                        })),
-                    )
-                    .await?;
-            }
-        }
+        self.sync_home_claim_labels(workspace, desired, &persistent_volume_claims, &pvc_name)
+            .await?;
         if matches!(
             workspace.state,
             WorkspaceState::Starting | WorkspaceState::Restarting
@@ -755,6 +709,86 @@ impl KubernetesCoordinator {
                     pods.delete(&pod_name, &DeleteParams::default()).await?;
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn select_shared_claim_storage_class(
+        &self,
+        workspace: &Workspace,
+        stateful_set: &mut StatefulSet,
+        persistent_volume_claims: &Api<PersistentVolumeClaim>,
+        template_name: &str,
+        pvc_name: &str,
+    ) -> Result<(), ReconcileError> {
+        if workspace.home_volume_binding.is_some()
+            || !shared_home_scratch_claim(workspace)
+            || workspace.template.storage_policy.use_longhorn
+        {
+            return Ok(());
+        }
+        let Some(class) = self
+            .shared_storage_class_by_node_pool
+            .get(&workspace.node_pool)
+        else {
+            return Ok(());
+        };
+        // A retained ordinal-zero PVC can outlive its StatefulSet. Its class wins
+        // even while Pending; only seed the pool class on first provisioning.
+        let template = stateful_set
+            .spec
+            .as_mut()
+            .and_then(|spec| spec.volume_claim_templates.as_mut())
+            .and_then(|claims| {
+                claims
+                    .iter_mut()
+                    .find(|claim| claim.metadata.name.as_deref() == Some(template_name))
+            })
+            .and_then(|claim| claim.spec.as_mut())
+            .ok_or(ReconcileError::RuntimeIdentityMismatch)?;
+        if let Some(claim) = persistent_volume_claims.get_opt(pvc_name).await? {
+            self.builder
+                .verify_delete_ownership(&claim.metadata, workspace.id)?;
+            template.storage_class_name = claim.spec.and_then(|spec| spec.storage_class_name);
+        } else if workspace.state == WorkspaceState::Provisioning {
+            template.storage_class_name = Some(class.clone());
+        }
+        Ok(())
+    }
+
+    async fn sync_home_claim_labels(
+        &self,
+        workspace: &Workspace,
+        desired: &StatefulSet,
+        persistent_volume_claims: &Api<PersistentVolumeClaim>,
+        pvc_name: &str,
+    ) -> Result<(), ReconcileError> {
+        if workspace.home_volume_binding.is_some() {
+            return Ok(());
+        }
+        let Some(existing) = persistent_volume_claims.get_opt(pvc_name).await? else {
+            return Ok(());
+        };
+        self.builder
+            .verify_delete_ownership(&existing.metadata, workspace.id)?;
+        let claim_labels = desired
+            .spec
+            .as_ref()
+            .and_then(|spec| spec.volume_claim_templates.as_ref())
+            .and_then(|claims| claims.first())
+            .and_then(|claim| claim.metadata.labels.as_ref());
+        if claim_labels_need_update(&existing, claim_labels) {
+            // StatefulSet-created claims already carry these labels. Avoid an unnecessary
+            // write while the scheduler is updating the claim during VolumeBinding.
+            persistent_volume_claims
+                .patch(
+                    pvc_name,
+                    &PatchParams::default(),
+                    &Patch::Merge(&serde_json::json!({
+                        "metadata": {"labels": claim_labels}
+                    })),
+                )
+                .await?;
         }
         Ok(())
     }
