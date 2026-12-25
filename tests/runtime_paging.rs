@@ -1362,6 +1362,106 @@ async fn organization_usage_summary_requires_workspace_read_access() {
 }
 
 #[tokio::test]
+async fn organization_usage_exposes_observed_home_usage_separately_from_the_total() {
+    use axum::{
+        Json,
+        extract::{Query, State},
+        routing::get,
+    };
+    use std::{collections::HashMap, sync::mpsc};
+
+    async fn metrics(
+        State(times): State<mpsc::Sender<i64>>,
+        Query(params): Query<HashMap<String, String>>,
+    ) -> Json<Value> {
+        let time = params["time"].parse::<i64>().unwrap();
+        times.send(time).unwrap();
+        let query = &params["query"];
+        let result = if query.starts_with("count(max by(namespace,pod) (")
+            && query.contains("label_workspace_memeloop_dev_template_id=~")
+        {
+            json!([{"metric": {}, "value": [time, "1"]}])
+        } else if query.contains(r#"volume="workspace-data""#)
+            && query.contains("kubelet_volume_stats_used_bytes")
+            && !query.contains("kube_persistentvolumeclaim_labels")
+        {
+            let value = if query.starts_with("count(") {
+                "1"
+            } else {
+                "123"
+            };
+            json!([{"metric": {}, "value": [time, value]}])
+        } else {
+            json!([])
+        };
+        Json(json!({"status": "success", "data": {"resultType": "vector", "result": result}}))
+    }
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap())
+        .parse()
+        .unwrap();
+    let (record_time, times) = mpsc::channel();
+    let prometheus = Router::new()
+        .route("/api/v1/query", get(metrics))
+        .with_state(record_time);
+    let server = tokio::spawn(async move { axum::serve(listener, prometheus).await.unwrap() });
+    let (state, database, admin_id) = test_state(Some(url)).await;
+    let (org, template) = seeded_organization(&database, admin_id, "Home coverage", 10).await;
+    seeded_workspace(&database, org, admin_id, template, "active", 11).await;
+    let stopped = seeded_workspace(&database, org, admin_id, template, "stopped", 12).await;
+    database
+        .request_workspace_action(stopped, WorkspaceAction::Stop, admin_id, 13)
+        .await
+        .unwrap();
+    database
+        .record_workspace_observation(
+            stopped,
+            database.get_workspace(stopped).await.unwrap().generation,
+            WorkspaceObservation::Stopped,
+            admin_id,
+            14,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let restricted_key = database
+        .create_api_key(
+            admin_id,
+            "Home coverage restricted",
+            memeloop_workspace_control::auth::ApiKeyScope::initial_key_defaults(true),
+            Some(unix_timestamp() + 24 * 60 * 60),
+            Some(vec![template]),
+            unix_timestamp(),
+        )
+        .await
+        .unwrap();
+    let response = router(Arc::new(state))
+        .oneshot(request(
+            Method::GET,
+            &format!("/api/v1/organizations/{org}/usage-summary"),
+            Some(&restricted_key.token),
+            None,
+            None,
+        ))
+        .await
+        .unwrap();
+    let (status, response_body) = body(response).await;
+    server.abort();
+    assert_eq!(status, StatusCode::OK);
+    let summary: Value = serde_json::from_slice(&response_body).unwrap();
+    let evaluated_at = summary["observed_at"].as_i64().unwrap();
+    assert_eq!(times.try_iter().collect::<Vec<_>>(), vec![evaluated_at; 11]);
+    assert_eq!(summary["coverage"]["total_workspaces"], 2);
+    assert_eq!(summary["coverage"]["template_label_coverage"], "complete");
+    assert_eq!(summary["coverage"]["observed_disk_workspaces"], 1);
+    assert_eq!(summary["coverage"]["observed_disk_bytes"], 123);
+    assert!(summary["actual"]["disk_bytes"].is_null());
+    assert_eq!(summary["availability"]["disk"], "unknown");
+}
+
+#[tokio::test]
 async fn workspace_list_and_organization_usage_honor_template_scope() {
     let (app, database, admin_id) = test_app().await;
     let (organization_id, allowed_template_id) =
@@ -1445,6 +1545,14 @@ async fn workspace_list_and_organization_usage_honor_template_scope() {
     assert_eq!(unrestricted["coverage"]["total_workspaces"], 2);
     assert_eq!(unrestricted["coverage"]["eligible_workspaces"], 2);
     assert_eq!(
+        unrestricted["coverage"].get("observed_disk_bytes"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        unrestricted["coverage"].get("observed_disk_workspaces"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
         unrestricted["coverage"]["template_label_coverage"],
         "complete"
     );
@@ -1491,6 +1599,14 @@ async fn workspace_list_and_organization_usage_honor_template_scope() {
     );
     assert_eq!(restricted["coverage"]["total_workspaces"], 1);
     assert_eq!(restricted["coverage"]["eligible_workspaces"], 1);
+    assert_eq!(
+        restricted["coverage"].get("observed_disk_bytes"),
+        Some(&Value::Null)
+    );
+    assert_eq!(
+        restricted["coverage"].get("observed_disk_workspaces"),
+        Some(&Value::Null)
+    );
     assert_eq!(
         restricted["coverage"]["template_label_coverage"],
         "incomplete"
@@ -1668,6 +1784,9 @@ async fn organization_usage_summary_openapi_declares_the_response_shape() {
     assert!(schema["properties"]["state_counts"].is_object());
     assert!(schema["properties"]["actual"].is_object());
     assert!(schema["properties"]["coverage"].is_object());
+    let coverage = &openapi["components"]["schemas"]["UsageCoverage"]["properties"];
+    assert!(coverage["observed_disk_bytes"].is_object());
+    assert!(coverage["observed_disk_workspaces"].is_object());
 }
 
 #[tokio::test]

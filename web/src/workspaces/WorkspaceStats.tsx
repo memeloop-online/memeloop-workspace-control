@@ -1,7 +1,7 @@
 import { Card, Caption1, Text, Title3, Tooltip } from "@fluentui/react-components";
 import { useI18n } from "../i18n";
 import type { OrganizationUsageSummary, QuotaResources, UsageAvailability } from "../types";
-import { availabilityLabel, formatBytesAsGiB, formatCores, formatGiB, usageBarPercentage, usagePercentage } from "./usageSummaryPresentation";
+import { availabilityLabel, formatBytesAsGiB, formatCores, formatGiB, partialDiskObservation, usageBarPercentage, usagePercentage } from "./usageSummaryPresentation";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props { summary: OrganizationUsageSummary | null; quota: QuotaResources | null; stale?: boolean; }
@@ -36,15 +36,18 @@ function UsageStat({ kind, summary, quota, observed, stale }: { kind: ResourceKi
   const styles = useWorkspaceStyles();
   const requested = summary?.requested ?? EMPTY_RESOURCES;
   const actual = summary ? actualFor(kind, summary) : null;
+  const partialDisk = summary !== null && kind === "disk" ? partialDiskObservation(summary) : null;
   const requestedValue = requestedFor(kind, requested, summary?.temporary_requested_gib ?? 0);
   const availability: UsageAvailability = summary?.availability[kind] ?? "unknown";
-  const percentage = usagePercentage(actual, requestedValue);
-  const value = actual === null ? "—" : format(kind, actual, t("cores"));
+  // Partial disk samples carry no org-wide total, so they never produce a requested ratio.
+  const percentage = partialDisk ? null : usagePercentage(actual, requestedValue);
+  const value = actual !== null ? format(kind, actual, t("cores")) : partialDisk ? `${formatBytesAsGiB(partialDisk.bytes)} GiB` : "—";
   const requestedDisplay = format(kind, requestedValue, t("cores"));
   const quotaDetail = quota === null ? "" : ` ${t("usageQuota")}: ${format(kind, kind === "disk" || kind === "temporary" ? quota * 1024 ** 3 : quota, t("cores"))}.`;
   const availabilityText = t(availabilityMessageKey(availabilityLabel(availability)));
-  const detail = `${t("actualUsage")}: ${value}. ${t("usageRequested")}: ${requestedDisplay}. ${t("usageObservedAt")}: ${observed}. ${availabilityText}.${quotaDetail}`;
-  const footnote = summary === null ? t("usageLoading") : actual === null ? `${t("usageRequested")}: ${requestedDisplay} · ${availabilityText}` : percentage === null ? t("usageNoRequested") : `${percentage}% ${t("usageOfOrganizationRequested")}${stale ? ` · ${t("usageStale")}` : ""}`;
+  const partialText = partialDisk ? t("usageDiskPartial", { observed: partialDisk.workspaces, total: partialDisk.totalWorkspaces }) : null;
+  const detail = `${t("actualUsage")}: ${value}. ${t("usageRequested")}: ${requestedDisplay}. ${t("usageObservedAt")}: ${observed}. ${availabilityText}.${partialText ? ` ${partialText}.` : ""}${quotaDetail}`;
+  const footnote = summary === null ? t("usageLoading") : partialText ? `${partialText}${stale ? ` · ${t("usageStale")}` : ""}` : actual === null ? `${t("usageRequested")}: ${requestedDisplay} · ${availabilityText}` : percentage === null ? t("usageNoRequested") : `${percentage}% ${t("usageOfOrganizationRequested")}${stale ? ` · ${t("usageStale")}` : ""}`;
   const fill = usageBarPercentage(percentage);
   return <Tooltip content={detail} relationship="description">
     <Card className={styles.stat} appearance="filled-alternative" tabIndex={0}>

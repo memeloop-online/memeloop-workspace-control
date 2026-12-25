@@ -1,4 +1,4 @@
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use reqwest::{Client, Url, redirect::Policy};
 use serde::Deserialize;
@@ -41,28 +41,12 @@ pub(super) fn client() -> Result<Client, reqwest::Error> {
         .build()
 }
 
-pub(super) async fn query_scalar(
+pub(super) async fn query_scalar_at(
     client: &Client,
     base_url: &Url,
     expression: &str,
     observability: &Observability,
-) -> Option<ScalarSample> {
-    query_scalar_at(
-        client,
-        base_url,
-        expression,
-        observability,
-        unix_timestamp(),
-    )
-    .await
-}
-
-async fn query_scalar_at(
-    client: &Client,
-    base_url: &Url,
-    expression: &str,
-    observability: &Observability,
-    now: i64,
+    evaluated_at: i64,
 ) -> Option<ScalarSample> {
     let request = observability.begin_upstream(UpstreamKind::Prometheus);
     let mut url = base_url.clone();
@@ -70,7 +54,9 @@ async fn query_scalar_at(
         "{}/api/v1/query",
         url.path().trim_end_matches('/')
     ));
-    url.query_pairs_mut().append_pair("query", expression);
+    url.query_pairs_mut()
+        .append_pair("query", expression)
+        .append_pair("time", &evaluated_at.to_string());
     let mut response = client.get(url).send().await.ok()?;
     if !response.status().is_success()
         || response
@@ -86,7 +72,7 @@ async fn query_scalar_at(
         }
         body.extend_from_slice(&chunk);
     }
-    let sample = parse_scalar_body(&body, now)?;
+    let sample = parse_scalar_body(&body, evaluated_at)?;
     request.success();
     Some(sample)
 }
@@ -131,12 +117,6 @@ pub(super) fn promql_label_value(value: &str) -> String {
         }
     }
     escaped
-}
-
-fn unix_timestamp() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |duration| duration.as_secs() as i64)
 }
 
 #[cfg(test)]

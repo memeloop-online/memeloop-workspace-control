@@ -83,6 +83,25 @@ with the exact `yaml` returned by the catalog before editing. If someone has
 changed the document, the API returns `409 template_update_conflict`. Read the
 latest document and review the changes before saving again.
 
+## Organization disk usage
+
+`GET /api/v1/organizations/{organization_id}/usage-summary` counts all non-deleted
+workspaces visible to the key in `coverage.total_workspaces`, including stopped
+ones. Only Home volumes mounted as `workspace-data` by a Pending or Running
+workspace Pod with a usage sample contribute to the observed sum. A shared
+Home and temporary volume counts once. Retained migration volumes do not count
+just because they still have Home labels.
+
+For example, with 16 measured workspaces and one stopped workspace,
+`coverage.observed_disk_workspaces` is `16` out of `17` and
+`coverage.observed_disk_bytes` is the sum for those 16. `actual.disk_bytes`
+stays `null` and `availability.disk` is `unknown`. With full coverage the
+observed sum and the total are equal.
+
+With no samples the observed count is `0` and observed bytes are `null`.
+A measured zero is `0` bytes. If the count is unavailable or inconsistent
+with workspace counts, both observed fields are `null`.
+
 ## Events and webhooks
 
 - **Server-sent events** — `GET /api/v1/events` streams workspace state

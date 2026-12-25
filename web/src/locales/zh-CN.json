@@ -137,6 +137,7 @@
   "usageCoverage": "覆盖范围",
   "usageCoverageComplete": "全部模板",
   "usageCoverageIncomplete": "部分模板待完善",
+  "usageDiskPartial": "已统计 {{observed}}/{{total}} 个工作区",
   "persistentDisk": "持久盘",
   "newWorkspace": "新建工作区",
   "collapse": "收起",

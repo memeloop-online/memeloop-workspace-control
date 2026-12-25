@@ -137,6 +137,7 @@
   "usageCoverage": "Охват",
   "usageCoverageComplete": "Все шаблоны",
   "usageCoverageIncomplete": "Некоторые шаблоны требуют внимания",
+  "usageDiskPartial": "Данные по {{observed}}/{{total}} рабочим областям",
   "persistentDisk": "Постоянный диск",
   "newWorkspace": "Новое пространство",
   "collapse": "Свернуть",
