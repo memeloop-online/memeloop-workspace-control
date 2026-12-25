@@ -129,6 +129,7 @@ start_import() {
   if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/target-tmp:/temporary-volume"); fi
   docker run -d --name "$run-import" --network "$run" --read-only "${caps[@]}" \
     -e "MWC_DELTA_QUICK=${quick_delta:-0}" \
+    -e "MWC_MOVE_SEED=${seed_delta:-0}" \
     --tmpfs /tmp:rw,noexec,nosuid,mode=1777 \
     -v "$temp/import:/tls:ro" -v "$temp/import.json:/dev/termination-log" \
     "${mounts[@]}" \
@@ -154,6 +155,7 @@ start_export() {
   if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/source-tmp:/temporary-volume:ro"); fi
   docker run -d --name "$run-export" --network "$run" --read-only "${caps[@]}" \
     -e "MWC_DELTA_QUICK=${quick_delta:-0}" \
+    -e "MWC_MOVE_SEED=${seed_delta:-0}" \
     -v "$temp/$role:/tls:ro" -v "$temp/export.json:/dev/termination-log" \
     "${mounts[@]}" \
     --entrypoint python3 "$image" -I "$@" >/dev/null
@@ -197,6 +199,9 @@ with tempfile.TemporaryDirectory() as directory:
     nested = Path(directory) / "renamed"
     nested.mkdir()
     os.link(path, nested / "alias")
+    with patch.object(move, "file_digest", side_effect=AssertionError("read seed payload")):
+        seed = move.canonical_proof(directory, "home", seed=True)
+        assert "seed_metadata_sha256" in seed and "sha256" not in seed
     def mixed():
         return move.canonical_proof(directory, "home",
                                     selected=lambda i, name, meta: name.startswith("renamed/"))
@@ -206,30 +211,40 @@ with tempfile.TemporaryDirectory() as directory:
     assert before["sha256"] != mixed()["sha256"]
 PY
   for volume in home temporary; do
-    source=$source_home target=$target_home directory=$temp/source-home
-    if [[ $volume == temporary ]]; then source=$source_tmp target=$target_tmp directory=$temp/source-tmp; fi
-    # Split a byte-identical sparse link and change bytes without changing the
-    # file size or mtime. The importer never has the source mounted.
+    source=$source_home target=$target_home directory=$temp/source-home destination=$temp/target-home
+    if [[ $volume == temporary ]]; then
+      source=$source_tmp target=$target_tmp directory=$temp/source-tmp destination=$temp/target-tmp
+    fi
+    # Split a byte-identical sparse link. The importer never sees the source mount.
     sudo python3 - "$directory" <<'PY'
-import os, subprocess, sys
+import subprocess, sys
 from pathlib import Path
 root = Path(sys.argv[1])
 (root / "sparse-a").unlink()
 subprocess.run(["cp", "-p", "--reflink=auto", "--", root / "sparse", root / "sparse-a"], check=True)
-path = root / "same-size-and-mtime"
+(root / "tree" / "renamed").unlink()
+PY
+    for attempt in full seed quick; do
+      quick_delta=0 seed_delta=0
+      if [[ $attempt == quick ]]; then
+        quick_delta=1
+      else
+        if [[ $attempt == seed ]]; then seed_delta=1; fi
+        # Both offline and seed rsync must repair a change invisible to metadata.
+        sudo python3 - "$directory/same-size-and-mtime" "$attempt" <<'PY'
+import os, sys
+from pathlib import Path
+path = Path(sys.argv[1])
 meta = path.stat()
 with path.open("r+b") as file:
     file.seek(2 << 20)
-    file.write(b"paired transfer")
+    file.write(sys.argv[2].encode())
 os.utime(path, ns=(meta.st_atime_ns, meta.st_mtime_ns))
-(root / "tree" / "renamed").unlink()
 PY
-    for attempt in 1 2; do
-      # Repair identical-metadata changes first; exercise a seeded cutover next.
-      quick_delta=$((attempt - 1))
+      fi
       args=("$operation" "$volume" "$source" "$target")
       ip="$(start_import "$delta" import "${args[@]}")"
-      if [[ $volume:$attempt == home:1 ]]; then
+      if [[ $volume:$attempt == home:full ]]; then
         start_export wrong-role "$ip" "$delta" export "${args[@]}" "$ip"
         wait_role export 1
         test ! -s "$temp/import.json"
@@ -246,6 +261,7 @@ PY
       start_export export "$ip" "$delta" export "${args[@]}" "$ip"
       wait_role export 0
       wait_role import 0
+      sudo cmp -- "$directory/same-size-and-mtime" "$destination/same-size-and-mtime"
       python3 - "$temp" "${args[@]}" "$attempt" "$run" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
@@ -256,7 +272,9 @@ for role, uid in (("import", target), ("export", source)):
     assert (receipt["kind"], receipt["operation_id"], receipt["role"], receipt["volume"]) == (
         "delta-volume", op, role, volume)
     proof = receipt["proof"]
-    assert (receipt.get("proof_kind") == "seeded_delta") == (attempt == "2")
+    assert receipt.get("proof_kind") == {"full": None, "seed": "seed_metadata", "quick": "seeded_delta"}[attempt]
+    assert ("seed_metadata_sha256" in proof) == (attempt == "seed")
+    assert ("sha256" in proof) == (attempt != "seed")
     assert proof.pop("claim_uid") == uid
     proofs.append(proof)
     logs = subprocess.run(["docker", "logs", f"{run}-{role}"], check=True,

@@ -127,37 +127,38 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
     for role in DeltaVolume::ALL {
         let clone = &seed.move_seeds[role.name()];
         for side in Side::ALL {
-            let plan = MovePod {
+            let mut plan = MovePod {
                 side,
                 node: "chenhouse",
                 peer_ip: Some("10.0.0.1".parse().unwrap()),
                 image: "pin",
-                seed: false,
+                seed: true,
             };
             let mut pod = delta_move_pod(&seed, ObjectMeta::default(), &plan, role).unwrap();
-            let quick = |pod: &Pod| {
+            let enabled = |pod: &Pod, name: &str| {
                 pod.spec.as_ref().unwrap().containers[0]
                     .env
                     .iter()
                     .flatten()
-                    .any(|v| v.name == "MWC_DELTA_QUICK" && v.value.as_deref() == Some("1"))
+                    .any(|v| v.name == name && v.value.as_deref() == Some("1"))
             };
-            assert!(!quick(&pod));
+            assert!(enabled(&pod, "MWC_MOVE_SEED"));
+            assert!(!enabled(&pod, "MWC_DELTA_QUICK"));
+            plan.seed = false;
             let mut copying = op.clone();
             copying.phase = StorageShrinkPhase::Copying;
-            assert!(!quick(
-                &delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap()
-            ));
+            let full = delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap();
+            assert!(!enabled(&full, "MWC_MOVE_SEED"));
+            assert!(!enabled(&full, "MWC_DELTA_QUICK"));
             copying.move_seed_complete = true;
-            assert!(quick(
-                &delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap()
-            ));
+            let final_pod = delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap();
+            assert!(!enabled(&final_pod, "MWC_MOVE_SEED"));
+            assert!(enabled(&final_pod, "MWC_DELTA_QUICK"));
             let spec = pod.spec.as_ref().unwrap();
             let args = spec.containers[0].args.as_ref().unwrap();
             assert_eq!(args[3], clone.claim_uid);
             assert_eq!(args[4], "shared-uid");
-            let final_pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role).unwrap();
-            assert!(validate_helper_spec(&pod, &final_pod).is_err());
+            assert!(validate_helper_spec(&pod, &full).is_err());
             if side == Side::Export {
                 let claim = spec
                     .volumes

@@ -79,7 +79,7 @@ async fn project_seed_recovers_only_the_exact_importer_after_create_before_save(
             node: "chenhouse",
             image,
             peer_ip: None,
-            seed: false,
+            seed: true,
         },
         role,
     )
@@ -97,6 +97,20 @@ async fn project_seed_recovers_only_the_exact_importer_after_create_before_save(
         .unwrap();
     assert_eq!(pins, BTreeMap::from([(name, "live-uid".to_owned())]));
     assert!(op.helper_pod_uids.is_empty());
+    // A controller upgrade must also recover the previous full-proof importer.
+    let mut unflagged_importer = pod.clone();
+    unflagged_importer.spec.as_mut().unwrap().containers[0]
+        .env
+        .as_mut()
+        .unwrap()
+        .retain(|v| v.name != "MWC_MOVE_SEED");
+    assert_eq!(
+        coordinator
+            .check_project_consumers(&workspace, &op, recovery, vec![unflagged_importer])
+            .await
+            .unwrap(),
+        pins
+    );
     for (pointer, value) in [
         ("/metadata/name".to_owned(), json!("staging")),
         ("/metadata/uid".to_owned(), Value::Null),
@@ -109,6 +123,7 @@ async fn project_seed_recovers_only_the_exact_importer_after_create_before_save(
             json!("other"),
         ),
         ("/spec/hostUsers".into(), json!(true)),
+        ("/spec/containers/0/env/1/value".into(), json!("0")),
         ("/spec/containers/0/args/3".into(), json!("uid-home-source")),
         (
             "/spec/containers/0/volumeMounts/2/subPath".into(),

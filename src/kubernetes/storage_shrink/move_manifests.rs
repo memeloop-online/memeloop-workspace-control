@@ -181,6 +181,13 @@ pub(super) struct MovePod<'a> {
     pub(super) seed: bool,
 }
 
+pub(super) fn quick_delta(operation: &StorageShrinkOperation) -> bool {
+    operation.request.local_project().is_some()
+        && operation.resume
+        && operation.move_seed_complete
+        && operation.phase == crate::storage::StorageShrinkPhase::Copying
+}
+
 pub(super) fn move_pod(
     operation: &StorageShrinkOperation,
     metadata: ObjectMeta,
@@ -297,12 +304,7 @@ fn render_pod<'a>(
     }
     // Only a verified online project seed can skip rsync's second full read.
     // Both ends still compare metadata and payloads changed since the snapshot.
-    if operation.request.local_project().is_some()
-        && operation.resume
-        && operation.move_seed_complete
-        && operation.phase == crate::storage::StorageShrinkPhase::Copying
-        && script == "storage_delta.py"
-    {
+    if script == "storage_delta.py" && quick_delta(operation) {
         env.push(json!({"name":"MWC_DELTA_QUICK","value":"1"}));
     }
     if !env.is_empty() {

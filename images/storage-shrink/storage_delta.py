@@ -22,6 +22,7 @@ from storage_move import (BLOCK, PORT, READY, ROOTS, TERMINATION, authenticate,
 OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
            "--checksum", "--delete", "--no-whole-file", "--compress"]
 QUICK = os.environ.get("MWC_DELTA_QUICK") == "1"
+SEED = os.environ.get("MWC_MOVE_SEED") == "1"
 RSYNC_OPTIONS = [option for option in OPTIONS if not QUICK or option != "--checksum"]
 INODE = struct.Struct("!IQ")
 
@@ -247,7 +248,10 @@ async def import_volume(identity, root, progress, bitmap):
 def main():
     role, operation, volume, source_uid, target_uid, *extra = sys.argv[1:]
     ids = [str(uuid.UUID(value)) for value in (operation, source_uid, target_uid)]
-    identity = encoded(["MWC-DELTA-QUICK-2" if QUICK else "MWC-DELTA-1", volume, *ids])
+    if SEED and QUICK:
+        raise ValueError("a seed must use checksum rsync")
+    protocol = "MWC-DELTA-QUICK-2" if QUICK else "MWC-DELTA-1"
+    identity = encoded(["MWC-DELTA-SEED-1" if SEED else protocol, volume, *ids])
     root = ROOTS[volume]
     if role == "wire":
         # rsync appends its suggested remote command/arguments. Nothing from
@@ -271,12 +275,16 @@ def main():
         raise ValueError("unexpected helper arguments")
     progress("proof")
     selected = None
-    if QUICK:
+    if SEED:
+        # The clone is immutable. Rely on checksum rsync for payloads, then
+        # independently compare the complete tree's metadata after sync.
+        evidence["proof_kind"] = "seed_metadata"
+    elif QUICK:
         def marked(index, name, meta):
             return bitmap[index // 8] & (1 << (index % 8))
         selected = changed_since_start(operation) if role == "export" else marked
         evidence["proof_kind"] = "seeded_delta"
-    proof = canonical_proof(root, ids[1 if role == "export" else 2], selected=selected)
+    proof = canonical_proof(root, ids[1 if role == "export" else 2], seed=SEED, selected=selected)
     # Intentionally not the offline controller's cutover evidence schema.
     TERMINATION.write_bytes(encoded({**evidence, "kind": "delta-volume", "operation_id": ids[0],
                                      "role": role, "volume": volume,
