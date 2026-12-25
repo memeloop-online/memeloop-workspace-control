@@ -6,7 +6,7 @@ use super::{
     move_controller::{is_sha256, move_delete_params, move_pod_failed, move_target_node},
     move_manifests::{
         DeltaVolume, MovePod, Side, delta_move_metadata, delta_move_pod, delta_move_policy,
-        side_binding, validate_move_policy,
+        quick_delta, side_binding, validate_move_policy,
     },
     *,
 };
@@ -74,6 +74,7 @@ impl KubernetesCoordinator {
         let (home, temporary) = tokio::join!(
             self.advance_delta_volume(
                 DeltaPair::new(workspace, transfer, DeltaVolume::Home),
+                seed.is_some(),
                 &source,
                 &target,
                 &image,
@@ -81,6 +82,7 @@ impl KubernetesCoordinator {
             ),
             self.advance_delta_volume(
                 DeltaPair::new(workspace, transfer, DeltaVolume::Temporary),
+                seed.is_some(),
                 &source,
                 &target,
                 &image,
@@ -142,7 +144,7 @@ impl KubernetesCoordinator {
                 node: move_target_node(seed)?,
                 image,
                 peer_ip: None,
-                seed: false,
+                seed: requests_seed(&pod),
             },
             Some(pod),
             pins,
@@ -154,6 +156,7 @@ impl KubernetesCoordinator {
     async fn advance_delta_volume(
         &self,
         pair: DeltaPair<'_>,
+        seeding: bool,
         source: &str,
         target: &str,
         image: &str,
@@ -171,6 +174,16 @@ impl KubernetesCoordinator {
         if importer.is_none() && exporter.is_some() {
             return Err("storage delta importer disappeared after starting its exporter".into());
         }
+        // An importer created before the controller upgrade has no seed flag.
+        // Keep both Pods on its full-proof protocol, with exact spec validation.
+        let seed = seeding && importer.as_ref().is_none_or(requests_seed);
+        let expected = if seed {
+            DeltaProofKind::SeedMetadata
+        } else if quick_delta(pair.operation) {
+            DeltaProofKind::SeededDelta
+        } else {
+            DeltaProofKind::Full
+        };
         let importer = self
             .ensure_delta_pod(
                 &pair,
@@ -179,13 +192,13 @@ impl KubernetesCoordinator {
                     node: target,
                     image,
                     peer_ip: None,
-                    seed: false,
+                    seed,
                 },
                 importer,
                 pins,
             )
             .await?;
-        let import_proof = delta_proof(&pair, Side::Import, &importer)?;
+        let import_proof = delta_proof(&pair, Side::Import, &importer, expected)?;
         if exporter.is_none() {
             if pair.operation.helper_pod_uids.contains_key(&exporter_name) {
                 return Err("storage delta exporter disappeared; refusing a new attempt".into());
@@ -210,28 +223,26 @@ impl KubernetesCoordinator {
                     node: source,
                     image,
                     peer_ip: Some(peer),
-                    seed: false,
+                    seed,
                 },
                 exporter,
                 pins,
             )
             .await?;
-        let export_proof = delta_proof(&pair, Side::Export, &exporter)?;
+        let export_proof = delta_proof(&pair, Side::Export, &exporter, expected)?;
         let (Some(import), Some(export)) = (import_proof, export_proof) else {
             return Ok(None);
         };
-        if import.proof.entries != export.proof.entries
-            || import.proof.sha256 != export.proof.sha256
-        {
+        if import != export {
             return Err(format!(
                 "{} storage delta proofs differ (source {} entries, replacement {} entries)",
                 pair.volume.name(),
-                export.proof.entries,
-                import.proof.entries,
+                export.entries,
+                import.entries,
             )
             .into());
         }
-        Ok(Some(import.proof.sha256))
+        Ok(Some(import.digest))
     }
 
     async fn ensure_delta_pod(
@@ -394,6 +405,14 @@ impl<'a> DeltaPair<'a> {
     }
 }
 
+fn requests_seed(pod: &Pod) -> bool {
+    pod.spec
+        .as_ref()
+        .and_then(|spec| spec.containers.first())
+        .and_then(|container| container.env.as_ref())
+        .is_some_and(|env| env.iter().any(|v| v.name == "MWC_MOVE_SEED"))
+}
+
 fn delta_importer_ready(pod: &Pod) -> bool {
     pod.status.as_ref().is_some_and(|status| {
         status.phase.as_deref() == Some("Running")
@@ -433,21 +452,68 @@ struct DeltaEvidence {
     operation_id: uuid::Uuid,
     role: String,
     volume: String,
-    proof: DeltaProof,
+    #[serde(default)]
+    proof_kind: DeltaProofKind,
+    proof: DeltaVolumeProof,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum DeltaProofKind {
+    #[default]
+    Full,
+    SeedMetadata,
+    SeededDelta,
 }
 
 #[derive(Deserialize)]
-struct DeltaProof {
+struct DeltaVolumeProof {
     claim_uid: String,
-    sha256: String,
+    sha256: Option<String>,
+    seed_metadata_sha256: Option<String>,
     entries: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct DeltaProof {
+    kind: DeltaProofKind,
+    digest: String,
+    entries: u64,
+}
+
+impl DeltaEvidence {
+    fn into_proof(self, expected: DeltaProofKind) -> Result<DeltaProof, String> {
+        // Older helpers ignore MWC_MOVE_SEED and return a full content proof.
+        // Both ends must still return the same kind, count and digest.
+        if self.proof_kind != DeltaProofKind::Full && self.proof_kind != expected {
+            return Err("unexpected storage delta proof kind".to_owned());
+        }
+        let digest = match (
+            self.proof_kind,
+            self.proof.sha256,
+            self.proof.seed_metadata_sha256,
+        ) {
+            (DeltaProofKind::Full | DeltaProofKind::SeededDelta, Some(digest), None)
+            | (DeltaProofKind::SeedMetadata, None, Some(digest)) => digest,
+            _ => return Err("storage delta digest does not match proof kind".to_owned()),
+        };
+        if !is_sha256(&digest) {
+            return Err("invalid storage delta digest".to_owned());
+        }
+        Ok(DeltaProof {
+            kind: self.proof_kind,
+            digest,
+            entries: self.proof.entries,
+        })
+    }
 }
 
 fn delta_proof(
     pair: &DeltaPair<'_>,
     side: Side,
     pod: &Pod,
-) -> Result<Option<DeltaEvidence>, String> {
+    expected: DeltaProofKind,
+) -> Result<Option<DeltaProof>, String> {
     if move_pod_failed(pod)? {
         return Err(format!(
             "{} storage delta {} helper failed",
@@ -480,9 +546,49 @@ fn delta_proof(
         || evidence.role != side.name()
         || evidence.volume != pair.volume.name()
         || evidence.proof.claim_uid != binding.claim_uid
-        || !is_sha256(&evidence.proof.sha256)
     {
         return Err("storage delta proof does not match its operation or volume claim".to_owned());
     }
-    Ok(Some(evidence))
+    evidence.into_proof(expected).map(Some)
+}
+
+#[test]
+fn metadata_only_delta_receipts_are_exclusive_to_the_online_seed() {
+    use DeltaProofKind::{Full, SeedMetadata, SeededDelta};
+
+    let digest = "a".repeat(64);
+    let full = json!({
+        "kind": "delta-volume", "operation_id": uuid::Uuid::now_v7(),
+        "role": "import", "volume": "home",
+        "proof": {"claim_uid": "target", "entries": 2, "sha256": digest}
+    });
+    let mut seed = full.clone();
+    seed["proof_kind"] = json!("seed_metadata");
+    seed["proof"] = json!({"claim_uid": "target", "entries": 2, "seed_metadata_sha256": digest});
+    let mut quick = full.clone();
+    quick["proof_kind"] = json!("seeded_delta");
+    let read = |receipt: &serde_json::Value, expected| {
+        serde_json::from_value::<DeltaEvidence>(receipt.clone())
+            .unwrap()
+            .into_proof(expected)
+    };
+    let full_proof = read(&full, SeedMetadata).unwrap();
+    assert_eq!(full_proof, read(&full, Full).unwrap());
+    assert_eq!(full_proof, read(&full, SeededDelta).unwrap());
+    assert_ne!(full_proof, read(&seed, SeedMetadata).unwrap());
+    assert!(read(&seed, Full).is_err());
+    assert!(read(&seed, SeededDelta).is_err());
+    assert!(read(&quick, SeededDelta).is_ok());
+    assert!(read(&quick, Full).is_err());
+    assert!(read(&quick, SeedMetadata).is_err());
+
+    let mut malformed = seed.clone();
+    malformed.as_object_mut().unwrap().remove("proof_kind");
+    assert!(read(&malformed, Full).is_err());
+    assert!(read(&malformed, SeedMetadata).is_err());
+    malformed["proof_kind"] = json!("seed_metadata");
+    malformed["proof"]["sha256"] = json!(digest);
+    assert!(read(&malformed, SeedMetadata).is_err());
+    seed["proof"]["seed_metadata_sha256"] = json!("invalid");
+    assert!(read(&seed, SeedMetadata).is_err());
 }

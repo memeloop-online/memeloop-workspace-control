@@ -53,15 +53,20 @@ No archive is staged on disk. Each Pod independently computes a canonical filesy
 SHA-256 and entry count; the controller compares both proofs before switching
 bindings. No paths or raw subprocess errors appear in status or helper logs.
 
-For a running workspace, `storage_move.py` seeds the destination from independent
-TopoLVM clones while the original workspace remains online. The seed does not
+For a running workspace, the destination is seeded from independent TopoLVM
+clones while the original workspace remains online. The seed does not
 count as the final proof. After the workspace has stopped, `storage_delta.py`
 updates each selected volume from its original claim. Both sides bind their mTLS session to the
 operation, Home or TMP, and the expected source and destination claim UIDs. The
 receiver can only run rsync against that fixed local root. The source must be
 immutable or fenced and mounted read-only, and the seeded destination must be
 exclusive. The helper reconciles stale hard links. For an online project move,
-the snapshot copy is fully checked while the workspace is running. The final
+`storage_delta.py` uses checksum rsync for the snapshot copy, then independently
+compares paths, sizes, metadata and links after the receiver syncs. It does not
+reread all file contents to compute a second SHA-256. These `seed_metadata`
+receipts can never authorize cutover. Without `MWC_MOVE_SEED=1`, or with an
+older helper that ignores it, this copy retains the full proof. Both ends must
+agree on the proof kind, entry count and digest. The final
 rsync pass compares sizes and nanosecond mtimes. Both ends compare all metadata
 and hash payloads selected by source ctime since operation creation (UUIDv7,
 with five minutes of clock margin), including changed directory subtrees.
