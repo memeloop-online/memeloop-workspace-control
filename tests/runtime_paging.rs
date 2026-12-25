@@ -1192,6 +1192,34 @@ async fn storage_summaries_count_a_shared_claim_only_as_home_storage() {
         13,
     )
     .await;
+    // New single-volume workspaces have no explicit bindings, unlike a
+    // migrated pair of bindings pointing at the same project PVC.
+    let single = database
+        .create_workspace(
+            CreateWorkspace {
+                organization_id,
+                owner_id: admin_id,
+                name: "single".to_owned(),
+                template_id,
+                resources: Some(Resources {
+                    cpu_millis: 1_000,
+                    memory_mib: 2_048,
+                    gpu_count: 0,
+                    disk_gib: 30,
+                }),
+                temporary_storage_gib: Some(0),
+                use_longhorn: false,
+                organization_injection_refs: None,
+                user_injection_refs: None,
+            },
+            true,
+            admin_id,
+            14,
+        )
+        .await
+        .unwrap();
+    assert!(single.home_volume_binding.is_none());
+    assert!(single.scratch_volume_binding.is_none());
     bind_workspace_storage(
         &database,
         shared,
@@ -1215,18 +1243,18 @@ async fn storage_summaries_count_a_shared_claim_only_as_home_storage() {
     .await;
 
     let expected = QuotaResources {
-        cpu_millis: 3_000,
-        memory_mib: 6_144,
+        cpu_millis: 4_000,
+        memory_mib: 8_192,
         gpu_count: 0,
-        disk_gib: 60,
+        disk_gib: 90,
         temporary_storage_gib: 20,
     };
     let summary = database
         .workspace_usage_summary(organization_id, None)
         .await
         .unwrap();
-    assert_eq!(summary.total_count, 3);
-    assert_eq!(summary.active_count, 3);
+    assert_eq!(summary.total_count, 4);
+    assert_eq!(summary.active_count, 4);
     assert_eq!(summary.requested, expected);
 
     let page = database
@@ -1240,12 +1268,12 @@ async fn storage_summaries_count_a_shared_claim_only_as_home_storage() {
         )
         .await
         .unwrap();
-    assert_eq!(page.total_count, 3);
+    assert_eq!(page.total_count, 4);
     assert_eq!(page.requested, expected);
     assert_eq!(page.temporary_requested_gib, 20);
 
     let metrics = database.workspace_metrics().await.unwrap();
-    assert_eq!(metrics.states.get("provisioning"), Some(&3));
+    assert_eq!(metrics.states.get("provisioning"), Some(&4));
     assert_eq!(metrics.users.len(), 1);
     assert_eq!(metrics.users[0].user_id, admin_id);
     assert_eq!(metrics.users[0].resources, expected);

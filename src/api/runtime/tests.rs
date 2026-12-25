@@ -148,6 +148,24 @@ fn pvc_observation_uses_explicit_storage_role() {
         StorageTelemetryCoverage::Unavailable
     ));
     assert!(temporary.pressure.is_none());
+
+    let mut single = workspace.clone();
+    single.scratch_volume_binding = None;
+    single.template.resources.disk_gib = 30;
+    single.template.storage_policy.temporary_storage_gib = 0;
+    let claims = [pvc("home", STORAGE_ROLE_HOME), active.clone()];
+    let indexed = index_storage_pvcs(&claims, std::slice::from_ref(&single));
+    let listed = details::listed_storage_pvc_identities(&claims, &single, "test");
+    for ids in [&indexed[&workspace_id], &listed] {
+        assert!(ids.temporary.is_none());
+        let (home, scratch) =
+            storage_telemetry(&single, ids, StorageBacking::Unknown, &metrics, 1_100);
+        assert_eq!(home.configured_bytes, gibibytes(30));
+        assert_eq!(home.used_bytes, Some(95));
+        assert_eq!(scratch.configured_bytes, 0);
+        assert_eq!(scratch.used_bytes, None);
+    }
+
     workspace.scratch_volume_binding.as_mut().unwrap().claim_uid = "mismatched-uid".into();
     let indexed = index_storage_pvcs(&[active, retained], &[workspace]);
     assert!(indexed[&workspace_id].temporary.is_none());
