@@ -228,6 +228,22 @@ fn internet_egress_config() -> Result<Option<InternetEgressConfig>, io::Error> {
     }
 }
 
+pub fn shared_storage_class_by_node_pool() -> Result<BTreeMap<String, String>, io::Error> {
+    const KEY: &str = "MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON";
+    let classes = optional_json_map(KEY)?.unwrap_or_default();
+    for (pool, class) in &classes {
+        if !crate::templates::valid_node_pool_name(pool)
+            || !super::ttyd_mtls::valid_dns_subdomain(class)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{KEY} must map valid node pool names to StorageClass names"),
+            ));
+        }
+    }
+    Ok(classes)
+}
+
 pub fn scratch_fallback() -> Result<Option<(String, String)>, io::Error> {
     let storage_class = optional_env("MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME")?;
     let capacity_namespace = optional_env("MWC_SCRATCH_FALLBACK_CAPACITY_NAMESPACE")?;

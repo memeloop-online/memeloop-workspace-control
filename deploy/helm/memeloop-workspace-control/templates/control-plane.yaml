@@ -192,6 +192,10 @@ spec:
             - name: MWC_STORAGE_CLASS_NAME
               value: {{ .Values.workspace.storageClassName | quote }}
             {{- end }}
+            {{- with .Values.workspace.sharedStorageClassByNodePool }}
+            - name: MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON
+              value: {{ . | toJson | quote }}
+            {{- end }}
             - name: MWC_SCRATCH_STORAGE_CLASS_NAME
               value: {{ .Values.workspace.scratchStorageClassName | quote }}
             {{- if .Values.workspace.scratchFallback.storageClassName }}
