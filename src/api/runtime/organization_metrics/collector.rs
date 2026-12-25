@@ -58,9 +58,25 @@ impl MetricScope {
         )
     }
 
-    fn pvc_labels(&self) -> String {
+    fn mounted_claims(&self, volume: &str) -> String {
+        // A StatefulSet reuses the Pod name after a move. Match the UID before
+        // collapsing mounts and duplicate scrapes to one series per claim.
         format!(
-            "max by(namespace,persistentvolumeclaim) (kube_persistentvolumeclaim_labels{{{},label_workspace_memeloop_dev_storage_role=\"home\"}})",
+            "max by(namespace,persistentvolumeclaim) (\
+             kube_pod_spec_volumes_persistentvolumeclaims_info{{volume=\"{volume}\"}} \
+             and on(namespace,pod,uid) kube_pod_labels{{{}}} \
+             and on(namespace,pod,uid) (kube_pod_status_phase{{phase=~\"Pending|Running\"}} == 1))",
+            self.matcher
+        )
+    }
+
+    fn home_claims(&self) -> String {
+        // Generated and adopted project PVCs can lack organization/template
+        // labels. Keep scoped, labelled Home PVCs observable even without a Pod.
+        format!(
+            "({} or on(namespace,persistentvolumeclaim) \
+             max by(namespace,persistentvolumeclaim) (kube_persistentvolumeclaim_labels{{{},label_workspace_memeloop_dev_storage_role=\"home\"}}))",
+            self.mounted_claims("workspace-data"),
             self.matcher,
         )
     }
@@ -102,17 +118,15 @@ impl QueryExpressions {
             "sum({memory_metric} * on(namespace,pod) group_left() {active_pods}) / 1048576"
         );
         let active_count = format!("count({active_pods})");
-        let pvc_labels = scope.pvc_labels();
+        let home_claims = scope.home_claims();
         let pvc_usage = "max by(namespace,persistentvolumeclaim) (kubelet_volume_stats_used_bytes)";
         let disk = format!(
-            "sum({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {pvc_labels})"
+            "sum({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {home_claims})"
         );
         let pvcs = format!(
-            "count({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {pvc_labels})"
+            "count({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {home_claims})"
         );
-        let temporary_claims = format!(
-            "max by(namespace,persistentvolumeclaim) (max by(namespace,pod,persistentvolumeclaim) (kube_pod_spec_volumes_persistentvolumeclaims_info{{volume=\"workspace-scratch\"}}) and on(namespace,pod) {active_pods})"
-        );
+        let temporary_claims = scope.mounted_claims("workspace-scratch");
         let temporary = format!(
             "sum({pvc_usage} * on(namespace,persistentvolumeclaim) group_left() {temporary_claims})"
         );
@@ -355,18 +369,46 @@ mod tests {
                 .disk
                 .contains("label_workspace_memeloop_dev_storage_role=\"home\"")
         );
-        let temporary_mounts = "max by(namespace,persistentvolumeclaim) (max by(namespace,pod,persistentvolumeclaim) (kube_pod_spec_volumes_persistentvolumeclaims_info{volume=\"workspace-scratch\"}) and on(namespace,pod)";
+        assert!(queries.expected_temporary_pvcs.contains("or vector(0)"));
+        assert!(queries.temporary_pvcs.contains("or vector(0)"));
+    }
+
+    #[test]
+    fn mounted_project_and_generated_home_claims_use_the_scoped_pod_identity() {
+        let scope = MetricScope::new("install", Uuid::from_u128(1), Some(&[Uuid::from_u128(2)]));
+        let queries = QueryExpressions::for_scope(&scope);
+        let pod_labels = format!(
+            "and on(namespace,pod,uid) kube_pod_labels{{{}}}",
+            scope.matcher
+        );
+        let assert_mount = |query: &str, volume: &str| {
+            let mounts = format!(
+                "max by(namespace,persistentvolumeclaim) (kube_pod_spec_volumes_persistentvolumeclaims_info{{volume=\"{volume}\"}}"
+            );
+            assert!(query.contains(&mounts));
+            assert!(query.contains(&pod_labels));
+            assert!(query.contains("and on(namespace,pod,uid) (kube_pod_status_phase"));
+        };
+        let labelled_home = format!(
+            "kube_persistentvolumeclaim_labels{{{},label_workspace_memeloop_dev_storage_role=\"home\"}}",
+            scope.matcher
+        );
+        for query in [&queries.disk, &queries.pvcs] {
+            assert_mount(query, "workspace-data");
+            assert!(query.contains("or on(namespace,persistentvolumeclaim)"));
+            assert!(query.contains(&labelled_home));
+            assert!(!query.contains("workspace-scratch"));
+        }
         for query in [
             &queries.temporary,
             &queries.temporary_pvcs,
             &queries.expected_temporary_pvcs,
         ] {
-            assert!(query.contains(temporary_mounts));
+            assert_mount(query, "workspace-scratch");
+            assert!(!query.contains("workspace-data"));
             assert!(!query.contains("kube_persistentvolumeclaim_labels"));
             assert!(!query.contains("label_workspace_memeloop_dev_workspace_id"));
         }
-        assert!(queries.expected_temporary_pvcs.contains("or vector(0)"));
-        assert!(queries.temporary_pvcs.contains("or vector(0)"));
     }
 
     fn sample(value: f64) -> Option<ScalarSample> {
@@ -490,6 +532,7 @@ mod tests {
             2,
             2,
         );
+        assert_eq!(mixed.disk_bytes, Some(123));
         assert_eq!(mixed.temporary_bytes, Some(456));
         assert!(mixed.temporary_storage_complete);
 
@@ -509,6 +552,7 @@ mod tests {
             1,
             1,
         );
+        assert_eq!(shared_only.disk_bytes, Some(123));
         assert_eq!(shared_only.temporary_bytes, None);
         assert!(shared_only.temporary_storage_complete);
     }
