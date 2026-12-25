@@ -321,7 +321,7 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
     coordinator
-        .verify_move_destination_bindings(&workspace, &operation)
+        .observe_move_destination_bindings(&workspace, &operation)
         .await
         .unwrap();
     assert_eq!(destination_claim_reads.load(Ordering::Relaxed), 2);
@@ -332,9 +332,10 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
         .unwrap()["metadata"]["labels"][OPERATION_LABEL] = json!("another-operation");
     assert_eq!(
         coordinator
-            .verify_move_destination_bindings(&workspace, &operation)
+            .observe_move_destination_bindings(&workspace, &operation)
             .await
-            .unwrap_err(),
+            .unwrap_err()
+            .to_string(),
         "replacement claim belongs to another operation"
     );
     server.abort();

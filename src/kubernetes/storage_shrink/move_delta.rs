@@ -47,18 +47,17 @@ impl KubernetesCoordinator {
                         .await;
                 }
                 if starting {
-                    tokio::try_join!(
-                        self.verify_move_destination_bindings(workspace, operation),
-                        self.ensure_move_credentials(workspace, operation),
-                    )?;
+                    self.observe_move_destination_bindings(workspace, operation)
+                        .await?;
                 } else if operation.request.local_project().is_some() {
                     self.observe_project_target(workspace, operation).await?;
                 }
                 Ok::<_, MoveError>(BTreeMap::new())
             },)?;
-        if starting && seed.is_some() {
+        if starting {
             let recovering = !recovered.is_empty();
             operation.helper_pod_uids.extend(recovered);
+            // A retryable read must not cancel creation halfway through the Secret pair.
             self.ensure_move_credentials(workspace, operation).await?;
             if recovering {
                 // Persist recovered receivers before any exporter can use their IPs.
@@ -102,7 +101,7 @@ impl KubernetesCoordinator {
             return Ok(false);
         }
 
-        self.verify_move_destination_bindings(workspace, operation)
+        self.observe_move_destination_bindings(workspace, operation)
             .await?;
         if seed.is_some() {
             return Ok(true); // Only the stopped source can authorize cutover.
@@ -362,7 +361,7 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
-    ) -> Result<bool, String> {
+    ) -> Result<bool, MoveError> {
         let policies =
             Api::<NetworkPolicy>::namespaced(self.client.clone(), workspace.runtime.namespace());
         let mut gone = true;
@@ -370,14 +369,14 @@ impl KubernetesCoordinator {
             let pair = DeltaPair::new(workspace, operation, volume);
             for side in Side::ALL {
                 let name = pair.name(side);
-                if let Some(policy) = policies.get_opt(&name).await.map_err(safe_error)? {
+                if let Some(policy) = policies.get_opt(&name).await.map_err(MoveError::Observe)? {
                     gone = false;
                     if policy.metadata.deletion_timestamp.is_none() {
                         self.validate_delta_metadata(&pair, side, &policy.metadata)?;
                         policies
                             .delete(&name, &move_delete_params(policy.metadata))
                             .await
-                            .map_err(safe_error)?;
+                            .map_err(MoveError::Write)?;
                     }
                 }
             }
