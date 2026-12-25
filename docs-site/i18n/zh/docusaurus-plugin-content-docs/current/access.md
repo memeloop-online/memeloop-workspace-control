@@ -50,7 +50,11 @@ URL：
 
 工作原理：
 
-- 每个映射获得独立主机名 `p-<mapping-id>.<portMappingDomain>`，由 Higress
+- 复制链接或收藏时使用稳定的 `https_url`。将 `MWC_OIDC_ORIGIN`（未启用 SSO 时使用 `MWC_PORT_LOGIN_ORIGIN`）设为
+  MWC 控制台的 HTTPS 地址后，在另一浏览器打开链接会前往主站登录并检查访问权限，
+  然后返回原端口页面，保留路径和查询参数。网关转发 `Accept` 和 Fetch Metadata
+  请求头，用于区分页面访问和 API 请求。
+- 每个映射获得独立主机名 `p-<subdomain>.<portMappingDomain>`，由 Higress
   网关路由到工作区前的 ClusterIP Service。映射不使用 NodePort 或 hostPort。
 - 一次性启动地址只用于一次浏览器跳转，随后设置
   `__Host-mwc-port-session` cookie（`HttpOnly`、`Secure`、`SameSite=Lax`）。

@@ -64,6 +64,7 @@ pub struct AppState {
     pub(super) config: AppConfig,
     pub(super) database: Database,
     oidc: Option<Arc<auth::oidc_provider::Provider>>,
+    port_login_origin: Option<String>,
     pub(super) cipher: Option<EnvelopeCipher>,
     internal_auth_token_hash: Option<[u8; 32]>,
     trusted_internal_network: bool,
@@ -96,6 +97,7 @@ impl AppState {
             config,
             database,
             oidc: None,
+            port_login_origin: None,
             cipher: None,
             internal_auth_token_hash: None,
             trusted_internal_network: false,
@@ -138,6 +140,7 @@ impl AppState {
             client_secret,
             origin,
         )?));
+        self.port_login_origin = Some(origin.to_owned());
         Ok(())
     }
 

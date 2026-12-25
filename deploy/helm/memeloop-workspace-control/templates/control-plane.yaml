@@ -183,6 +183,10 @@ spec:
             {{- if .Values.public.portMappingDomain }}
             - name: MWC_PORT_MAPPING_PUBLIC_DOMAIN
               value: {{ .Values.public.portMappingDomain | quote }}
+            {{- with .Values.public.apiDomain }}
+            - name: MWC_PORT_LOGIN_ORIGIN
+              value: {{ printf "https://%s" . | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.workspace.storageClassName }}
             - name: MWC_STORAGE_CLASS_NAME

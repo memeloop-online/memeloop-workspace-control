@@ -140,11 +140,14 @@ are present:
 | Internal SSH | `workspace.internalSshHost`, optional `workspace.internalSshNodeHosts` |
 | Public SSH | `public.sshHost`, `jumpHost.*`, `higress.*` |
 | Web terminal | `public.webShellDomain`, `public.webShellOrigin`, `workspace.ttydMtls.*`, `higress.ttydMtls.*` |
-| Port mappings | `public.portMappingDomain`, `higress.extAuthPluginUrl` |
+| Port mappings | `public.portMappingDomain`, `higress.extAuthPluginUrl`, `oidc.origin` or `public.apiDomain` for login redirects |
 
 Public routes use the configured Higress Gateway. Web terminal and port
 mapping domains require matching DNS and TLS configuration. Port mappings use
-ClusterIP Services and authenticated HTTPS URLs.
+ClusterIP Services and authenticated HTTPS URLs. When port mappings are enabled
+and `public.apiDomain` is set, the chart sets `MWC_PORT_LOGIN_ORIGIN` to
+`https://<public.apiDomain>` for redirects to the main site. An existing
+`oidc.origin` takes precedence so sign-in stays on the configured browser origin.
 
 ## Workspace networking
 

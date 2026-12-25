@@ -5,6 +5,7 @@ import { ApiClient } from "./api";
 import { BROWSER_SESSION, clearOidcResult, confirmOidc, logoutOidc, oidcResult, readOidcStatus, startOidc, type OidcAction, type OidcStatus } from "./browserAuth.ts";
 import { AppShell, EmptyOrganization, LoadingView, LoginScreen, type AppNotice, type AppView } from "./design-system/AppShell";
 import { darkTheme, lightTheme } from "./design-system/theme";
+import { bootstrapDestination, clearPendingPortMapping, clearPortMappingHash, parsePortMappingHash, readPendingPortMapping, storePendingPortMapping, type PendingPortMapping } from "./portMappingReturn.ts";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { useI18n, type MessageKey } from "./i18n";
 import { canManageOrganization as mayManageOrganization, canManageSystem, hasApiKeyScope } from "./permissions";
@@ -58,6 +59,11 @@ export default function App() {
   const unauthorizedTokenRef = useRef<string | null>(null);
   const [fatal, setFatal] = useState("");
   activeTokenRef.current = token;
+  // A port-mapping visit bounced here by the gateway carries its target in
+  // the fragment; session storage keeps it across the OIDC round trip only.
+  const [pendingMapping, setPendingMapping] = useState<PendingPortMapping | null>(() => readPendingPortMapping());
+  const mappingBootstrapKeyRef = useRef<string | null>(null);
+  const mappingOidcAutoStartRef = useRef(false);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -94,6 +100,8 @@ export default function App() {
       }
     }
     setOidcFeedback(null);
+    clearPendingPortMapping();
+    setPendingMapping(null);
     clearSession();
   }
 
@@ -137,6 +145,16 @@ export default function App() {
     document.title = token && principal ? `${t(viewTitles[view])} · ${t("appName")}` : t("appName");
   }, [principal, t, token, view]);
 
+  // Capture the gateway bounce fragment once, before any sign-in redirect
+  // (OIDC leaves the page) can lose it, then drop it from the address bar.
+  useEffect(() => {
+    const bounced = parsePortMappingHash(window.location.hash);
+    if (!bounced) return;
+    storePendingPortMapping(bounced);
+    clearPortMappingHash();
+    setPendingMapping(bounced);
+  }, []);
+
   useEffect(() => {
     if (window.location.hash) setView(viewFromHash(window.location.hash));
   }, [setView]);
@@ -156,6 +174,39 @@ export default function App() {
     clearOidcResult();
     setCallback(null);
   }, [callback, principal, reportError, t]);
+
+  // A bounced mapping visit with no session goes straight to OIDC once. A
+  // failed round trip (callback set, or oidcStarted persisted) leaves the
+  // manual SSO button instead of looping redirects.
+  useEffect(() => {
+    if (mappingOidcAutoStartRef.current) return;
+    if (!pendingMapping || pendingMapping.oidcStarted || callback !== null) return;
+    if (!oidc?.enabled || oidc.signed_in || token) return;
+    mappingOidcAutoStartRef.current = true;
+    const started = { ...pendingMapping, oidcStarted: true };
+    storePendingPortMapping(started);
+    setPendingMapping(started);
+    void chooseOidc("login");
+  }, [callback, oidc, pendingMapping, token]);
+
+  // Once signed in, mint the one-time bootstrap ticket and replace the tab.
+  // The pending entry is consumed before the request so a denial cannot
+  // bounce the tab back later or authorize twice; failures surface the
+  // existing error notice and stay on the main site.
+  useEffect(() => {
+    if (!pendingMapping || !token || !principal || principalError) return;
+    const attemptKey = `${pendingMapping.workspaceId}/${pendingMapping.mappingId}`;
+    if (mappingBootstrapKeyRef.current === attemptKey) return;
+    mappingBootstrapKeyRef.current = attemptKey;
+    clearPendingPortMapping();
+    void api.bootstrapPortMapping(pendingMapping.workspaceId, pendingMapping.mappingId).then((bootstrap) => {
+      const destination = bootstrapDestination(bootstrap.bootstrap_url, pendingMapping.next);
+      if (destination) window.location.replace(destination);
+      else reportError(t("portMappingUnsafeBootstrapUrl"));
+    }).catch((error: unknown) => {
+      reportError(message(error, t("requestFailed")));
+    });
+  }, [api, pendingMapping, principal, principalError, reportError, t, token]);
 
   const navigate = useCallback((next: AppView) => {
     if (next === viewFromHash(window.location.hash)) {
