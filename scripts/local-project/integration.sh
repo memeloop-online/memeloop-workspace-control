@@ -15,7 +15,7 @@ b=$(uuidgen)
 slot=$mount/.mwc-projects/$a
 pv=$slot/volume
 project() {
-  sudo python3 -I project.py "$1" --tenant-userns --mount "$mount" --range 20000 20003 \
+  sudo python3 -I project.py "$1" --tenant-userns --mount "$mount" --range 20000 20004 \
     --workspace "$2" --kib "$3" --inodes "$4" "${@:5}"
 }
 reject() {
@@ -155,6 +155,27 @@ for pid in "${pids[@]}"; do wait "$pid"; done
 test "$identity" = "$(project verify "$a" 8192 16)"
 assert_normalized
 project verify "$b" 8192 16
+
+# An existing WFFC claim owns its slot even if setup stops mid-allocation.
+c=$(uuidgen)
+namespace_uid=$(uuidgen)
+claim_uid=$(uuidgen)
+binding=(--namespace-uid "$namespace_uid" --claim-uid "$claim_uid")
+reject project allocate "$c" 8192 16 --namespace-uid "$namespace_uid"
+reject project allocate "$a" 8192 16 "${binding[@]}"
+allocated=$(project allocate "$c" 8192 16 "${binding[@]}")
+claim_slot=$mount/.mwc-projects/$c
+sudo jq -e --arg ns "$namespace_uid" --arg uid "$claim_uid" \
+  '.namespaceUID == $ns and .claimUID == $uid and .project == 20004' "$claim_slot/record"
+unfinished=$(sudo jq '.pending = .limits | .limits = null' "$claim_slot/record")
+echo "$unfinished" | sudo tee "$claim_slot/record" >/dev/null
+sudo chattr -p 0 -P "$claim_slot/volume/home"
+reject project allocate "$c" 8192 16 --namespace-uid "$namespace_uid" --claim-uid "$(uuidgen)"
+reject project allocate "$c" 8192 16 --namespace-uid "$(uuidgen)" --claim-uid "$claim_uid"
+reject project verify "$c" 8192 16 "${binding[@]}"
+test "$allocated" = "$(project allocate "$c" 8192 16 "${binding[@]}")"
+reject project allocate "$c" 16384 16 "${binding[@]}"
+test "$allocated" = "$(project verify "$c" 8192 16 "${binding[@]}")"
 reject project apply "$(uuidgen)" 8192 16
 
 # Never trust chattr's exit code alone. Compare actual IDs and charged blocks

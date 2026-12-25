@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare or verify one shared ext4 project for a static local PV."""
+"""Prepare or verify one shared ext4 project for a local PV."""
 
 import argparse
 from contextlib import contextmanager
@@ -206,7 +206,7 @@ def reconcile(slot, entry, mount, limits, apply, report):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["apply", "verify", "bind"])
+    parser.add_argument("action", choices=["apply", "verify", "bind", "allocate"])
     parser.add_argument("--namespace-uid", type=UUID)
     parser.add_argument("--claim-uid", type=UUID)
     parser.add_argument("--mount", type=Path, required=True)
@@ -226,8 +226,9 @@ def main():
     require(0 < first <= last < 2**32 - 1 and args.workspace.int
             and 3 <= args.inodes < 2**63 and 3 * mount.stat().st_blksize // 1024 <= args.kib < 2**53,
             "invalid range, UUID or limits (allow for three directories)")
-    apply = args.action == "apply"
-    if args.action == "bind":
+    allocate = args.action == "allocate"
+    apply = args.action == "apply" or allocate
+    if args.action == "bind" or allocate:
         require(args.namespace_uid and args.claim_uid, "binding needs namespace and PVC UIDs")
     root = mount / ".mwc-projects"
     slot = root / workspace
@@ -253,6 +254,8 @@ def main():
             project = item["project"]
             require(item["workspace"] == child.name and first <= project <= last
                     and project not in reserved, "conflicting allocation records")
+            if allocate and item.get("claimUID") == str(args.claim_uid):
+                require(child.name == workspace, "PVC already allocated to a different workspace")
             reserved.add(project)
             entries[child.name] = item
         if workspace not in entries:
@@ -263,6 +266,10 @@ def main():
             item = {"workspace": workspace, "project": project, "limits": None, "pending": limits}
             if args.namespace_uid:
                 item["namespaceUID"] = str(args.namespace_uid)
+            if allocate:
+                # An existing claim must own even the first pending record:
+                # a crash during setquota/chattr must not leave a reusable slot.
+                item["claimUID"] = str(args.claim_uid)
             create(root, workspace, item, volume=True)
             entries[workspace] = item
         entry = entries[workspace]
@@ -271,8 +278,11 @@ def main():
                     "project was not allocated for this namespace")
             require("claimUID" not in entry or entry["claimUID"] == str(args.claim_uid),
                     "retained project belongs to a different PVC")
-            if args.action == "verify" and args.claim_uid:
-                require("claimUID" in entry, "existing PV has no recorded binding")
+            if allocate or (args.action == "verify" and args.claim_uid):
+                require("claimUID" in entry, "project has no recorded PVC binding")
+        if allocate:
+            # Retry unfinished setup only. A replay is not a resize or repair.
+            apply = entry["limits"] is None
         reconcile(slot, entry, mount, limits, apply, report)
         # Persist before publishing the PV. A replacement PVC cannot inherit retained data.
         if args.action == "bind" and "claimUID" not in entry:

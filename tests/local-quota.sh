@@ -26,7 +26,7 @@ cleanup() {
     kubectl exec tenant-101 -- cat /sys/fs/cgroup/memory.events || true
   fi
   if [[ -n ${k3s_started:-} ]]; then
-    kubectl delete pod tenant-102 tenant-103 tenant-103-seed idmap-regression provisioned --ignore-not-found --wait --timeout=45s || true
+    kubectl delete pod tenant-102 tenant-103 tenant-103-seed idmap-regression provisioned wffc --ignore-not-found --wait --timeout=45s || true
     sudo systemctl stop mwc-quota-ci || true
   else
     "$dir/kind" delete cluster --name quota
@@ -493,7 +493,7 @@ provision() {
   sudo env KUBECONFIG="$KUBECONFIG" python3 -I scripts/local-project/provision.py \
     --mount "$project_mount" --filesystem-uuid "$1" --node mwc-quota-ci \
     --namespace "${2:-default}" --range 20000 29999 --workspace "$workspace" \
-    --gib 1 --inodes 10000 --tenant-userns --installation-id "$installation"
+    --gib 1 --inodes 10000 --tenant-userns --installation-id "$installation" "${@:3}"
 }
 if provision 00000000-0000-0000-0000-000000000001; then
   echo "Accepted an unrelated filesystem UUID"
@@ -532,3 +532,98 @@ for namespace in other-tenant default; do
   test -z "$(kubectl get pvc -n "$namespace" "$claim" --ignore-not-found -o name)"
 done
 test "$(sudo cat "$path/home/probe")" = home
+
+# Existing PVC mode: let the scheduler select the node, but run the actual
+# one-shot node command in place of a controller.
+workspace=4975e189-4555-4732-b765-8c57324a9a8b
+claim="workspace-data-w-b7658c57324a9a8b-0"
+slot=$project_mount/.mwc-projects/$workspace
+kubectl create -f - <<EOF
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: mwc-local-project}
+provisioner: workspace.memeloop.dev/local-project
+volumeBindingMode: WaitForFirstConsumer
+reclaimPolicy: Retain
+EOF
+create_wffc_claim() {
+  kubectl create -f - <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: $claim
+  labels:
+    workspace.memeloop.dev/owner-installation: $installation
+    workspace.memeloop.dev/workspace-id: $workspace
+    workspace.memeloop.dev/storage-role: home
+spec:
+  storageClassName: mwc-local-project
+  accessModes: [ReadWriteOnce]
+  resources: {requests: {storage: 1Gi}}
+EOF
+}
+schedule_wffc() {
+  shared_pod wffc "$claim"
+  kubectl wait --for=jsonpath='{.metadata.annotations.volume\.kubernetes\.io/selected-node}'=mwc-quota-ci \
+    "pvc/$claim" --timeout=60s
+}
+bind_wffc() {
+  provision "$fs_uuid" default --existing-claim "$claim" --claim-uid "$1" --storage-class mwc-local-project
+}
+create_wffc_claim
+uid=$(kubectl get pvc "$claim" -o jsonpath='{.metadata.uid}')
+if bind_wffc "$uid"; then
+  echo "Allocated before WaitForFirstConsumer selected a node"
+  exit 1
+fi
+schedule_wffc
+if bind_wffc "$(uuidgen)"; then
+  echo "Accepted a stale PVC UID"
+  exit 1
+fi
+sudo test ! -e "$slot"
+bind_wffc "$uid" &
+worker=$!
+target=$(bind_wffc "$uid")
+wait "$worker"
+kubectl wait --for=condition=Ready pod/wffc --timeout=90s
+kubectl exec wffc -- sh -ec 'echo retained >/workspace/probe; echo shared >/temporary/probe'
+test "$target" = "$(bind_wffc "$uid")"
+test "$(kubectl get pvc "$claim" -o jsonpath='{.spec.volumeName}')" = "pvc-$uid"
+test -z "$(kubectl get pvc "mwc-project-$workspace" --ignore-not-found -o name)"
+kubectl get pv "pvc-$uid" -o json | jq -e --arg uid "$uid" --arg path "$slot/volume" '
+  .spec.claimRef.uid == $uid and .spec.storageClassName == "mwc-local-project" and
+  .spec.persistentVolumeReclaimPolicy == "Retain" and .spec.capacity.storage == "1Gi" and
+  .spec.local.path == $path and .spec.local.fsType == "ext4" and .status.phase == "Bound"'
+kubectl delete pod wffc --wait --timeout=60s
+kubectl delete pvc "$claim" --wait --timeout=60s
+kubectl wait --for=jsonpath='{.status.phase}'=Released "pv/pvc-$uid" --timeout=60s
+create_wffc_claim
+schedule_wffc
+replacement=$(kubectl get pvc "$claim" -o jsonpath='{.metadata.uid}')
+if bind_wffc "$replacement"; then
+  echo "Reissued a retained project to a replacement PVC"
+  exit 1
+fi
+test -z "$(kubectl get pv "pvc-$replacement" --ignore-not-found -o name)"
+test "$(sudo cat "$slot/volume/home/probe")" = retained
+test "$(sudo cat "$slot/volume/temporary/probe")" = shared
+kubectl delete pod wffc --wait --timeout=60s
+
+# Simulate a stop after the durable UID allocation but before PV publication.
+workspace=4975e189-4555-4732-b765-8c57324a9a8c
+claim="workspace-data-w-b7658c57324a9a8c-0"
+create_wffc_claim
+schedule_wffc
+uid=$(kubectl get pvc "$claim" -o jsonpath='{.metadata.uid}')
+namespace_uid=$(kubectl get namespace default -o jsonpath='{.metadata.uid}')
+sudo python3 -I scripts/local-project/project.py allocate --tenant-userns \
+  --mount "$project_mount" --filesystem-uuid "$fs_uuid" --range 20000 29999 \
+  --workspace "$workspace" --namespace-uid "$namespace_uid" --claim-uid "$uid" \
+  --kib 1048576 --inodes 10000
+record=$project_mount/.mwc-projects/$workspace/record
+before=$(sudo jq -c . "$record")
+test -z "$(kubectl get pv "pvc-$uid" --ignore-not-found -o name)"
+bind_wffc "$uid"
+test "$before" = "$(sudo jq -c . "$record")"
+kubectl wait --for=condition=Ready pod/wffc --timeout=90s

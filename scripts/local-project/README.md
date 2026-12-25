@@ -1,4 +1,4 @@
-# 静态 local PV：共享项目配额
+# Local PV：共享项目配额
 
 仅由管理员在目标节点上执行。需要 Python 3.9+、util-linux、e2fsprogs 和支持
 `repquota -P -O csv` 的 quota 工具。挂载点必须是已启用 `prjquota` 的读写
@@ -92,3 +92,38 @@ KiB 配额、PV capacity 和 PVC request（`<gib>Gi`）。PV 使用 `Retain`、
 
 `Retain` 不会在删除 PVC/PV 时清理项目目录或配额记录；本工具也不删除或
 回收已有资源。仍须在调度/准入侧强制工作负载使用 `hostUsers: false`。
+
+## 绑定已有的 WaitForFirstConsumer Home PVC
+
+这是调度后在选中节点上执行的**一次性命令**，不安装监听器、不创建
+StorageClass，也不改变默认存储类。沿用上面的节点、文件系统、ID 范围和
+用户命名空间要求。调用方须从可信的工作区和 PVC 事件取得参数，重试时固定
+原 PVC UID，不要按名称重新取 UID。权限只需读取 Node、Namespace、StatefulSet、
+StorageClass、PVC、PV 及创建 PV，不需要创建、修改或删除 PVC。
+同一请求只由调度选中的节点供应。最后一次读取 PVC 与发布 PV 不是原子操作，
+发布期间不要并发修改该 PVC 的选中节点。
+
+```bash
+sudo env KUBECONFIG="$KUBECONFIG" python3 -I scripts/local-project/provision.py \
+  --node mwc-quota-ci --namespace default --installation-id mwc-quota-ci \
+  --mount /srv/workspaces --filesystem-uuid "$FS_UUID" --range 20000 29999 \
+  --workspace 4975e189-4555-4732-b765-8c57324a9a8b --gib 30 --inodes 500000 \
+  --tenant-userns --existing-claim workspace-data-w-b7658c57324a9a8b-0 \
+  --claim-uid "$PVC_UID" --storage-class mwc-local-project
+```
+
+后三个参数必须同时提供。指定的类须为 `workspace.memeloop.dev/local-project`
+供应器、`WaitForFirstConsumer`、`Retain`。待绑定 PVC 须为 `Pending`，调度器的
+`volume.kubernetes.io/selected-node` 与 `--node` 一致，模式为 `ReadWriteOnce`
+和 `Filesystem`，请求容量与 `--gib` 相符，且 `workspace.memeloop.dev/` 下的
+`owner-installation`、`workspace-id`、`storage-role: home` 标签匹配。
+
+`project.py allocate` 在同一把挂载点锁内，将 namespace UID 和 PVC UID 一起
+写入首次分配记录，再设置配额与目录继承。发布前重新核对存储类和 PVC；
+只创建 `pvc-<PVC UID>`，以 `claimRef.uid` 预绑定，让 Kubernetes 填写
+PVC 的 `volumeName`。确认双方 `Bound` 后返回与静态模式相同的 JSON。
+
+中断、超时或并发创建时以原参数重试：未完成的分配继续执行，已完成的只校验，
+不会借重试扩容。已有 PV 必须与记录、路径、节点和绑定一致。原 PVC 被替换、
+节点改选或身份不符时停止，不把保留目录交给新请求。未发布的分配也不会自动
+清理；若原请求已取消，保留记录和配额供管理员核查，不能直接删除记录复用 ID。
