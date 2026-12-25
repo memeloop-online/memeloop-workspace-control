@@ -29,6 +29,7 @@ pub(super) struct OrganizationUsageSummary {
 struct ActualUsage {
     cpu_millis: Option<u64>,
     memory_mib: Option<u64>,
+    /// Total Home usage, null unless every visible workspace was observed.
     disk_bytes: Option<u64>,
     temporary_bytes: Option<u64>,
 }
@@ -51,9 +52,15 @@ enum Availability {
 
 #[derive(Debug, Serialize, ToSchema)]
 struct UsageCoverage {
-    /// Both counts are scoped to the authenticated key; neither reveals hidden templates.
+    /// All coverage fields are scoped to the authenticated key's visible templates.
     total_workspaces: u64,
     eligible_workspaces: u64,
+    /// Home bytes observed on current workspace Pod mounts, even for partial coverage.
+    /// Null when no usable measurement is available.
+    observed_disk_bytes: Option<u64>,
+    /// Workspaces with a Home usage sample, out of total_workspaces.
+    /// Zero means no samples; null means the count could not be established.
+    observed_disk_workspaces: Option<u64>,
     template_label_coverage: TemplateLabelCoverage,
 }
 
@@ -130,12 +137,17 @@ pub(super) async fn get(
         availability: UsageAvailability {
             cpu: availability(metrics.cpu_millis),
             memory: availability(metrics.memory_mib),
-            disk: availability(metrics.disk_bytes),
+            disk: match metrics.observed_disk_workspaces {
+                Some(count) if count < summary.total_count => Availability::Unknown,
+                _ => availability(metrics.disk_bytes),
+            },
             temporary: temporary_availability,
         },
         coverage: UsageCoverage {
             total_workspaces: summary.total_count,
             eligible_workspaces: summary.total_count,
+            observed_disk_bytes: metrics.observed_disk_bytes,
+            observed_disk_workspaces: metrics.observed_disk_workspaces,
             template_label_coverage: if metrics.template_labels_complete {
                 TemplateLabelCoverage::Complete
             } else {

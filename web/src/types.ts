@@ -194,7 +194,15 @@ export interface OrganizationUsageSummary {
   actual: { cpu_millis: number | null; memory_mib: number | null; disk_bytes: number | null; temporary_bytes: number | null };
   observed_at: number | null;
   availability: { cpu: UsageAvailability; memory: UsageAvailability; disk: UsageAvailability; temporary: UsageAvailability };
-  coverage: { total_workspaces: number; eligible_workspaces: number; template_label_coverage: "complete" | "incomplete" };
+  coverage: {
+    total_workspaces: number;
+    eligible_workspaces: number;
+    /** Home bytes observed on current mounts; available even for partial coverage. */
+    observed_disk_bytes?: number | null;
+    /** Workspaces with a Home usage sample; zero means none, null means the count is unknown. */
+    observed_disk_workspaces?: number | null;
+    template_label_coverage: "complete" | "incomplete";
+  };
 }
 
 export interface ImagePolicy {

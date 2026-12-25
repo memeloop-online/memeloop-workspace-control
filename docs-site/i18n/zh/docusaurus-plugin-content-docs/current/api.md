@@ -73,6 +73,22 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 | 事件 | `GET /api/v1/events`（SSE） |
 | 系统 | `GET /api/v1/system/info`、`GET /api/v1/openapi.json`、`GET /livez`、`GET /readyz` |
 
+## 组织磁盘用量
+
+`GET /api/v1/organizations/{organization_id}/usage-summary` 的
+`coverage.total_workspaces` 包含当前密钥可见的所有未删除工作区，包括已停机的工作区。
+已观测用量只统计 `Pending` 或 `Running` 的工作区 Pod 以 `workspace-data` 挂载、
+且有用量样本的 Home 卷。Home 和临时目录共用一个卷时只计一次。迁移后保留的旧卷
+不会仅凭 Home 标签计入。
+
+例如，17 个工作区中有 16 个测得用量、1 个已停机，`coverage.observed_disk_workspaces`
+为 `16`，`coverage.observed_disk_bytes` 为这 16 个工作区的用量之和。
+此时 `actual.disk_bytes` 仍为 `null`，`availability.disk` 为 `unknown`。
+全部覆盖时，已观测用量与总量相等。
+
+没有样本时，已观测数量为 `0`，已观测字节数为 `null`；实测零用量才返回 `0` 字节。
+若无法取得覆盖数量或数量与工作区计数矛盾，两个已观测字段均为 `null`。
+
 ## 事件与 Webhook
 
 - **Server-sent events** —— `GET /api/v1/events` 推送工作区状态变化与平台

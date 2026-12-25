@@ -23,6 +23,8 @@ pub(crate) struct OrganizationMetrics {
     pub(crate) cpu_millis: Option<u64>,
     pub(crate) memory_mib: Option<u64>,
     pub(crate) disk_bytes: Option<u64>,
+    pub(crate) observed_disk_bytes: Option<u64>,
+    pub(crate) observed_disk_workspaces: Option<u64>,
     pub(crate) temporary_bytes: Option<u64>,
     pub(crate) observed_at: Option<i64>,
     pub(crate) template_labels_complete: bool,
