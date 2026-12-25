@@ -176,40 +176,23 @@ wait_role() {
 if [[ $mode == --xfs-delta ]]; then
   delta=/usr/local/lib/mwc/storage_delta.py
   docker run --rm -i --network none --entrypoint python3 "$image" - <<'PY'
-import os, sys, tempfile, uuid
+import os, sys, tempfile
 from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, "/usr/local/lib/mwc")
 import storage_move as move
-from storage_delta import changed_since_start
 
 with tempfile.TemporaryDirectory() as directory:
     path = Path(directory) / "file"
     path.write_bytes(b"before")
-    stamp = path.stat().st_mtime_ns
-    def proof(start_ms):
-        op = uuid.UUID(int=(start_ms << 80) | (7 << 76) | (2 << 62))
-        return move.canonical_proof(directory, "home", selected=changed_since_start(str(op)))
-    with patch.object(move, "file_digest", side_effect=AssertionError("read cold payload")):
-        proof(stamp // 1_000_000 + 600_000)
-    before = proof(stamp // 1_000_000)
-    path.write_bytes(b"edited")
-    os.utime(path, ns=(stamp, stamp))
-    assert before["sha256"] != proof(stamp // 1_000_000)["sha256"]
     nested = Path(directory) / "renamed"
     nested.mkdir()
     os.link(path, nested / "alias")
     with patch.object(move, "file_digest", side_effect=AssertionError("read seed payload")):
         seed = move.canonical_proof(directory, "home", seed=True)
         assert "seed_metadata_sha256" in seed and "sha256" not in seed
-    def mixed():
-        return move.canonical_proof(directory, "home",
-                                    selected=lambda i, name, meta: name.startswith("renamed/"))
-    before = mixed()
-    path.write_bytes(b"before")
-    os.utime(path, ns=(stamp, stamp))
-    assert before["sha256"] != mixed()["sha256"]
 PY
+  operation="$(python3 -c 'import time, uuid; print(uuid.UUID(int=(time.time_ns() // 1000000 << 80) | (7 << 76) | (2 << 62)))')"
   for volume in home temporary; do
     source=$source_home target=$target_home directory=$temp/source-home destination=$temp/target-home
     if [[ $volume == temporary ]]; then
@@ -226,12 +209,10 @@ subprocess.run(["cp", "-p", "--reflink=auto", "--", root / "sparse", root / "spa
 PY
     for attempt in full seed quick; do
       quick_delta=0 seed_delta=0
-      if [[ $attempt == quick ]]; then
-        quick_delta=1
-      else
-        if [[ $attempt == seed ]]; then seed_delta=1; fi
-        # Both offline and seed rsync must repair a change invisible to metadata.
-        sudo python3 - "$directory/same-size-and-mtime" "$attempt" <<'PY'
+      if [[ $attempt == quick ]]; then quick_delta=1; fi
+      if [[ $attempt == seed ]]; then seed_delta=1; fi
+      # Each pass has a fresh change invisible to rsync's size/mtime check.
+      sudo python3 - "$directory/same-size-and-mtime" "$attempt" <<'PY'
 import os, sys
 from pathlib import Path
 path = Path(sys.argv[1])
@@ -240,8 +221,11 @@ with path.open("r+b") as file:
     file.seek(2 << 20)
     file.write(sys.argv[2].encode())
 os.utime(path, ns=(meta.st_atime_ns, meta.st_mtime_ns))
+if sys.argv[2] == "seed":
+    (path.parent / "removed-after-seed").touch()
+elif sys.argv[2] == "quick":
+    (path.parent / "removed-after-seed").unlink()
 PY
-      fi
       args=("$operation" "$volume" "$source" "$target")
       ip="$(start_import "$delta" import "${args[@]}")"
       if [[ $volume:$attempt == home:full ]]; then
@@ -262,6 +246,15 @@ PY
       wait_role export 0
       wait_role import 0
       sudo cmp -- "$directory/same-size-and-mtime" "$destination/same-size-and-mtime"
+      if [[ $attempt == quick ]]; then
+        # Independent full comparison in CI only, after the cutover helpers exit.
+        sudo setpriv --bounding-set=-sys_admin python3 -B - "${fixture%/*}" "$directory" "$destination" <<'PY'
+import sys
+sys.path.insert(0, sys.argv[1])
+from storage_move import canonical_proof
+assert canonical_proof(sys.argv[2], "ci") == canonical_proof(sys.argv[3], "ci")
+PY
+      fi
       python3 - "$temp" "${args[@]}" "$attempt" "$run" <<'PY'
 import json, subprocess, sys
 from pathlib import Path
@@ -272,9 +265,13 @@ for role, uid in (("import", target), ("export", source)):
     assert (receipt["kind"], receipt["operation_id"], receipt["role"], receipt["volume"]) == (
         "delta-volume", op, role, volume)
     proof = receipt["proof"]
-    assert receipt.get("proof_kind") == {"full": None, "seed": "seed_metadata", "quick": "seeded_delta"}[attempt]
+    assert receipt.get("proof_kind") == {"full": None, "seed": "seed_metadata", "quick": "seeded_transfer"}[attempt]
     assert ("seed_metadata_sha256" in proof) == (attempt == "seed")
-    assert ("sha256" in proof) == (attempt != "seed")
+    assert ("sha256" in proof) == (attempt == "full")
+    assert ("transfer_sha256" in proof) == (attempt == "quick")
+    if attempt == "quick":
+        assert set(proof) == {"claim_uid", "transfer_sha256"}
+        assert len(bytes.fromhex(proof["transfer_sha256"])) == 32
     assert proof.pop("claim_uid") == uid
     proofs.append(proof)
     logs = subprocess.run(["docker", "logs", f"{run}-{role}"], check=True,

@@ -11,8 +11,11 @@ import struct
 import subprocess
 import sys
 import time
+import uuid
+from types import SimpleNamespace
 
 from storage_move import canonical_proof
+from storage_delta import changed_since_start, force_delta
 from delta_links import linked_names, source_ids, split_stale_links
 
 
@@ -138,16 +141,46 @@ def quick_mode(base):
     assert (changed.stat().st_size, changed.stat().st_mtime_ns) == \
         ((target / "changed").stat().st_size, (target / "changed").stat().st_mtime_ns)
     assert changed.read_bytes() != (target / "changed").read_bytes()
+    start_ms = time.time_ns() // 1_000_000
+    operation = str(uuid.UUID(int=(start_ms << 80) | (7 << 76) | (2 << 62)))
+    recent = changed_since_start(operation)
+    assert recent("changed", changed.stat())
+    force_delta(target, "changed", changed.stat().st_size, changed.stat().st_mtime_ns)
     quick = copy(source, target, delta=True, quick=True)
-    assert (target / "changed").read_bytes() == b"altered"
-    matched, quick["proof_ms"] = compare(source, target, "home")
-    assert not matched, "final canonical proof did not detect an untransferred content change"
-    print(json.dumps({"phase": "quick-identical-metadata", "volume": "home",
-                      "canonical_proof_equal": matched,
-                      "eligible_for_cutover": False, **quick}), flush=True)
-
-    checksum = copy(source, target, delta=True)
     assert (target / "changed").read_bytes() == b"payload"
+    matched, quick["proof_ms"] = compare(source, target, "home")
+    assert matched, "quick mode missed a same-size-and-mtime change"
+    print(json.dumps({"phase": "quick-identical-metadata", "volume": "home",
+                      "canonical_proof_equal": matched, **quick}), flush=True)
+
+    # Swap an old directory into the same path, including a child with old
+    # ctime and unchanged size/mtime. Fake only the times we cannot set on disk.
+    (source / "tree").mkdir()
+    (source / "tree" / "child").write_bytes(b"before")
+    timestamp(source / "tree" / "child")
+    copy(source, target)
+    (source / "tree").rename(source / "removed")
+    (source / "tree").mkdir()
+    (source / "tree" / "child").write_bytes(b"edited")
+    timestamp(source / "tree" / "child")
+    timestamp(source / "tree")
+    old = SimpleNamespace(st_ctime_ns=TIMESTAMP, st_mode=stat.S_IFREG)
+    assert recent("tree", (source / "tree").stat())
+    assert recent("tree/child", old)
+    force_delta(target, "tree/child", 6, TIMESTAMP)
+    assert not recent("tree2/child", old)
+    (source / "tree" / "sibling").touch()
+    recent = changed_since_start(operation)
+    assert recent("tree", (source / "tree").stat())
+    assert recent("tree/child", old)
+    copy(source, target, delta=True, quick=True)
+    assert (target / "tree" / "child").read_bytes() == b"edited"
+    assert compare(source, target, "home")[0]
+
+    changed.write_bytes(b"altered")
+    timestamp(changed, TIMESTAMP + 1)
+    checksum = copy(source, target, delta=True)
+    assert (target / "changed").read_bytes() == b"altered"
     matched, checksum["proof_ms"] = compare(source, target, "home")
     assert matched, "regular checksum mode did not copy a same-size-and-mtime change"
     print(json.dumps({"phase": "checksum-identical-metadata", "volume": "home",

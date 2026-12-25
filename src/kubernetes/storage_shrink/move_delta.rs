@@ -180,7 +180,7 @@ impl KubernetesCoordinator {
         let expected = if seed {
             DeltaProofKind::SeedMetadata
         } else if quick_delta(pair.operation) {
-            DeltaProofKind::SeededDelta
+            DeltaProofKind::SeededTransfer
         } else {
             DeltaProofKind::Full
         };
@@ -234,11 +234,16 @@ impl KubernetesCoordinator {
             return Ok(None);
         };
         if import != export {
+            let (Some(source), Some(target)) = (export.entries, import.entries) else {
+                return Err(
+                    format!("{} storage transfer receipts differ", pair.volume.name()).into(),
+                );
+            };
             return Err(format!(
                 "{} storage delta proofs differ (source {} entries, replacement {} entries)",
                 pair.volume.name(),
-                export.entries,
-                import.entries,
+                source,
+                target,
             )
             .into());
         }
@@ -464,6 +469,7 @@ enum DeltaProofKind {
     Full,
     SeedMetadata,
     SeededDelta,
+    SeededTransfer,
 }
 
 #[derive(Deserialize)]
@@ -471,30 +477,38 @@ struct DeltaVolumeProof {
     claim_uid: String,
     sha256: Option<String>,
     seed_metadata_sha256: Option<String>,
-    entries: u64,
+    transfer_sha256: Option<String>,
+    entries: Option<u64>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct DeltaProof {
     kind: DeltaProofKind,
     digest: String,
-    entries: u64,
+    entries: Option<u64>,
 }
 
 impl DeltaEvidence {
     fn into_proof(self, expected: DeltaProofKind) -> Result<DeltaProof, String> {
-        // Older helpers ignore MWC_MOVE_SEED and return a full content proof.
-        // Both ends must still return the same kind, count and digest.
-        if self.proof_kind != DeltaProofKind::Full && self.proof_kind != expected {
+        use DeltaProofKind::{Full, SeedMetadata, SeededDelta, SeededTransfer};
+        // Older images may return a full proof or the previous seeded delta.
+        // Transfer-only receipts are exclusive to an already verified seed.
+        if self.proof_kind != Full
+            && self.proof_kind != expected
+            && !(self.proof_kind == SeededDelta && expected == SeededTransfer)
+        {
             return Err("unexpected storage delta proof kind".to_owned());
         }
         let digest = match (
             self.proof_kind,
             self.proof.sha256,
             self.proof.seed_metadata_sha256,
+            self.proof.transfer_sha256,
+            self.proof.entries,
         ) {
-            (DeltaProofKind::Full | DeltaProofKind::SeededDelta, Some(digest), None)
-            | (DeltaProofKind::SeedMetadata, None, Some(digest)) => digest,
+            (Full | SeededDelta, Some(digest), None, None, Some(_))
+            | (SeedMetadata, None, Some(digest), None, Some(_))
+            | (SeededTransfer, None, None, Some(digest), None) => digest,
             _ => return Err("storage delta digest does not match proof kind".to_owned()),
         };
         if !is_sha256(&digest) {
@@ -554,7 +568,7 @@ fn delta_proof(
 
 #[test]
 fn metadata_only_delta_receipts_are_exclusive_to_the_online_seed() {
-    use DeltaProofKind::{Full, SeedMetadata, SeededDelta};
+    use DeltaProofKind::{Full, SeedMetadata, SeededDelta, SeededTransfer};
 
     let digest = "a".repeat(64);
     let full = json!({
@@ -567,6 +581,9 @@ fn metadata_only_delta_receipts_are_exclusive_to_the_online_seed() {
     seed["proof"] = json!({"claim_uid": "target", "entries": 2, "seed_metadata_sha256": digest});
     let mut quick = full.clone();
     quick["proof_kind"] = json!("seeded_delta");
+    let mut transfer = full.clone();
+    transfer["proof_kind"] = json!("seeded_transfer");
+    transfer["proof"] = json!({"claim_uid": "target", "transfer_sha256": digest});
     let read = |receipt: &serde_json::Value, expected| {
         serde_json::from_value::<DeltaEvidence>(receipt.clone())
             .unwrap()
@@ -581,6 +598,16 @@ fn metadata_only_delta_receipts_are_exclusive_to_the_online_seed() {
     assert!(read(&quick, SeededDelta).is_ok());
     assert!(read(&quick, Full).is_err());
     assert!(read(&quick, SeedMetadata).is_err());
+    assert_eq!(full_proof, read(&full, SeededTransfer).unwrap());
+    assert!(read(&seed, SeededTransfer).is_err());
+    assert!(read(&transfer, Full).is_err());
+    assert!(read(&transfer, SeedMetadata).is_err());
+    let receipt = read(&transfer, SeededTransfer).unwrap();
+    assert_ne!(receipt, read(&quick, SeededTransfer).unwrap());
+    transfer["proof"]["transfer_sha256"] = json!("b".repeat(64));
+    assert_ne!(receipt, read(&transfer, SeededTransfer).unwrap());
+    transfer["proof"]["sha256"] = json!(digest);
+    assert!(read(&transfer, SeededTransfer).is_err());
 
     let mut malformed = seed.clone();
     malformed.as_object_mut().unwrap().remove("proof_kind");
