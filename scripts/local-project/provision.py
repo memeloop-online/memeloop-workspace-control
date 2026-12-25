@@ -12,6 +12,8 @@ from uuid import UUID
 # Keep these keys aligned with src/kubernetes.rs.
 OWNER_INSTALLATION_LABEL = "workspace.memeloop.dev/owner-installation"
 WORKSPACE_ID_LABEL = "workspace.memeloop.dev/workspace-id"
+STORAGE_ROLE_LABEL = "workspace.memeloop.dev/storage-role"
+PROVISIONER = "workspace.memeloop.dev/local-project"
 
 
 def require(ok, message):
@@ -45,6 +47,37 @@ def check(obj, desired):
     require(obj.get("status", {}).get("phase") not in ("Lost", "Released", "Failed"),
             f"{kind} is no longer bindable")
     return meta["uid"]
+
+
+def wffc_class_uid(name):
+    storage = kube("get", "storageclass", name)
+    require(not storage["metadata"].get("deletionTimestamp")
+            and storage["provisioner"] == PROVISIONER
+            and storage.get("volumeBindingMode") == "WaitForFirstConsumer"
+            and storage.get("reclaimPolicy") == "Retain",
+            f"expected a retained WaitForFirstConsumer class for {PROVISIONER}")
+    return storage["metadata"]["uid"]
+
+
+def check_claim(pvc, pv, desired, args):
+    if not args.existing_claim:
+        require(pv or pvc.get("status", {}).get("phase") != "Bound", "bound PVC lost its PV")
+        return check(pvc, desired)
+    require(pvc and pvc["metadata"]["uid"] == str(args.claim_uid), "existing PVC missing or replaced")
+    phase = pvc.get("status", {}).get("phase")
+    selected = (pvc["metadata"].get("annotations") or {}).get("volume.kubernetes.io/selected-node")
+    require(phase in ("Pending", "Bound")
+            and (selected == args.node or (phase == "Bound" and selected is None)),
+            "PVC is not scheduled on this node")
+    # Only the Kubernetes binder sets volumeName. Once present it must point
+    # to our deterministic PV, even while the claim status is still Pending.
+    if phase == "Pending" and "volumeName" not in pvc["spec"]:
+        spec = dict(desired["spec"])
+        del spec["volumeName"]
+        desired = {**desired, "spec": spec}
+    else:
+        require(pv, "pre-bound PVC lost its PV")
+    return check(pvc, desired)
 
 
 def workspace_labels(namespace, namespace_obj, workspace, installation_id):
@@ -87,7 +120,14 @@ def main():
     parser.add_argument("--tenant-userns", action="store_true", required=True)
     parser.add_argument("--installation-id",
                         help="owner installation when no workspace StatefulSet exists")
+    parser.add_argument("--existing-claim", help="bind an existing WFFC Home PVC instead of creating one")
+    parser.add_argument("--claim-uid", type=UUID, help="expected UID of --existing-claim")
+    parser.add_argument("--storage-class", help="expected WFFC StorageClass of --existing-claim")
     a = parser.parse_args()
+    binding = (a.existing_claim, a.claim_uid, a.storage_class)
+    existing = any(value is not None for value in binding)
+    if existing and not all(binding):
+        parser.error("--existing-claim, --claim-uid and --storage-class must be supplied together")
     node = kube("get", "node", a.node)
     addresses = {entry["address"] for entry in node["status"]["addresses"]
                  if entry["type"] == "InternalIP"}
@@ -97,8 +137,11 @@ def main():
     namespace_obj = kube("get", "namespace", a.namespace)
     namespace_uid = namespace_obj["metadata"]["uid"]
     ownership = workspace_labels(a.namespace, namespace_obj, a.workspace, a.installation_id)
-    claim = f"mwc-project-{a.workspace}"
-    volume = f"mwc-project-pv-{a.workspace}"
+    claim = a.existing_claim if existing else f"mwc-project-{a.workspace}"
+    volume = f"pvc-{a.claim_uid}" if existing else f"mwc-project-pv-{a.workspace}"
+    if existing:
+        class_uid = wffc_class_uid(a.storage_class)
+        ownership[STORAGE_ROLE_LABEL] = "home"
     ns = ["--namespace", a.namespace]
 
     def read_pair():
@@ -121,20 +164,20 @@ def main():
             break
         size //= 1024
     capacity = {"storage": f"{size}{suffix}"}
-    common = {"accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem", "storageClassName": ""}
+    common = {"accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem",
+              "storageClassName": a.storage_class or ""}
     claim_meta = {"name": claim, "namespace": a.namespace}
     wanted_claim = {
         "apiVersion": "v1", "kind": "PersistentVolumeClaim",
         "metadata": {**claim_meta, "labels": ownership},
         "spec": {**common, "resources": {"requests": capacity}, "volumeName": volume},
     }
-    if not pvc:
+    if not existing and not pvc:
         project("apply")
         pvc = kube("create", *ns, "-f", "-", manifest=wanted_claim)
-    claim_uid = check(pvc, wanted_claim)
-    if not pv:
-        require(pvc.get("status", {}).get("phase") != "Bound", "bound PVC lost its PV")
-    record = project("verify" if pv else "bind", "--claim-uid", claim_uid)
+    claim_uid = check_claim(pvc, pv, wanted_claim, a)
+    action = "verify" if pv else ("allocate" if existing else "bind")
+    record = project(action, "--claim-uid", claim_uid)
     path = str(a.mount / record["relativePath"])
     selector = {"key": "kubernetes.io/hostname", "operator": "In", "values": [a.node]}
     wanted_volume = {
@@ -146,13 +189,25 @@ def main():
             "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [selector]}]}},
         },
     }
+    if existing and not pv:
+        # A claim can be deleted or rescheduled during node-side allocation.
+        require(wffc_class_uid(a.storage_class) == class_uid, "StorageClass replaced")
+        pvc, pv = read_pair()
+        check_claim(pvc, pv, wanted_claim, a)
     if not pv:
-        pv = kube("create", "-f", "-", manifest=wanted_volume)
+        try:
+            pv = kube("create", "-f", "-", manifest=wanted_volume)
+        except subprocess.CalledProcessError:
+            # A concurrent retry may have won, or create's response was lost.
+            # Accept only the exact claim, local path and spec checked below.
+            if not existing:
+                raise
+            pv = kube("get", "pv", volume)
     pv_uid = check(pv, wanted_volume)
     deadline = time.monotonic() + 60
     while True:
         pvc, pv = read_pair()
-        require(pvc and pv and check(pvc, wanted_claim) == claim_uid
+        require(pvc and pv and check_claim(pvc, pv, wanted_claim, a) == claim_uid
                 and check(pv, wanted_volume) == pv_uid, "binding replaced during provisioning")
         if all(obj.get("status", {}).get("phase") == "Bound" for obj in (pvc, pv)):
             require(pvc["status"].get("capacity") == capacity, "bound capacity mismatch")
