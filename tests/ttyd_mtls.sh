@@ -54,23 +54,50 @@ openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
     -subj '/CN=ttyd-wrong-ca' >/dev/null 2>&1
 make_client wrong-client wrong-ca
 
+shell_args=(--port 7681 --writable --base-path /shell/test)
+mtls_args=(--ssl --ssl-cert /etc/mwc-ttyd-tls/tls.crt --ssl-key /etc/mwc-ttyd-tls/tls.key
+    --ssl-ca /etc/mwc-ttyd-tls/ca.crt)
+ssh_args=(/usr/bin/ssh -p 2222 -o StrictHostKeyChecking=yes
+    -o UserKnownHostsFile=/etc/ssh/platform/known_hosts -o BatchMode=yes
+    -i /etc/ssh/platform/ttyd_client_key workspace@127.0.0.1)
+# Keep the exact platform argv in both tests, substituting a local shell only
+# for the SSH client in these disposable containers.
+printf '%s\n' '#!/bin/sh' 'exec /bin/sh' > "${tmp_dir}/ssh"
+chmod 755 "${tmp_dir}/ssh"
+ln -s server.crt "${tmp_dir}/tls.crt"
+ln -s server.key "${tmp_dir}/tls.key"
+ln -s client-ca.crt "${tmp_dir}/ca.crt"
+
+wait_idle() {
+    for _ in $(seq 1 60); do
+        if docker exec "$container" sh -ec '
+            for path in /proc/[0-9]*/comm; do
+                read -r name < "$path" || continue
+                case "$name" in
+                    ttyd) exit 1 ;;
+                    mwc-listen) listening=1 ;;
+                esac
+            done
+            test "${listening:-}" = 1
+        '; then
+            return
+        fi
+        sleep 0.2
+    done
+    fail 'expected a listener and no idle ttyd process'
+}
+
 docker run --detach --rm --name "${container}" --publish 127.0.0.1::7681 \
-    --volume "${tmp_dir}:/tls:ro" "${image}" \
-    --ssl --ssl-cert /tls/server.crt --ssl-key /tls/server.key --ssl-ca /tls/client-ca.crt sh \
+    --volume "${tmp_dir}:/etc/mwc-ttyd-tls:ro" --volume "${tmp_dir}/ssh:/usr/bin/ssh:ro" \
+    "${image}" "${shell_args[@]}" "${mtls_args[@]}" "${ssh_args[@]}" \
     >/dev/null
 
-port=''
-for _ in $(seq 1 30); do
-    port="$(docker port "${container}" 7681/tcp 2>/dev/null | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')"
-    if [[ -n "${port}" ]] && curl -q --noproxy '*' --silent --show-error --fail --max-time 1 \
-        --resolve "localhost:${port}:127.0.0.1" \
-        --cacert "${tmp_dir}/server-ca.crt" --cert "${tmp_dir}/client.crt" --key "${tmp_dir}/client.key" \
-        "https://localhost:${port}/" >/dev/null 2>&1; then
-        break
-    fi
-    sleep 1
-done
-[[ -n "${port}" ]] || fail 'container did not become ready'
+wait_idle
+# This standalone container runs the listener directly as PID 1.
+docker exec "$container" cat /proc/1/smaps_rollup | awk '/^Pss:/ {print "Idle listener PSS:", $2, $3}'
+docker exec "$container" /usr/bin/ttyd "${shell_args[@]}" --version | grep -q 'ttyd version' \
+    || fail 'custom ttyd arguments were intercepted by the workspace listener'
+port="$(docker port "${container}" 7681/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')"
 
 request() {
     local host="$1"
@@ -80,7 +107,7 @@ request() {
         route=(--resolve "localhost:${port}:127.0.0.1")
     fi
     curl -q --noproxy '*' --silent --show-error --fail --max-time 10 \
-        "${route[@]}" --cacert "${tmp_dir}/server-ca.crt" "$@" "https://${host}:${port}/" >/dev/null
+        "${route[@]}" --cacert "${tmp_dir}/server-ca.crt" "$@" "https://${host}:${port}/shell/test/" -o /dev/null
 }
 
 expect_tls_rejection() {
@@ -97,6 +124,12 @@ expect_tls_rejection() {
         *) fail "expected TLS rejection for ${host}, got curl exit ${code}" ;;
     esac
 }
+
+request localhost --cert "${tmp_dir}/client.crt" --key "${tmp_dir}/client.key" \
+    -w 'Cold mTLS terminal page: first byte %{time_starttransfer}s, total %{time_total}s\n'
+wait_idle  # Loading the page without upgrading must not pin the worker.
+expect_tls_rejection 127.0.0.1
+wait_idle
 
 # localhost sends SNI; an IP-literal URL deliberately does not.  The production
 # bypass occurred only on the latter branch, so every case covers both.
@@ -121,7 +154,14 @@ for host in localhost 127.0.0.1; do
     done
 done
 
-printf '%s\n' 'ttyd mTLS image test passed'
+curl -q --noproxy '*' --silent --show-error --fail --max-time 10 \
+    --cacert "${tmp_dir}/server-ca.crt" --cert "${tmp_dir}/client.crt" --key "${tmp_dir}/client.key" \
+    "https://127.0.0.1:${port}/shell/test/token" | grep -q '"token"' || fail 'missing ttyd token response'
+wait_idle
+python3 "$(dirname "$0")/ttyd_sessions.py" "$port" "$tmp_dir" || fail 'mTLS terminal session failed'
+wait_idle
+request localhost --cert "${tmp_dir}/client.crt" --key "${tmp_dir}/client.key"
+printf '%s\n' 'ttyd on-demand mTLS image test passed'
 
 # Reuse the disposable PKI and image; the existing cleanup trap owns both tests.
 source "$(dirname "$0")/port_proxy_mtls.sh"

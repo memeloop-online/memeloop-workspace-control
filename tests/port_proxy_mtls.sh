@@ -4,9 +4,6 @@
 
 docker rm --force "${container}" >/dev/null
 container="${container}-proxy"
-ln -s server.crt "${tmp_dir}/tls.crt"
-ln -s server.key "${tmp_dir}/tls.key"
-ln -s client-ca.crt "${tmp_dir}/ca.crt"
 mkdir -p "${tmp_dir}/routes/revision-1"
 mapping_host='p-00000000000000000000000000000000.ports.example.invalid'
 printf '%s\n' 'localhost 3000;' "\"${mapping_host}\" 3000;" > "${tmp_dir}/routes/revision-1/ports.conf"
@@ -19,12 +16,13 @@ printf '%s\n' \
     'location / { return 200 "mwc-proxy-ok"; } } }' \
     > "${tmp_dir}/origin.conf"
 
-docker run --detach --rm --name "${container}" --publish 127.0.0.1::8443 \
+docker run --detach --rm --name "${container}" --publish 127.0.0.1::8443 --publish 127.0.0.1::7681 \
     --volume "${tmp_dir}:/fixtures:ro" \
+    --volume "${tmp_dir}/ssh:/usr/bin/ssh:ro" \
     --volume "${tmp_dir}:/etc/mwc-ttyd-tls:ro" \
     --volume "${tmp_dir}/routes:/etc/mwc-http-routes:ro" \
     --entrypoint /bin/sh "${image}" -ec \
-    'nginx -c /fixtures/origin.conf; exec /usr/local/bin/mwc-ttyd-start --port 7681 sh' \
+    'nginx -c /fixtures/origin.conf; exec /usr/local/bin/mwc-ttyd-start "$@"' sh "${shell_args[@]}" "${ssh_args[@]}" \
     >/dev/null
 
 port=''
@@ -74,6 +72,22 @@ for address in localhost 127.0.0.1; do
         || fail 'proxy did not recover after negative checks'
 done
 printf '%s\n' 'HTTP proxy mTLS and route allowlist image test passed'
+
+wait_idle
+shell_port="$(docker port "${container}" 7681/tcp | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p')"
+# Force execv to fail in this container only. Prove the request reached the
+# listener, nginx still serves the mapped host, and the next activation works.
+docker exec "$container" chmod 644 /usr/libexec/ttyd
+if curl -q --noproxy '*' --silent --max-time 5 "http://127.0.0.1:${shell_port}/shell/test/" -o /dev/null; then
+    fail 'terminal request succeeded with an unexecutable worker'
+fi
+docker logs "$container" 2>&1 | grep -F 'exec ttyd:' >/dev/null || fail 'worker exec failure was not exercised'
+wait_idle
+[[ "$(proxy_request localhost trusted "${mapping_host}")" == 200 ]] || fail 'worker startup failure stopped nginx'
+docker exec "$container" chmod 755 /usr/libexec/ttyd
+python3 "$(dirname "$0")/ttyd_sessions.py" "$shell_port" || fail 'plaintext terminal session failed'
+wait_idle
+[[ "$(proxy_request localhost trusted localhost)" == 200 ]] || fail 'terminal exit stopped nginx'
 
 # Exercise the production supervisor repeatedly: the old initial HUP killed
 # nginx before its handlers were installed, and cleanup then killed ttyd.
