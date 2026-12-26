@@ -76,7 +76,8 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
       inspect={inspect}
       refresh={() => onRequestRuntime(workspace.id)}
       events={() => { if (detailView !== "events") toggleDetail("events"); }}
-      settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined} />}
+      settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined}
+      restart={canChangeState && running && !transition ? () => onAction(item, "restart") : undefined} />}
     metadata={<div className={styles.workspaceMetadata}>
       <div className={styles.workspaceContext}>
         {templateName && <dl className={styles.workspaceFacts}>
