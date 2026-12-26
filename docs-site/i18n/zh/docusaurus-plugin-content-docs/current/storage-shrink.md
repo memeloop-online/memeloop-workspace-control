@@ -13,9 +13,12 @@ sidebar_label: 存储缩容
 状态稳定后重新打开即可继续查看进度；后端会拒绝重叠的缩容请求，操作本身
 不受影响。
 
-以 `temporary_storage_gib: 0` 创建的单卷工作区（Home 与临时数据共享同一
-卷）不适用本功能：两卷复制路径要求源卷相互独立，此类工作区的缩容和迁移
-请求会被拒绝，包括仅迁移 Home 的请求。
+普通缩容和按节点迁移要求 Home 与临时数据使用独立的源卷。动态单卷
+（`temporary_storage_gib: 0`）和两个绑定指向同一 PVC 的工作区都不支持
+这两种操作，即使临时容量为正数。把共享卷根目录当作 Home 会把临时目录
+一起复制进去，改变原有目录结构。存储后端支持扩容时，可以直接增加共享卷
+的总容量，无需拆分。若源卷为 TopoLVM，系统管理员可以只把 Home 迁到
+已准备好的本地 ext4 项目卷。
 
 ## 管理员启用
 
@@ -34,7 +37,7 @@ workspace:
 Helm 仅在启用时授予控制面 PV、StorageClass 和 Longhorn Volume 所需权限。
 复制 Pod 没有工作区凭据注入和 ServiceAccount 令牌，源挂载始终只读。
 
-仅支持文件系统 CSI 卷。现有 generic ephemeral scratch 会先确认 StatefulSet
+源卷必须是文件系统 CSI 卷。现有 generic ephemeral scratch 会先确认 StatefulSet
 缩放/删除均为 Retain、校验并移除原 Pod UID 对应的 ownerReference，再停机，
 随后通过显式 PVC 绑定保留内容。不能安全保留的 `emptyDir` 会被拒绝。
 已停止工作区若无保留的 scratch，应先启动再申请 scratch 缩容。
@@ -62,15 +65,21 @@ Owner、组织管理员或系统管理员需要 `change_workspace_state` scope�
 阶段通常为 `queued/stopping/measuring/copying/verifying/switching/resuming`。
 工具预检在停机前完成；迁移期间生命周期、镜像、放置和其他存储更改返回 `409`。
 
-正在运行的 TopoLVM 工作区跨节点迁移时，先用 Home 和临时盘各自的克隆复制到
+正在运行的 TopoLVM 双卷工作区跨节点迁移时，先用 Home 和临时盘各自的克隆复制到
 目标节点。这一阶段工作区可继续使用，也不会切换卷。停机并释放原卷后，迁移才
 从原盘补齐两卷差异。所选卷校验通过后切换。耗时超过十分钟时继续处理当前迁移。
 
-已有工作区的两个显式绑定指向同一源卷时，可设置 `discard_temporary: true`
-仅迁移 Home。此路径只导出 `home/`，共享源卷只固定一次，不适用于以
-`temporary_storage_gib: 0` 创建的工作区。在线项目迁移在工作区运行期间全量
-校验快照副本。停机增量阶段仍核对全部路径、大小和元数据，仅重新计算选中
-内容的哈希，包括操作创建后变更的文件（按源端变更时间选取并留有时钟余量）、
+仅迁移 Home 时，TopoLVM 源卷可以是动态单卷（`temporary_storage_gib: 0`），
+也可以是两个显式绑定指向的同一 PVC。系统管理员须有 `manage_system` 权限且
+不受模板限制。将 `home_gib` 设为目标总容量，省略 `temporary_storage_gib`。
+在 `move_to.local_project` 中将 `source_home_uid` 和 `source_temporary_uid`
+都填为源 PVC 的实际 UID，并设置 `discard_temporary: true`。只复制 `home/`，
+目标临时目录从空目录开始。运行中的工作区只需一个 Home 克隆，停机补齐差异，
+切换成功后恢复 Ready。
+
+在线项目迁移在工作区运行期间全量校验快照副本。停机增量阶段仍核对全部
+路径、大小和元数据，仅重新计算选中内容的哈希，包括操作创建后变更的文件
+（按源端变更时间选取并留有时钟余量）、
 变更目录子树和硬链接内容。
 
 API 的 `reclaim_source` 默认是 `false`：此时 `completed` 仅表示迁移与恢复成功，

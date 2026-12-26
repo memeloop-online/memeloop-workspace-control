@@ -80,13 +80,17 @@ spec:
               value: "true"
             - name: MWC_WORKSPACE_CLUSTER_ACCESS
               value: {{ .Values.workspace.clusterAccess | quote }}
-            {{- with .Values.workspace.processInspectionPods }}
+            {{- $guarded := eq .Values.workspace.processInspectionMode "guarded" }}
+            {{- if $guarded }}
+            - name: MWC_PROCESS_INSPECTION_GUARDED
+              value: "true"
+            {{- else if .Values.workspace.processInspectionPods }}
             - name: MWC_PROCESS_INSPECTION_PODS
-              value: {{ join "," . | quote }}
-            {{- if eq $.Values.workspace.processTermination true }}
+              value: {{ join "," .Values.workspace.processInspectionPods | quote }}
+            {{- end }}
+            {{- if and (or $guarded .Values.workspace.processInspectionPods) (eq .Values.workspace.processTermination true) }}
             - name: MWC_PROCESS_TERMINATION
               value: "true"
-            {{- end }}
             {{- end }}
             {{- if .Values.workspace.liveMemoryResize }}
             - name: MWC_WORKSPACE_LIVE_MEMORY_RESIZE

@@ -404,6 +404,8 @@ export interface WorkspaceRuntime extends WorkspaceRuntimeStatus {
   events: WorkspaceRuntimeEvent[];
   /** Highest memory processes, present only when requested with ?processes=true. */
   top_processes?: WorkspaceProcess[] | null;
+  /** Evidence from this sample only. An absent reason does not imply termination is available. */
+  process_termination_unavailable_reason?: "signal_denied" | "fallback_sample" | null;
 }
 
 export type WorkspaceRuntimeView = WorkspaceRuntimeStatus & { events?: WorkspaceRuntimeEvent[] };

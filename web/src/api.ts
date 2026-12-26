@@ -420,7 +420,7 @@ export class ApiClient {
     return this.request(`/api/v1/workspaces/${workspaceId}/runtime`);
   }
 
-  /** Runtime detail including top memory processes; requires the connect_workspace scope. */
+  /** Top memory processes and any known reason this sample is read-only; requires connect_workspace. */
   workspaceRuntimeProcesses(workspaceId: string): Promise<WorkspaceRuntime> {
     return this.request(`/api/v1/workspaces/${workspaceId}/runtime?${queryString({ processes: "true" })}`);
   }

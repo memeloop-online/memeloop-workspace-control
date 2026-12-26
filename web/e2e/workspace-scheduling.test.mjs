@@ -241,7 +241,8 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     workspace: { ...workspaces[3].workspace, id: processId, short_id: processId, name: processName, restricted_ssh: false },
     ssh_connection: null,
   };
-  // fixture() keeps the ordinary member with read_workspace and connect_workspace.
+  const member = fixture("/api/v1/me");
+  member.api_key_scopes.push("change_workspace_state");
   const processRuntime = {
     ...runtimes[3].runtime,
     process_inspection_supported: true,
@@ -266,6 +267,7 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     const unexpected = [];
     const errors = [];
     let processRequests = 0;
+    let readOnlyReason;
     const terminationPosts = [];
     await context.addInitScript(({ organizationId }) => {
       sessionStorage.setItem("mwc.api-token", "scheduling-fixture-token");
@@ -279,6 +281,7 @@ test("process diagnostics samples a supported ready workspace and recovers from 
       if (url.origin !== new URL(baseUrl).origin) { unexpected.push("external request"); return route.abort(); }
       if (!url.pathname.startsWith("/api/")) return route.continue();
       if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: false, signed_in: false } });
+      if (request.method() === "GET" && url.pathname === "/api/v1/me") return route.fulfill({ json: member });
       if (request.method() === "GET" && url.pathname === "/api/v1/workspaces") {
         return route.fulfill({ json: { items: [processWorkspace], next_cursor: null, summary: processSummary } });
       }
@@ -292,7 +295,7 @@ test("process diagnostics samples a supported ready workspace and recovers from 
           return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "collector unavailable" }) });
         }
         const rows = processRequests === 5 ? freshProcessRows : processRequests >= 6 ? postTerminationRows : processRows;
-        return route.fulfill({ json: { ...processRuntime, top_processes: rows } });
+        return route.fulfill({ json: { ...processRuntime, top_processes: rows, process_termination_unavailable_reason: readOnlyReason } });
       }
       if (request.method() === "POST" && url.pathname === terminatePath) {
         const payload = request.postDataJSON();
@@ -431,6 +434,25 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     assert.deepEqual(terminationPosts, [{ termination_token: staleToken }, { termination_token: freshToken }], "only the user-confirmed stale and fresh tickets are posted");
     assert.equal(await summary.getByRole("button", { name: messages.terminateProcess, exact: true }).count(), 0, "the consumed ticket is discarded after resampling");
     assert.equal((await page.content()).includes(staleToken) || (await page.content()).includes(freshToken), false, "termination tickets stay out of the DOM");
+    const panel = summary.getByRole("region", { name: messages.diagnostics, exact: true });
+    const denied = panel.getByText(messages.diagnosticProcessSignalDenied, { exact: true });
+    const restart = panel.getByRole("button", { name: messages.restart, exact: true });
+    assert.equal(await denied.count(), 0, "no candidate does not establish a denied signal");
+    assert.equal(await restart.count(), 0);
+    readOnlyReason = "signal_denied";
+    await inspect.click();
+    await denied.waitFor();
+    assert.equal(await table.getByRole("button").count(), 0);
+    await restart.click();
+    const dialog = page.getByRole("alertdialog");
+    await dialog.getByText(messages.restartWorkspaceConfirm, { exact: true }).waitFor();
+    await dialog.getByText(messages.cancel, { exact: true }).click();
+    await dialog.waitFor({ state: "hidden" });
+    readOnlyReason = "fallback_sample";
+    await inspect.click();
+    await panel.getByText(messages.diagnosticProcessFallback, { exact: true }).waitFor();
+    assert.equal(await denied.count(), 0);
+    assert.equal(await restart.count(), 0, "a fallback alone does not suggest restarting a healthy workspace");
     assert.deepEqual(unexpected, [], "process inspection: unexpected requests");
     assert.deepEqual(errors, [], "process inspection: browser errors");
     await context.close();

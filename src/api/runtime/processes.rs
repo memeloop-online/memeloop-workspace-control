@@ -24,6 +24,7 @@ use tokio::{
 use ApiError::{ProcessSnapshotStale as Stale, ProcessTerminationUnavailable as Unavailable};
 
 // Only send and compile the code needed by this exec in the workspace.
+const READ_ONLY: [&str; 3] = ["/bin/sh", "-c", include_str!("processes.sh")];
 const SAMPLE_HELPER: &str = concat!(
     include_str!("processes.py"),
     "\n",
@@ -49,6 +50,18 @@ pub(super) struct Process {
     /// One-time confirmation for this sample, valid for 60 seconds.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     termination_token: Option<String>,
+}
+
+#[derive(Clone, Copy, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub(in crate::api) enum ProcessTerminationReason {
+    SignalDenied,
+    FallbackSample,
+}
+
+pub(super) struct Snapshot<T> {
+    pub(super) rows: Vec<T>,
+    pub(super) reason: Option<ProcessTerminationReason>,
 }
 
 #[derive(Deserialize)]
@@ -115,8 +128,13 @@ fn may_terminate(enabled: bool, actor: &Principal, workspace: &Workspace) -> boo
 
 pub(in crate::api) struct Inspector {
     pods: Api<Pod>,
-    allowed: HashSet<String>,
+    scope: Scope,
     slots: Semaphore,
+}
+
+enum Scope {
+    Named(HashSet<String>),
+    Guarded,
 }
 
 fn pod_name(id: Uuid) -> String {
@@ -125,9 +143,18 @@ fn pod_name(id: Uuid) -> String {
 
 impl Inspector {
     pub(in crate::api) fn new(client: Client, pods: &str) -> Self {
+        let names = pods.split(',').map(str::to_owned).collect();
+        Self::with_scope(client, Scope::Named(names))
+    }
+
+    pub(in crate::api) fn guarded(client: Client) -> Self {
+        Self::with_scope(client, Scope::Guarded)
+    }
+
+    fn with_scope(client: Client, scope: Scope) -> Self {
         Self {
             pods: Api::namespaced(client, WORKSPACE_NAMESPACE),
-            allowed: pods.split(',').map(str::to_owned).collect(),
+            scope,
             slots: Semaphore::new(4),
         }
     }
@@ -135,7 +162,10 @@ impl Inspector {
     pub(super) fn supports(&self, workspace: &Workspace) -> bool {
         workspace.state == WorkspaceState::Ready
             && !workspace.template.restricted_ssh
-            && self.allowed.contains(&pod_name(workspace.id))
+            && match &self.scope {
+                Scope::Named(names) => names.contains(&pod_name(workspace.id)),
+                Scope::Guarded => true,
+            }
     }
 
     async fn exec(&self, id: Uuid, command: &[&str], target: Option<&Target>) -> Option<String> {
@@ -173,24 +203,26 @@ impl Inspector {
         workspace: &Workspace,
         actor: Uuid,
         container: Option<Container>,
-    ) -> Option<Vec<Process>> {
+    ) -> Option<Snapshot<Process>> {
         let _slot = self.slots.try_acquire().ok()?;
         // Only opted-in, authorized samples can run the helper's SIGTERM probe.
         // A denied probe still returns valid rows, just without targets.
         let helper = python(SAMPLE_HELPER);
-        let shell = ["/bin/sh", "-c", include_str!("processes.sh")];
-        let rows = collect_sample(
+        let Snapshot { rows, reason } = collect_sample(
             Instant::now() + SAMPLE_TIMEOUT,
             container
                 .as_ref()
                 .map(|_| self.exec(workspace.id, &helper, None)),
-            self.exec(workspace.id, &shell, None),
+            self.exec(workspace.id, &READ_ONLY, None),
         )
         .await?;
-        Some(match container {
-            Some(container) => issue_tokens(database, workspace, actor, container, rows).await,
-            None => rows.into_iter().map(|row| row.process).collect(),
-        })
+        let rows = match container {
+            Some(container) if reason.is_none() => {
+                issue_tokens(database, workspace, actor, container, rows).await
+            }
+            _ => rows.into_iter().map(|row| row.process).collect(),
+        };
+        Some(Snapshot { rows, reason })
     }
 
     async fn send(
@@ -223,12 +255,13 @@ async fn collect_sample(
     deadline: Instant,
     primary: Option<impl Future<Output = Option<String>>>,
     fallback: impl Future<Output = Option<String>>,
-) -> Option<Vec<Sample>> {
+) -> Option<Snapshot<Sample>> {
+    let attempted_primary = primary.is_some();
     if let Some(primary) = primary
         && let Ok(Some(body)) = timeout_at(deadline - FALLBACK_RESERVE, primary).await
-        && let Some(rows) = snapshot(&body)
+        && let Some(sample) = snapshot(&body)
     {
-        return Some(rows);
+        return Some(sample);
     }
     let now = Instant::now();
     if now >= deadline {
@@ -237,7 +270,10 @@ async fn collect_sample(
     let body = timeout_at(deadline.min(now + EXEC_TIMEOUT), fallback)
         .await
         .ok()??;
-    parse(&body)
+    Some(Snapshot {
+        rows: parse(&body)?,
+        reason: attempted_primary.then_some(ProcessTerminationReason::FallbackSample),
+    })
 }
 
 fn delivery(result: Option<&str>) -> Result<(), ApiError> {
@@ -248,12 +284,24 @@ fn delivery(result: Option<&str>) -> Result<(), ApiError> {
     }
 }
 
-fn snapshot(body: &str) -> Option<Vec<Sample>> {
-    let rows: Vec<Sample> = serde_json::from_str(body).ok()?;
+fn snapshot(body: &str) -> Option<Snapshot<Sample>> {
+    #[derive(Deserialize)]
+    struct HelperOutput {
+        rows: Vec<Sample>,
+        #[serde(default)]
+        signal_denied: bool,
+    }
+    let HelperOutput {
+        rows,
+        signal_denied,
+    } = serde_json::from_str(body).ok()?;
     if !(1..=5).contains(&rows.len()) || rows.iter().any(|r| !valid_name(&r.process.name)) {
         return None;
     }
-    Some(rows)
+    Some(Snapshot {
+        rows,
+        reason: signal_denied.then_some(ProcessTerminationReason::SignalDenied),
+    })
 }
 
 async fn issue_tokens(

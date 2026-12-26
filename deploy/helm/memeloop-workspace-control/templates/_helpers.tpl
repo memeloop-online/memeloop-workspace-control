@@ -46,6 +46,13 @@ app.kubernetes.io/instance: {{ include "mwc.name" . }}
 {{- if not (has .Values.mode (list "sqlite" "postgresql")) -}}
 {{- fail "mode must be sqlite or postgresql" -}}
 {{- end -}}
+{{- $inspection := default "named" .Values.workspace.processInspectionMode -}}
+{{- if not (has $inspection (list "named" "guarded")) -}}
+{{- fail "workspace.processInspectionMode must be named or guarded" -}}
+{{- end -}}
+{{- if and (eq $inspection "guarded") .Values.workspace.processInspectionPods -}}
+{{- fail "clear workspace.processInspectionPods before switching to guarded mode" -}}
+{{- end -}}
 {{- if and .Values.image.digest (not (regexMatch "^sha256:[0-9a-f]{64}$" .Values.image.digest)) -}}
 {{- fail "image.digest must be an OCI sha256 digest" -}}
 {{- end -}}
