@@ -18,13 +18,16 @@ use sha2::{Digest, Sha256};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     sync::Semaphore,
-    time::timeout,
+    time::{Instant, timeout, timeout_at},
 };
 
 use ApiError::{ProcessSnapshotStale as Stale, ProcessTerminationUnavailable as Unavailable};
 
 const HELPER: &str = include_str!("processes.py");
 const EXEC_TIMEOUT: Duration = Duration::from_secs(4);
+// A cold interpreter under memory pressure can take longer than the shell
+// fallback. Spend the existing combined budget on actionable results first.
+const SAMPLE_TIMEOUT: Duration = Duration::from_secs(8);
 const TICKET_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -163,20 +166,25 @@ impl Inspector {
         let _slot = self.slots.try_acquire().ok()?;
         // Only opted-in, authorized samples can run the helper's SIGTERM probe.
         // A denied probe still returns valid rows, just without targets.
+        let deadline = Instant::now() + SAMPLE_TIMEOUT;
         if let Some(container) = container
-            && let Ok(Some(body)) = timeout(
-                EXEC_TIMEOUT,
-                self.exec(workspace.id, &python("sample"), None),
-            )
-            .await
+            && let Ok(Some(body)) =
+                timeout_at(deadline, self.exec(workspace.id, &python("sample"), None)).await
             && let Some(rows) = snapshot(&body)
         {
             return Some(issue_tokens(database, workspace, actor, container, rows).await);
         }
         let command = ["/bin/sh", "-c", include_str!("processes.sh")];
-        let body = timeout(EXEC_TIMEOUT, self.exec(workspace.id, &command, None))
-            .await
-            .ok()??;
+        let now = Instant::now();
+        if now >= deadline {
+            return None;
+        }
+        let body = timeout_at(
+            deadline.min(now + EXEC_TIMEOUT),
+            self.exec(workspace.id, &command, None),
+        )
+        .await
+        .ok()??;
         parse(&body)
     }
 
