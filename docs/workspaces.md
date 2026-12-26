@@ -98,7 +98,9 @@ Update a template with `PUT /api/v1/templates/{template_id}`. Delete it when no 
 The single-disk creation form combines the template's capacities. For example,
 20 GiB of Home plus 10 GiB of scratch becomes a single 30 GiB disk. To request
 this layout through the API, set `resources.disk_gib` to the total and
-`temporary_storage_gib` to `0`. Omitting the override inherits the template.
+`temporary_storage_gib` to `0`. Omitting both `resources` and
+`temporary_storage_gib` defaults to the same single volume with the template's
+combined capacity.
 
 - **Durable home** — a persistent volume mounted at the template's
   `workspace_home`. It survives stop/start.

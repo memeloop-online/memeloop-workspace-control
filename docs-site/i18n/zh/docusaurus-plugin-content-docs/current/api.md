@@ -73,6 +73,23 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 | 事件 | `GET /api/v1/events`（SSE） |
 | 系统 | `GET /api/v1/system/info`、`GET /api/v1/openapi.json`、`GET /livez`、`GET /readyz` |
 
+## 创建工作区时的存储容量
+
+调用 `POST /api/v1/workspaces` 时，如果 `resources` 和 `temporary_storage_gib`
+两项都未指定（省略或传 `null`），API 与网页一样默认创建单卷。例如，模板中的
+20 GiB Home 和 10 GiB 临时空间合并为 30 GiB，响应中的 `workspace.resources.disk_gib`
+为 `30`，`workspace.storage_policy.temporary_storage_gib` 为 `0`。Home 和临时文件
+共享这 30 GiB，磁盘配额只计一次。
+
+显式指定任一项时，API 保留请求的容量：
+
+- `temporary_storage_gib: 0` 表示共享 Home 卷，正数表示单独申请相应 GiB 的临时卷。
+  未指定 `resources` 时，Home 容量沿用模板的 Home 值。
+- 只指定 `resources` 时，Home 容量由 `resources.disk_gib` 决定，临时容量沿用模板值。
+
+受模板限制的密钥也默认创建单卷。显式指定布局仍遵循原有授权规则：这类密钥只能请求
+与模板总容量相同的共享单卷，且不能改变模板的 CPU、内存和 GPU 配置。
+
 ## 组织磁盘用量
 
 `GET /api/v1/organizations/{organization_id}/usage-summary` 的

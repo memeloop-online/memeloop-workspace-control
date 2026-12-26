@@ -246,6 +246,7 @@ sample() {
   jq -nc --arg name "$name" --arg org "$org" --arg owner "$owner" --arg template "$template" \
     --arg node "$target" --rawfile pub "$data/client.pub" '
     {organization_id:$org,owner_id:$owner,template_id:$template,name:$name,node_pool:"default",node_name:$node,
+      temporary_storage_gib:1,
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
         value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}
   ' > "$sample_dir/request.json"

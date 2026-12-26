@@ -32,17 +32,19 @@ pub struct CreateWorkspace {
     pub owner_id: Uuid,
     pub name: String,
     pub template_id: Uuid,
-    /// Optional per-workspace resource limits. The selected template remains the source of every
-    /// other setting, while these final values are copied into the immutable workspace snapshot.
+    /// Optional per-workspace resource limits. When both resources and temporary_storage_gib
+    /// are omitted or null, the API combines the template's Home and scratch capacities
+    /// into one shared volume, keeping the other template resources unchanged.
     #[serde(default)]
     pub resources: Option<Resources>,
-    /// Temporary storage capacity in whole GiB, representable as a signed 64-bit byte count.
-    /// Omitted or null uses the template default.
+    /// Extra scratch capacity in whole GiB, representable as a signed 64-bit byte count.
+    /// Zero shares Home; a positive value requests a separate volume. With explicit
+    /// resources, omitted or null keeps the template's scratch capacity.
     #[serde(default)]
-    #[schema(minimum = 1)]
+    #[schema(minimum = 0)]
     pub temporary_storage_gib: Option<u64>,
     /// Store the persistent Home on Longhorn with two live replicas.
-    /// Defaults to local storage; temporary storage is always local.
+    /// Defaults to local storage; a separate scratch volume is always local.
     #[serde(default)]
     pub use_longhorn: bool,
     #[serde(default)]

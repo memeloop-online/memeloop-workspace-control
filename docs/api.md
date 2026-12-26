@@ -83,6 +83,26 @@ with the exact `yaml` returned by the catalog before editing. If someone has
 changed the document, the API returns `409 template_update_conflict`. Read the
 latest document and review the changes before saving again.
 
+## Storage when creating a workspace
+
+`POST /api/v1/workspaces` defaults to the same single volume as the web form
+when both `resources` and `temporary_storage_gib` are omitted or `null`.
+For a template with 20 GiB of Home and 10 GiB of scratch, the response reports
+`workspace.resources.disk_gib: 30` and `workspace.storage_policy.temporary_storage_gib: 0`.
+Home and temporary files share those 30 GiB, counted once against disk quota.
+
+If you specify either field, the API keeps the requested capacities:
+
+- `temporary_storage_gib: 0` shares Home. A positive value requests a separate
+  scratch volume of that size in GiB. Without `resources`, Home keeps the
+  template's Home capacity.
+- With `resources` alone, `resources.disk_gib` sets the Home capacity and
+  scratch keeps its template value.
+
+Template-restricted keys also default to one shared volume. Existing authorization
+rules still apply to explicit layouts: these keys can request only a shared volume
+with the template's exact combined capacity and unchanged CPU, memory, and GPU.
+
 ## Organization disk usage
 
 `GET /api/v1/organizations/{organization_id}/usage-summary` counts all non-deleted

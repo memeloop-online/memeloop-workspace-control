@@ -1,14 +1,24 @@
 use crate::{
     auth::Permission,
     plugins::{WorkspaceCreateContext, WorkspaceCreatePlan},
+    quota::Resources,
     storage::{
         AdmittedWorkspaceCreation, CreateWorkspace, WorkspacePlacementChoice, WorkspaceTemplate,
     },
+    templates::WorkspaceTemplateSpec,
     workspaces::Workspace,
 };
 
 use super::super::workspace_creation::validate_inline_injections;
 use super::{ApiError, AppState, CreateWorkspaceRequest};
+
+fn single_volume_resources(template: &WorkspaceTemplateSpec) -> Option<Resources> {
+    let mut resources = template.resources;
+    resources.disk_gib = resources
+        .disk_gib
+        .checked_add(template.storage_policy.temporary_storage_gib)?;
+    Some(resources)
+}
 
 pub(super) async fn create_admitted_workspace(
     state: &AppState,
@@ -17,7 +27,15 @@ pub(super) async fn create_admitted_workspace(
     template: &WorkspaceTemplate,
     now: i64,
 ) -> Result<Workspace, ApiError> {
-    let command = &request.workspace;
+    let mut command = request.workspace.clone();
+    // Resolve the API default once for both plugin admission and the stored snapshot.
+    if command.resources.is_none() && command.temporary_storage_gib.is_none() {
+        command.resources = Some(
+            single_volume_resources(&template.template)
+                .ok_or(crate::storage::StorageError::InvalidWorkspace)?,
+        );
+        command.temporary_storage_gib = Some(0);
+    }
     let mut final_template = template.template.clone();
     let cpu_overcommit_ratio = match final_template.cpu_overcommit_ratio {
         Some(ratio) => ratio,
@@ -36,7 +54,7 @@ pub(super) async fn create_admitted_workspace(
         .map_err(|_| crate::storage::StorageError::InvalidWorkspace)?;
     validate_inline_injections(
         state,
-        command,
+        &command,
         template,
         &request.inline_workspace_injections,
     )
@@ -68,7 +86,7 @@ pub(super) async fn create_admitted_workspace(
     let workspace = state
         .database
         .create_workspace_with_admitted_template(AdmittedWorkspaceCreation {
-            command: command.clone(),
+            command,
             placement: WorkspacePlacementChoice {
                 node_pool: request.node_pool.as_deref(),
                 node_name: request.node_name.as_deref(),
@@ -124,11 +142,7 @@ pub(super) async fn authorize_creation(
     {
         // Only the layout may change. Compare the entire resource vector
         // against the admitted template's combined storage budget.
-        let mut exact = template.template.resources;
-        exact.disk_gib = exact
-            .disk_gib
-            .checked_add(template.template.storage_policy.temporary_storage_gib)
-            .ok_or(ApiError::Forbidden)?;
+        let exact = single_volume_resources(&template.template).ok_or(ApiError::Forbidden)?;
         if command.temporary_storage_gib != Some(0)
             || command.resources.unwrap_or(template.template.resources) != exact
         {
@@ -149,13 +163,40 @@ mod tests {
     use super::*;
     use crate::{
         config::AppConfig,
-        quota::Resources,
         storage::{CreateOrganization, CreateWorkspaceTemplate, Database},
-        templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
+        templates::WorkspaceTemplateDocument,
         workspaces::AccessMode,
     };
 
     const TOKEN: &str = "creation-test-admin-00000000000000000000000000";
+
+    #[tokio::test]
+    async fn creation_combines_template_capacity_only_without_storage_overrides() {
+        let (state, actor, mut request, template, _) = setup().await;
+        let custom = Resources {
+            disk_gib: 27,
+            ..template.template.resources
+        };
+        for (name, resources, temporary, disk_gib, extra_gib) in [
+            ("default", None, None, 15, 0),
+            ("legacy-resources", Some(custom), None, 27, 10),
+            ("explicit-single", None, Some(0), 5, 0),
+            ("explicit-split", None, Some(3), 5, 3),
+        ] {
+            request.workspace.name = name.to_owned();
+            request.workspace.resources = resources;
+            request.workspace.temporary_storage_gib = temporary;
+            let created = create_admitted_workspace(&state, &actor, &request, &template, 10)
+                .await
+                .unwrap();
+            let stored = state.database.get_workspace(created.id).await.unwrap();
+            assert_eq!(stored.template.resources.disk_gib, disk_gib, "{name}");
+            assert_eq!(
+                stored.template.storage_policy.temporary_storage_gib, extra_gib,
+                "{name}"
+            );
+        }
+    }
 
     #[tokio::test]
     async fn creation_persists_the_cpu_and_storage_snapshot_and_wakes_one_worker() {

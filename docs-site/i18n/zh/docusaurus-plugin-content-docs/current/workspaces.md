@@ -54,7 +54,8 @@ sidebar_position: 3
 
 单盘创建页会把模板中的两项容量相加。例如，20 GiB 主目录和 10 GiB 临时空间合并为
 一块 30 GiB 磁盘。通过 API 创建时，将 `resources.disk_gib` 设为总容量，
-`temporary_storage_gib` 设为 `0`。省略覆盖值时沿用模板配置。
+`temporary_storage_gib` 设为 `0`。同时省略 `resources` 和 `temporary_storage_gib`
+时，API 也会默认将模板中的两项容量合并为单卷。
 
 - **持久 Home** —— 挂载在模板 `workspace_home` 的持久卷。它在停止/启动后
   保留。
