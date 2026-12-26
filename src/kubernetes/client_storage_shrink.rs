@@ -505,7 +505,15 @@ impl KubernetesCoordinator {
         selected: &StorageShrinkVolume,
         current: &WorkspaceHomeVolumeBinding,
     ) -> Result<(), String> {
-        let claim = self.owned_shrink_claim(workspace, current).await?;
+        if !current.is_valid() || current.namespace != workspace.runtime.namespace() {
+            return Err("invalid destination claim namespace or binding".into());
+        }
+        let claim =
+            Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &current.namespace)
+                .get(&current.claim_name)
+                .await
+                .map_err(safe_error)?;
+        self.shrink_owned(&claim.metadata, workspace)?;
         let (requested, applied) =
             super::super::storage_growth::claim_sizes(&claim, &current.claim_uid)
                 .map_err(safe_error)?;
@@ -871,10 +879,11 @@ impl KubernetesCoordinator {
         Ok(self.observe_shrink_claim(workspace, binding, bound).await?)
     }
 
-    async fn owned_shrink_claim(
+    async fn observe_shrink_claim(
         &self,
         workspace: &Workspace,
         binding: &WorkspaceHomeVolumeBinding,
+        bound: bool,
     ) -> Result<PersistentVolumeClaim, MoveError> {
         if !binding.is_valid() || binding.namespace != workspace.runtime.namespace() {
             return Err("invalid storage migration claim namespace or binding".into());
@@ -888,16 +897,6 @@ impl KubernetesCoordinator {
             .await
             .map_err(MoveError::Observe)?;
         self.shrink_owned(&claim.metadata, workspace)?;
-        Ok(claim)
-    }
-
-    async fn observe_shrink_claim(
-        &self,
-        workspace: &Workspace,
-        binding: &WorkspaceHomeVolumeBinding,
-        bound: bool,
-    ) -> Result<PersistentVolumeClaim, MoveError> {
-        let claim = self.owned_shrink_claim(workspace, binding).await?;
         let spec = claim.spec.as_ref().ok_or("claim spec is missing")?;
         let bytes = binding
             .capacity_gib
