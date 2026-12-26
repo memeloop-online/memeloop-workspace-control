@@ -11,6 +11,7 @@ on:
       - 'tests/quota-host.sh'
       - 'scripts/local-project/project.py'
       - 'scripts/local-project/provision.py'
+      - 'scripts/local-project/supply.py'
 permissions:
   contents: read
 jobs:
