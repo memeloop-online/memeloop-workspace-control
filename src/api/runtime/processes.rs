@@ -24,6 +24,7 @@ use tokio::{
 use ApiError::{ProcessSnapshotStale as Stale, ProcessTerminationUnavailable as Unavailable};
 
 // Only send and compile the code needed by this exec in the workspace.
+const READ_ONLY: [&str; 3] = ["/bin/sh", "-c", include_str!("processes.sh")];
 const SAMPLE_HELPER: &str = concat!(
     include_str!("processes.py"),
     "\n",
@@ -115,8 +116,13 @@ fn may_terminate(enabled: bool, actor: &Principal, workspace: &Workspace) -> boo
 
 pub(in crate::api) struct Inspector {
     pods: Api<Pod>,
-    allowed: HashSet<String>,
+    scope: Scope,
     slots: Semaphore,
+}
+
+enum Scope {
+    Named(HashSet<String>),
+    Guarded,
 }
 
 fn pod_name(id: Uuid) -> String {
@@ -125,9 +131,18 @@ fn pod_name(id: Uuid) -> String {
 
 impl Inspector {
     pub(in crate::api) fn new(client: Client, pods: &str) -> Self {
+        let names = pods.split(',').map(str::to_owned).collect();
+        Self::with_scope(client, Scope::Named(names))
+    }
+
+    pub(in crate::api) fn guarded(client: Client) -> Self {
+        Self::with_scope(client, Scope::Guarded)
+    }
+
+    fn with_scope(client: Client, scope: Scope) -> Self {
         Self {
             pods: Api::namespaced(client, WORKSPACE_NAMESPACE),
-            allowed: pods.split(',').map(str::to_owned).collect(),
+            scope,
             slots: Semaphore::new(4),
         }
     }
@@ -135,7 +150,10 @@ impl Inspector {
     pub(super) fn supports(&self, workspace: &Workspace) -> bool {
         workspace.state == WorkspaceState::Ready
             && !workspace.template.restricted_ssh
-            && self.allowed.contains(&pod_name(workspace.id))
+            && match &self.scope {
+                Scope::Named(names) => names.contains(&pod_name(workspace.id)),
+                Scope::Guarded => true,
+            }
     }
 
     async fn exec(&self, id: Uuid, command: &[&str], target: Option<&Target>) -> Option<String> {
@@ -178,13 +196,12 @@ impl Inspector {
         // Only opted-in, authorized samples can run the helper's SIGTERM probe.
         // A denied probe still returns valid rows, just without targets.
         let helper = python(SAMPLE_HELPER);
-        let shell = ["/bin/sh", "-c", include_str!("processes.sh")];
         let rows = collect_sample(
             Instant::now() + SAMPLE_TIMEOUT,
             container
                 .as_ref()
                 .map(|_| self.exec(workspace.id, &helper, None)),
-            self.exec(workspace.id, &shell, None),
+            self.exec(workspace.id, &READ_ONLY, None),
         )
         .await?;
         Some(match container {

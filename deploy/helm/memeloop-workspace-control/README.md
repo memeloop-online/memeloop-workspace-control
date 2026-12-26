@@ -77,6 +77,21 @@ CPU ratio). These chart values initialize settings that have not been saved
 yet. After initialization, change the values in MWC settings; a Helm update
 does not replace saved settings.
 
+## Optional guarded process inspection
+
+`workspace.processInspectionMode: named` (default) keeps the exact
+`workspace.processInspectionPods` list. An empty list grants no exec. For
+automatic coverage of new and rebuilt unrestricted workspaces, follow the
+[two-stage guard procedure](../../guarded-rescue/README.md) **before** setting
+`workspace.processInspectionMode: guarded`. The chart never installs the
+namespace-wide exec grant. Revoke the separate grant before uninstalling.
+
+With the defaults `serviceAccount.rbacScope: cluster` and
+`workspace.clusterAccess: true`, the controller can create ClusterRoleBindings
+and bind `cluster-admin`. The exec policy alone cannot protect against a
+compromised controller. Keep `named` unless the cluster independently protects
+the admission policy and binding for the lifetime of the grant.
+
 ## Storage
 
 `workspace.storageClassName` stores durable workspace home volumes.

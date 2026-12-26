@@ -60,9 +60,11 @@ workspace:
   clusterAccess: true
   # Opt in after verifying in-place Pod resize on the Kubernetes and CRI versions used by workspace nodes.
   liveMemoryResize: false
-  # Optional named workspace Pods only. Enables Kubernetes exec on these Pods.
+  # named: disabled with an empty list. guarded: first install and verify the
+  # separate admission guard and grant (deploy/guarded-rescue). No grant here.
+  processInspectionMode: named
   processInspectionPods: []
-  # Allow manual SIGTERM for sampled user processes on the same named Pods only.
+  # Allow manual SIGTERM for sampled user processes within the selected scope.
   processTermination: false
   # Default CSI class for temporary build and cache storage.
   scratchStorageClassName: mwc-local-scratch
