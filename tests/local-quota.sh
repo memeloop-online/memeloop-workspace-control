@@ -70,9 +70,13 @@ SCRIPT
 )
 helper=$(kubectl -n local-path-storage get cm local-path-config -o json |
   jq -r '.data["helperPod.yaml"]' | sed 's|image: .*|image: mwc-quota:ci|')
+# Stop the old controller before changing setup. Its cached Kind helper image
+# lacks mv and sleep, but a new helper Pod mounts the updated script.
+kubectl -n local-path-storage scale deployment/local-path-provisioner --replicas=0
+kubectl -n local-path-storage wait --for=delete pod -l app=local-path-provisioner --timeout=90s
 kubectl -n local-path-storage patch configmap local-path-config --type merge \
   -p "$(jq -n --arg setup "$setup" --arg helper "$helper" '{data:{setup:$setup,"helperPod.yaml":$helper}}')"
-kubectl -n local-path-storage rollout restart deployment/local-path-provisioner
+kubectl -n local-path-storage scale deployment/local-path-provisioner --replicas=1
 kubectl -n local-path-storage rollout status deployment/local-path-provisioner --timeout=90s
 for id in 101 102; do
   kubectl create -f - <<EOF
@@ -109,6 +113,12 @@ for id in 101 102; do
     [[ -f $dir/volumes/.size-$pv ]] && break
     sleep 1
   done
+  if [[ ! -f $dir/volumes/.size-$pv ]]; then
+    echo "Timed out waiting for the local-path helper to publish .size-$pv" >&2
+    kubectl -n local-path-storage get pods -o 'custom-columns=NAME:.metadata.name,PHASE:.status.phase,IMAGE:.spec.containers[0].image' >&2 || true
+    kubectl -n local-path-storage logs "helper-pod-create-$pv" >&2 || true
+    exit 1
+  fi
   test "$(kubectl get pvc "home-$id" -o jsonpath='{.status.phase}')" = Pending
   bash tests/quota-host.sh assign "$dir/volumes" "$pv" "home-$id"
   bash tests/quota-host.sh assign "$dir/volumes" "$pv" "home-$id"
