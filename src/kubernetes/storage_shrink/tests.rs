@@ -121,6 +121,40 @@ fn operation(workspace: &Workspace) -> StorageShrinkOperation {
     )
 }
 
+pub(super) fn stopped_home_project() -> (Workspace, StorageShrinkOperation) {
+    use crate::storage::{LocalProjectTarget, StorageMoveRequest};
+
+    let mut workspace = workspace();
+    workspace.state = WorkspaceState::Stopped;
+    workspace.template.storage_policy.temporary_storage_gib = 10;
+    let mut home = binding("root-home", 60);
+    home.claim_uid = Uuid::now_v7().to_string();
+    workspace.home_volume_binding = Some(home.clone());
+    let mut shared = binding("shared", 20);
+    shared.claim_uid = Uuid::now_v7().to_string();
+    let mut op = operation(&workspace);
+    op.request.move_to = Some(StorageMoveRequest {
+        node_pool: "development".into(),
+        node_name: "east".into(),
+        local_project: Some(LocalProjectTarget {
+            source_home_uid: home.claim_uid.clone(),
+            source_temporary_uid: None,
+            discard_temporary: true,
+            claim_name: shared.claim_name.clone(),
+            claim_uid: shared.claim_uid.clone(),
+            pv_name: "local-target".into(),
+            pv_uid: "local-uid".into(),
+            path: "/projects/a".into(),
+        }),
+    });
+    op.original_temporary_storage_gib = workspace.template.storage_policy.temporary_storage_gib;
+    op.home.source = Some(home);
+    op.home.destination = Some(shared.clone());
+    op.temporary.destination = Some(shared);
+    op.temporary.target_gib = op.home.target_gib;
+    (workspace, op)
+}
+
 fn metadata(name: &str) -> ObjectMeta {
     ObjectMeta {
         name: Some(name.to_owned()),

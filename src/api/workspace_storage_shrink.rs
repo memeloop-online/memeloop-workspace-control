@@ -510,13 +510,49 @@ mod tests {
     }
 
     #[test]
+    fn absent_project_scratch_accepts_omission_or_null_without_changing_uid_requests() {
+        let (mut workspace, mut actor, request) = move_fixture();
+        workspace.template.storage_policy.temporary_storage_gib = 10;
+        assert!(!request.missing_temporary_source());
+        let mut body = serde_json::to_value(request).unwrap();
+        body["move_to"]["local_project"] = serde_json::json!({
+            "source_home_uid": Uuid::now_v7(),
+            "discard_temporary": true,
+            "claim_name": "shared",
+            "claim_uid": Uuid::now_v7(),
+            "pv_name": "local",
+            "pv_uid": "p",
+            "path": "/projects/a"
+        });
+        let omitted: StorageShrinkRequest = serde_json::from_value(body.clone()).unwrap();
+        assert!(omitted.missing_temporary_source());
+        assert!(!omitted.shared_source());
+        omitted.validate(&workspace).unwrap();
+        assert!(authorize_create(&actor, &workspace, &omitted).is_err());
+        actor.system_admin = true;
+        actor.api_key_scopes = vec![ApiKeyScope::ManageSystem];
+        authorize_create(&actor, &workspace, &omitted).unwrap();
+
+        body["move_to"]["local_project"]["source_temporary_uid"] = serde_json::Value::Null;
+        let null: StorageShrinkRequest = serde_json::from_value(body.clone()).unwrap();
+        assert_eq!(null, omitted);
+        assert_eq!(hash(&null).unwrap(), hash(&omitted).unwrap());
+        body["move_to"]["local_project"]["source_temporary_uid"] =
+            serde_json::json!(Uuid::now_v7());
+        let explicit: StorageShrinkRequest = serde_json::from_value(body.clone()).unwrap();
+        explicit.validate(&workspace).unwrap();
+        assert!(!explicit.missing_temporary_source());
+        assert_eq!(serde_json::to_value(explicit).unwrap(), body);
+    }
+
+    #[test]
     fn static_project_requires_unrestricted_system_operator() {
         let (mut workspace, mut actor, mut request) = move_fixture();
         assert!(authorize_create(&actor, &workspace, &request).is_ok());
         request.move_to.as_mut().unwrap().local_project =
             Some(crate::storage::LocalProjectTarget {
                 source_home_uid: Uuid::now_v7().to_string(),
-                source_temporary_uid: Uuid::now_v7().to_string(),
+                source_temporary_uid: Some(Uuid::now_v7().to_string()),
                 discard_temporary: false,
                 claim_name: "shared".into(),
                 claim_uid: Uuid::now_v7().to_string(),
@@ -537,7 +573,7 @@ mod tests {
             .local_project
             .as_mut()
             .unwrap();
-        target.source_temporary_uid = target.source_home_uid.clone();
+        target.source_temporary_uid = Some(target.source_home_uid.clone());
         target.discard_temporary = true;
         assert!(request.validate(&workspace).is_ok());
         assert!(authorize_create(&actor, &workspace, &request).is_ok());

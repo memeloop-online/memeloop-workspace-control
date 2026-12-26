@@ -518,6 +518,62 @@ async fn scratch_discovery_reads_owned_default_or_explicit_claim_without_a_pod()
 }
 
 #[tokio::test]
+async fn stopped_project_move_requires_an_absent_default_scratch_through_cutover() {
+    let (base, _, _, _) = mock_coordinator(WorkloadPatch::RetainSources);
+    let (workspace, mut op) = super::stopped_home_project();
+    let names = base.builder.runtime_names(&workspace).unwrap();
+    let scratch = names.resources.scratch_pvc();
+    let path = format!(
+        "/api/v1/namespaces/{}/persistentvolumeclaims/{scratch}",
+        names.namespace
+    );
+    let mut replies = VecDeque::from([404_u16, 503, 200, 200]);
+    let service = service_fn(move |request: Request<kube::client::Body>| {
+        assert_eq!(request.method(), "GET");
+        assert_eq!(request.uri().path(), path);
+        let code = replies.pop_front().unwrap();
+        let body = match code {
+            200 => json!({"metadata":{"name":scratch,"uid":"new-pvc"}}),
+            _ => json!({
+                "status":"Failure","code":code,"message":"lookup failed",
+                "reason":if code == 404 { "NotFound" } else { "ServiceUnavailable" }
+            }),
+        };
+        async move {
+            Ok::<_, Infallible>(
+                Response::builder()
+                    .status(code)
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+        }
+    });
+    let coordinator =
+        KubernetesCoordinator::new(kube::Client::new(service, "default"), base.builder);
+    op.request.validate(&workspace).unwrap();
+    coordinator
+        .discover_scratch_source(&workspace, &mut op)
+        .await
+        .unwrap();
+    assert!(op.temporary.source.is_none() && op.temporary.source_volume.is_none());
+    for expected in ["503", "source_temporary_uid"] {
+        let error = coordinator
+            .discover_scratch_source(&workspace, &mut op)
+            .await
+            .unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(op.temporary.source.is_none());
+    }
+    op.phase = crate::storage::StorageShrinkPhase::Switching;
+    let error = coordinator
+        .storage_move_source_node(&workspace, &op)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("source_temporary_uid"));
+}
+
+#[tokio::test]
 async fn project_move_discovers_one_dynamic_claim_or_two_independent_sources() {
     use crate::storage::{LocalProjectTarget, StorageMoveRequest};
     use uuid::Uuid;
@@ -577,7 +633,7 @@ async fn project_move_discovers_one_dynamic_claim_or_two_independent_sources() {
             node_name: "east".into(),
             local_project: Some(LocalProjectTarget {
                 source_home_uid: home_uid,
-                source_temporary_uid: sources.last().unwrap().1.clone(),
+                source_temporary_uid: Some(sources.last().unwrap().1.clone()),
                 discard_temporary: single,
                 claim_name: destination.claim_name.clone(),
                 claim_uid: destination.claim_uid.clone(),
@@ -613,7 +669,7 @@ async fn project_move_discovers_one_dynamic_claim_or_two_independent_sources() {
         if single {
             target.source_home_uid = Uuid::now_v7().to_string();
         }
-        target.source_temporary_uid = target.source_home_uid.clone();
+        target.source_temporary_uid = Some(target.source_home_uid.clone());
         target.discard_temporary = true;
         coordinator
             .discover_shrink_sources(&workspace, &mut wrong)

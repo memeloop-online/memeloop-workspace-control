@@ -613,6 +613,10 @@ impl KubernetesCoordinator {
                 self.check_reclaim_destination(workspace, operation, selected, current)
                     .await?;
             }
+            // Both target bindings are required even when only Home ever existed.
+            if temporary && operation.request.missing_temporary_source() {
+                continue;
+            }
             let source = selected.source.as_ref().ok_or("source is missing")?;
             if source.claim_uid == destination.claim_uid {
                 return Err("source and destination UID must differ".to_owned());
@@ -1060,6 +1064,9 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<(), String> {
+        if operation.request.missing_temporary_source() {
+            return Ok(self.require_absent_scratch(workspace).await?);
+        }
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
             workspace.runtime.namespace(),
@@ -1094,6 +1101,22 @@ impl KubernetesCoordinator {
         };
         self.shrink_owned(&claim.metadata, workspace)?;
         operation.temporary.source = Some(binding_from_claim(&claim, workspace)?);
+        Ok(())
+    }
+
+    async fn require_absent_scratch(&self, workspace: &Workspace) -> Result<(), MoveError> {
+        let names = self.builder.runtime_names(workspace).map_err(safe_error)?;
+        let claims =
+            Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &names.namespace);
+        let name = names.resources.scratch_pvc();
+        if claims
+            .get_opt(&name)
+            .await
+            .map_err(MoveError::Observe)?
+            .is_some()
+        {
+            return Err(format!("temporary PVC {name} exists; specify source_temporary_uid").into());
+        }
         Ok(())
     }
 

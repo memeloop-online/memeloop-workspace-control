@@ -340,6 +340,36 @@ mod tests {
     }
 
     #[test]
+    fn stopped_home_probe_reads_the_root_and_checks_an_empty_target_scratch() {
+        let (_, op) = super::super::tests::stopped_home_project();
+        for target in [false, true] {
+            let pod = probe_pod(&op, ObjectMeta::default(), target, "node", "image").unwrap();
+            validate_helper_spec(&pod, &pod).unwrap();
+            let spec = pod.spec.unwrap();
+            let volumes = spec.volumes.unwrap();
+            assert_eq!(volumes.len(), 1);
+            let claim = volumes[0].persistent_volume_claim.as_ref().unwrap();
+            let helper = &spec.containers[0];
+            let mode = &helper.args.as_ref().unwrap()[0];
+            let mounts = helper.volume_mounts.as_ref().unwrap();
+            if target {
+                assert_eq!(mode, "target-empty");
+                assert_eq!(claim.claim_name, "shared");
+                assert_eq!(mounts.len(), 2);
+                assert_eq!(mounts[0].sub_path.as_deref(), Some("home"));
+                assert_eq!(mounts[1].sub_path.as_deref(), Some("temporary"));
+            } else {
+                assert_eq!(mode, "source-home");
+                assert_eq!(claim.claim_name, "root-home");
+                assert_eq!(claim.read_only, Some(true));
+                assert_eq!(mounts.len(), 1);
+                assert_eq!(mounts[0].read_only, Some(true));
+                assert!(mounts[0].sub_path.is_none());
+            }
+        }
+    }
+
+    #[test]
     fn online_source_probe_mounts_recorded_read_only_seeds_and_offline_uses_sources() {
         let online = probe_operation(true);
         let home_seed = seed_claim_name(&online, "home");

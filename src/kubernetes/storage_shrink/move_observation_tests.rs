@@ -190,7 +190,7 @@ async fn reclaim_accepts_completed_growth_only_on_the_verified_destination() {
     project.request.move_to.as_mut().unwrap().local_project =
         Some(crate::storage::LocalProjectTarget {
             source_home_uid: source_uid.to_string(),
-            source_temporary_uid: source_uid.to_string(),
+            source_temporary_uid: Some(source_uid.to_string()),
             discard_temporary: true,
             claim_name: "shared".into(),
             claim_uid: uid.to_string(),
@@ -238,6 +238,29 @@ async fn reclaim_accepts_completed_growth_only_on_the_verified_destination() {
     );
     workspace.scratch_volume_binding = workspace.home_volume_binding.clone();
     assert!(writes.lock().unwrap().is_empty());
+    assert!(
+        !coordinator
+            .reclaim_shrink_sources(&workspace, &project)
+            .await
+            .unwrap()
+    );
+    assert_eq!(
+        std::mem::take(&mut *writes.lock().unwrap()),
+        std::slice::from_ref(&expected)
+    );
+    // The stopped, independent Home has no second source to look up or delete.
+    project.original_temporary_storage_gib = 10;
+    project.temporary.source = None;
+    project.temporary.source_volume = None;
+    project
+        .request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap()
+        .source_temporary_uid = None;
     assert!(
         !coordinator
             .reclaim_shrink_sources(&workspace, &project)

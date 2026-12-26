@@ -183,7 +183,11 @@ impl Database {
                 let mut operation = previous.clone();
                 let payload = operation.recovery_job(rollback, now);
                 if operation.phase == StorageShrinkPhase::RollingBack {
-                    let update = ShrinkWorkspaceUpdate::Stopping;
+                    let update = if !operation.resume && workspace.state == WorkspaceState::Stopped {
+                        ShrinkWorkspaceUpdate::Stopped
+                    } else {
+                        ShrinkWorkspaceUpdate::Stopping
+                    };
                     operation = operation.prepare_save(&workspace, &previous, update)?;
                     $update_workspace(&mut transaction, $installation, &mut workspace, &yaml, &operation, update).await?;
                 }
