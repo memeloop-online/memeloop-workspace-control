@@ -19,6 +19,12 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<String, MoveError> {
+        // A default PVC could have appeared since discovery, including while paused.
+        if operation.phase == crate::storage::StorageShrinkPhase::Switching
+            && operation.request.missing_temporary_source()
+        {
+            self.require_absent_scratch(workspace).await?;
+        }
         let mut source_node = None;
         for (_, volume) in selected_volumes(operation) {
             let binding = side_binding(Side::Export, volume)?;

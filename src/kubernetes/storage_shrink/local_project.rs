@@ -222,7 +222,7 @@ mod tests {
     fn local_target_is_bound_retained_and_pinned_in_every_affinity_term() {
         let target = LocalProjectTarget {
             source_home_uid: "h".into(),
-            source_temporary_uid: "t".into(),
+            source_temporary_uid: Some("t".into()),
             discard_temporary: false,
             claim_name: "shared".into(),
             claim_uid: "c".into(),
