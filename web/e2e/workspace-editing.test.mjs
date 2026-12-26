@@ -283,11 +283,11 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByRole("button", { name: messages.copied, exact: true }).waitFor();
     const instructions = await page.evaluate(() => navigator.clipboard.readText());
     assert.equal(instructions, await dialog.locator("details pre code").textContent());
-    const endpoint = `${new URL(baseUrl).origin}/api/v1/workspaces/${stopped.id}/port-mappings`;
-    for (const part of ['cat "$MWC_PORT_MAPPINGS_FILE"', endpoint, "GET", "POST", "Idempotency-Key", "internal_port", "display_name", "https_url", "ready"]) {
+    for (const part of ["cat /var/run/mwc-ports/guide.md", 'cat "$MWC_PORT_MAPPINGS_FILE"', "internal_port", "https_url", messages.portMappings]) {
       assert.ok(instructions.includes(part), `Agent handoff includes ${part}`);
     }
-    assert.doesNotMatch(instructions, /editing-fixture-token|ready-workspace|ticket=/);
+    assert.ok(!instructions.includes(new URL(baseUrl).origin));
+    assert.doesNotMatch(instructions, /editing-fixture-token|ready-workspace|stopped-workspace|ticket=|\/api\/|Authorization|Idempotency-Key|Bearer/i);
     assert.equal(writes.length, beforeCopy, "copying instructions never publishes a port");
     await dialog.getByRole("button", { name: messages.edit, exact: true }).click();
     const name = dialog.getByLabel(messages.displayNameOptional, { exact: true });

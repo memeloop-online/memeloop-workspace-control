@@ -40,4 +40,18 @@ spec:
         - protocol: TCP
           port: 8081
     {{- end }}
+    {{- if include "mwc.workspacePortService" . }}
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: workspace
+              app.kubernetes.io/managed-by: memeloop-workspace-control
+              workspace.memeloop.dev/owner-installation: {{ .Values.installationId | quote }}
+            matchExpressions:
+              - key: workspace.memeloop.dev/workspace-id
+                operator: Exists
+      ports:
+        - protocol: TCP
+          port: 8082
+    {{- end }}
 {{- end }}

@@ -61,23 +61,42 @@ HTTPS URL:
 
 ### Handing a link request to an agent
 
-In **Port mappings**, expand the Agent section and copy the instructions.
-They include the current workspace's API endpoint, not the operator's login.
+In **Port mappings**, expand the agent guide and copy the instructions.
+Inside the workspace `cat /var/run/mwc-ports/guide.md` shows a runnable
+example. Give the agent the app's port and display name. It can reuse a
+mapping or create one, then return its stable `https_url`. App access still
+requires the usual browser login.
 
-1. Read `cat "$MWC_PORT_MAPPINGS_FILE"` in the workspace. Match the app's
-   `internal_port` and return its `https_url` if already mapped. The file is
-   updated asynchronously; `MWC_PORT_MAPPINGS_JSON` is a session snapshot.
-   `configured` describes a route, not a successful application health check.
-2. For a new mapping, an agent with an authorized Bearer key can GET the
-   endpoint to check for recent changes, then POST JSON such as
-   `{"internal_port":3000,"display_name":"Research UI"}` while the workspace
-   is ready. Use the app's actual port and the requested label. The key needs
-   `connect_workspace` in the organization and access to the template.
-   A workspace does not receive that permission from the file. Without a
-   credential, ask the user to add the port and label in the console.
-3. The creation response includes `id` and `https_url`. GET the same list
-   endpoint and check the matching `id` for `ready` before reporting success.
-   Share the stable `https_url`; never share a bootstrap ticket or API key.
+The Helm deployment enables this for port-enabled, cluster-RBAC installations.
+Only newly created or recreated, non-SSH-only workspace containers receive
+the mount. Without it, read `cat "$MWC_PORT_MAPPINGS_FILE"` to discover
+existing links and use the console to add new ones. This file updates
+asynchronously; `MWC_PORT_MAPPINGS_JSON` is a session snapshot. Neither is a
+credential. `configured` describes the declaration, `ready` means the route
+exists; check the app separately.
+
+### Workspace-local authorization
+
+Any process that can read the mount in the main workspace container can
+publish a permitted port in **that workspace**. This is a workload identity,
+not proof of which person or agent initiated a request. Treat code running
+in the workspace accordingly.
+
+- The `endpoint` file points at a separate ClusterIP listener on TCP 8082.
+  Keep this traffic on the trusted cluster network. The direct path must
+  preserve the Pod IP. Do not put the listener behind ingress, NAT or a proxy.
+- The `token` file is a rotating Pod-bound service account token with the
+  dedicated `mwc-workspace-ports` audience. Read it afresh for each request;
+  never paste it into prompts or logs. Only the controller needs TokenReview.
+  No personal API key or additional workspace RBAC is required.
+- MWC checks the token with Kubernetes and matches the live Pod, UID, service
+  account, installation, workspace and TCP peer. Forwarded headers cannot
+  select the caller. Neither a workspace ID nor a hostname is accepted in
+  the body.
+- `GET /api/v1/self/port-mappings` lists mappings. `POST` accepts
+  `{"internal_port":3000,"display_name":"Research UI"}`. Repeating a port
+  reuses its existing mapping; renaming, deleting, selecting a subdomain and
+  issuing login tickets remain console/API-user operations.
 
 ### How it works
 

@@ -29,6 +29,8 @@ use super::{
     workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod},
 };
 
+#[path = "workload_port_api.rs"]
+mod port_api;
 #[path = "workload_restricted_ssh.rs"]
 pub(super) mod restricted_ssh;
 #[path = "workload_ttyd.rs"]
@@ -38,15 +40,23 @@ pub(super) fn stateful_set(
     builder: &ResourceBuilder,
     runtime: &WorkspaceRuntimeNames,
     labels: &BTreeMap<String, String>,
-    template_labels: &BTreeMap<String, String>,
     workspace: &Workspace,
     placement: &ResolvedPlacement,
     replicas: i32,
+    port_api: Option<&str>,
 ) -> StatefulSet {
     let names = &runtime.resources;
     let stable_labels = builder.labels(workspace.id);
     let pod = WorkspacePod::from_workspace(workspace);
     let containers = containers(builder, pod, workspace, names, &runtime.route_key);
+    let mut spec = pod_spec(builder, pod, workspace, containers, names, placement);
+    let mut annotations = BTreeMap::from([(
+        "workspace.memeloop.dev/generation".to_owned(),
+        workspace.generation.to_string(),
+    )]);
+    if let Some(endpoint) = port_api {
+        port_api::configure(&mut spec, &mut annotations, endpoint);
+    }
     StatefulSet {
         metadata: namespaced_metadata(&names.stateful_set, &runtime.namespace, labels),
         spec: Some(StatefulSetSpec {
@@ -58,16 +68,11 @@ pub(super) fn stateful_set(
             },
             template: PodTemplateSpec {
                 metadata: Some(ObjectMeta {
-                    labels: Some(template_labels.clone()),
-                    annotations: Some(BTreeMap::from([(
-                        "workspace.memeloop.dev/generation".to_owned(),
-                        workspace.generation.to_string(),
-                    )])),
+                    labels: Some(pod_labels(labels)),
+                    annotations: Some(annotations),
                     ..ObjectMeta::default()
                 }),
-                spec: Some(pod_spec(
-                    builder, pod, workspace, containers, names, placement,
-                )),
+                spec: Some(spec),
             },
             volume_claim_templates: workspace
                 .home_volume_binding

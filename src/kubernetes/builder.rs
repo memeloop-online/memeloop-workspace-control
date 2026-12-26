@@ -97,6 +97,19 @@ impl ResourceBuilder {
         workspace: &Workspace,
         placement: &ResolvedPlacement,
     ) -> Result<DesiredResources, BuildError> {
+        self.build_with_port_api(
+            workspace,
+            placement,
+            super::config::workspace_port_api().as_deref(),
+        )
+    }
+
+    pub(super) fn build_with_port_api(
+        &self,
+        workspace: &Workspace,
+        placement: &ResolvedPlacement,
+        port_api: Option<&str>,
+    ) -> Result<DesiredResources, BuildError> {
         self.validate_home_volume_binding(workspace)?;
         if matches!(
             workspace.state,
@@ -126,7 +139,8 @@ impl ResourceBuilder {
         // labels limited to the original ownership identity so an upgrade can add
         // observability labels to existing workspaces without replacing storage.
         let selector_labels = pod_labels(&stable_labels);
-        let pod_labels = pod_labels(&labels);
+        let port_api = port_api
+            .filter(|_| self.port_mapping_domain.is_some() && !workspace.template.restricted_ssh);
         let cluster_access = workspace.template.cluster_access;
         let cluster_admin_binding_name = names.cluster_admin_binding_name(&self.installation_id);
         let replicas = match workspace.state {
@@ -170,13 +184,8 @@ impl ResourceBuilder {
                 &labels,
                 cluster_access,
             ),
-            stateful_set: self.stateful_set(
-                &names,
-                &labels,
-                &pod_labels,
-                workspace,
-                placement,
-                replicas,
+            stateful_set: workload::stateful_set(
+                self, &names, &labels, workspace, placement, replicas, port_api,
             ),
             network_policy: network_policy::build(
                 &names,
@@ -191,6 +200,7 @@ impl ResourceBuilder {
                 workspace.template.access_mode,
                 workspace.template.egress_policy,
                 self.internal_ssh_node_port_enabled,
+                port_api.is_some(),
             ),
             injections,
             workspace_config: workspace_config(
@@ -422,26 +432,6 @@ impl ResourceBuilder {
             labels.insert(TEMPLATE_ID_LABEL.to_owned(), template_id.to_string());
         }
         labels
-    }
-
-    fn stateful_set(
-        &self,
-        runtime: &WorkspaceRuntimeNames,
-        labels: &BTreeMap<String, String>,
-        template_labels: &BTreeMap<String, String>,
-        workspace: &Workspace,
-        placement: &ResolvedPlacement,
-        replicas: i32,
-    ) -> StatefulSet {
-        workload::stateful_set(
-            self,
-            runtime,
-            labels,
-            template_labels,
-            workspace,
-            placement,
-            replicas,
-        )
     }
 }
 

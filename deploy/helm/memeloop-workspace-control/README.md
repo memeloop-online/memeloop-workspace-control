@@ -149,6 +149,13 @@ and `public.apiDomain` is set, the chart sets `MWC_PORT_LOGIN_ORIGIN` to
 `https://<public.apiDomain>` for redirects to the main site. An existing
 `oidc.origin` takes precedence so sign-in stays on the configured browser origin.
 
+With `public.portMappingDomain` set and `serviceAccount.rbacScope: cluster`
+(the default scope), workspaces can manage their own port mappings through
+the `mwc-<installationId>-workspace-ports` ClusterIP Service. Its TCP 8082
+listener accepts traffic only from this installation's workspace Pods in the
+same namespace. The controller gains `create` on `tokenreviews` for this API.
+No public route or workspace cluster access is required for the listener.
+
 ## Workspace networking
 
 Templates can select the `internet_only` egress policy. Configure

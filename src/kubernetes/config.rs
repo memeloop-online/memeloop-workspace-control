@@ -14,6 +14,12 @@ pub fn manual_only_workspace_nodes() -> Result<Arc<Vec<String>>, io::Error> {
     ))
 }
 
+pub fn workspace_port_api() -> Option<String> {
+    std::env::var("MWC_WORKSPACE_PORT_API")
+        .ok()
+        .filter(|endpoint| !endpoint.trim().is_empty())
+}
+
 pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error> {
     let ttyd_image = std::env::var("MWC_TTYD_IMAGE").map_err(|_| {
         io::Error::new(
