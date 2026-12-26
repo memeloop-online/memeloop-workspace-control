@@ -178,7 +178,7 @@ async fn reclaim_accepts_completed_growth_only_on_the_verified_destination() {
             assert!(!result.unwrap());
             assert_eq!(
                 std::mem::take(&mut *writes.lock().unwrap()),
-                [expected.clone()]
+                std::slice::from_ref(&expected)
             );
         }
     }
