@@ -818,10 +818,13 @@ impl WorkspaceReconcileHandler {
         operation: &mut StorageShrinkOperation,
         now: i64,
     ) -> Result<(), JobHandlerError> {
-        if operation.resume && workspace.state != WorkspaceState::Ready {
-            return Err(job_error(
-                "workspace must be Ready before confirmed source reclamation",
-            ));
+        if !matches!(
+            workspace.state,
+            WorkspaceState::Ready | WorkspaceState::Stopped
+        ) {
+            return pending(
+                "waiting for a stable Ready or Stopped state before confirmed source reclamation",
+            );
         }
         if !self
             .coordinator

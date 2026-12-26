@@ -2862,6 +2862,139 @@ async fn confirmation_is_idempotent_and_reclaimed_state_releases_guard() {
         .unwrap();
 }
 
+// A reclaimable operation recorded `resume` from the workspace state at
+// enqueue time. After completion the user may have started or stopped the
+// workspace, so confirmation must accept the current stable state instead of
+// the recorded one.
+async fn confirm_reclaim_follows_current_stable_state(
+    database: Database,
+    started_after_completion: bool,
+) -> Database {
+    let (database, stopped, actor) = stopped_workspace_in(database).await;
+    let mut operation = database
+        .enqueue_storage_shrink(stopped.id, request(&stopped), actor, 7)
+        .await
+        .unwrap();
+    assert!(!operation.resume);
+    // Mirror the persisted journal of an operation recorded while Ready.
+    operation.resume = !started_after_completion;
+    verified(&mut operation);
+    operation.phase = StorageShrinkPhase::Completed;
+    operation.switched = true;
+    operation.reclaimable = true;
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Switch)
+        .await
+        .unwrap();
+    let expected_state = if started_after_completion {
+        let starting = database
+            .request_workspace_action(stopped.id, WorkspaceAction::Start, actor, 8)
+            .await
+            .unwrap();
+        assert_eq!(starting.state, WorkspaceState::Starting);
+        // A transitional state still conflicts and leaves the operation untouched.
+        assert!(matches!(
+            database
+                .confirm_storage_shrink(stopped.id, operation.id, actor, SHRINK_ACCESS, 8)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+        let blocked = database
+            .latest_storage_shrink(stopped.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(blocked.phase, StorageShrinkPhase::Completed);
+        assert!(blocked.reclaimable);
+        assert!(!database.storage_shrink_active(stopped.id).await.unwrap());
+        let ready = database
+            .record_workspace_observation(
+                stopped.id,
+                starting.generation,
+                WorkspaceObservation::Ready,
+                actor,
+                9,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ready.state, WorkspaceState::Ready);
+        WorkspaceState::Ready
+    } else {
+        WorkspaceState::Stopped
+    };
+    let confirmed = database
+        .confirm_storage_shrink(stopped.id, operation.id, actor, SHRINK_ACCESS, 10)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.phase, StorageShrinkPhase::Reclaiming);
+    assert_eq!(confirmed.resume, !started_after_completion);
+    assert!(database.storage_shrink_active(stopped.id).await.unwrap());
+    let before_reclaim = database.get_workspace(stopped.id).await.unwrap();
+    assert_eq!(before_reclaim.state, expected_state);
+    let mut reclaimed = confirmed.clone();
+    reclaimed.phase = StorageShrinkPhase::Reclaimed;
+    reclaimed.sources_retained = false;
+    reclaimed.reclaimable = false;
+    database
+        .save_storage_shrink(&reclaimed, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    // Reclaiming the sources does not change the current workspace state.
+    assert_eq!(
+        database.get_workspace(stopped.id).await.unwrap(),
+        before_reclaim
+    );
+    assert!(!database.storage_shrink_active(stopped.id).await.unwrap());
+    database
+}
+
+#[tokio::test]
+async fn sqlite_confirm_reclaim_follows_current_stable_state() {
+    for started_after_completion in [true, false] {
+        let database = Database::connect("sqlite::memory:", "reclaim-sqlite".parse().unwrap())
+            .await
+            .unwrap();
+        confirm_reclaim_follows_current_stable_state(database, started_after_completion).await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_confirm_reclaim_follows_current_stable_state_when_configured() {
+    let Ok(url) = std::env::var("MWC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    for started_after_completion in [true, false] {
+        let schema = format!("mwc_reclaim_confirm_{}", Uuid::now_v7().simple());
+        sqlx::query(&format!("CREATE SCHEMA {schema}"))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let mut scoped = url::Url::parse(&url).unwrap();
+        scoped
+            .query_pairs_mut()
+            .append_pair("options", &format!("-c search_path={schema}"));
+        let database = Database::connect(scoped.as_str(), "reclaim-pg".parse().unwrap())
+            .await
+            .unwrap();
+        let Database::Postgres { pool, .. } =
+            confirm_reclaim_follows_current_stable_state(database, started_after_completion).await
+        else {
+            unreachable!();
+        };
+        pool.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&admin)
+            .await
+            .unwrap();
+    }
+}
+
 #[tokio::test]
 async fn snapshots_preserve_operation_and_explicit_scratch_binding() {
     let (database, stopped, actor) = stopped_workspace().await;
