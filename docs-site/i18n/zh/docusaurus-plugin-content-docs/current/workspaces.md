@@ -18,6 +18,34 @@ sidebar_position: 3
 工作区是从经过评审的模板创建的、隔离的按用户分配的 Kubernetes 工作负载。
 控制面拥有其完整生命周期：供给、凭据注入、状态转换、协调与拆除。
 
+## 工作区诊断
+
+工作区显示 **运行中**，但 SSH 连不上时，在 **工作区** 列表找到对应卡片，点 **诊断**。
+这会刷新运行数据，无需登录 SSH。控制器探测的是 SSH 服务能否返回标识。
+响应超时、内存占用达到容器上限的 95% 和磁盘告警是独立的排查线索，不能直接确定原因。
+
+1. 在诊断区或内存告警旁点 **查看高占用进程**。每次采样按常驻内存（RSS）列出最多
+   5 个进程。核对名称和 PID，注意共享内存可能被重复计算。
+2. 确认是自己要停止的任务后，在该行点 **结束进程 → 确认结束**。未保存的工作可能丢失。
+   MWC 向该进程发送 `SIGTERM`，随后自动重新采样。**已发送结束请求** 不代表进程已经退出。
+3. 采样失败、进程信息过期或发送结果不确定时，点 **重新采样**，核对新列表。
+   备用采样仅供查看，可再次点 **查看高占用进程** 获取新样本。
+
+**没有「查看高占用进程」？** 工作区须处于运行中、未启用受限 SSH，管理员已开放采样，且你有
+读取和连接权限。可点 **诊断 → 查看事件** 或 **刷新运行数据**。内存告警旁也可能显示 **查看资源设置**。
+
+**没有「结束进程」？** 管理员还需启用 `workspace.processTermination`。只有具备上述权限的工作区
+所有者、组织管理员或系统管理员，才能结束符合条件的工作区用户进程。若容器拒绝发送信号，
+列表仅供查看。**重启** 需要更改工作区状态的权限，会中断 **所有程序和终端**。
+
+`GET /api/v1/workspaces/{workspace_id}/runtime?processes=true` 在采样成功时返回 `top_processes`。
+符合条件的进程行可包含一次性 `termination_token`，有效期为 60 秒。
+
+**管理员配置：** 常规诊断无需 exec 权限。Helm 默认使用 `workspace.processInspectionMode: named`。
+在 `named` 模式下，`workspace.processInspectionPods` 为空时不开启采样；填入精确 Pod 名即授予控制器对
+**该 Pod 内所有容器** 的 exec 权限。如需自动覆盖，请按[急救模式运维说明](https://github.com/memeloop-online/memeloop-workspace-control/blob/main/deploy/guarded-rescue/README.md)
+独立保护并验证准入策略及其绑定，再授予整个命名空间的 exec 权限并启用 `guarded`。
+
 ## 生命周期
 
 工作区支持四种动作，可在控制台操作，或通过
@@ -40,6 +68,7 @@ sidebar_position: 3
 | `access_mode` | 用户访问工作区的方式。 |
 | `resources` / `pod_requests` | CPU、内存、GPU 与磁盘配额。 |
 | `workspace_user` / `workspace_home` | 容器内用户与 Home 路径。 |
+| `prepull_image` | 仅系统管理员可启用。允许的节点池中，只有可自动调度的节点会预拉取模板镜像，并在镜像更新后自动下载新版本。 |
 | `buildkit` | 启用工作区内 BuildKit 守护进程用于镜像构建。 |
 | `storage_policy.temporary_storage_gib` | 临时存储容量（GiB）。`0` 表示与 Home 共享单卷；默认是独立的 10 GiB 临时 PVC。 |
 | `cluster_access` | 工作区是否获得 Kubernetes API 凭据。 |
