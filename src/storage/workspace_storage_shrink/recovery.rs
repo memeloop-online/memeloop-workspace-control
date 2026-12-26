@@ -1,6 +1,21 @@
 use super::*;
 
 impl StorageShrinkOperation {
+    fn authorize_recovery(
+        &self,
+        access: StorageMaintenanceAccess,
+        rollback: bool,
+    ) -> Result<(), StorageError> {
+        if !access.allows_retry(self) {
+            return Err(StorageError::WorkspaceStorageMaintenanceForbidden);
+        }
+        // The destination may already contain new writes after cutover.
+        if self.error.is_none() || rollback && self.switched {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
+        Ok(())
+    }
+
     pub(crate) fn can_pause_move(&self) -> bool {
         self.request.move_to.is_some()
             && self.phase.active()
@@ -133,17 +148,16 @@ impl Database {
         rollback: bool,
         now: i64,
     ) -> Result<StorageShrinkOperation, StorageError> {
+        let action = if rollback {
+            "workspace.storage_move_rollback_requested"
+        } else {
+            "workspace.storage_move_continued"
+        };
         macro_rules! recover {
             ($begin:expr, $installation:expr, $decode:ident, $suffix:expr, $update_workspace:ident) => {{
                 let (mut transaction, mut workspace, yaml, previous) =
                     locked_move!($begin, $installation, $decode, $suffix, workspace_id, operation_id);
-                if !access.allows_retry(&previous) {
-                    return Err(StorageError::WorkspaceStorageMaintenanceForbidden);
-                }
-                // The destination may already contain new writes after cutover.
-                if previous.error.is_none() || rollback && previous.switched {
-                    return Err(StorageError::WorkspaceStorageShrinkConflict);
-                }
+                previous.authorize_recovery(access, rollback)?;
                 let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE installation_id = $1 AND workspace_id = $2 AND status IN ('pending', 'running')")
                     .bind($installation.as_str()).bind(workspace_id.to_string()).fetch_one(&mut *transaction).await?;
                 if jobs != 0 {
@@ -170,7 +184,6 @@ impl Database {
                 sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'workspace_storage_shrink',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
                     .bind(Uuid::now_v7().to_string()).bind($installation.as_str()).bind(workspace_id.to_string())
                     .bind(payload.to_string()).bind(now).execute(&mut *transaction).await?;
-                let action = if rollback { "workspace.storage_move_rollback_requested" } else { "workspace.storage_move_continued" };
                 let metadata = serde_json::json!({"operation_id": operation_id, "phase": previous.phase, "prior_error": previous.error});
                 sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
                     .bind(Uuid::now_v7().to_string()).bind($installation.as_str()).bind(actor_user_id.to_string())
