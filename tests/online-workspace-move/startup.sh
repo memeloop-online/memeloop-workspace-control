@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Disposable GitHub-hosted kind only. The artifact contains allowlisted phase records, never raw logs or credentials.
+# Disposable GitHub-hosted runners only. Upload allowlisted phase records, never raw logs or credentials.
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
@@ -9,7 +9,15 @@ data=$lab/startup
 evidence=$lab/evidence/startup
 mkdir -p "$data" "$evidence"
 export KUBECONFIG=$lab/kubeconfig
-test "$(kubectl config current-context)" = kind-move
+if [[ ${MWC_CI_STARTUP_K3S:-false} == true ]]; then
+  test "$(kubectl config current-context)" = mwc-startup-k3s
+  runner="GitHub-hosted native K3s"
+  psa_version=v1.36
+else
+  test "$(kubectl config current-context)" = kind-move
+  runner="GitHub-hosted kind"
+  psa_version=v1.35
+fi
 ns=memeloop-workspace-control
 node=move-worker
 nodes=("$node")
@@ -30,6 +38,8 @@ not_started() {
 }
 wide_profile=false
 wide_wave() { [[ $1 == 16 || $1 == 16-* ]]; }
+# shellcheck source=tests/online-workspace-move/startup-scheduler-phases.sh
+source tests/online-workspace-move/startup-scheduler-phases.sh
 case ${MWC_CI_STARTUP_WAVE:-baseline} in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
@@ -49,8 +59,6 @@ case ${MWC_CI_STARTUP_WAVE:-baseline} in
     source tests/online-workspace-move/startup-ssh-phases.sh
     # shellcheck source=tests/online-workspace-move/startup-object-snapshot.sh
     source tests/online-workspace-move/startup-object-snapshot.sh
-    # shellcheck source=tests/online-workspace-move/startup-scheduler-phases.sh
-    source tests/online-workspace-move/startup-scheduler-phases.sh
     ;;
   node-workers-ab)
     # shellcheck source=tests/online-workspace-move/benchmark-node-workers.sh
@@ -66,8 +74,8 @@ else
 fi
 
 pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
-jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" --arg runner "$runner" \
+  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 for target in "${nodes[@]}"; do
   k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
@@ -98,7 +106,7 @@ jq -se --arg home "$home_class" --argjson count "$max_wave" "$quantity"'
 }
 k create namespace "$ns"
 k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted \
-  pod-security.kubernetes.io/enforce-version=v1.35 \
+  pod-security.kubernetes.io/enforce-version="$psa_version" \
   "workspace.memeloop.dev/owner-installation=$installation" app.kubernetes.io/managed-by=memeloop-workspace-control
 k wait --for=create serviceaccount/default --timeout=30s
 # Match the verified Helm used by the Restricted K3s fixture. The runner's
@@ -293,6 +301,7 @@ sample() {
     state=$(jq -c --arg home "$home" --arg tmp "$tmp" '
       ([.items[]?|select(.kind=="Pod")][0]) as $pod |
       {pod:{uid:$pod.metadata.uid,created_at:$pod.metadata.creationTimestamp,
+        host_users:$pod.spec.hostUsers,
         single_disk:([$pod.spec.volumes[]? | .persistentVolumeClaim.claimName // empty]==[$home]),
         node:$pod.spec.nodeName,conditions:[$pod.status.conditions[]?|select(.status=="True")|{type,at:.lastTransitionTime}],
         requests:[($pod.spec.containers[]?|{name,requests:.resources.requests,init:false}),
@@ -405,7 +414,7 @@ sample() {
     fi
     if [[ ${seen[strict_ssh]+x} && ${seen[mwc_ready]+x} && ${seen[PodScheduled]+x} && ${seen[PodReadyToStartContainers]+x} &&
       ${seen[Initialized]+x} && ${seen[Ready]+x} && ${seen[home_bound]+x} ]]; then
-      if ! pv=$(jq -er 'select(.pod.single_disk and (.claims|length)==1) | .claims[0].pv' <<< "$state") ||
+      if ! pv=$(jq -er 'select(.pod.host_users==false and .pod.single_disk and (.claims|length)==1) | .claims[0].pv' <<< "$state") ||
         ! k get "pv/$pv" -o json | jq -e --argjson state "$state" --arg home "$home_class" '
           $state.claims[0] as $claim |
           $claim.role=="home" and $claim.size=="2Gi" and $claim.class==$home and $claim.phase=="Bound" and
@@ -537,13 +546,21 @@ wave16_runner_capacity() {
   fi
 }
 
+warm_image_present() {
+  if [[ ${MWC_CI_STARTUP_K3S:-false} == true ]]; then
+    sudo env K3S_DATA_DIR="$lab/k3s-data" "$lab/k3s" crictl inspecti "$image"
+  else
+    docker exec "$1" crictl inspecti "$image"
+  fi
+}
+
 run_startup_wave() {
   local wave=$1 count=$2 arm=${3:-} target barrier barrier_deadline i pid failed
   local -a pids targets=("${4:-$node}")
   if wide_wave "$wave"; then targets=("${nodes[@]}"); fi
   if [[ $wave != warmup* ]]; then
     for target in "${targets[@]}"; do
-      if ! docker exec "$target" crictl inspecti "$image" >/dev/null; then
+      if ! warm_image_present "$target" >/dev/null; then
         jq -nc --arg wave "$wave" --arg node "$target" '{event:"wave_not_started",wave:$wave,node:$node,reason:"warm_image_absent"}' >> "$evidence/profile.jsonl"
         exit 1
       fi
@@ -594,7 +611,9 @@ run_startup_wave() {
   if wide_wave "$wave"; then
     startup_node_phase_finish "$wave" "$count" || jq -nc --arg wave "$wave" '{event:"node_phases_unavailable",wave:$wave,point:"after_wave"}' >> "$evidence/profile.jsonl"
     runner_resources before_cleanup "$wave" || jq -nc --arg wave "$wave" '{event:"runner_resources_unavailable",wave:$wave,point:"before_cleanup"}' >> "$evidence/profile.jsonl"
-    startup_scheduler_phase_finish "$wave" "$count" ||
+  fi
+  if wide_wave "$wave" || [[ $wave == warmup* && $failed == 1 ]]; then
+    startup_scheduler_phase_finish "$wave" "$count" 2>/dev/null ||
       printf '%s\n' 'scheduler evidence unavailable; continuing cleanup' >&2
   fi
   # Keep every sample alive until all wave probes have reached a terminal state.
