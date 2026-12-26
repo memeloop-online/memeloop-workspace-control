@@ -611,8 +611,7 @@ impl Database {
                 if !access.allows(&operation) { return Err(StorageError::WorkspaceStorageMaintenanceForbidden); }
                 if matches!(operation.phase, StorageShrinkPhase::Reclaiming | StorageShrinkPhase::Reclaimed) { return Ok(operation); }
                 if operation.phase != StorageShrinkPhase::Completed || !operation.reclaimable
-                    || operation.resume && workspace.state != WorkspaceState::Ready
-                    || !operation.resume && workspace.state != WorkspaceState::Stopped
+                    || !matches!(workspace.state, WorkspaceState::Ready | WorkspaceState::Stopped)
                 { return Err(StorageError::WorkspaceStorageShrinkConflict); }
                 let active: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 AND active = 1")
                     .bind($installation.as_str()).bind(workspace_id.to_string()).fetch_one(&mut *transaction).await?;
