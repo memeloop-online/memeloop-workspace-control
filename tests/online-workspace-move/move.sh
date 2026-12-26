@@ -106,26 +106,51 @@ api admin/images -X PUT -H 'Idempotency-Key: move-image' -d "$(jq -nc --arg imag
 api admin/images -X PUT -H 'Idempotency-Key: restart-image' -d "$(jq -nc --arg image "$restart_image" '{image:$image}')" >/dev/null
 template=$(api templates -H 'Idempotency-Key: move-template' -d \
   "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
-    metadata:{name:"CI move"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,
+    metadata:{name:"CI move"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,cpu_overcommit_ratio:10,
     workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:500,memory_mib:512,gpu_count:0,disk_gib:1},
     pod_requests:{cpu_millis:100,memory_mib:128},storage_policy:{temporary_storage_gib:1}}}|tojson)}')" | jq -er .id)
 ssh-keygen -q -t ed25519 -N '' -f "$dir/client"
+# Seed an existing two-volume workspace in this runner's private database.
+# Restore the validated template inside the insert transaction, before the
+# worker can observe the queued job. Keep the real IDs, injections and jobs.
+two_volume_fixture() {
+  python3 - "$dir/ci.sqlite" "$1" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect(f"file:{sys.argv[1]}?mode=rw", uri=True) as db:
+    if sys.argv[2] == "install":
+        db.execute("""
+            CREATE TRIGGER ci_move_two_volumes AFTER INSERT ON workspaces
+            WHEN NEW.installation_id = 'online-move-ci' AND NEW.name = 'ci-move'
+            BEGIN
+                UPDATE workspaces SET (disk_gib, temporary_storage_gib, template_snapshot_yaml) =
+                    (SELECT disk_gib, temporary_storage_gib, template_yaml FROM workspace_templates
+                     WHERE installation_id = NEW.installation_id AND id = NEW.template_id)
+                WHERE id = NEW.id;
+            END
+        """)
+    else:
+        db.execute("DROP TRIGGER ci_move_two_volumes")
+PY
+}
+two_volume_fixture install
 api workspaces -H 'Idempotency-Key: move-workspace' -d \
   "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile pub "$dir/client.pub" \
     '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker",
-      temporary_storage_gib:1,
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
         value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1},
         {key:"ci-recovery-config",kind:"config_file",target:"/workspace/ci-recovery.conf",
         value:{encoding:"utf8",value:"ci-recovery-original"},sensitive:false,locked:false,version:1}]}')" > "$dir/created.json"
+two_volume_fixture remove
 id=$(jq -er .workspace.id "$dir/created.json")
 pod="w-$(jq -er .workspace.short_id "$dir/created.json")-0"
 shrink="workspaces/$id/storage-shrink"
-await_ready() {
+await_state() {
   local until_s=$((SECONDS+360))
   while ((SECONDS < until_s)); do
     api "workspaces/$id" > "$dir/workspace.json"
-    case $(jq -r .workspace.state "$dir/workspace.json") in ready) return;; failed) return 1;; esac
+    case $(jq -r .workspace.state "$dir/workspace.json") in "$1") return;; failed) return 1;; esac
     sleep 1
   done
   return 1
@@ -167,11 +192,32 @@ snapshot_volumes() {
         > "$dir/evidence/$phase-$volume.json"
   done
 }
-await_ready
+await_state ready
 test "$(pod_node)" = move-worker
+jq -e '.workspace | .resources.disk_gib==1 and .storage_policy.temporary_storage_gib==1' \
+  "$dir/workspace.json" >/dev/null
+# Stop deletes the default scratch PVC, unlike a shared disk.
+w get "pod/$pod" -o json > "$dir/before-stop-pod.json"
+snapshot_volumes before-stop "$dir/before-stop-pod.json"
+exec_workspace 'printf persistent > /workspace/ci-stop; touch /tmp/ci-stop /run/lock/ci-stop'
+api "workspaces/$id/actions/stop" -X POST -H 'Idempotency-Key: move-stop' -o /dev/null
+await_state stopped
+scratch=$(jq -er .name "$dir/evidence/before-stop-temporary.json")
+remaining=$(w get "pod/$pod" "pvc/$scratch" --ignore-not-found -o name)
+test -z "$remaining"
+api "workspaces/$id/actions/start" -X POST -H 'Idempotency-Key: move-start' -o /dev/null
+await_state ready
+test "$(pod_node)" = move-worker
+exec_workspace 'grep -Fx persistent /workspace/ci-stop; test ! -e /tmp/ci-stop; test ! -e /run/lock/ci-stop'
 exec_workspace 'mkdir /workspace/ci-inode; for d in /workspace /tmp; do printf "before\n" > "$d/move-marker"; done; sync'
 w get "pod/$pod" -o json > "$dir/original-pod.json"
 snapshot_volumes original "$dir/original-pod.json"
+cmp "$dir/evidence/before-stop-home.json" "$dir/evidence/original-home.json"
+jq -se '.[0].uid!=.[1].uid and .[0].pv!=.[1].pv and .[0].handle!=.[1].handle' \
+  "$dir/evidence/before-stop-temporary.json" "$dir/evidence/original-temporary.json" >/dev/null
+jq -se '.[0].class=="mwc-ci-home" and .[1].class=="mwc-ci-scratch" and
+  .[0].uid!=.[1].uid and .[0].pv!=.[1].pv and .[0].handle!=.[1].handle' \
+  "$dir/evidence/original-home.json" "$dir/evidence/original-temporary.json" >/dev/null
 
 # Default TMP has no explicit binding. Using Stop here would delete the claim.
 generation=$(jq -er '.workspace | select(.scratch_volume_binding==null) | .generation' "$dir/workspace.json")
@@ -181,7 +227,7 @@ api "workspaces/$id/image" -X PUT -H 'Idempotency-Key: restart-workspace-image' 
     '{image:$image,expected_generation:$g,restart:true}')" > "$dir/restart-accepted.json"
 jq -e --arg image "$restart_image" --argjson g "$restart_generation" \
   '.workspace | .state=="restarting" and .generation==$g and .image==$image' "$dir/restart-accepted.json" >/dev/null
-await_ready
+await_state ready
 jq -e --arg image "$restart_image" --argjson g "$restart_generation" \
   '.workspace | .generation==$g and .image==$image and .scratch_volume_binding==null' "$dir/workspace.json" >/dev/null
 w wait --for=condition=Ready "pod/$pod" --timeout=30s
@@ -327,7 +373,7 @@ YAML
   done
   test "$requested" = true
   jq -e --arg op "$op" --arg outcome "$outcome" '.id==$op and .phase==$outcome' "$dir/operation.json" >/dev/null
-  await_ready
+  await_state ready
   check_original_ssh "$scenario"
   if [[ $scenario == denied ]]; then
     w get configmap "$files" -o json | jq -e --slurpfile original "$dir/original-injected-files.json" \
@@ -430,7 +476,7 @@ assert row == ("pending", int(deadline), 1, int(generation)), row
 PY
 kubectl uncordon "$node"
 recovery_cordoned_node=
-await_ready
+await_state ready
 awakened=$(recovery_event 'workspace readiness job awakened' "$job")
 awakened_at=$(jq -er .timestamp <<< "$awakened")
 jq -e --argjson g "$generation" '.fields.generation==$g' <<< "$awakened" >/dev/null

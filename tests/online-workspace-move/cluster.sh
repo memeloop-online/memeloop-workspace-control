@@ -50,10 +50,14 @@ for n in 1 2; do
   sudo mount --make-rshared "$dir/kubelet$n"
   for role in home scratch; do
     disk=$dir/$n-$role.raw
-    truncate -s 4G "$disk"
+    # Startup places eight 2 GiB shared PVCs per worker on Home alone.
+    # Keep the original two pools for the two-volume move scenario.
+    pool_gib=3
+    if [[ ${MWC_CI_STARTUP:-false} == true && $role == home ]]; then pool_gib=6; fi
+    truncate -s "$((pool_gib + 1))G" "$disk"
     device=$(sudo losetup --find --show "$disk")
     sudo vgcreate "mwc-ci-$n-$role" "$device"
-    sudo lvcreate -L 3G --poolmetadatasize 32M -T "mwc-ci-$n-$role/pool"
+    sudo lvcreate -L "${pool_gib}G" --poolmetadatasize 32M -T "mwc-ci-$n-$role/pool"
   done
   jq -n --arg n "$n" --arg socket "$dir/lvmd$n/lvmd.sock" '
     {"socket-name":$socket,"device-classes":(["home","scratch"]|map({name:("mwc-ci-"+.),
@@ -110,20 +114,21 @@ for n in move-worker move-worker2; do
   kubectl get "csinode/$n" -o json | jq -e \
     'any(.spec.drivers[]?; .name=="topolvm.io" and (.topologyKeys|index("topology.topolvm.io/node")!=null))' >/dev/null
 done
-# Helm readiness does not prove WFFC can schedule a 1Gi claim for each
-# class on each worker. Check the actual scheduler inputs before MWC starts.
+# Check WFFC for the claims used by the selected fixture on each worker.
+claims='{"mwc-ci-home":1,"mwc-ci-scratch":1}'
+if [[ ${MWC_CI_STARTUP:-false} == true ]]; then claims='{"mwc-ci-home":2}'; fi
 for attempt in {1..60}; do
   kubectl get csistoragecapacities.storage.k8s.io -n topolvm-system -o json |
     jq '[.items[]|{storageClassName,nodeTopology,capacity,maximumVolumeSize}]' > "$dir/evidence/advertised-capacity.json"
-  if jq -e '
+  if jq -e --argjson claims "$claims" '
     def bytes: capture("^(?<n>[0-9]+)(?<u>Ki|Mi|Gi|Ti)?$") |
       (.n|tonumber) * ({"Ki":1024,"Mi":1048576,"Gi":1073741824,"Ti":1099511627776}[.u//""]//1);
     . as $all | all(("move-worker","move-worker2"); . as $n |
-      all(("mwc-ci-home","mwc-ci-scratch"); . as $c | any($all[];
+      all($claims|to_entries[]; .key as $c | (.value*1073741824) as $size | any($all[];
         .nodeTopology.matchLabels["topology.topolvm.io/node"]==$n and .storageClassName==$c
-        and ((.capacity//"0"|bytes)>=1073741824) and ((.maximumVolumeSize//.capacity//"0"|bytes)>=1073741824))))' \
+        and ((.capacity//"0"|bytes)>=$size) and ((.maximumVolumeSize//.capacity//"0"|bytes)>=$size))))' \
       "$dir/evidence/advertised-capacity.json" >/dev/null; then break; fi
-  if ((attempt==60)); then echo 'TopoLVM did not advertise all four 1Gi placements' >&2; exit 1; fi
+  if ((attempt==60)); then echo "TopoLVM did not advertise $claims GiB on both workers" >&2; exit 1; fi
   sleep 2
 done
 

@@ -121,7 +121,7 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
     let yaml: string;
     try {
       candidate = mode === "yaml" ? templateDraftFromYaml(yamlText) : draft;
-      yaml = templateDraftToYaml(candidate);
+      yaml = templateDraftToYaml(candidate, "save");
     } catch (error) {
       onError(errorMessage(error, t));
       return;

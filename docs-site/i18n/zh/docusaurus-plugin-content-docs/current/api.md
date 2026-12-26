@@ -81,11 +81,9 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 为 `30`，`workspace.storage_policy.temporary_storage_gib` 为 `0`。Home 和临时文件
 共享这 30 GiB，磁盘配额只计一次。
 
-显式指定任一项时，API 保留请求的容量：
-
-- `temporary_storage_gib: 0` 表示共享 Home 卷，正数表示单独申请相应 GiB 的临时卷。
-  未指定 `resources` 时，Home 容量沿用模板的 Home 值。
-- 只指定 `resources` 时，Home 容量由 `resources.disk_gib` 决定，临时容量沿用模板值。
+自定义磁盘时，只需把总容量填入 `resources.disk_gib`。例如，填 `27` 就分配一块
+27 GiB 的磁盘。旧客户端显式传入的 `temporary_storage_gib` 会加到 `resources.disk_gib`
+上；省略 `resources` 时则加到模板的 Home 容量上。传 20 + 10 GiB 仍然只分配一块 30 GiB 的盘。
 
 受模板限制的密钥也默认创建单卷。显式指定布局仍遵循原有授权规则：这类密钥只能请求
 与模板总容量相同的共享单卷，且不能改变模板的 CPU、内存和 GPU 配置。

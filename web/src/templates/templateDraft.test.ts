@@ -33,21 +33,34 @@ test("valid integer resource settings survive form and YAML round trips", () => 
   assert.deepEqual(templateDraftFromYaml(templateDraftToYaml(draft)), draft);
 });
 
-test("template form normalization preserves the bounded storage policy", () => {
-  const draft = emptyTemplateDraft();
-  draft.name = "storage";
-  draft.storagePolicy = {
-    temporary_storage_gib: "48",
-    use_longhorn: true,
+test("older YAML combines both capacities once and preserves unrelated template settings", () => {
+  const draft = {
+    ...emptyTemplateDraft(), name: "storage", disk: "20", prepullImage: true,
+    storagePolicy: { use_longhorn: true }, cpuOvercommitRatio: 7, codexDaemonUid: 1001,
   };
-  const parsed = templateDraftFromYaml(templateDraftToYaml(draft));
-  assert.deepEqual(parsed.storagePolicy, draft.storagePolicy);
+  const split = templateDraftToYaml(draft).replace("temporary_storage_gib: 0", "temporary_storage_gib: 10");
+  const combined = templateDraftFromYaml(split);
+  assert.deepEqual(combined, { ...draft, disk: "30" });
+  const saved = templateDraftToYaml(combined);
+  assert.match(saved, /disk_gib: 30\n/u);
+  assert.match(saved, /temporary_storage_gib: 0\n/u);
+  assert.deepEqual(templateDraftFromYaml(saved), combined);
+  assert.equal(templateDraftFromYaml(templateDraftToYaml({ ...combined, disk: "37" })).disk, "37");
+});
+
+test("omitted scratch capacity uses the API default while explicit zero keeps the exact total", () => {
+  const yaml = templateDraftToYaml({ ...emptyTemplateDraft(), name: "split", disk: "20" });
+  assert.equal(templateDraftFromYaml(yaml).disk, "20");
+  assert.equal(templateDraftFromYaml(yaml.replace("    temporary_storage_gib: 0\n", "")).disk, "30");
+  const withoutPolicy = yaml.replace("  storage_policy:\n    temporary_storage_gib: 0\n    use_longhorn: false\n", "");
+  assert.equal(templateDraftFromYaml(withoutPolicy).disk, "30");
 });
 
 test("new templates emit backend-compatible storage defaults", () => {
   const draft = { ...emptyTemplateDraft(), name: "defaults" };
   const yaml = templateDraftToYaml(draft);
-  assert.match(yaml, /temporary_storage_gib: 10/u);
+  assert.match(yaml, /disk_gib: 30\n/u);
+  assert.match(yaml, /temporary_storage_gib: 0\n/u);
   assert.match(yaml, /use_longhorn: false/u);
   assert.match(yaml, /allowed_node_pools:\n      - default/u);
   assert.match(yaml, /default_node_pool: default/u);
@@ -154,21 +167,35 @@ test("an optional RuntimeClass name round-trips through the template YAML", () =
   assert.equal(templateDraftFromYaml(yaml).runtimeClassName, "gvisor-sandbox");
 });
 
-test("temporary storage drafts reject empty and out-of-range values", () => {
-  const emptyStorage = emptyTemplateDraft();
-  emptyStorage.storagePolicy.temporary_storage_gib = "";
-  assert.throws(
-    () => templateDraftToYaml(emptyStorage),
-    (error) => error instanceof TemplateDraftError && error.code === "invalid_template_number",
-  );
+test("the single disk accepts exact capacities up to the volume limit without clamping", () => {
+  const draft = { ...emptyTemplateDraft(), name: "capacity" };
+  for (const disk of ["1", "2001", String(MAX_VOLUME_GIB)]) {
+    assert.equal(templateDraftFromYaml(templateDraftToYaml({ ...draft, disk }, "save")).disk, disk);
+  }
+  for (const disk of ["", "0", "-1", "1.5", String(MAX_VOLUME_GIB + 1)]) {
+    assert.throws(() => templateDraftToYaml({ ...draft, disk }, "save"), TemplateDraftError);
+  }
+  const yaml = templateDraftToYaml({ ...draft, disk: String(MAX_VOLUME_GIB - 10) });
+  const split = (size: string) => yaml.replace("temporary_storage_gib: 0", `temporary_storage_gib: ${size}`);
+  assert.equal(templateDraftFromYaml(split("10")).disk, String(MAX_VOLUME_GIB));
+  for (const size of ["-1", "1.5", "null", "false", '"10"', "[]", String(Number.MAX_SAFE_INTEGER)]) {
+    assert.throws(() => templateDraftFromYaml(split(size)), TemplateDraftError);
+  }
+  assert.throws(() => templateDraftFromYaml(split("10").replace(`disk_gib: ${MAX_VOLUME_GIB - 10}`, "disk_gib: 0")), TemplateDraftError);
+});
 
-  const belowMinimum = emptyTemplateDraft();
-  belowMinimum.storagePolicy.temporary_storage_gib = "0";
-  assert.throws(() => templateDraftToYaml(belowMinimum), TemplateDraftError);
+test("a split template over the single-disk limit stays editable until save", () => {
+  const draft = { ...emptyTemplateDraft(), name: "split", disk: String(MAX_VOLUME_GIB) };
+  const split = templateDraftToYaml(draft).replace("temporary_storage_gib: 0", "temporary_storage_gib: 10");
+  const selected = templateDraftFromYaml(split);
+  const total = String(MAX_VOLUME_GIB + 10);
+  assert.equal(selected.disk, total);
+  const preview = templateDraftToYaml(selected);
+  assert.deepEqual(templateDraftFromYaml(preview), selected);
+  assert.throws(() => templateDraftToYaml(selected, "save"), TemplateDraftError);
 
-  const aboveMaximum = emptyTemplateDraft();
-  aboveMaximum.storagePolicy.temporary_storage_gib = String(MAX_VOLUME_GIB + 1);
-  assert.throws(() => templateDraftToYaml(aboveMaximum), TemplateDraftError);
+  const corrected = templateDraftFromYaml(preview.replace(`disk_gib: ${total}`, `disk_gib: ${draft.disk}`));
+  assert.equal(templateDraftToYaml(corrected, "save"), templateDraftToYaml(draft));
 });
 
 test("template form rejects unknown fields at every schema object level", () => {
@@ -179,7 +206,7 @@ test("template form rejects unknown fields at every schema object level", () => 
     yaml.replace("  image: \"\"\n", "  arbitrary_typo: true\n  image: \"\"\n"),
     yaml.replace("    cpu_millis: 2000\n", "    arbitrary_typo: true\n    cpu_millis: 2000\n"),
     yaml.replace("    cpu_millis: 500\n", "    arbitrary_typo: true\n    cpu_millis: 500\n"),
-    yaml.replace("    temporary_storage_gib: 10\n", "    arbitrary_typo: true\n    temporary_storage_gib: 10\n"),
+    yaml.replace("    temporary_storage_gib: 0\n", "    arbitrary_typo: true\n    temporary_storage_gib: 0\n"),
   ];
 
   for (const candidate of cases) {

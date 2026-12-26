@@ -41,7 +41,7 @@ sidebar_position: 3
 | `resources` / `pod_requests` | CPU、内存、GPU 与磁盘配额。 |
 | `workspace_user` / `workspace_home` | 容器内用户与 Home 路径。 |
 | `buildkit` | 启用工作区内 BuildKit 守护进程用于镜像构建。 |
-| `storage_policy.temporary_storage_gib` | 临时存储容量（GiB）。`0` 表示与 Home 共享单卷；默认是独立的 10 GiB 临时 PVC。 |
+| `storage_policy.temporary_storage_gib` | 旧模板的附加容量，创建时计入总容量。新模板填 `0`，总容量填在 `resources.disk_gib`。 |
 | `cluster_access` | 工作区是否获得 Kubernetes API 凭据。 |
 | `egress_policy` | 网络出口策略：`unrestricted` 或 `internet_only`。 |
 | `runtime_class_name` | 可选的 Kubernetes RuntimeClass（例如沙箱运行时）。 |
@@ -64,22 +64,13 @@ sidebar_position: 3
 
 ## 存储
 
-单盘创建页会把模板中的两项容量相加。例如，20 GiB 主目录和 10 GiB 临时空间合并为
-一块 30 GiB 磁盘。通过 API 创建时，将 `resources.disk_gib` 设为总容量，
-`temporary_storage_gib` 设为 `0`。同时省略 `resources` 和 `temporary_storage_gib`
-时，API 也会默认将模板中的两项容量合并为单卷。
+新建工作区只分配一块磁盘。主目录、`/tmp` 和构建缓存共享容量，用量和配额都只算一次。
+停止再启动后主目录仍然保留。存储类支持扩容时，可以在工作区的存储设置中在线扩容。
 
-- **持久 Home** —— 挂载在模板 `workspace_home` 的持久卷。它在停止/启动后
-  保留。
-- **临时存储** —— 配置临时 StorageClass 后，`temporary_storage_gib` 成为
-  独立临时卷的容量请求，供 `TMPDIR`、
-  `/tmp`、`/var/tmp`、`/run/lock`、构建产物和跨构建共享的构建缓存使用。
-  默认策略申请独立的 10 GiB PVC；设为 `0` 则改为 Home 与临时数据共享
-  同一个卷，分别以 `home/` 和 `temporary/` 子目录隔离，共享卷在用量
-  汇总和配额中只计量一次。容量由存储类硬性约束。存储类支持扩容时，可在
-  工作区存储设置中不重启扩容。缩容会暂停运行中的工作区复制数据，然后
-  重新启动。额外容量为零的新工作区不能使用双卷缩容和迁移流程。
-  已显式绑定同一源卷的存量工作区支持仅迁移 Home 到项目配额目录。
+调用 `POST /api/v1/workspaces` 时，把总容量填在 `resources.disk_gib` 即可。
+沿用模板默认值时，旧模板中的 20 GiB 主目录和 10 GiB 临时空间会合成一块 30 GiB 磁盘。
+旧客户端明确传入的 `temporary_storage_gib` 会加到同一块磁盘。已有工作区在
+[迁移](storage-shrink.md)前保持原有布局。
 
 在标准容器运行时上，卷外写入和容器日志占用节点存储。MWC 为主容器和 BuildKit
 保留 `ephemeral-storage` 调度请求，已移除固定上限。调度请求不扣减工作区磁盘

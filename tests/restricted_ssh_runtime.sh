@@ -182,6 +182,9 @@ status=$(api workspaces -H 'Idempotency-Key: restricted-ci-create' --data-binary
   -o "$dir/accepted.json" -w '%{http_code}')
 ack_ms=$(now_ms)
 test "$status" = 201
+# The explicit 20 + 10 request must create one 30 GiB disk.
+jq -e '.workspace | .resources.disk_gib == 30 and .storage_policy.temporary_storage_gib == 0' \
+  "$dir/accepted.json" >/dev/null
 id=$(jq -er '.workspace.id' "$dir/accepted.json")
 prefix="w-$(jq -er '.workspace.short_id' "$dir/accepted.json")"
 pod=$prefix-0
@@ -253,9 +256,26 @@ observe_connection() {
 
 claim_identity() {
   k get "pvc/$1" -o json | jq -ce '
-    select(.status.phase == "Bound" and .spec.storageClassName == "local-path") |
+    select(.status.phase == "Bound" and .spec.storageClassName == "local-path" and
+      .spec.resources.requests.storage == "30Gi") |
     [.metadata.uid, .spec.volumeName] | select(all(type == "string" and length > 0))
   '
+}
+
+check_shared_mounts() {
+  local scratch
+  scratch=$(k get "pvc/$tmp_claim" --ignore-not-found -o name)
+  test -z "$scratch"
+  k get "pod/$pod" -o json | jq -e --arg home "$home_claim" --argjson socket "$1" '
+    [.spec.volumes[] | select(.persistentVolumeClaim)] as $claims |
+    (.spec.containers[] | select(.name == "workspace") | .volumeMounts) as $mounts |
+    def shared($path; $sub):
+      any($mounts[]; .mountPath == $path and .name == $claims[0].name and .subPath == $sub);
+    ($claims | length) == 1 and $claims[0].persistentVolumeClaim.claimName == $home and
+    shared("/workspace"; "home") and shared("/tmp"; "temporary/tmp") and
+    shared("/run/lock"; "temporary/run-lock") and
+    (any($mounts[]; .mountPath == "/tmp/codex-daemon-1000") == $socket)
+  ' >/dev/null
 }
 
 record_storage() {
@@ -268,21 +288,9 @@ record_storage() {
 
 observe_connection create
 home_before=$(claim_identity "$home_claim")
-tmp_before=$(claim_identity "$tmp_claim")
 home_pv=$(jq -r '.[1]' <<< "$home_before")
-tmp_pv=$(jq -r '.[1]' <<< "$tmp_before")
-test "$home_pv" != "$tmp_pv"
 record_storage create "$home_claim" "$home_pv"
-record_storage create "$tmp_claim" "$tmp_pv"
-k get "pod/$pod" -o json | jq -e --arg home "$home_claim" --arg tmp "$tmp_claim" '
-  .spec as $spec |
-  ($spec.containers[] | select(.name == "workspace") | .volumeMounts) as $mounts |
-  def claim($path):
-    ($mounts[] | select(.mountPath == $path) | .name) as $volume |
-    $spec.volumes[] | select(.name == $volume) | .persistentVolumeClaim.claimName;
-  claim("/workspace") == $home and claim("/tmp") == $tmp and claim("/run/lock") == $tmp and
-    all($mounts[]; .mountPath != "/tmp/codex-daemon-1000")
-' >/dev/null
+check_shared_mounts false
 pod_before=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
 # The variables in this command belong to the remote workspace.
 # shellcheck disable=SC2016
@@ -295,7 +303,7 @@ strict client known_hosts -T -- "$login" '
   test ! -e /etc/ssh/platform/ssh_host_ed25519_key
   test ! -e /run/mwc-ssh/workspace_client
   test ! -e /var/run/secrets/kubernetes.io/serviceaccount/token
-  touch "$TMPDIR/tmp-write"
+  printf temporary-data > "$TMPDIR/tmp-write"
   grep -Eq "^[^ ]+ [^ ]+ [^ ]+ [^ ]+ /run/lock " /proc/self/mountinfo
   printf temporary-lock > /run/lock/mwc-ci-write
   test "$(cat /run/lock/mwc-ci-write)" = temporary-lock
@@ -336,19 +344,17 @@ observe_stop desired_zero --for=jsonpath='{.spec.replicas}'=0 "statefulset/$pref
 scale_observer=$!
 observe_stop pod_removed --for=delete "pod/$pod" > "$dir/stop-pod.json" &
 pod_observer=$!
-observe_stop tmp_claim_removed --for=delete "pvc/$tmp_claim" > "$dir/stop-tmp.json" &
-tmp_observer=$!
 action stop
 stop_ack_ms=$(now_ms)
 await_state stopped
 stopped_ms=$(now_ms)
-wait "$scale_observer" "$pod_observer" "$tmp_observer"
+wait "$scale_observer" "$pod_observer"
 stop_timing=$(jq -sc --argjson ack "$((stop_ack_ms - stop_ms))" --argjson stopped "$((stopped_ms - stop_ms))" \
   '{phase:"stop",elapsed_ms:({api_ack:$ack,api_stopped_observed:$stopped} + add)}' \
-  "$dir/stop-scale.json" "$dir/stop-pod.json" "$dir/stop-tmp.json")
+  "$dir/stop-scale.json" "$dir/stop-pod.json")
 printf '%s\n' "$stop_timing"
-jq -e '.elapsed_ms | (.tmp_claim_removed | type == "number") and
-  (.api_stopped_observed - .tmp_claim_removed < 15000)' <<< "$stop_timing" >/dev/null
+jq -e '.elapsed_ms | (.pod_removed | type == "number") and
+  (.api_stopped_observed - .pod_removed < 15000)' <<< "$stop_timing" >/dev/null
 remaining=$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)
 test -z "$remaining"
 test "$(claim_identity "$home_claim")" = "$home_before"
@@ -371,16 +377,14 @@ observe_connection start
 pod_after=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
 test "$pod_after" != "$pod_before"
 test "$(claim_identity "$home_claim")" = "$home_before"
-tmp_after=$(claim_identity "$tmp_claim")
-jq -e --argjson before "$tmp_before" \
-  '.[0] != $before[0] and .[1] != $before[1]' <<< "$tmp_after" >/dev/null
-record_storage start "$tmp_claim" "$(jq -r '.[1]' <<< "$tmp_after")"
+check_shared_mounts true
+record_storage start "$home_claim" "$home_pv"
 # shellcheck disable=SC2016
 strict client known_hosts -T -- "$login" '
   set -eu
   test "$(cat "$HOME/home-write")" = persistent-home
-  test ! -e "$TMPDIR/tmp-write"
-  test ! -e /run/lock/mwc-ci-write
+  test "$(cat "$TMPDIR/tmp-write")" = temporary-data
+  test "$(cat /run/lock/mwc-ci-write)" = temporary-lock
   socket_dir=/tmp/codex-daemon-$(id -u)
   socket_permissions=$(stat -c %u:%a "$socket_dir")
   socket_device=$(stat -c %d "$socket_dir")
@@ -390,4 +394,4 @@ strict client known_hosts -T -- "$login" '
   test "$socket_device" != "$tmp_device"
   touch "$socket_dir/mwc-ci-write"
 '
-echo 'Restricted API lifecycle retained Home and its SSH pin, and recreated temporary storage.'
+echo 'Restricted API lifecycle retained the shared disk, its separate data directories and the SSH pin.'

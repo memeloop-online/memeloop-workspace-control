@@ -67,7 +67,7 @@ fi
 
 pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:1,tmp_gib:1,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:"GitHub-hosted kind",ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 for target in "${nodes[@]}"; do
   k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
@@ -83,16 +83,15 @@ quantity='
     (.n|tonumber) * ({"Ki":1024,"Mi":1048576,"Gi":1073741824,"Ti":1099511627776}[.u//""]//1);
   def cpu_millis: if endswith("m") then rtrimstr("m")|tonumber else tonumber*1000 end;
 '
-# One 1 GiB claim per workspace in each thin pool. The optional larger wave
+# One 2 GiB claim per workspace in the Home pool. The optional larger wave
 # checks scheduler requests using its warmup Pod rather than template CPU.
-jq -se --arg home "$home_class" --arg tmp "$tmp_class" --argjson count "$max_wave" "$quantity"'
+jq -se --arg home "$home_class" --argjson count "$max_wave" "$quantity"'
   ($count!=4 or (map(select(.event=="node_allocatable"))[0].allocatable |
     ((.cpu|cpu_millis) >= 2000)
     and ((.memory|bytes) >= 1073741824)))
-  and all(.[]|select(.event=="csi_capacity")|.classes; . as $classes |
-    all(($home,$tmp); . as $class | any($classes[];
-      .class==$class and ((.capacity//"0"|bytes)>=(1073741824*$count))
-      and ((.maximumVolumeSize//.capacity//"0"|bytes)>=1073741824))))
+  and all(.[]|select(.event=="csi_capacity")|.classes; any(.[];
+    .class==$home and ((.capacity//"0"|bytes)>=(2147483648*$count))
+    and ((.maximumVolumeSize//.capacity//"0"|bytes)>=2147483648)))
 ' "$evidence/profile.jsonl" >/dev/null || {
   not_started "insufficient_allocatable_or_advertised_capacity_for_wave_of_$max_wave"
   exit 1
@@ -213,15 +212,15 @@ api admin/images --fail -X PUT -H 'Idempotency-Key: startup-image' -d "$(jq -nc 
 template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
   "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
     metadata:{name:"Hosted Restricted Rust"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,buildkit:false,
-    workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:2000,memory_mib:2048,gpu_count:0,disk_gib:1},
-    pod_requests:{cpu_millis:500,memory_mib:256},storage_policy:{temporary_storage_gib:1}}}|tojson)}')" | jq -er '.id')
+    workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:2000,memory_mib:2048,gpu_count:0,disk_gib:2},
+    pod_requests:{cpu_millis:500,memory_mib:256},storage_policy:{temporary_storage_gib:0}}}|tojson)}')" | jq -er '.id')
 ssh-keygen -q -t ed25519 -N '' -f "$data/client"
 
 sample() {
   local wave=$1 index=$2 barrier=$3 target=$4 barrier_ms post_details
   local name="startup-$wave-$index" sample_dir="$data/$wave-$index" log="$evidence/$wave-$index.jsonl"
   local start deadline status id pod home tmp resources observed state='' port failure='' shell_result
-  local pod_uid='' observed_uid phase_state condition pin_port host_alias login bound_volumes claim role scheduled_node
+  local pod_uid='' observed_uid phase_state condition pin_port host_alias login pv claim role scheduled_node
   local wall_us wall_ms read_started api_state last_not_ready_started last_not_ready_finished=''
   local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
   local ssh_started ssh_finished ssh_status ssh_result
@@ -229,7 +228,6 @@ sample() {
   local k_poll_count=0
   local -a ssh_debug=()
   if wide_wave "$wave"; then ssh_debug=(-v); fi
-  local -a pvs
   local -A seen=()
   forward=''
   mark() {
@@ -246,7 +244,6 @@ sample() {
   jq -nc --arg name "$name" --arg org "$org" --arg owner "$owner" --arg template "$template" \
     --arg node "$target" --rawfile pub "$data/client.pub" '
     {organization_id:$org,owner_id:$owner,template_id:$template,name:$name,node_pool:"default",node_name:$node,
-      temporary_storage_gib:1,
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
         value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}
   ' > "$sample_dir/request.json"
@@ -270,9 +267,12 @@ sample() {
   id=$(jq -er '.workspace.id' "$sample_dir/accepted.json")
   pod=w-$(jq -er '.workspace.short_id' "$sample_dir/accepted.json")-0
   home=workspace-data-$pod
+  # Track the old name too: a second PVC is a regression, not a readiness prerequisite.
   tmp=${pod%-0}-scratch
   printf '%s\n' "$id" "$pod" "$home" "$tmp" > "$sample_dir/owned"
   printf '%s\t%s\t%s\t%s\n' "$id" "$wave" "$index" "$wall_ms" > "$sample_dir/observation-clock"
+  if ! jq -e '.workspace | .resources.disk_gib==2 and .storage_policy.temporary_storage_gib==0' \
+    "$sample_dir/accepted.json" >/dev/null; then mark unexpected_storage; return 1; fi
 
   while ((SECONDS < deadline)); do
     if wide_wave "$wave"; then
@@ -293,6 +293,7 @@ sample() {
     state=$(jq -c --arg home "$home" --arg tmp "$tmp" '
       ([.items[]?|select(.kind=="Pod")][0]) as $pod |
       {pod:{uid:$pod.metadata.uid,created_at:$pod.metadata.creationTimestamp,
+        single_disk:([$pod.spec.volumes[]? | .persistentVolumeClaim.claimName // empty]==[$home]),
         node:$pod.spec.nodeName,conditions:[$pod.status.conditions[]?|select(.status=="True")|{type,at:.lastTransitionTime}],
         requests:[($pod.spec.containers[]?|{name,requests:.resources.requests,init:false}),
           ($pod.spec.initContainers[]?|{name,requests:.resources.requests,init:true})],
@@ -403,14 +404,13 @@ sample() {
       fi
     fi
     if [[ ${seen[strict_ssh]+x} && ${seen[mwc_ready]+x} && ${seen[PodScheduled]+x} && ${seen[PodReadyToStartContainers]+x} &&
-      ${seen[Initialized]+x} && ${seen[Ready]+x} && ${seen[home_bound]+x} && ${seen[tmp_bound]+x} ]]; then
-      mapfile -t pvs < <(jq -r '.claims[].pv | "pv/"+.' <<< "$state")
-      if ! bound_volumes=$(k get "${pvs[@]}" -o json) ||
-        ! jq -e --argjson claims "$(jq -c '.claims' <<< "$state")" --arg home "$home_class" --arg tmp "$tmp_class" '
-          .items as $pvs | ($pvs|length)==2 and all($claims[]; . as $claim |
-            .size=="1Gi" and .class==(if .role=="home" then $home else $tmp end) and
-            any($pvs[]; .metadata.name==$claim.pv and .spec.claimRef.uid==$claim.uid and .spec.csi.driver=="topolvm.io"))
-        ' <<< "$bound_volumes" >/dev/null; then
+      ${seen[Initialized]+x} && ${seen[Ready]+x} && ${seen[home_bound]+x} ]]; then
+      if ! pv=$(jq -er 'select(.pod.single_disk and (.claims|length)==1) | .claims[0].pv' <<< "$state") ||
+        ! k get "pv/$pv" -o json | jq -e --argjson state "$state" --arg home "$home_class" '
+          $state.claims[0] as $claim |
+          $claim.role=="home" and $claim.size=="2Gi" and $claim.class==$home and $claim.phase=="Bound" and
+          .metadata.name==$claim.pv and .spec.claimRef.uid==$claim.uid and .spec.csi.driver=="topolvm.io"
+        ' >/dev/null; then
         failure=unexpected_storage
         break
       fi
@@ -499,9 +499,9 @@ runner_resources() {
   container_device=$(sudo stat -Lc %d "$container_root") || return 1
   container_free=$(sudo df -B1 --output=avail "$container_root" | awk 'NR==2 {print $1}') || return 1
   pools=$(sudo lvs --reportformat json --units b --nosuffix -o vg_name,lv_size,data_percent,metadata_percent \
-    mwc-ci-{1,2}-{home,scratch}/pool | jq -ce '[.report[].lv[] | (.vg_name|split("-")) as $vg |
+    mwc-ci-{1,2}-home/pool | jq -ce '[.report[].lv[] | (.vg_name|split("-")) as $vg |
       {worker:($vg[2]|tonumber),role:$vg[3],bytes:(.lv_size|tonumber),
-      data_percent:(.data_percent|tonumber),metadata_percent:(.metadata_percent|tonumber)}] | select(length==4)') || return 1
+      data_percent:(.data_percent|tonumber),metadata_percent:(.metadata_percent|tonumber)}] | select(length==2)') || return 1
   jq -nc --arg point "$point" --arg wave "$wave" --argjson cpu "$cpu" --argjson memory "$memory" \
     --argjson raw_device "$raw_device" --argjson raw_free "$raw_free" \
     --argjson container_device "$container_device" --argjson container_free "$container_free" --argjson pools "$pools" '

@@ -132,19 +132,19 @@ worker_wave_evidence() {
     ([$records[] | select(.event=="worker_metrics" and .point=="before")][0] // {}) as $before |
     ([$records[] | select(.event=="worker_metrics" and .point=="after")][0] // {}) as $after |
     [$records[] | select(.event=="storage_phase")] as $logs |
-    [range(1;$count+1) as $sample | ("home","tmp") as $role |
-      ([$logs[] | select(.sample==$sample and .role==$role)]) as $log |
+    [range(1;$count+1) as $sample |
+      ([$logs[] | select(.sample==$sample and .role=="home")]) as $log |
       select(ordered($log; ["lv_reconcile_entered","lv_rpc_started","lv_rpc_finished","lv_created"]) and
              ordered($log; ["node_publish_started","node_publish_succeeded"])) |
-      {sample:$sample,role:$role}] as $complete |
+      $sample] as $complete |
     ($before.metric_verified==true and $after.metric_verified==true and
       $before.metrics.process_start_time_seconds!=null and
       $before.metrics.process_start_time_seconds==$after.metrics.process_start_time_seconds and
       all(("queue_count","queue_seconds","work_count","work_seconds"); . as $key |
         $before.metrics[$key]!=null and $after.metrics[$key]!=null)) as $metrics |
-    {event:"storage_coverage",arm:$arm,expected_volumes:($count*2),complete_volumes:($complete|length),
+    {event:"storage_coverage",arm:$arm,expected_volumes:$count,complete_volumes:($complete|length),
       metrics_verified:$metrics,peer_unchanged:$peer_unchanged,
-      complete:($peer_unchanged and $metrics and ($complete|length)==($count*2))}
+      complete:($peer_unchanged and $metrics and ($complete|length)==$count)}
   ' "$worker_report") || return 1
   printf '%s\n' "$coverage" >> "$worker_report"
 }

@@ -300,8 +300,8 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
                 cpu_millis: 2_000,
                 memory_mib: 4_096,
                 gpu_count: 0,
-                disk_gib: 50,
-                temporary_storage_gib: 100,
+                disk_gib: 94,
+                temporary_storage_gib: 0,
             },
             2,
         )
@@ -438,14 +438,14 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
         workspace_response["workspace"]["resources"]["cpu_millis"],
         1500
     );
-    assert_eq!(workspace_response["workspace"]["resources"]["disk_gib"], 30);
+    assert_eq!(workspace_response["workspace"]["resources"]["disk_gib"], 94);
     assert_eq!(
         workspace_response["workspace"]["storage_policy"]["use_longhorn"],
         true
     );
     assert_eq!(
         workspace_response["workspace"]["storage_policy"]["temporary_storage_gib"],
-        64
+        0
     );
     assert_eq!(
         database
@@ -676,11 +676,11 @@ async fn template_restricted_key_filters_catalog_and_enforces_http_boundaries() 
         .set_organization_quota(
             organization.id,
             QuotaResources {
-                cpu_millis: 4_000,
-                memory_mib: 8_192,
+                cpu_millis: 5_000,
+                memory_mib: 10_240,
                 gpu_count: 0,
-                disk_gib: 100,
-                temporary_storage_gib: 100,
+                disk_gib: 150,
+                temporary_storage_gib: 0,
             },
             2,
         )
@@ -847,18 +847,30 @@ async fn template_restricted_key_filters_catalog_and_enforces_http_boundaries() 
     assert_eq!(overridden_scratch.status(), StatusCode::FORBIDDEN);
     let mut combined = template_a.template.resources;
     combined.disk_gib += template_a.template.storage_policy.temporary_storage_gib;
-    for (extra, expected) in [(1, StatusCode::FORBIDDEN), (0, StatusCode::CREATED)] {
-        let mut payload = workspace("combined", template_a.id);
+    for (label, disk, old_scratch, expected) in [
+        (
+            "over",
+            combined.disk_gib + 1,
+            Some(0),
+            StatusCode::FORBIDDEN,
+        ),
+        ("combined", combined.disk_gib, Some(0), StatusCode::CREATED),
+        ("total", combined.disk_gib, None, StatusCode::CREATED),
+        ("split", 20, Some(10), StatusCode::CREATED),
+    ] {
+        let mut payload = workspace(label, template_a.id);
         payload["resources"] = json!(combined);
-        payload["resources"]["disk_gib"] = json!(combined.disk_gib + extra);
-        payload["temporary_storage_gib"] = json!(0);
+        payload["resources"]["disk_gib"] = json!(disk);
+        if let Some(gib) = old_scratch {
+            payload["temporary_storage_gib"] = json!(gib);
+        }
         let result = app
             .clone()
             .oneshot(request(
                 Method::POST,
                 "/api/v1/workspaces",
                 Some(&restricted.token),
-                Some(&format!("restricted-combined-{extra}")),
+                Some(&format!("restricted-combined-{label}")),
                 Some(payload),
             ))
             .await
