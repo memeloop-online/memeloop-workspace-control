@@ -74,28 +74,34 @@ def inspect(pid, uid, container, cutoff=None):
     return row
 
 
-def can_signal_self():
-    # Signal 0 may be allowed while SIGTERM is denied. Block and consume a real
-    # SIGTERM in this single-threaded helper, without forking or probing a user job.
-    pid = os.getpid()
-    mask = {signal.SIGTERM}
-    previous = signal.pthread_sigmask(signal.SIG_BLOCK, mask)
-    pending = False
+def can_signal_child():
+    # Signal 0 can succeed where policy denies SIGTERM. Set dispositions before
+    # fork so an immediate send is safe and the PID stays reserved until reaped.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    pid = os.fork()
+    if pid == 0:
+        try:
+            time.sleep(0.1)  # Also exit if pidfd_open or delivery is denied.
+        finally:
+            os._exit(0)
     try:
         fd = os.pidfd_open(pid)
         try:
             signal.pidfd_send_signal(fd, signal.SIGTERM)
-            pending = True
-            received = signal.sigtimedwait(mask, 0)
-            pending = False
-            return received is not None and received.si_pid == pid
         finally:
             os.close(fd)
     finally:
-        # If sigtimedwait was denied, keep the queued SIGTERM blocked until
-        # this one-shot sampler has printed its read-only result and exited.
-        if not pending:
-            signal.pthread_sigmask(signal.SIG_SETMASK, previous)
+        deadline = time.monotonic() + 0.5
+        while True:
+            reaped, status = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("probe child did not exit")
+            time.sleep(0.005)
+    return os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM
 
 
 def resident_pages():
@@ -127,7 +133,7 @@ def sample(uid):
     rows.sort(key=lambda row: -row["rss_bytes"])
     if any("target" in row for row in rows):
         try:
-            if can_signal_self():
+            if can_signal_child():
                 return rows
         except (AttributeError, OSError):
             pass
