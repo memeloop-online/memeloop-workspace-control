@@ -28,18 +28,18 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   const runningSingle = item("running-single", "ready");
   runningSingle.workspace.storage_policy.temporary_storage_gib = 0;
   const shared = item("shared-volume", "stopped");
-  const legacy = item("legacy-volume", "stopped");
-  for (const { workspace } of [shared, legacy]) {
+  const sharedCsi = item("shared-csi-volume", "stopped");
+  for (const { workspace } of [shared, sharedCsi]) {
     const claim = { namespace: "fixture", claim_name: workspace.id, claim_uid: `uid-${workspace.id}`, capacity_gib: 30 };
     workspace.resources.disk_gib = claim.capacity_gib;
     workspace.storage_policy.temporary_storage_gib = claim.capacity_gib;
     workspace.home_volume_binding = claim;
     workspace.scratch_volume_binding = claim;
   }
-  // The project claim grew after cutover. The legacy shared CSI claim has no such move.
+  // The project claim grew after cutover. The shared CSI claim has no such move.
   const destination = { ...shared.workspace.home_volume_binding, capacity_gib: 28 };
   const movedVolume = { source: { ...destination, claim_name: "previous", claim_uid: "old" }, destination, destination_volume: null, target_gib: 28, used_bytes: null, verified: true };
-  const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped"), dynamic, shared, runningSingle, legacy];
+  const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped"), dynamic, shared, runningSingle, sharedCsi];
   const moving = {
     id: "real-copy-during-queued-phase",
     workspace_id: "ready-workspace",
@@ -91,7 +91,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         }
         else if (/^\/api\/v1\/workspaces\/[^/]+\/storage-shrink$/.test(path)) {
           if (path.includes("/ready-workspace/") && moveStarted) body = moving;
-          else if (path.includes("/dynamic-volume/") || path.includes("/running-single/") || path.includes("/legacy-volume/")) body = null;
+          else if (path.includes("/dynamic-volume/") || path.includes("/running-single/") || path.includes("/shared-csi-volume/")) body = null;
           else if (path.includes("/shared-volume/")) body = {
             phase: "completed", switched: true, request: moving.request, home: movedVolume, temporary: movedVolume,
           };
@@ -204,7 +204,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await stoppedSummary.getByText(messages.persistentDisk, { exact: true }).waitFor();
     await stoppedSummary.getByText(/20 GiB/).waitFor();
     await stoppedSummary.getByText(messages.temporaryStorageReleased, { exact: true }).waitFor();
-    for (const { workspace } of [dynamic, shared, legacy]) {
+    for (const { workspace } of [dynamic, shared, sharedCsi]) {
       const card = page.getByRole("article", { name: workspace.name, exact: true });
       const size = String(workspace.resources.disk_gib);
       await card.getByText(messages.workspaceStorage, { exact: true }).waitFor();
