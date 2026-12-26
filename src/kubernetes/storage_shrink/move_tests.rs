@@ -45,7 +45,7 @@ fn project_operation() -> StorageShrinkOperation {
     op.project_idmap_max = Some(262143);
     op.request.move_to.as_mut().unwrap().local_project = Some(crate::storage::LocalProjectTarget {
         source_home_uid: "uid-home-source".into(),
-        source_temporary_uid: "uid-temporary-source".into(),
+        source_temporary_uid: Some("uid-temporary-source".into()),
         discard_temporary: false,
         claim_name: "shared".into(),
         claim_uid: "shared-uid".into(),
@@ -72,7 +72,7 @@ fn shared_project_operation() -> StorageShrinkOperation {
         .as_mut()
         .unwrap();
     local.discard_temporary = true;
-    local.source_temporary_uid = local.source_home_uid.clone();
+    local.source_temporary_uid = Some(local.source_home_uid.clone());
     op.temporary.source = op.home.source.clone();
     op
 }
@@ -238,9 +238,18 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
 
 #[test]
 fn project_delta_mounts_only_the_role_subdirectory_on_import() {
-    use super::super::move_manifests::{DeltaVolume, delta_move_pod};
-    let op = project_operation();
-    for role in DeltaVolume::ALL {
+    use super::super::move_manifests::{DeltaVolume, delta_move_pod, quick_delta};
+    let project = project_operation();
+    let (_, mut stopped) = super::super::tests::stopped_home_project();
+    stopped.phase = crate::storage::StorageShrinkPhase::Copying;
+    stopped.project_idmap_max = project.project_idmap_max;
+    assert!(!quick_delta(&stopped));
+    assert_eq!(stopped.copy_roles(), &["home"]);
+    for (op, role, source) in [
+        (&project, DeltaVolume::Home, "home-source"),
+        (&project, DeltaVolume::Temporary, "temporary-source"),
+        (&stopped, DeltaVolume::Home, "root-home"),
+    ] {
         for side in [Side::Import, Side::Export] {
             let plan = MovePod {
                 side,
@@ -249,7 +258,7 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
                 image: "pin",
                 seed: false,
             };
-            let pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role, false).unwrap();
+            let pod = delta_move_pod(op, ObjectMeta::default(), &plan, role, false).unwrap();
             let spec = pod.spec.as_ref().unwrap();
             assert_eq!(spec.host_users, Some(side == Side::Export));
             assert_eq!(
@@ -266,6 +275,7 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
             }
             let mounts = spec.containers[0].volume_mounts.as_ref().unwrap();
             let mount = mounts.iter().find(|m| m.name == role.name()).unwrap();
+            assert_eq!(mount.mount_path, format!("/{}-volume", role.name()));
             let claims: Vec<_> = spec
                 .volumes
                 .iter()
@@ -277,7 +287,8 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
                 assert_eq!(claims[0].claim_name, "shared");
                 assert_eq!(mount.sub_path.as_deref(), Some(role.name()));
             } else {
-                assert_eq!(claims[0].claim_name, format!("{}-source", role.name()));
+                assert_eq!(claims[0].claim_name, source);
+                assert_eq!(claims[0].read_only, Some(true));
                 assert_eq!(mount.read_only, Some(true));
                 assert!(mount.sub_path.is_none());
             }

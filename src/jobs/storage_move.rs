@@ -254,6 +254,11 @@ impl WorkspaceReconcileHandler {
                 "waiting for the StatefulSet controller to observe source volume retention",
             );
         }
+        if operation.request.missing_temporary_source() {
+            // Already stopped, with no scratch binding to pin. Still require
+            // exclusive access to the retained Home before starting the copy.
+            return self.advance_stopping(workspace, operation, now).await;
+        }
         let mut stopping = operation.clone();
         stopping.phase = StorageShrinkPhase::Stopping;
         stopping.updated_at = unix_timestamp()?;
@@ -424,9 +429,7 @@ impl WorkspaceReconcileHandler {
         match result {
             Ok(true) => {}
             Ok(false) => {
-                return pending(
-                    "waiting for both authenticated volume copies and digest verification",
-                );
+                return pending("waiting for authenticated volume copy and digest verification");
             }
             Err(error) => return Err(transfer_error(error, &job.payload)),
         }

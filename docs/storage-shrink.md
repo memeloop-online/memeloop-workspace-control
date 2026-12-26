@@ -122,6 +122,15 @@ to the actual source PVC UID and `discard_temporary: true`. Only `home/` is
 copied; the target temporary directory starts empty. A running workspace uses
 one Home clone, stops for the final pass and returns to Ready after cutover.
 
+For a **stopped** workspace with a separate Home volume and no temporary
+binding or temporary PVC, use the same project move with `discard_temporary: true`
+and omit `source_temporary_uid`. Set `source_home_uid` to the Home PVC UID.
+The controller copies the root of that volume and keeps the workspace stopped.
+For example, a 20 GiB Home and an unused 10 GiB temporary allocation can move
+to one prepared 30 GiB project volume. If a temporary PVC exists, supply its
+actual UID instead. Repeating the Home UID means the source already uses a
+shared layout, where `home/` is a subdirectory.
+
 Online project moves fully verify the snapshot copy while the workspace runs.
 During downtime the final pass compares all paths, sizes and metadata, but
 hashes only selected contents:

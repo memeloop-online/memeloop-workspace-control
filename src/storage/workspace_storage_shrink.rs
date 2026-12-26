@@ -35,7 +35,9 @@ pub struct StorageMoveRequest {
 #[serde(deny_unknown_fields)]
 pub struct LocalProjectTarget {
     pub source_home_uid: String,
-    pub source_temporary_uid: String,
+    /// Omit or send null only to discard absent scratch on a stopped, separate-Home workspace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_temporary_uid: Option<String>,
     /// Start with an empty temporary directory. Never discard Home or remove a source claim.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub discard_temporary: bool,
@@ -49,17 +51,20 @@ pub struct LocalProjectTarget {
 impl LocalProjectTarget {
     fn valid(&self) -> bool {
         // storage_delta.py canonicalizes claim UUIDs before emitting its proof.
-        [
-            &self.source_home_uid,
-            &self.source_temporary_uid,
-            &self.claim_uid,
-        ]
-        .into_iter()
-        .all(|uid| Uuid::parse_str(uid).is_ok_and(|id| id.to_string() == *uid))
+        let valid_uid = |uid: &str| Uuid::parse_str(uid).is_ok_and(|id| id.to_string() == uid);
+        let valid_temporary = match self.source_temporary_uid.as_deref() {
+            Some(uid) => {
+                valid_uid(uid)
+                    && self.claim_uid != uid
+                    && (self.source_home_uid != uid || self.discard_temporary)
+            }
+            None => self.discard_temporary,
+        };
+        valid_uid(&self.source_home_uid)
+            && valid_uid(&self.claim_uid)
+            && valid_temporary
             && !self.pv_uid.trim().is_empty()
-            && (self.source_home_uid != self.source_temporary_uid || self.discard_temporary)
             && self.claim_uid != self.source_home_uid
-            && self.claim_uid != self.source_temporary_uid
             && [&self.claim_name, &self.pv_name].iter().all(|name| {
                 !name.is_empty()
                     && name.split('.').all(|part| {
@@ -112,8 +117,14 @@ impl StorageShrinkRequest {
 
     pub(crate) fn shared_source(&self) -> bool {
         self.local_project().is_some_and(|target| {
-            target.discard_temporary && target.source_home_uid == target.source_temporary_uid
+            target.discard_temporary
+                && target.source_temporary_uid.as_ref() == Some(&target.source_home_uid)
         })
+    }
+
+    pub(crate) fn missing_temporary_source(&self) -> bool {
+        self.local_project()
+            .is_some_and(|target| target.source_temporary_uid.is_none())
     }
 
     pub(crate) fn local_project(&self) -> Option<&LocalProjectTarget> {
@@ -145,7 +156,11 @@ impl StorageShrinkRequest {
         }
         // Ordinary copies treat each PVC root as an independent volume. Only
         // a shared-source project move exports home/ without splitting the PVC.
-        if crate::kubernetes::shared_home_scratch_claim(workspace) && !self.shared_source() {
+        if crate::kubernetes::shared_home_scratch_claim(workspace) != self.shared_source()
+            || self.missing_temporary_source()
+                && (workspace.state != WorkspaceState::Stopped
+                    || workspace.scratch_volume_binding.is_some())
+        {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
         if self.move_to.is_some() {
@@ -1096,13 +1111,18 @@ impl StorageShrinkOperation {
                 && (!self.resume || self.has_project_seed_clones()))
     }
 
-    fn prepare_save(
+    fn absent_scratch_matches_source(&self) -> bool {
+        !self.resume
+            && self.original_temporary_storage_gib > 0
+            && self.temporary.source.is_none()
+            && self.temporary.source_volume.is_none()
+    }
+
+    fn validate_project_update(
         &self,
-        workspace: &Workspace,
         previous: &Self,
         update: ShrinkWorkspaceUpdate,
-    ) -> Result<Self, StorageError> {
-        let mut recorded = self.clone();
+    ) -> Result<(), StorageError> {
         if self.project_idmap_max != previous.project_idmap_max
             && !(previous.project_idmap_max.is_none()
                 && self.request.local_project().is_some()
@@ -1123,6 +1143,29 @@ impl StorageShrinkOperation {
         {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
+        if self.request.missing_temporary_source() {
+            // Discarding absent scratch never authorizes removing Home. Only
+            // confirm_storage_shrink can put the persisted move into Reclaiming.
+            use StorageShrinkPhase::{Reclaimed, Reclaiming};
+            if !self.absent_scratch_matches_source()
+                || matches!(update, ShrinkWorkspaceUpdate::Resume)
+                || previous.phase != Reclaiming
+                    && (!self.sources_retained || matches!(self.phase, Reclaiming | Reclaimed))
+            {
+                return Err(StorageError::WorkspaceStorageShrinkConflict);
+            }
+        }
+        Ok(())
+    }
+
+    fn prepare_save(
+        &self,
+        workspace: &Workspace,
+        previous: &Self,
+        update: ShrinkWorkspaceUpdate,
+    ) -> Result<Self, StorageError> {
+        self.validate_project_update(previous, update)?;
+        let mut recorded = self.clone();
         if self.block_transfer_challenge != previous.block_transfer_challenge {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
@@ -1729,17 +1772,24 @@ impl StorageShrinkOperation {
             return Err(invalid());
         }
         for (volume, uid) in [
-            (&self.home, &target.source_home_uid),
-            (&self.temporary, &target.source_temporary_uid),
+            (&self.home, Some(&target.source_home_uid)),
+            (&self.temporary, target.source_temporary_uid.as_ref()),
         ] {
+            if volume.destination_volume.is_some() || volume.target_gib != Some(size) {
+                return Err(invalid());
+            }
+            let Some(uid) = uid else {
+                if !self.absent_scratch_matches_source() {
+                    return Err(invalid());
+                }
+                continue;
+            };
             let source = volume.source.as_ref().ok_or_else(invalid)?;
             let pv = volume.source_volume.as_ref().ok_or_else(invalid)?;
             if !source.is_valid()
                 || source.claim_uid != *uid
                 || source.namespace != binding.namespace
                 || source.claim_name == binding.claim_name
-                || volume.destination_volume.is_some()
-                || volume.target_gib != Some(size)
                 || pv.csi_driver != "topolvm.io"
                 || pv.pv_uid.is_empty()
                 || pv.csi_volume_handle.is_empty()

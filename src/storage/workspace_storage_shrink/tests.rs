@@ -542,7 +542,7 @@ async fn project_move_fixture(
     shared.claim_uid = Uuid::now_v7().to_string();
     target.local_project = Some(LocalProjectTarget {
         source_home_uid: home_uid.clone(),
-        source_temporary_uid: temporary_uid.clone(),
+        source_temporary_uid: Some(temporary_uid.clone()),
         discard_temporary: dynamic_single,
         claim_name: shared.claim_name.clone(),
         claim_uid: shared.claim_uid.clone(),
@@ -628,7 +628,7 @@ async fn shared_volumes_require_a_home_only_project_move_for_copying() {
     keep_temporary.move_to.as_mut().unwrap().local_project = Some(target.clone());
     let mut different_uids = op.request.clone();
     target.discard_temporary = true;
-    target.source_temporary_uid = Uuid::now_v7().to_string();
+    target.source_temporary_uid = Some(Uuid::now_v7().to_string());
     different_uids.move_to.as_mut().unwrap().local_project = Some(target);
     for shared in [&dynamic, &explicit] {
         op.request.validate(shared).unwrap();
@@ -638,6 +638,204 @@ async fn shared_volumes_require_a_home_only_project_move_for_copying() {
     let upgrade = scratch_upgrade_request(&explicit);
     upgrade.validate(&explicit).unwrap();
     assert!(upgrade.validate(&dynamic).is_err());
+}
+
+#[tokio::test]
+async fn missing_scratch_requires_stopped_root_home_and_explicit_discard() {
+    let (_, mut workspace, op) = project_move_fixture(Some(10), false).await;
+    let mut request = op.request;
+    let mut target = request.local_project().unwrap().clone();
+    target.source_temporary_uid = None;
+    assert!(!target.valid());
+    target.discard_temporary = true;
+    request.move_to.as_mut().unwrap().local_project = Some(target.clone());
+    request.validate(&workspace).unwrap();
+    workspace.state = WorkspaceState::Ready;
+    assert!(request.validate(&workspace).is_err());
+    workspace.state = WorkspaceState::Stopped;
+    workspace.scratch_volume_binding = op.temporary.source;
+    assert!(request.validate(&workspace).is_err());
+    workspace.scratch_volume_binding = None;
+    workspace.template.storage_policy.temporary_storage_gib = 0;
+    assert!(request.validate(&workspace).is_err());
+    workspace.template.storage_policy.temporary_storage_gib = 10;
+    target.source_temporary_uid = Some(target.source_home_uid.clone());
+    request.move_to.as_mut().unwrap().local_project = Some(target);
+    assert!(request.validate(&workspace).is_err());
+}
+
+async fn stopped_root_home_project() -> (Database, Workspace, StorageShrinkOperation) {
+    let (db, stopped, actor) = stopped_workspace().await;
+    let mut home = binding("root-home", 20);
+    home.claim_uid = Uuid::now_v7().to_string();
+    let workspace = db
+        .bind_workspace_home_volume(stopped.id, &home, stopped.generation, actor, 7, false)
+        .await
+        .unwrap();
+    let (mut target, _, _) = authorize_move_target(&db, &workspace).await;
+    let mut shared = binding("shared", 30);
+    shared.claim_uid = Uuid::now_v7().to_string();
+    target.local_project = Some(LocalProjectTarget {
+        source_home_uid: home.claim_uid,
+        source_temporary_uid: None,
+        discard_temporary: true,
+        claim_name: shared.claim_name.clone(),
+        claim_uid: shared.claim_uid.clone(),
+        pv_name: "local".into(),
+        pv_uid: "local-uid".into(),
+        path: "/projects/a".into(),
+    });
+    let request = StorageShrinkRequest {
+        home_gib: Some(30),
+        temporary_storage_gib: None,
+        move_to: Some(target),
+        ..request(&workspace)
+    };
+    let mut op = db
+        .enqueue_storage_shrink(workspace.id, request, actor, 8)
+        .await
+        .unwrap();
+    assert!(!op.resume);
+    assert_eq!(op.home.source, workspace.home_volume_binding);
+    assert_eq!(op.original_temporary_storage_gib, 10);
+    assert!(op.temporary.source.is_none() && op.temporary.source_volume.is_none());
+    op.home.source_volume = Some(StorageVolumeIdentity {
+        csi_driver: "topolvm.io".into(),
+        storage_class_name: "local-home".into(),
+        longhorn_namespace: None,
+        longhorn_volume_uid: None,
+        ..identity("root-home")
+    });
+    op.home.destination = Some(shared.clone());
+    op.temporary.destination = Some(shared);
+    op.temporary.target_gib = Some(30);
+    op.project_idmap_max = Some(262143);
+    (db, workspace, op)
+}
+
+#[tokio::test]
+async fn absent_scratch_never_becomes_a_source_and_rollback_keeps_root_home() {
+    use ShrinkWorkspaceUpdate as Update;
+    use StorageShrinkPhase as Phase;
+
+    let (db, original, mut op) = stopped_root_home_project().await;
+    op.validate_project_bindings().unwrap();
+    assert_eq!(op.source_bindings().count(), 1);
+    assert_eq!(op.copy_roles(), &["home"]);
+    let mut fake_claim = op.clone();
+    fake_claim.temporary.source = op.home.source.clone();
+    let mut fake_pv = op.clone();
+    fake_pv.temporary.source_volume = op.home.source_volume.clone();
+    for invalid in [fake_claim, fake_pv] {
+        assert!(invalid.validate_project_bindings().is_err());
+        assert!(
+            db.save_storage_shrink(&invalid, Update::None)
+                .await
+                .is_err()
+        );
+    }
+    let mut wrong = op.clone();
+    wrong.temporary.target_gib = None;
+    assert!(wrong.validate_project_bindings().is_err());
+    wrong = op.clone();
+    wrong.temporary.destination = None;
+    assert!(wrong.validate_project_bindings().is_err());
+    assert!(validate_move_pair(&op).is_err());
+    db.save_storage_shrink(&op, Update::None).await.unwrap();
+    op.phase = Phase::Copying;
+    db.save_storage_shrink(&op, Update::Stopped).await.unwrap();
+    complete_fixture_jobs(&db, 10).await;
+    db.pause_storage_move(&op, "copy failed".into(), false, 11)
+        .await
+        .unwrap();
+    let op = db
+        .recover_storage_move(original.id, op.id, op.actor_user_id, MOVE_ACCESS, true, 12)
+        .await
+        .unwrap();
+    assert_eq!(op.phase, Phase::RollingBack);
+    let paused = db.get_workspace(original.id).await.unwrap();
+    assert_eq!(paused.state, WorkspaceState::Stopped);
+    assert_eq!(paused.home_volume_binding, original.home_volume_binding);
+    db.save_storage_shrink(&op, Update::Rollback).await.unwrap();
+    let restored = db.get_workspace(original.id).await.unwrap();
+    assert_eq!(restored.state, WorkspaceState::Stopped);
+    assert_eq!(restored.home_volume_binding, original.home_volume_binding);
+    assert_eq!(restored.template.resources.disk_gib, 20);
+    assert_eq!(restored.template.storage_policy.temporary_storage_gib, 10);
+    assert!(restored.scratch_volume_binding.is_none());
+}
+
+#[tokio::test]
+async fn stopped_root_home_cutover_charges_one_disk_and_retains_home_until_confirmation() {
+    use ShrinkWorkspaceUpdate as Update;
+    use StorageShrinkPhase as Phase;
+
+    let (db, original, mut op) = stopped_root_home_project().await;
+    let id = original.id;
+    db.save_storage_shrink(&op, Update::None).await.unwrap();
+    op.phase = Phase::Copying;
+    db.save_storage_shrink(&op, Update::Stopped).await.unwrap();
+    let before = db.get_workspace(id).await.unwrap();
+    assert_eq!(before.state, WorkspaceState::Stopped);
+    assert_eq!(before.home_volume_binding, original.home_volume_binding);
+    assert!(before.scratch_volume_binding.is_none());
+    op.home.verified = true;
+    op.home.digest = Some("a".repeat(64));
+    op.phase = Phase::Switching;
+    db.save_storage_shrink(&op, Update::None).await.unwrap();
+    op.switched = true;
+    op.phase = Phase::Resuming;
+
+    let mut limit = crate::quota::QuotaResources::for_workspace(original.template.resources, 0);
+    limit.disk_gib = 29;
+    db.set_organization_quota(original.organization_id, limit, 9)
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.save_storage_shrink(&op, Update::Switch).await,
+        Err(StorageError::Quota(_))
+    ));
+    assert_eq!(db.get_workspace(id).await.unwrap(), before);
+    limit.disk_gib = 30;
+    db.set_organization_quota(original.organization_id, limit, 10)
+        .await
+        .unwrap();
+    db.save_storage_shrink(&op, Update::Switch).await.unwrap();
+    let moved = db.get_workspace(id).await.unwrap();
+    assert_eq!(moved.state, WorkspaceState::Stopped);
+    assert_eq!(moved.home_volume_binding, op.home.destination);
+    assert_eq!(moved.scratch_volume_binding, moved.home_volume_binding);
+    assert_eq!(moved.template.resources.disk_gib, 30);
+    assert_eq!(moved.template.storage_policy.temporary_storage_gib, 30);
+    assert!(db.save_storage_shrink(&op, Update::Resume).await.is_err());
+    op.reclaimable = true;
+    op.phase = Phase::Reclaiming;
+    assert!(db.save_storage_shrink(&op, Update::None).await.is_err());
+    op.phase = Phase::Completed;
+    db.save_storage_shrink(&op, Update::None).await.unwrap();
+    let saved = db.latest_storage_shrink(id).await.unwrap().unwrap();
+    assert!(saved.switched && saved.sources_retained && saved.reclaimable && !saved.resume);
+    assert_eq!(saved.home.source, original.home_volume_binding);
+    assert_eq!(saved.home.source_volume, op.home.source_volume);
+    assert!(saved.temporary.source.is_none() && saved.temporary.source_volume.is_none());
+    let mut confirmed = db
+        .confirm_storage_shrink(id, op.id, op.actor_user_id, MOVE_ACCESS, 11)
+        .await
+        .unwrap();
+    assert_eq!(confirmed.phase, Phase::Reclaiming);
+    confirmed.validate_project_bindings().unwrap();
+    assert_eq!(confirmed.source_bindings().count(), 1);
+    confirmed.phase = Phase::Reclaimed;
+    confirmed.sources_retained = false;
+    confirmed.reclaimable = false;
+    db.save_storage_shrink(&confirmed, Update::None)
+        .await
+        .unwrap();
+    assert!(!db.storage_shrink_active(id).await.unwrap());
+    let current = db.get_workspace(id).await.unwrap();
+    assert_eq!(current.state, WorkspaceState::Stopped);
+    assert_eq!(current.home_volume_binding, moved.home_volume_binding);
+    assert_eq!(current.scratch_volume_binding, moved.scratch_volume_binding);
 }
 
 #[tokio::test]
@@ -735,7 +933,7 @@ async fn shared_source_moves_only_home_and_requires_one_exact_source_identity() 
         .local_project
         .as_mut()
         .unwrap();
-    target.source_temporary_uid = target.source_home_uid.clone();
+    target.source_temporary_uid = Some(target.source_home_uid.clone());
     assert!(!target.valid());
     target.discard_temporary = true;
     assert!(target.valid());
