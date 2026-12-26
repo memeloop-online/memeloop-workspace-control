@@ -388,6 +388,23 @@ async fn openapi_document_contains_versioned_api() {
         assert!(terminate["responses"][code].is_object());
     }
     assert!(terminate["responses"]["204"].get("content").is_none());
+    let schemas = &body["components"]["schemas"];
+    let reason = "process_termination_unavailable_reason";
+    let detail = schemas["WorkspaceRuntimeResponse"]["allOf"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|schema| schema["properties"][reason].is_object())
+        .unwrap();
+    assert!(
+        detail["required"]
+            .as_array()
+            .is_none_or(|fields| !fields.iter().any(|field| field == reason))
+    );
+    assert_eq!(
+        schemas["ProcessTerminationReason"]["enum"],
+        serde_json::json!(["signal_denied", "fallback_sample"])
+    );
     let recover =
         &body["paths"]["/api/v1/workspaces/{workspace_id}/storage-shrink/recover"]["post"];
     assert!(recover["responses"]["202"].is_object());

@@ -76,6 +76,11 @@ pub(super) struct WorkspaceRuntimeStatus {
 pub(super) struct WorkspaceRuntimeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_processes: Option<Vec<processes::Process>>,
+    /// For an authorized sample only: the container denied the helper's SIGTERM
+    /// probe (signal_denied), or only the read-only collector returned rows
+    /// (fallback_sample). Absence does not imply that termination is supported.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    process_termination_unavailable_reason: Option<processes::ProcessTerminationReason>,
     #[serde(flatten)]
     status: WorkspaceRuntimeStatus,
     /// Last failure for the current requested memory limit.
@@ -522,7 +527,7 @@ pub(super) async fn get(
         actor.allows(Permission::ConnectWorkspace, workspace.organization_id)
             && i.supports(&workspace)
     });
-    let top_processes = match inspector {
+    let sample = match inspector {
         Some(i) if query.processes && details.running_pod_uid.is_some() => {
             let container = details.process_container.filter(|_| {
                 processes::can_offer_termination(state.process_termination, &actor, &workspace)
@@ -540,7 +545,8 @@ pub(super) async fn get(
         observed_now,
     );
     let response = WorkspaceRuntimeResponse {
-        top_processes,
+        process_termination_unavailable_reason: sample.as_ref().and_then(|s| s.reason),
+        top_processes: sample.map(|s| s.rows),
         status: WorkspaceRuntimeStatus {
             process_inspection_supported: inspector.is_some(),
             diagnostics: Vec::new(),
