@@ -385,6 +385,9 @@ fn app_state(
     };
     if let Some(client) = kubernetes_client {
         state.set_kubernetes_client(client);
+        if let Ok(ips) = std::env::var("MWC_WORKSPACE_PORT_API_SNAT_IPS_JSON") {
+            state.set_workspace_port_snat_ips(serde_json::from_str(&ips)?);
+        }
     }
     state.set_plugin_runtime(plugins);
     if let Some(origin) = std::env::var_os("MWC_OIDC_ORIGIN") {

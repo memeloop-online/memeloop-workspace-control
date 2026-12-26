@@ -20,7 +20,7 @@ fn only_accept_bounded_snapshots() {
 #[tokio::test]
 async fn hung_python_leaves_time_for_read_only_fallback() {
     // Start at the primary deadline so there is no six-second sleep in CI.
-    let rows = collect_sample(
+    let Snapshot { rows, reason } = collect_sample(
         Instant::now() + FALLBACK_RESERVE,
         Some(std::future::pending()),
         async { Some("2048\t42\tnode\n".into()) },
@@ -30,18 +30,55 @@ async fn hung_python_leaves_time_for_read_only_fallback() {
     assert_eq!(rows[0].process.pid, 42);
     assert!(rows[0].target.is_none());
     assert!(rows[0].process.termination_token.is_none());
+    assert!(matches!(
+        reason,
+        Some(ProcessTerminationReason::FallbackSample)
+    ));
+}
+
+#[tokio::test]
+async fn shell_only_inspection_does_not_claim_a_failed_probe_or_fallback() {
+    let sample = collect_sample(
+        Instant::now() + SAMPLE_TIMEOUT,
+        None::<std::future::Ready<Option<String>>>,
+        async { Some("2048\t42\tnode\n".into()) },
+    )
+    .await
+    .unwrap();
+    assert!(sample.reason.is_none());
 }
 
 #[tokio::test]
 async fn usable_python_sample_does_not_start_another_exec() {
-    let rows = collect_sample(
+    let sample = collect_sample(
         Instant::now() + SAMPLE_TIMEOUT,
         Some(async { Some(SAMPLE.into()) }),
         async { panic!("unexpected shell fallback") },
     )
     .await
     .unwrap();
-    assert_eq!(rows[1].target.as_ref().unwrap().pid, 42);
+    assert_eq!(sample.rows[1].target.as_ref().unwrap().pid, 42);
+    assert!(sample.reason.is_none());
+}
+
+#[tokio::test]
+async fn denied_signal_keeps_the_python_sample_and_only_a_known_reason() {
+    let body = r#"{"rows":[{"pid":42,"name":"node","rss_bytes":8000}],"signal_denied":true}"#;
+    let sample = collect_sample(
+        Instant::now() + SAMPLE_TIMEOUT,
+        Some(async { Some(body.into()) }),
+        async { panic!("unexpected shell fallback") },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        sample.reason,
+        Some(ProcessTerminationReason::SignalDenied)
+    ));
+    assert_eq!(sample.rows[0].process.pid, 42);
+    assert!(sample.rows[0].target.is_none());
+    let unknown = body.replace(r#""signal_denied":true"#, r#""reason":"raw error""#);
+    assert!(snapshot(&unknown).unwrap().reason.is_none());
 }
 
 fn workspace_fixture() -> Workspace {
@@ -178,9 +215,9 @@ async fn guarded_connect_vectors() {
     assert_eq!(result.as_deref(), Some("stale\n"));
 }
 
-const SAMPLE: &str = r#"[{"pid":1,"name":"sshd","rss_bytes":9000,"termination_token":"fake"},
+const SAMPLE: &str = r#"{"rows":[{"pid":1,"name":"sshd","rss_bytes":9000,"termination_token":"fake"},
     {"pid":42,"name":"node","rss_bytes":8000,"target":{"pid":42,"identity":"a"}},
-    {"pid":43,"name":"cargo","rss_bytes":7000,"target":{"pid":43,"identity":"b"}}]"#;
+    {"pid":43,"name":"cargo","rss_bytes":7000,"target":{"pid":43,"identity":"b"}}]}"#;
 
 #[tokio::test]
 async fn failed_ticket_write_keeps_the_original_sample_read_only() {
@@ -190,7 +227,8 @@ async fn failed_ticket_write_keeps_the_original_sample_read_only() {
         .unwrap();
     let w = workspace_fixture();
     let sample = snapshot(SAMPLE).unwrap();
-    let rows = issue_tokens(&db, &w, w.owner_id, Container("c".into()), sample).await;
+    let rows = issue_tokens(&db, &w, w.owner_id, Container("c".into()), sample.rows).await;
+    assert!(sample.reason.is_none());
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[1].pid, 42);
     assert!(rows.iter().all(|r| r.termination_token.is_none()));
@@ -217,7 +255,7 @@ async fn exercise_replicas(url: &str) {
     let user = w.owner_id;
     let container = Container("container".into());
     let sample = snapshot(SAMPLE).unwrap();
-    let rows = issue_tokens(&first, &w, user, container.clone(), sample).await;
+    let rows = issue_tokens(&first, &w, user, container.clone(), sample.rows).await;
     assert!(rows[0].termination_token.is_none());
     let token = rows[1].termination_token.as_deref().unwrap();
     let other = rows[2].termination_token.as_deref().unwrap();
@@ -434,23 +472,28 @@ os.close = Mock()
 os.waitpid = Mock(return_value=(888, 0))
 signal.pidfd_send_signal = Mock()
 readonly = sample(1000)
-assert [r['pid'] for r in readonly] == [2, 3, 4, 5, 6]
-assert details == [2, 3, 4, 5, 6] and readonly[0]['rss_bytes'] == 98 * 1024
+assert 'signal_denied' not in readonly
+assert [r['pid'] for r in readonly['rows']] == [2, 3, 4, 5, 6]
+assert details == [2, 3, 4, 5, 6] and readonly['rows'][0]['rss_bytes'] == 98 * 1024
 os.fork.assert_not_called()
 os.pidfd_open.assert_not_called()
 eligible.update([2, 4])
 signal.pidfd_send_signal.side_effect = PermissionError(13, 'Permission denied')
-assert sample(1000) == readonly
+assert sample(1000) == dict(readonly, signal_denied=True)
 os.fork.assert_called_once()
 os.pidfd_open.assert_called_once_with(888)
 signal.pidfd_send_signal.assert_called_once_with(33, signal.SIGTERM)
 os.close.assert_called_once_with(33)
 os.waitpid.assert_called_once_with(888, os.WNOHANG)
 
+signal.pidfd_send_signal.side_effect = ProcessLookupError
+assert sample(1000) == readonly
 signal.pidfd_send_signal.side_effect = None
 assert sample(1000) == readonly  # natural exit, even though send succeeded
 os.waitpid.return_value = (888, signal.SIGTERM)
-assert [r['pid'] for r in sample(1000) if 'target' in r] == [2, 4]
+confirmed = sample(1000)
+assert 'signal_denied' not in confirmed
+assert [r['pid'] for r in confirmed['rows'] if 'target' in r] == [2, 4]
 os.waitpid.reset_mock()
 os.pidfd_open.side_effect = PermissionError
 assert sample(1000) == readonly

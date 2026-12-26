@@ -35,11 +35,15 @@ RUN curl --fail --location --silent --show-error --retry 3 \
     && grep --quiet '^LWS_WITH_SSL:BOOL=ON$' lws-build/CMakeCache.txt \
     && grep --quiet '^LWS_WITH_MBEDTLS:BOOL=OFF$' lws-build/CMakeCache.txt
 
+COPY activation.h activation.patch listen.c ./
 RUN curl --fail --location --silent --show-error --retry 3 \
         --output ttyd.tar.gz "https://codeload.github.com/tsl0922/ttyd/tar.gz/${TTYD_COMMIT}" \
     && echo "${TTYD_TARBALL_SHA256}  ttyd.tar.gz" | sha256sum --check --strict \
     && mkdir ttyd \
     && tar --extract --file ttyd.tar.gz --gzip --strip-components=1 --directory ttyd \
+    && cp activation.h ttyd/src/ \
+    && patch --batch --fuzz=0 -p1 -d ttyd < activation.patch \
+    && cc -Os -Wall -Wextra -Werror -o mwc-listen listen.c \
     && cmake -S ttyd -B ttyd-build \
         -DCMAKE_BUILD_TYPE=Release -DCMAKE_PREFIX_PATH=/usr/local \
     && cmake --build ttyd-build --parallel \
@@ -56,7 +60,9 @@ RUN apt-get update \
         libjson-c5 libssl3 libuv1 nginx-light openssh-client zlib1g \
     && rm -rf /var/lib/apt/lists/*
 
-COPY --from=build /src/ttyd-build/ttyd /usr/bin/ttyd
+COPY --from=build /src/ttyd-build/ttyd /usr/libexec/ttyd
+COPY --from=build /src/mwc-listen /usr/local/bin/mwc-listen
+COPY --chmod=0755 ttyd.sh /usr/bin/ttyd
 COPY nginx.conf /etc/mwc-http-proxy.conf
 COPY start.sh /usr/local/bin/mwc-ttyd-start
 RUN chmod 0755 /usr/local/bin/mwc-ttyd-start \

@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, net::IpAddr, sync::Arc};
 
 use axum::Router;
 use sha2::{Digest, Sha256};
@@ -74,6 +74,7 @@ pub struct AppState {
     diagnostics_enabled: bool,
     workspace_live_memory_resize: bool,
     workspace_cluster_access: bool,
+    workspace_port_snat_ips: Vec<IpAddr>,
     kubernetes_client: Option<kube::Client>,
     process_inspection: Option<Arc<runtime::processes::Inspector>>,
     process_termination: bool,
@@ -107,6 +108,7 @@ impl AppState {
             diagnostics_enabled: false,
             workspace_live_memory_resize: false,
             workspace_cluster_access: true,
+            workspace_port_snat_ips: Vec::new(),
             kubernetes_client: None,
             process_inspection: None,
             process_termination: false,
@@ -160,6 +162,10 @@ impl AppState {
 
     pub fn set_workspace_cluster_access(&mut self, enabled: bool) {
         self.workspace_cluster_access = enabled;
+    }
+
+    pub fn set_workspace_port_snat_ips(&mut self, ips: Vec<IpAddr>) {
+        self.workspace_port_snat_ips = ips;
     }
 
     fn check_workspace_cluster_access(&self, requested: bool) -> Result<(), ApiError> {

@@ -134,7 +134,7 @@ jobs:
             fi
           done
       - run: cargo fmt --all -- --check
-      - name: Verify ttyd client-certificate enforcement
+      - name: Verify on-demand ttyd sessions and client-certificate enforcement
         timeout-minutes: 15
         run: |
           docker build --tag mwc-ttyd-ci images/ttyd-ssh
@@ -641,7 +641,7 @@ jobs:
           - suffix: -ttyd
             context: images/ttyd-ssh
             dockerfile: images/ttyd-ssh/Dockerfile
-            description: Stock ttyd with the standard OpenSSH client
+            description: On-demand ttyd with the standard OpenSSH client
           - suffix: -storage-shrink
             context: images/storage-shrink
             dockerfile: images/storage-shrink/Dockerfile

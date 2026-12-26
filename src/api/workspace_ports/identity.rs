@@ -55,7 +55,12 @@ pub(super) async fn authenticate(
         .map_err(ApiError::Kubernetes)?
         .ok_or(ApiError::Unauthorized)?;
     let id = binding
-        .workspace_id(&pod, &state.config.installation_id, peer)
+        .workspace_id(
+            &pod,
+            &state.config.installation_id,
+            peer,
+            &state.workspace_port_snat_ips,
+        )
         .ok_or(ApiError::Unauthorized)?;
     Ok((id, binding.uid.to_owned()))
 }
@@ -90,7 +95,13 @@ impl<'a> PodBinding<'a> {
         })
     }
 
-    fn workspace_id(&self, pod: &Pod, installation: &InstallationId, peer: IpAddr) -> Option<Uuid> {
+    fn workspace_id(
+        &self,
+        pod: &Pod,
+        installation: &InstallationId,
+        peer: IpAddr,
+        snat_ips: &[IpAddr],
+    ) -> Option<Uuid> {
         let meta = &pod.metadata;
         let spec = pod.spec.as_ref()?;
         let labels = pod.labels();
@@ -127,14 +138,17 @@ impl<'a> PodBinding<'a> {
             return None;
         }
         let status = pod.status.as_ref()?;
+        let peer = peer.to_canonical();
+        let parse_ip = |ip: &String| ip.parse::<IpAddr>().ok().map(|ip| ip.to_canonical());
+        let via_node =
+            snat_ips.contains(&peer) && status.host_ip.as_ref().and_then(parse_ip) == Some(peer);
+        // Even with node SNAT, the bound Pod must have an assigned IP.
         status
             .pod_ip
             .iter()
             .chain(status.pod_ips.iter().flatten().map(|entry| &entry.ip))
-            .any(|ip| {
-                ip.parse::<IpAddr>()
-                    .is_ok_and(|ip| ip.to_canonical() == peer.to_canonical())
-            })
+            .filter_map(parse_ip)
+            .any(|ip| ip == peer || via_node)
             .then_some(id)
     }
 }
@@ -184,7 +198,7 @@ mod tests {
             },
             "spec": { "serviceAccountName": "default", "containers": [] },
             "status": {
-                "podIP": "10.0.0.1",
+                "hostIP": "192.0.2.10", "podIP": "10.0.0.1",
                 "podIPs": [{"ip": "10.0.0.1"}, {"ip": "fd00::1"}]
             }
         })
@@ -241,6 +255,47 @@ mod tests {
             authenticate(&state, "10.0.0.2".parse().unwrap(), &headers).await,
             Err(ApiError::Unauthorized)
         ));
+        let node = "192.0.2.10".parse().unwrap();
+        let other = "192.0.2.11".parse().unwrap();
+        assert!(matches!(
+            authenticate(&state, node, &headers).await,
+            Err(ApiError::Unauthorized)
+        ));
+        state.set_workspace_port_snat_ips(vec![node, other]);
+        assert!(matches!(
+            authenticate(&state, other, &headers).await,
+            Err(ApiError::Unauthorized)
+        ));
+        for addr in [node, peer] {
+            assert_eq!(
+                authenticate(&state, addr, &headers).await.unwrap(),
+                (Uuid::parse_str(ID).unwrap(), "pod-uid".to_owned())
+            );
+        }
+    }
+
+    #[test]
+    fn node_snat_requires_both_the_live_host_ip_and_an_assigned_pod_ip() {
+        let status = serde_json::from_value(review()).unwrap();
+        let binding = PodBinding::reviewed(&status).unwrap();
+        let installation = "test-a".parse().unwrap();
+        let node = "2001:db8::1".parse().unwrap();
+        for (status, expected) in [
+            (json!({"hostIP": "2001:db8::1", "podIP": "fd00::1"}), true),
+            (json!({"podIP": "fd00::1"}), false),
+            (json!({"hostIP": "2001:db8::1"}), false),
+            (json!({"hostIP": "2001:db8::1", "podIP": ""}), false),
+        ] {
+            let mut candidate = pod();
+            candidate["status"] = status;
+            let pod = serde_json::from_value(candidate).unwrap();
+            assert_eq!(
+                binding
+                    .workspace_id(&pod, &installation, node, &[node])
+                    .is_some(),
+                expected
+            );
+        }
     }
 
     #[test]
@@ -277,7 +332,13 @@ mod tests {
         let peer = "10.0.0.1".parse().unwrap();
         let accepts = |binding: &PodBinding<'_>, value| {
             let pod = serde_json::from_value(value).unwrap();
-            binding.workspace_id(&pod, &installation, peer).is_some()
+            let node = "192.0.2.10".parse().unwrap();
+            let direct = binding.workspace_id(&pod, &installation, peer, &[]);
+            assert_eq!(
+                binding.workspace_id(&pod, &installation, node, &[node]),
+                direct
+            );
+            direct.is_some()
         };
         let meta = "/metadata";
         let labels = "/metadata/labels";

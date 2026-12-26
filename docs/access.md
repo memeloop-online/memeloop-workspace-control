@@ -34,8 +34,13 @@ backed by ttyd:
 
 1. The client requests a short-lived, single-use ticket with
    `POST /api/v1/workspaces/{workspace_id}/web-shell-tickets`.
-2. The browser connects to the workspace's ttyd endpoint, which validates the
-   ticket against the control plane's internal authorization endpoint.
+2. The browser loads the terminal page. The gateway checks the ticket with
+   the control plane when the browser opens the WebSocket, consuming it once.
+
+With the MWC ttyd image, the first connection starts ttyd on demand. Each
+terminal opens its own SSH session. Closing one tab leaves the others running;
+ttyd exits shortly after the last connection closes. Opening a new terminal
+does not restart the workspace or interrupt port mappings.
 
 The hop into the workspace uses mutual TLS; the ttyd server build validates
 client certificates, so only the platform proxy can reach the shell upstream.
@@ -83,8 +88,11 @@ not proof of which person or agent initiated a request. Treat code running
 in the workspace accordingly.
 
 - The `endpoint` file points at a separate ClusterIP listener on TCP 8082.
-  Keep this traffic on the trusted cluster network. The direct path must
-  preserve the Pod IP. Do not put the listener behind ingress, NAT or a proxy.
+  Keep it on the trusted cluster network, without ingress or a proxy.
+  By default the TCP peer must be a Pod IP. If the cluster applies node
+  SNAT, `workspace.portApiSnatIPs` can explicitly allow the bound Pod's
+  `status.hostIP`. For sources sharing that node IP, only the short-lived,
+  Pod-bound token distinguishes the caller.
 - The `token` file is a rotating Pod-bound service account token with the
   dedicated `mwc-workspace-ports` audience. Read it afresh for each request;
   never paste it into prompts or logs. Only the controller needs TokenReview.

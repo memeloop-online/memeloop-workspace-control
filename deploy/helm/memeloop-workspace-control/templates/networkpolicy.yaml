@@ -50,6 +50,10 @@ spec:
             matchExpressions:
               - key: workspace.memeloop.dev/workspace-id
                 operator: Exists
+        {{- range .Values.workspace.portApiSnatIPs }}
+        - ipBlock:
+            cidr: {{ printf "%s/%d" . (ternary 128 32 (contains ":" .)) | quote }}
+        {{- end }}
       ports:
         - protocol: TCP
           port: 8082

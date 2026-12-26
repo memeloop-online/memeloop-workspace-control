@@ -1,14 +1,28 @@
-# ttyd with the stock OpenSSH client and enforceable mTLS
+# On-demand ttyd with the stock OpenSSH client and enforceable mTLS
 
-This image builds unmodified upstream ttyd source at
+This image builds upstream ttyd source at
 `40e79c706be14029b391f369bee6613c31667abb` (the 1.7.7 release commit), rather
 than copying the upstream Linux binary. It builds libwebsockets 4.3.3 against
 OpenSSL with Mbed TLS disabled, so ttyd's `--ssl-ca` client-certificate
 requirement is enforceable.
 
-The image adds only the standard OpenSSH client required for ttyd to connect to
-the workspace container over localhost. It does not implement a terminal or SSH
-protocol. It continues to run as `root` and exposes ttyd at `/usr/bin/ttyd`.
+Only the workspace SSH command from `workload_ttyd.rs`, with or without
+mTLS, starts `mwc-listen`, a small blocking TCP listener. Other commands
+run ttyd directly. On the first
+connection it passes the socket and listener to one ttyd worker. A small
+source patch uses libwebsockets' socket adoption API; ttyd still handles TLS,
+HTTP, WebSockets and the standard OpenSSH client to localhost. No other
+port, plaintext proxy, API call or Kubernetes permission is required.
+
+The worker accepts subsequent connections and exits two seconds after the
+last socket closes, including page-only visits and failed TLS handshakes.
+The listener stays bound throughout. If port mappings are enabled, the
+nginx proxy and route watcher stay up independently of terminal sessions.
+The sidecar and its Kubernetes resource requests remain in place.
+
+Pin this image for new workspace Pods. Running Pods keep their old image
+until their next normal replacement; do not roll them just for this change.
+An unmodified upstream image still starts ttyd eagerly.
 
 The Dockerfile verifies the upstream source archives before building:
 
@@ -27,4 +41,7 @@ It creates temporary test-only CA, server, valid-client, and wrong-CA-client
 certificates. It verifies valid-client access using default TLS and forced TLS
 1.2 on both `localhost` (SNI) and `127.0.0.1` (no SNI), then verifies absent
 and wrong-CA client certificates fail on both paths while curl still validates
-the matching server CA.
+the matching server CA. It also checks idle process state, concurrent terminal
+I/O, worker release and reactivation, and port proxy access after a worker
+fails to start. It reports idle listener PSS, cold page load and time from
+a cold WebSocket connection to command output using a test shell in place of SSH.
