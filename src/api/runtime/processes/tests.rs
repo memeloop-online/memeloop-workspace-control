@@ -143,13 +143,20 @@ async fn write_requires_scoped_owner_or_administrator_and_supported_workspace() 
     });
     let client = Client::new(service, "default");
     assert!(!Inspector::new(client.clone(), "").supports(&workspace));
+    let guarded = Inspector::guarded(client.clone());
     let inspector = Inspector::new(client, &pod_name(workspace.id));
     assert!(inspector.supports(&workspace));
+    assert!(guarded.supports(&workspace));
+    let another = workspace_fixture();
+    assert!(!inspector.supports(&another));
+    assert!(guarded.supports(&another));
     workspace.template.restricted_ssh = true;
     assert!(!inspector.supports(&workspace));
+    assert!(!guarded.supports(&workspace));
     workspace.template.restricted_ssh = false;
     workspace.state = WorkspaceState::Stopped;
     assert!(!inspector.supports(&workspace));
+    assert!(!guarded.supports(&workspace));
 }
 
 #[test]
@@ -179,6 +186,33 @@ fn same_pod_name_does_not_identify_a_container_instance() {
     assert!(observed(pod.clone(), "pod-b", "container-a").unwrap() != original);
     assert!(observed(pod.clone(), "pod-a", "container-b").unwrap() != original);
     assert!(observed(pod, "pod-a", "").is_none());
+}
+
+#[tokio::test]
+#[ignore = "tests/guarded-rescue/lab.sh supplies a disposable K3s service account"]
+async fn guarded_connect_vectors() {
+    // Use the real Inspector and WebSocket parameters, not commands copied out
+    // of the policy. A single byte of drift must break this acceptance check.
+    let path = std::env::var_os("MWC_GUARDED_CI_KUBECONFIG").unwrap();
+    let config = kube::config::Kubeconfig::read_from(path).unwrap();
+    let config = kube::Config::from_custom_kubeconfig(config, &Default::default())
+        .await
+        .unwrap();
+    let inspector = Inspector::guarded(Client::try_from(config).unwrap());
+    let id = Uuid::from_u128(0x8000_0000_0000_0042);
+    let rows = inspector.exec(id, &READ_ONLY, None).await.unwrap();
+    assert!(parse(&rows).is_some());
+    let sample = python(SAMPLE_HELPER);
+    let rows = inspector.exec(id, &sample, None).await.unwrap();
+    assert!(snapshot(&rows).is_some());
+    // Exercise stdin and the real termination command without signaling a process.
+    let stale = Target {
+        pid: 1,
+        identity: "not-a-sampled-identity".into(),
+    };
+    let terminate = python(TERMINATE_HELPER);
+    let result = inspector.exec(id, &terminate, Some(&stale)).await;
+    assert_eq!(result.as_deref(), Some("stale\n"));
 }
 
 const SAMPLE: &str = r#"{"rows":[{"pid":1,"name":"sshd","rss_bytes":9000,"termination_token":"fake"},

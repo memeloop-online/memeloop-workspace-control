@@ -232,6 +232,10 @@ impl AppState {
         self.process_inspection = Some(Arc::new(runtime::processes::Inspector::new(client, pods)));
     }
 
+    pub fn enable_guarded_process_inspection(&mut self, client: kube::Client) {
+        self.process_inspection = Some(Arc::new(runtime::processes::Inspector::guarded(client)));
+    }
+
     pub fn enable_process_termination(&mut self) {
         self.process_termination = true;
     }

@@ -421,11 +421,18 @@ fn configure_process_inspection(
     state: &mut AppState,
     client: Option<kube::Client>,
 ) -> io::Result<()> {
-    if let (Some(client), Ok(pods)) = (client, std::env::var("MWC_PROCESS_INSPECTION_PODS")) {
+    let Some(client) = client else {
+        return Ok(());
+    };
+    if env_bool("MWC_PROCESS_INSPECTION_GUARDED", false)? {
+        state.enable_guarded_process_inspection(client);
+    } else if let Ok(pods) = std::env::var("MWC_PROCESS_INSPECTION_PODS") {
         state.enable_process_inspection(client, &pods);
-        if env_bool("MWC_PROCESS_TERMINATION", false)? {
-            state.enable_process_termination();
-        }
+    } else {
+        return Ok(());
+    }
+    if env_bool("MWC_PROCESS_TERMINATION", false)? {
+        state.enable_process_termination();
     }
     Ok(())
 }
