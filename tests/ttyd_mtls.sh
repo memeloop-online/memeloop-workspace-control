@@ -25,6 +25,7 @@ fail() {
 
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
     -keyout "${tmp_dir}/server-ca.key" -out "${tmp_dir}/server-ca.crt" \
+    -addext 'keyUsage=critical,keyCertSign' \
     -subj '/CN=ttyd-test-server-ca' >/dev/null 2>&1
 openssl req -x509 -newkey rsa:2048 -nodes -days 1 \
     -keyout "${tmp_dir}/client-ca.key" -out "${tmp_dir}/client-ca.crt" \
