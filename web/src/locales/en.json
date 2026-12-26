@@ -1079,5 +1079,10 @@
   "workspaceSettingsReload": "Reload settings",
   "workspaceSettingsQuotaExceeded": "These resources exceed the available quota.",
   "apiKeyNameTooLong": "API key names can contain up to 80 characters.",
-  "workspaceTemporaryStorageBoundVolume": "This workspace uses a retained temporary volume. Use the storage adjustment workflow to reduce it; direct resizing is unavailable."
+  "workspaceTemporaryStorageBoundVolume": "This workspace uses a retained temporary volume. Use the storage adjustment workflow to reduce it; direct resizing is unavailable.",
+  "portMappingLandingTitle": "Opening workspace app",
+  "portMappingLandingOpening": "You opened a preview link for an app running in a workspace. Once sign-in and access checks finish, you'll return to the page you requested automatically.",
+  "portMappingLandingSignInHint": "This link opens an app running in a workspace. Sign in to continue; you'll return to the page you requested automatically.",
+  "portMappingLandingDenied": "Your account doesn't have access to this workspace app. Check that you're signed in with the right account, or ask the workspace owner to grant access.",
+  "portMappingLandingConsole": "Back to console"
 }

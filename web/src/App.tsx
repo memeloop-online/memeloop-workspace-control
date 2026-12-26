@@ -5,6 +5,7 @@ import { ApiClient } from "./api";
 import { BROWSER_SESSION, clearOidcResult, confirmOidc, logoutOidc, oidcResult, readOidcStatus, startOidc, type OidcAction, type OidcStatus } from "./browserAuth.ts";
 import { AppShell, EmptyOrganization, LoadingView, LoginScreen, type AppNotice, type AppView } from "./design-system/AppShell";
 import { darkTheme, lightTheme } from "./design-system/theme";
+import { PortMappingLanding } from "./PortMappingLanding";
 import { bootstrapDestination, clearPendingPortMapping, clearPortMappingHash, parsePortMappingHash, readPendingPortMapping, storePendingPortMapping, type PendingPortMapping } from "./portMappingReturn.ts";
 import { WorkspacePanel } from "./WorkspacePanel";
 import { useI18n, type MessageKey } from "./i18n";
@@ -61,9 +62,20 @@ export default function App() {
   activeTokenRef.current = token;
   // A port-mapping visit bounced here by the gateway carries its target in
   // the fragment; session storage keeps it across the OIDC round trip only.
-  const [pendingMapping, setPendingMapping] = useState<PendingPortMapping | null>(() => readPendingPortMapping());
+  // The fragment is parsed during initialization so the landing page shows
+  // on the first render instead of flashing the regular screens.
+  const [pendingMapping, setPendingMapping] = useState<PendingPortMapping | null>(() => parsePortMappingHash(window.location.hash) ?? readPendingPortMapping());
   const mappingBootstrapKeyRef = useRef<string | null>(null);
   const mappingOidcAutoStartRef = useRef(false);
+  // Single source for the automatic sign-in attempt: only a fresh bounce
+  // with no callback and no session starts OIDC on its own. A consumed
+  // attempt (oidcStarted without a callback) shows the sign-in screen
+  // instead of waiting forever.
+  const mappingAutoStart = Boolean(pendingMapping && !pendingMapping.oidcStarted && callback === null && oidc?.enabled && !oidc.signed_in && !token && !oidcFeedback?.error && !oidcBusy);
+  // A failed launch attempt keeps the tab on the landing page with this
+  // explanation; retrying starts a fresh attempt of the same mapping.
+  const [mappingError, setMappingError] = useState<string | null>(null);
+  const [mappingAttempt, setMappingAttempt] = useState(0);
 
   useEffect(() => {
     const abort = new AbortController();
@@ -101,6 +113,7 @@ export default function App() {
     }
     setOidcFeedback(null);
     clearPendingPortMapping();
+    setMappingError(null);
     setPendingMapping(null);
     clearSession();
   }
@@ -142,8 +155,8 @@ export default function App() {
   }, [theme]);
 
   useEffect(() => {
-    document.title = token && principal ? `${t(viewTitles[view])} · ${t("appName")}` : t("appName");
-  }, [principal, t, token, view]);
+    document.title = pendingMapping ? `${t("portMappingLandingTitle")} · ${t("appName")}` : token && principal ? `${t(viewTitles[view])} · ${t("appName")}` : t("appName");
+  }, [pendingMapping, principal, t, token, view]);
 
   // Capture the gateway bounce fragment once, before any sign-in redirect
   // (OIDC leaves the page) can lose it, then drop it from the address bar.
@@ -152,6 +165,7 @@ export default function App() {
     if (!bounced) return;
     storePendingPortMapping(bounced);
     clearPortMappingHash();
+    setMappingError(null);
     setPendingMapping(bounced);
   }, []);
 
@@ -179,22 +193,21 @@ export default function App() {
   // failed round trip (callback set, or oidcStarted persisted) leaves the
   // manual SSO button instead of looping redirects.
   useEffect(() => {
-    if (mappingOidcAutoStartRef.current) return;
-    if (!pendingMapping || pendingMapping.oidcStarted || callback !== null) return;
-    if (!oidc?.enabled || oidc.signed_in || token) return;
+    if (mappingOidcAutoStartRef.current || !mappingAutoStart || !pendingMapping) return;
     mappingOidcAutoStartRef.current = true;
     const started = { ...pendingMapping, oidcStarted: true };
     storePendingPortMapping(started);
     setPendingMapping(started);
     void chooseOidc("login");
-  }, [callback, oidc, pendingMapping, token]);
+  }, [mappingAutoStart, pendingMapping]);
 
   // Once signed in, mint the one-time bootstrap ticket and replace the tab.
   // The pending entry is consumed before the request so a denial cannot
-  // bounce the tab back later or authorize twice; failures surface the
-  // existing error notice and stay on the main site.
+  // bounce the tab back later or authorize twice; failures stay on the
+  // landing page with an explanation and a retry instead of the workspaces
+  // home.
   useEffect(() => {
-    if (!pendingMapping || !token || !principal || principalError) return;
+    if (!pendingMapping || !token || !principal || principalError || mappingError) return;
     const attemptKey = `${pendingMapping.workspaceId}/${pendingMapping.mappingId}`;
     if (mappingBootstrapKeyRef.current === attemptKey) return;
     mappingBootstrapKeyRef.current = attemptKey;
@@ -202,11 +215,35 @@ export default function App() {
     void api.bootstrapPortMapping(pendingMapping.workspaceId, pendingMapping.mappingId).then((bootstrap) => {
       const destination = bootstrapDestination(bootstrap.bootstrap_url, pendingMapping.next);
       if (destination) window.location.replace(destination);
-      else reportError(t("portMappingUnsafeBootstrapUrl"));
+      else setMappingError(t("portMappingUnsafeBootstrapUrl"));
     }).catch((error: unknown) => {
-      reportError(message(error, t("requestFailed")));
+      if (error instanceof Error && "status" in error && (error as Error & { status: number }).status === 401) {
+        // The session expired before the launch. Keep the target for the
+        // coming sign-in round trip and reset the attempt state, so the
+        // next sign-in retries the launch instead of spinning.
+        mappingBootstrapKeyRef.current = null;
+        storePendingPortMapping(pendingMapping);
+        return;
+      }
+      setMappingError(
+        error instanceof Error && "status" in error && (error as Error & { status: number }).status === 403
+          ? t("portMappingLandingDenied")
+          : message(error, t("requestFailed")),
+      );
     });
-  }, [api, pendingMapping, principal, principalError, reportError, t, token]);
+  }, [api, mappingAttempt, mappingError, pendingMapping, principal, principalError, t, token]);
+
+  const retryMappingBootstrap = useCallback(() => {
+    mappingBootstrapKeyRef.current = null;
+    setMappingError(null);
+    setMappingAttempt((attempt) => attempt + 1);
+  }, []);
+
+  const exitMappingLanding = useCallback(() => {
+    clearPendingPortMapping();
+    setMappingError(null);
+    setPendingMapping(null);
+  }, []);
 
   const navigate = useCallback((next: AppView) => {
     if (next === viewFromHash(window.location.hash)) {
@@ -353,27 +390,69 @@ export default function App() {
     setOrganizationId(next);
   }
 
+  function renderLoginScreen(landing?: { onBack: () => void }) {
+    const callbackError = callback === "unbound" ? "ssoAccountNotLinked" : callback === "failed" || (pendingProof && !oidc?.enabled) ? "ssoFailed" : null;
+    const errorKey = oidcStatus === "unavailable" ? "ssoStatusUnavailable" : oidcFeedback ? (oidcFeedback.error ? oidcFeedback.key : null) : callbackError;
+    return (
+      <LoginScreen
+        locale={locale} setLocale={setLocale} themeMode={theme} onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+        tokenDraft={proofAction ? proofKey : tokenDraft} setTokenDraft={proofAction ? setProofKey : setTokenDraft}
+        onSubmit={proofAction ? submitProof : login} loading={proofAction ? oidcBusy : loading}
+        allowKeySignIn={allowKeySignIn}
+        onRetryStatus={oidcStatus === "unavailable" ? () => {
+          setOidcStatus(null);
+          setOidcStatusAttempt((attempt) => attempt + 1);
+        } : undefined}
+        fatal={errorKey ? t(errorKey) : fatal} success={oidcFeedback && !oidcFeedback.error ? t(oidcFeedback.key) : undefined}
+        sso={oidc?.enabled ? { busy: oidcBusy, proofAction, unbound: callback === "unbound", onStart: chooseOidc, onCancel: dismissProof } : undefined}
+        title={landing ? "portMappingLandingTitle" : undefined}
+        hint={landing ? "portMappingLandingSignInHint" : undefined}
+        onBack={landing?.onBack}
+        backLabel={landing ? "portMappingLandingConsole" : undefined}
+        t={t}
+      />
+    );
+  }
+
+  // A copied port-mapping link takes over the whole page until the launch
+  // completes, fails with a retry, or is explicitly left for the console.
+  // Sign-in and binding reuse the regular login screen; the standalone page
+  // only covers the opening wait and a failed launch attempt.
+  if (pendingMapping) {
+    const mappingSignedIn = Boolean(token && principal && !principalError);
+    // Opening covers waiting for the sign-in status, the automatic sign-in
+    // attempt, a login redirect in flight, and the one-time launch after
+    // sign-in. A consumed attempt (oidcStarted without a callback) falls
+    // through to the sign-in screen instead of waiting forever.
+    const mappingOpening = oidcStatus === null || mappingSignedIn || (Boolean(token) && !principalError) || mappingAutoStart || (oidcBusy && callback === null);
+    if (mappingOpening) {
+      return (
+        <FluentProvider theme={theme === "dark" ? darkTheme : lightTheme} style={{ minHeight: "100vh" }}>
+          <PortMappingLanding
+            locale={locale} setLocale={setLocale} themeMode={theme} onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
+            error={mappingError}
+            onRetry={mappingError && mappingSignedIn ? retryMappingBootstrap : undefined}
+            onExit={mappingError ? exitMappingLanding : undefined}
+            t={t}
+          />
+        </FluentProvider>
+      );
+    }
+    return (
+      <FluentProvider theme={theme === "dark" ? darkTheme : lightTheme} style={{ minHeight: "100vh" }}>
+        {renderLoginScreen({ onBack: exitMappingLanding })}
+      </FluentProvider>
+    );
+  }
+
   if (oidcStatus === null || (browserSession && loading && !proofAction)) {
     return <FluentProvider theme={theme === "dark" ? darkTheme : lightTheme}><LoadingView label={t("loading")} /></FluentProvider>;
   }
 
   if (proofAction || !token || !principal || authError) {
-    const callbackError = callback === "unbound" ? "ssoAccountNotLinked" : callback === "failed" || (pendingProof && !oidc?.enabled) ? "ssoFailed" : null;
-    const errorKey = oidcStatus === "unavailable" ? "ssoStatusUnavailable" : oidcFeedback ? (oidcFeedback.error ? oidcFeedback.key : null) : callbackError;
     return (
       <FluentProvider theme={theme === "dark" ? darkTheme : lightTheme} style={{ minHeight: "100vh" }}>
-        <LoginScreen
-          locale={locale} setLocale={setLocale} themeMode={theme} onToggleTheme={() => setTheme(theme === "dark" ? "light" : "dark")}
-          tokenDraft={proofAction ? proofKey : tokenDraft} setTokenDraft={proofAction ? setProofKey : setTokenDraft}
-          onSubmit={proofAction ? submitProof : login} loading={proofAction ? oidcBusy : loading}
-          allowKeySignIn={allowKeySignIn}
-          onRetryStatus={oidcStatus === "unavailable" ? () => {
-            setOidcStatus(null);
-            setOidcStatusAttempt((attempt) => attempt + 1);
-          } : undefined}
-          fatal={errorKey ? t(errorKey) : fatal} success={oidcFeedback && !oidcFeedback.error ? t(oidcFeedback.key) : undefined}
-          sso={oidc?.enabled ? { busy: oidcBusy, proofAction, unbound: callback === "unbound", onStart: chooseOidc, onCancel: dismissProof } : undefined} t={t}
-        />
+        {renderLoginScreen()}
       </FluentProvider>
     );
   }

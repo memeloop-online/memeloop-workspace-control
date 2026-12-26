@@ -145,6 +145,7 @@ const useStyles = makeStyles({
   },
   loginCard: { width: "min(440px, 100%)", "@media (max-width: 560px)": { boxShadow: "none" } },
   loginError: { width: "100%" },
+  loginHint: { color: tokens.colorNeutralForeground2 },
   loginHeader: { display: "grid", gap: tokens.spacingVerticalM },
   loginBrand: { display: "flex", alignItems: "center", gap: tokens.spacingHorizontalM },
   loginControls: { display: "flex", justifyContent: "flex-end", gap: tokens.spacingHorizontalS },
@@ -192,7 +193,7 @@ const viewIcons: Record<AppView, ReactElement> = {
 
 type Translation = (key: MessageKey) => string;
 
-function ThemeToggle({ themeMode, onToggleTheme, t }: { themeMode: "light" | "dark"; onToggleTheme: () => void; t: Translation }) {
+export function ThemeToggle({ themeMode, onToggleTheme, t }: { themeMode: "light" | "dark"; onToggleTheme: () => void; t: Translation }) {
   const [tooltipVisible, setTooltipVisible] = useState(false);
   const label = themeMode === "dark" ? t("themeLight") : t("themeDark");
   return (
@@ -215,7 +216,7 @@ interface LanguagePickerProps {
   className?: string;
 }
 
-function LanguagePicker({ locale, setLocale, t, compact = false, className }: LanguagePickerProps) {
+export function LanguagePicker({ locale, setLocale, t, compact = false, className }: LanguagePickerProps) {
   return (
     <Dropdown
       className={className}
@@ -254,6 +255,13 @@ interface LoginScreenProps {
   onRetryStatus?: () => void;
   fatal: string;
   success?: string;
+  /** Overrides the sign-in title, e.g. on the port-mapping launch flow. */
+  title?: MessageKey;
+  /** Extra context line above the sign-in actions. */
+  hint?: MessageKey;
+  /** Optional way out of a wrapped flow, shown below the form. */
+  onBack?: () => void;
+  backLabel?: MessageKey;
   sso?: {
     busy: boolean;
     proofAction: "bind" | "unbind" | null;
@@ -277,12 +285,13 @@ export function LoginScreen(props: LoginScreenProps) {
           header={
             <div className={classes.loginHeader}>
               <div className={classes.loginBrand}><BrandIcon size={48} /><div className={classes.brandCopy}><Body1Strong>Memeloop</Body1Strong><span className={classes.brandCaption}>Workspace Control</span></div></div>
-              <Subtitle1>{t(proofAction === "bind" ? "ssoBind" : proofAction === "unbind" ? "ssoUnbind" : "loginTitle")}</Subtitle1>
+              <Subtitle1>{t(proofAction === "bind" ? "ssoBind" : proofAction === "unbind" ? "ssoUnbind" : props.title ?? "loginTitle")}</Subtitle1>
             </div>
           }
           action={<div className={classes.loginControls}><LanguagePicker locale={props.locale} setLocale={props.setLocale} t={props.t} compact /><ThemeToggle themeMode={props.themeMode} onToggleTheme={props.onToggleTheme} t={props.t} /></div>}
         />
         {feedback}
+        {props.hint && !proofAction && <Body1 className={classes.loginHint}>{t(props.hint)}</Body1>}
         {props.onRetryStatus && <Button type="button" appearance="primary" size="large" onClick={props.onRetryStatus}>{t("retry")}</Button>}
         {sso && !proofAction && <Button type="button" appearance="primary" size="large" disabled={sso.busy || props.loading} onClick={() => sso.onStart("login")}>{t("ssoSignIn")}</Button>}
         {(props.allowKeySignIn || proofAction) && <form className={classes.loginForm} onSubmit={props.onSubmit}>
@@ -293,6 +302,7 @@ export function LoginScreen(props: LoginScreenProps) {
         </form>}
         {sso && proofAction && <Button type="button" appearance="subtle" disabled={sso.busy} onClick={sso.onCancel}>{t("cancel")}</Button>}
         {sso?.unbound && !proofAction && <Button type="button" appearance="subtle" disabled={sso.busy} onClick={() => sso.onStart("bind")}>{t("ssoBind")}</Button>}
+        {props.onBack && props.backLabel && <Button type="button" appearance="subtle" disabled={sso?.busy} onClick={props.onBack}>{t(props.backLabel)}</Button>}
       </Card>
     </main>
   );
