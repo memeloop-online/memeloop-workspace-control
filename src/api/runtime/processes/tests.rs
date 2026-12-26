@@ -257,16 +257,22 @@ os.close = lambda fd: calls.append(('close', fd))
 signal.pidfd_send_signal = Mock()
 instance = lambda: ['boot', 9, 10]
 uids = b'1000 1000 1000 1000'
-def read(path):
+def read(path, limit=-1):
     calls.append(('read', path))
     if path.endswith('/status'):
         return b'Uid:\t' + uids + b'\nVmRSS:\t2048 kB\n'
+    if path.endswith('/cmdline'):
+        assert limit == 4096
+        if cmdline is None:
+            raise PermissionError
+        return cmdline[:limit]
     return b'42 (node ) x) S ' + b'0 ' * 18 + b'99 0'
 row = inspect(42, 1000, instance(), 100)
 target = row['target']
 assert row['name'] == 'node ) x' and stat(42)[1] == 99
 assert 'target' not in inspect(42, 1000, instance(), 99)
 assert 'target' not in inspect(1, 1000, instance(), 100)
+assert 'target' not in inspect(777, 1000, instance(), 100)
 original_stat = stat
 for comm, start, ns, init in [(b'other', 99, 9, 10), (b'node ) x', 98, 9, 10),
                                (b'node ) x', 99, 8, 10), (b'node ) x', 99, 9, 8)]:
@@ -296,6 +302,32 @@ row = inspect(42, 1000, instance(), 100)
 stat = lambda pid: ('编译'.encode() + b'\xe5', 99)
 other = inspect(42, 1000, instance(), 100)
 assert row['name'] == other['name'] and row['target'] != other['target']
+
+stat = lambda pid: (b'MainThread', 99)
+cmdline = b'/usr/bin/node\0/private/project/node_modules/.bin/tsc\0--token=private\0'
+compiler = inspect(42, 1000, instance(), 100)
+assert compiler['name'] == 'tsc' and 'private' not in json.dumps(compiler)
+os.pidfd_open = Mock(return_value=33)
+signal.pidfd_send_signal.reset_mock()
+cmdline = b'/usr/bin/node\0/private/project/node_modules/.bin/tsc\0--noEmit\0'
+assert terminate(1000, compiler['target']) == 'sent'
+signal.pidfd_send_signal.assert_called_once_with(33, signal.SIGTERM)
+signal.pidfd_send_signal.reset_mock()
+for cmdline in (b'node\0/private/build.js\0tsc\0', b'python\0/private/tsc\0',
+                b'node\0--require=/private/tsc\0', b'node\0/private/tsc',
+                b'node\0' + b'x' * 4096 + b'/tsc\0', None):
+    row = inspect(42, 1000, instance(), 100)
+    assert row['name'] == 'MainThread' and 'private' not in json.dumps(row)
+    assert 'target' in row and terminate(1000, compiler['target']) == 'stale'
+cmdline = b'node\0/private/typescript/lib/tsc.js\0'
+stat = lambda pid: (b'node', 99)
+assert inspect(42, 1000, instance(), 100)['name'] == 'tsc'
+assert terminate(1000, compiler['target']) == 'stale'  # same label, different comm
+signal.pidfd_send_signal.assert_not_called()
+uids = b'1000 1000 0 1000'
+calls.clear()
+assert 'target' not in inspect(42, 1000, instance(), 100)
+assert ('read', '/proc/42/cmdline') not in calls
 "#;
     run_helper_checks(checks);
 }
@@ -305,48 +337,69 @@ assert row['name'] == other['name'] and row['target'] != other['target']
 fn only_probe_actionable_top_five_and_require_confirmed_sigterm() {
     run_helper_checks(
         r#"
-from unittest.mock import Mock
+from contextlib import nullcontext
+from types import SimpleNamespace
+from unittest.mock import Mock, call
 instance = lambda: ['boot', 9, 10]
 os.getpid = lambda: 777
-os.listdir = lambda path: list('234567')
+entries = ['self', '777', '9', '8', '7', '6', '5', '4', '3', '2']
+os.scandir = lambda path: nullcontext(SimpleNamespace(name=n, path=path+'/'+n) for n in entries)
 eligible = {7}
-def inspect(pid, *args):
-    row = dict(pid=pid, name='job', rss_bytes=100-pid)
-    if pid in eligible:
-        row['target'] = dict(pid=pid, identity='id')
-    return row
+details = []
+def read(path, limit=-1):
+    pid = int(path.split('/')[2])
+    assert pid != 777
+    if path.endswith('/statm'):
+        if pid == 9:
+            raise FileNotFoundError
+        if pid == 8:
+            return b''
+        return b'1000 %d 0' % (100 - pid)
+    assert path.endswith('/status') and pid != 7
+    details.append(pid)
+    uid = b'1000' if pid in eligible else b'0'
+    return b'Uid:\t' + b' '.join([uid] * 4) + b'\nVmRSS:\t%d kB\n' % (100 - pid)
+stat = lambda pid: (b'job', 1)
 
-os.fork = Mock(return_value=888)
+os.fork = Mock(side_effect=AssertionError)
 os.pidfd_open = Mock(return_value=33)
 os.close = Mock()
-os.waitpid = Mock(return_value=(888, 0))
+previous = {signal.SIGUSR1}
+mask = {signal.SIGTERM}
+signal.pthread_sigmask = Mock(return_value=previous)
+signal.sigtimedwait = Mock(return_value=None)
 signal.pidfd_send_signal = Mock()
 readonly = sample(1000)
 assert [r['pid'] for r in readonly] == [2, 3, 4, 5, 6]
-os.fork.assert_not_called()
+assert details == [2, 3, 4, 5, 6] and readonly[0]['rss_bytes'] == 98 * 1024
+os.pidfd_open.assert_not_called()
 eligible.update([2, 4])
 signal.pidfd_send_signal.side_effect = PermissionError
 assert sample(1000) == readonly
-os.fork.assert_called_once()
-os.pidfd_open.assert_called_once_with(888)
+os.pidfd_open.assert_called_once_with(777)
 signal.pidfd_send_signal.assert_called_once_with(33, signal.SIGTERM)
 os.close.assert_called_once_with(33)
-os.waitpid.assert_called_once_with(888, os.WNOHANG)
+signal.sigtimedwait.assert_not_called()
+assert signal.pthread_sigmask.call_args_list == [
+    call(signal.SIG_BLOCK, mask), call(signal.SIG_SETMASK, previous)]
 
 signal.pidfd_send_signal.side_effect = None
-assert sample(1000) == readonly  # natural exit, even though send succeeded
-os.waitpid.return_value = (888, signal.SIGTERM)
+assert sample(1000) == readonly  # send succeeded but delivery was not observed
+signal.sigtimedwait.assert_called_once_with(mask, 0)
+signal.sigtimedwait.return_value = SimpleNamespace(si_pid=888)
+assert sample(1000) == readonly
+signal.sigtimedwait.return_value = SimpleNamespace(si_pid=777)
 assert [r['pid'] for r in sample(1000) if 'target' in r] == [2, 4]
-os.waitpid.reset_mock()
+assert all(c == call(777) for c in os.pidfd_open.call_args_list)
+assert signal.pthread_sigmask.call_args == call(signal.SIG_SETMASK, previous)
+signal.pthread_sigmask.reset_mock()
+signal.sigtimedwait.side_effect = PermissionError
+assert sample(1000) == readonly
+signal.pthread_sigmask.assert_called_once_with(signal.SIG_BLOCK, mask)
 os.pidfd_open.side_effect = PermissionError
 assert sample(1000) == readonly
-os.waitpid.assert_called_once_with(888, os.WNOHANG)
-os.pidfd_open.side_effect = None
-os.waitpid.return_value = (0, 0)
-time.monotonic = Mock(side_effect=[0, 1])
-assert sample(1000) == readonly
-os.fork.side_effect = BlockingIOError
-assert sample(1000) == readonly
+assert signal.pthread_sigmask.call_args == call(signal.SIG_SETMASK, previous)
+os.fork.assert_not_called()
 "#,
     );
 }
