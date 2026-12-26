@@ -121,12 +121,10 @@ impl StorageShrinkRequest {
     }
 
     pub fn validate(&self, workspace: &Workspace) -> Result<(), StorageError> {
-        // The two-volume copy path would treat the PVC root as Home and
-        // write back a nested layout. It requires independent source volumes.
-        if workspace.template.storage_policy.temporary_storage_gib == 0 {
-            return Err(StorageError::WorkspaceStorageShrinkConflict);
-        }
         if self.upgrade_scratch_runtime {
+            if workspace.template.storage_policy.temporary_storage_gib == 0 {
+                return Err(StorageError::WorkspaceStorageShrinkConflict);
+            }
             if self.move_to.is_some()
                 || self.home_gib.is_some()
                 || self.temporary_storage_gib.is_some()
@@ -144,6 +142,11 @@ impl StorageShrinkRequest {
             } else {
                 Err(StorageError::WorkspaceStorageShrinkConflict)
             };
+        }
+        // Ordinary copies treat each PVC root as an independent volume. Only
+        // a shared-source project move exports home/ without splitting the PVC.
+        if crate::kubernetes::shared_home_scratch_claim(workspace) && !self.shared_source() {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
         if self.move_to.is_some() {
             if self.reclaim_source
@@ -1067,6 +1070,18 @@ impl StorageShrinkOperation {
         )
     }
 
+    fn source_scratch_binding(&self, workspace: &Workspace) -> Option<&WorkspaceHomeVolumeBinding> {
+        // The journal pins both roles, but a zero-scratch workspace mounts
+        // temporary/ implicitly. Persisting Home as a 0 GiB binding is invalid.
+        if workspace.template.storage_policy.temporary_storage_gib == 0
+            && self.request.shared_source()
+        {
+            None
+        } else {
+            self.temporary.source.as_ref()
+        }
+    }
+
     pub(crate) fn copy_roles(&self) -> &'static [&'static str] {
         if self.request.discard_temporary() {
             &["home"]
@@ -1507,7 +1522,8 @@ fn apply_shrink_workspace_update(
         ShrinkWorkspaceUpdate::Stopping => {
             workspace.state = WorkspaceState::Stopping;
             if !operation.switched {
-                workspace.scratch_volume_binding = operation.temporary.source.clone();
+                workspace.scratch_volume_binding =
+                    operation.source_scratch_binding(workspace).cloned();
             }
         }
         ShrinkWorkspaceUpdate::Stopped => workspace.state = WorkspaceState::Stopped,
@@ -1541,7 +1557,7 @@ fn apply_shrink_workspace_update(
                     .clone()
                     .or(operation.temporary.source.clone())
             } else {
-                operation.temporary.source.clone()
+                operation.source_scratch_binding(workspace).cloned()
             };
             if moving && switching {
                 document.spec.resources.disk_gib = operation
@@ -1601,8 +1617,8 @@ fn validate_move_switch(
         || previous.home != operation.home
         || previous.temporary != operation.temporary
         || !effective_home
-        // Stopping persists the identity of any previously implicit scratch claim.
-        || workspace.scratch_volume_binding != operation.temporary.source
+        // Stopping pins a separate scratch claim, never an implicit subdirectory.
+        || workspace.scratch_volume_binding.as_ref() != operation.source_scratch_binding(workspace)
         || !operation.sources_retained
     {
         return Err(StorageError::WorkspaceStorageShrinkConflict);

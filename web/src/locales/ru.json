@@ -933,6 +933,8 @@
   "shrinkStorage": "Уменьшить хранилище",
   "workspaceHomeStorageGiB": "Объём домашнего диска (GiB)",
   "workspaceStorageCurrent": "Текущий объём: {{size}} GiB",
+  "workspaceStorageShrinkUnavailable": "В этом рабочем пространстве нельзя уменьшить диск на месте.",
+  "workspaceLocationWithoutMove": "При сохранении места запуска диск не переносится. Выберите место с доступом к текущему диску.",
   "workspaceStorageTmpPurpose": "Используется для стандартных каталогов TMP /tmp и /var/tmp, а также для кеша сборки.",
   "workspaceStorageUsageWarning": "По последнему замеру данные могут не поместиться. Перед переносом будет проверен фактический объём.",
   "workspaceStorageContinueRecovery": "Продолжить восстановление",

@@ -516,3 +516,114 @@ async fn scratch_discovery_reads_owned_default_or_explicit_claim_without_a_pod()
         assert_eq!(operation.temporary.source, Some(super::binding(&name, 10)));
     }
 }
+
+#[tokio::test]
+async fn project_move_discovers_one_dynamic_claim_or_two_independent_sources() {
+    use crate::storage::{LocalProjectTarget, StorageMoveRequest};
+    use uuid::Uuid;
+
+    for single in [true, false] {
+        let (base, mut workspace, _, workload) = mock_coordinator(WorkloadPatch::RetainSources);
+        if single {
+            workspace.template.storage_policy.temporary_storage_gib = 0;
+        }
+        let names = base.builder.runtime_names(&workspace).unwrap().resources;
+        let ns = workspace.runtime.namespace();
+        let labels = base.builder.labels(workspace.id);
+        let home_uid = Uuid::now_v7().to_string();
+        let mut sources = vec![(names.data_pvc_ordinal_zero(), home_uid.clone())];
+        if !single {
+            sources.push((names.scratch_pvc(), Uuid::now_v7().to_string()));
+        }
+        let mut objects = BTreeMap::from([
+            (
+                format!(
+                    "/apis/apps/v1/namespaces/{ns}/statefulsets/{}",
+                    names.stateful_set
+                ),
+                workload,
+            ),
+            (
+                "/apis/storage.k8s.io/v1/storageclasses/local".into(),
+                json!({"metadata":{"name":"local"},"provisioner":"topolvm.io"}),
+            ),
+        ]);
+        for (name, uid) in &sources {
+            objects.insert(format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{name}"), json!({
+                "metadata":{"name":name,"namespace":ns,"uid":uid,"labels":labels},
+                "spec":{"storageClassName":"local","volumeName":uid,"resources":{"requests":{"storage":"60Gi"}}},
+                "status":{"phase":"Bound","capacity":{"storage":"60Gi"}}
+            }));
+            objects.insert(format!("/api/v1/persistentvolumes/{uid}"), json!({
+                "metadata":{"name":uid,"uid":format!("pv-{uid}")},
+                "spec":{"storageClassName":"local","claimRef":{"namespace":ns,"name":name,"uid":uid},
+                    "csi":{"driver":"topolvm.io","volumeHandle":uid}}
+            }));
+        }
+        let service = service_fn(move |request: Request<kube::client::Body>| {
+            assert_eq!(request.method(), "GET");
+            // There is no separate scratch PVC for the single-volume workspace.
+            let body = objects[request.uri().path()].to_string();
+            async move { Ok::<_, Infallible>(Response::new(Body::from(body))) }
+        });
+        let coordinator =
+            KubernetesCoordinator::new(kube::Client::new(service, "default"), base.builder);
+        let mut op = super::operation(&workspace);
+        op.resume = true;
+        let mut destination = super::binding("shared", 20);
+        destination.claim_uid = Uuid::now_v7().to_string();
+        op.request.move_to = Some(StorageMoveRequest {
+            node_pool: "development".into(),
+            node_name: "east".into(),
+            local_project: Some(LocalProjectTarget {
+                source_home_uid: home_uid,
+                source_temporary_uid: sources.last().unwrap().1.clone(),
+                discard_temporary: single,
+                claim_name: destination.claim_name.clone(),
+                claim_uid: destination.claim_uid.clone(),
+                pv_name: "local-target".into(),
+                pv_uid: "local-uid".into(),
+                path: "/projects/a".into(),
+            }),
+        });
+        op.request.validate(&workspace).unwrap();
+        let mut wrong = op.clone();
+        coordinator
+            .discover_shrink_sources(&workspace, &mut op)
+            .await
+            .unwrap();
+        assert_eq!(op.source_bindings().count(), sources.len());
+        assert_eq!(op.copy_roles().len(), sources.len());
+        assert_eq!(op.home.source_volume == op.temporary.source_volume, single);
+        for volume in [&mut op.home, &mut op.temporary] {
+            volume.destination = Some(destination.clone());
+            volume.target_gib = Some(destination.capacity_gib);
+        }
+        op.validate_project_bindings().unwrap();
+        // A matching pair of requested UIDs proves neither the actual Home
+        // identity nor the absence of a separate temporary claim.
+        let target = wrong
+            .request
+            .move_to
+            .as_mut()
+            .unwrap()
+            .local_project
+            .as_mut()
+            .unwrap();
+        if single {
+            target.source_home_uid = Uuid::now_v7().to_string();
+        }
+        target.source_temporary_uid = target.source_home_uid.clone();
+        target.discard_temporary = true;
+        coordinator
+            .discover_shrink_sources(&workspace, &mut wrong)
+            .await
+            .unwrap();
+        assert!(
+            coordinator
+                .adopt_project_target(&workspace, &mut wrong)
+                .await
+                .is_err()
+        );
+    }
+}

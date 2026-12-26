@@ -933,6 +933,8 @@
   "shrinkStorage": "缩容存储",
   "workspaceHomeStorageGiB": "Home 容量 (GiB)",
   "workspaceStorageCurrent": "当前：{{size}} GiB",
+  "workspaceStorageShrinkUnavailable": "此工作区不支持原地缩容。",
+  "workspaceLocationWithoutMove": "保存运行位置不会迁移磁盘。请选择能访问当前磁盘的位置。",
   "workspaceStorageTmpPurpose": "用于默认 TMP 目录 /tmp、/var/tmp 和构建缓存。",
   "workspaceStorageUsageWarning": "最近测得的用量可能放不下，操作时会检查实际用量。",
   "workspaceStorageContinueRecovery": "继续恢复",
