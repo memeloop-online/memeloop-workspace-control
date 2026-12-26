@@ -1,0 +1,74 @@
+import heapq
+import time
+
+
+def can_signal_child():
+    # Signal 0 can succeed where policy denies SIGTERM. Set dispositions before
+    # fork so an immediate send is safe and the PID stays reserved until reaped.
+    signal.signal(signal.SIGCHLD, signal.SIG_DFL)
+    signal.signal(signal.SIGTERM, signal.SIG_DFL)
+    signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+    pid = os.fork()
+    if pid == 0:
+        try:
+            time.sleep(0.1)  # Also exit if pidfd_open or delivery is denied.
+        finally:
+            os._exit(0)
+    try:
+        fd = os.pidfd_open(pid)
+        try:
+            signal.pidfd_send_signal(fd, signal.SIGTERM)
+        finally:
+            os.close(fd)
+    finally:
+        deadline = time.monotonic() + 0.5
+        while True:
+            reaped, status = os.waitpid(pid, os.WNOHANG)
+            if reaped:
+                break
+            if time.monotonic() >= deadline:
+                raise TimeoutError("probe child did not exit")
+            time.sleep(0.005)
+    return os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM
+
+
+def resident_pages():
+    # Rank by statm's resident page count; only the finalists need status/stat.
+    own = str(os.getpid())
+    with os.scandir("/proc") as entries:
+        for entry in entries:
+            if entry.name == own or not entry.name.isdecimal():
+                continue
+            try:
+                pages = int(read(entry.path + "/statm", 64).split()[1])
+            except (OSError, IndexError, ValueError):
+                continue
+            if pages > 0:
+                yield int(entry.name), pages
+
+
+def sample(uid):
+    container = instance()
+    cutoff = time.clock_gettime_ns(time.CLOCK_BOOTTIME) * os.sysconf("SC_CLK_TCK") // 10**9
+    rows = []
+    for pid, _ in heapq.nlargest(5, resident_pages(), key=lambda item: item[1]):
+        try:
+            row = inspect(pid, uid, container, cutoff)
+        except (OSError, IndexError, ValueError):
+            continue
+        if row["rss_bytes"] and row["name"]:
+            rows.append(row)
+    rows.sort(key=lambda row: -row["rss_bytes"])
+    if any("target" in row for row in rows):
+        try:
+            if can_signal_child():
+                return rows
+        except (AttributeError, OSError):
+            pass
+        for row in rows:
+            row.pop("target", None)
+    return rows
+
+
+if __name__ == "__main__":
+    print(json.dumps(sample(drop_privileges())))

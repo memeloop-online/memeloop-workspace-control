@@ -23,11 +23,22 @@ use tokio::{
 
 use ApiError::{ProcessSnapshotStale as Stale, ProcessTerminationUnavailable as Unavailable};
 
-const HELPER: &str = include_str!("processes.py");
+// Only send and compile the code needed by this exec in the workspace.
+const SAMPLE_HELPER: &str = concat!(
+    include_str!("processes.py"),
+    "\n",
+    include_str!("processes/sample.py")
+);
+const TERMINATE_HELPER: &str = concat!(
+    include_str!("processes.py"),
+    "\n",
+    include_str!("processes/terminate.py")
+);
 const EXEC_TIMEOUT: Duration = Duration::from_secs(4);
-// A cold interpreter under memory pressure can take longer than the shell
-// fallback. Spend the existing combined budget on actionable results first.
+// Give a cold interpreter more than one exec window, but never all eight
+// seconds: even a hung interpreter must leave time for a read-only snapshot.
 const SAMPLE_TIMEOUT: Duration = Duration::from_secs(8);
+const FALLBACK_RESERVE: Duration = Duration::from_secs(2);
 const TICKET_WRITE_TIMEOUT: Duration = Duration::from_millis(200);
 
 #[derive(Deserialize, Serialize, ToSchema)]
@@ -166,26 +177,20 @@ impl Inspector {
         let _slot = self.slots.try_acquire().ok()?;
         // Only opted-in, authorized samples can run the helper's SIGTERM probe.
         // A denied probe still returns valid rows, just without targets.
-        let deadline = Instant::now() + SAMPLE_TIMEOUT;
-        if let Some(container) = container
-            && let Ok(Some(body)) =
-                timeout_at(deadline, self.exec(workspace.id, &python("sample"), None)).await
-            && let Some(rows) = snapshot(&body)
-        {
-            return Some(issue_tokens(database, workspace, actor, container, rows).await);
-        }
-        let command = ["/bin/sh", "-c", include_str!("processes.sh")];
-        let now = Instant::now();
-        if now >= deadline {
-            return None;
-        }
-        let body = timeout_at(
-            deadline.min(now + EXEC_TIMEOUT),
-            self.exec(workspace.id, &command, None),
+        let helper = python(SAMPLE_HELPER);
+        let shell = ["/bin/sh", "-c", include_str!("processes.sh")];
+        let rows = collect_sample(
+            Instant::now() + SAMPLE_TIMEOUT,
+            container
+                .as_ref()
+                .map(|_| self.exec(workspace.id, &helper, None)),
+            self.exec(workspace.id, &shell, None),
         )
-        .await
-        .ok()??;
-        parse(&body)
+        .await?;
+        Some(match container {
+            Some(container) => issue_tokens(database, workspace, actor, container, rows).await,
+            None => rows.into_iter().map(|row| row.process).collect(),
+        })
     }
 
     async fn send(
@@ -208,10 +213,31 @@ impl Inspector {
             return Err(Stale);
         }
         let result = self
-            .exec(workspace, &python("terminate"), Some(&ticket.target))
+            .exec(workspace, &python(TERMINATE_HELPER), Some(&ticket.target))
             .await;
         delivery(result.as_deref())
     }
+}
+
+async fn collect_sample(
+    deadline: Instant,
+    primary: Option<impl Future<Output = Option<String>>>,
+    fallback: impl Future<Output = Option<String>>,
+) -> Option<Vec<Sample>> {
+    if let Some(primary) = primary
+        && let Ok(Some(body)) = timeout_at(deadline - FALLBACK_RESERVE, primary).await
+        && let Some(rows) = snapshot(&body)
+    {
+        return Some(rows);
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        return None;
+    }
+    let body = timeout_at(deadline.min(now + EXEC_TIMEOUT), fallback)
+        .await
+        .ok()??;
+    parse(&body)
 }
 
 fn delivery(result: Option<&str>) -> Result<(), ApiError> {
@@ -285,8 +311,8 @@ async fn consume(
     serde_json::from_slice(&bytes).map_err(|_| Stale)
 }
 
-fn python(mode: &'static str) -> [&'static str; 7] {
-    ["/usr/bin/python3", "-I", "-S", "-B", "-c", HELPER, mode]
+fn python(helper: &'static str) -> [&'static str; 6] {
+    ["/usr/bin/python3", "-I", "-S", "-B", "-c", helper]
 }
 
 #[derive(Deserialize, ToSchema)]
@@ -373,7 +399,7 @@ fn valid_name(name: &str) -> bool {
     !name.is_empty() && name.len() <= 64 && !name.chars().any(char::is_control)
 }
 
-fn parse(body: &str) -> Option<Vec<Process>> {
+fn parse(body: &str) -> Option<Vec<Sample>> {
     let rows = body
         .lines()
         .map(|line| {
@@ -384,11 +410,14 @@ fn parse(body: &str) -> Option<Vec<Process>> {
             if !valid_name(name) {
                 return None;
             }
-            Some(Process {
-                pid,
-                name: name.to_owned(),
-                rss_bytes,
-                termination_token: None,
+            Some(Sample {
+                process: Process {
+                    pid,
+                    name: name.to_owned(),
+                    rss_bytes,
+                    termination_token: None,
+                },
+                target: None,
             })
         })
         .collect::<Option<Vec<_>>>()?;
