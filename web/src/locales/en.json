@@ -503,7 +503,7 @@
   "imageBuildService": "Image building",
   "imageBuildServiceHelp": "Build OCI images from Dockerfiles inside the workspace.",
   "prepullImage": "Pre-pull image",
-  "prepullImageHelp": "Allowed node pools download the current template image in advance; the cached image automatically follows template image updates.",
+  "prepullImageHelp": "Nodes eligible for automatic scheduling in allowed pools pre-pull the template image and its updates. Manual-only nodes are excluded.",
   "prepullRequiresSystemAdmin": "Pre-pull is enabled for this template; changing the image, node pools, or BuildKit requires a system administrator.",
   "runtimeClassName": "Runtime class",
   "runtimeClassNameHelp": "Optional isolation runtime for workspaces. Leave blank for the cluster default.",
