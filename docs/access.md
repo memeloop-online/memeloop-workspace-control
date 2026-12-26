@@ -81,8 +81,10 @@ How it works:
 
 When changing the domain, provision DNS and TLS for the new wildcard first.
 For example, `*.example.com` does not cover `p-preview.workspace.example.com`.
-The chart and API each use one suffix. Before switching, add a separate
-gateway policy to keep the old routes protected during the transition.
+The API serves one suffix. First set `public.portMappingTransitionDomain`
+to the new suffix and confirm gateway authorization covers both domains.
+Then swap `public.portMappingDomain` and `public.portMappingTransitionDomain`
+so the old routes remain protected during the transition.
 The old hosts may return 401 once the API uses the new suffix.
 After updating the console configuration, refresh each running workspace's
 routes by saving one user-managed mapping with its existing settings.
@@ -90,5 +92,5 @@ If all mappings are managed by the desktop template, restart the workspace
 at a convenient time. Stopped workspaces refresh on their next start.
 Check that the API's
 `https_url` and the Ingress host agree and that a fresh browser must sign in.
-Retire old routes before removing their authentication policy. A bookmark
+Retire old routes before clearing `public.portMappingTransitionDomain`. A bookmark
 redirect, if needed, should match only the previously assigned hosts.
