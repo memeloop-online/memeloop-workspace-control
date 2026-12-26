@@ -155,7 +155,7 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
                 delta_move_pod(&copying, ObjectMeta::default(), &plan, role, true).unwrap();
             assert!(!enabled(&final_pod, "MWC_MOVE_SEED"));
             assert!(enabled(&final_pod, "MWC_DELTA_QUICK"));
-            let legacy =
+            let plain =
                 delta_move_pod(&copying, ObjectMeta::default(), &plan, role, false).unwrap();
             let snapshot = |pod: &Pod| {
                 pod.spec
@@ -166,10 +166,10 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
                     .flatten()
                     .any(|v| v.name == "seed")
             };
-            assert!(!snapshot(&pod) && !snapshot(&full) && !snapshot(&legacy));
+            assert!(!snapshot(&pod) && !snapshot(&full) && !snapshot(&plain));
             assert_eq!(snapshot(&final_pod), side == Side::Export);
             assert_eq!(
-                validate_helper_spec(&legacy, &final_pod).is_ok(),
+                validate_helper_spec(&plain, &final_pod).is_ok(),
                 side == Side::Import
             );
             let final_spec = final_pod.spec.as_ref().unwrap();
