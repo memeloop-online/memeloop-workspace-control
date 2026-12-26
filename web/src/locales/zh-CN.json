@@ -1051,6 +1051,8 @@
   "workspaceStorageSharedHelp": "临时数据与此卷共用同一存储，容量在此统一调整。",
   "workspaceName": "名称",
   "workspaceSettingsComputeNeedsStop": "更改 CPU、内存或 GPU 前请先停止工作区。本对话框不会自动停止或重启工作区。",
+  "workspaceBuildkitSettings": "构建服务",
+  "workspaceBuildkitNeedsStop": "停止工作区后才能开关镜像构建，更改在下次启动时生效。",
   "workspaceSettingsMemoryLiveResizeHint": "运行中可提高内存上限，无需重启。降低内存或修改 CPU、GPU 前请先停止工作区。",
   "workspaceSettingsMemoryIncreaseMin": "请输入不低于已保存上限 {{value}} MiB 的整数。",
   "workspaceSettingsMemoryResizeFailed": "未能应用内存增加，工作区没有重启。",

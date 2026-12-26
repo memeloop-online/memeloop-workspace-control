@@ -90,7 +90,8 @@ Secret 中的键默认为 `client-secret`，可用 `oidc.clientSecretKey` 修改
 
 ```bash
 export MWC_KUBERNETES_ENABLED=true
-export MWC_TTYD_IMAGE='tsl0922/ttyd:1.7.7'
+# 先将 images/ttyd-ssh 构建并推送到节点可访问的镜像仓库。
+export MWC_TTYD_IMAGE='registry.example.com/mwc/ttyd-ssh:1'
 export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 ```
 
