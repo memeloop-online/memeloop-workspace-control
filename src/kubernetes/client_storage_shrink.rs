@@ -502,17 +502,76 @@ impl KubernetesCoordinator {
         Ok(())
     }
 
+    async fn check_reclaim_destination(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        selected: &StorageShrinkVolume,
+        current: &WorkspaceHomeVolumeBinding,
+    ) -> Result<(), String> {
+        if !current.is_valid() || current.namespace != workspace.runtime.namespace() {
+            return Err("invalid destination claim namespace or binding".into());
+        }
+        let claim =
+            Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), &current.namespace)
+                .get(&current.claim_name)
+                .await
+                .map_err(safe_error)?;
+        self.shrink_owned(&claim.metadata, workspace)?;
+        let (requested, applied) =
+            super::super::storage_growth::claim_sizes(&claim, &current.claim_uid)
+                .map_err(safe_error)?;
+        if requested != current.capacity_gib * (1 << 30) || applied < requested {
+            return Err("destination claim capacity does not match the current binding".into());
+        }
+
+        // The PV and claim pin the backend even if the StorageClass is gone.
+        let spec = claim
+            .spec
+            .as_ref()
+            .ok_or("destination claim spec is missing")?;
+        let pv_name = spec
+            .volume_name
+            .as_deref()
+            .ok_or("destination PV name is missing")?;
+        let pv = Api::<PersistentVolume>::all(self.client.clone())
+            .get(pv_name)
+            .await
+            .map_err(safe_error)?;
+        if let Some(target) = operation.request.local_project() {
+            return local_project::validate_local_pair(
+                &claim,
+                &pv,
+                target,
+                &current.namespace,
+                applied,
+                move_controller::move_target_node(operation)?,
+            );
+        }
+        let identity = selected
+            .destination_volume
+            .as_ref()
+            .ok_or("destination PV/CSI identity was not recorded")?;
+        if spec.storage_class_name.as_ref() != Some(&identity.storage_class_name) {
+            return Err("destination claim storage class changed; refusing reclamation".into());
+        }
+        validate_pv_identity(&pv, current, identity)
+    }
+
     pub(crate) async fn reclaim_shrink_sources(
         &self,
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<bool, String> {
-        let discard_temporary = operation.request.discard_temporary();
-        if discard_temporary {
+        let project = operation.request.local_project().is_some();
+        if project {
             operation.validate_project_bindings().map_err(safe_error)?;
+            if workspace.home_volume_binding != workspace.scratch_volume_binding {
+                return Err("workspace no longer references the shared project volume".into());
+            }
         }
         let mut sources = Vec::new();
-        for (selected, current, discard) in [
+        for (selected, current, temporary) in [
             (
                 &operation.home,
                 workspace.home_volume_binding.as_ref(),
@@ -521,12 +580,13 @@ impl KubernetesCoordinator {
             (
                 &operation.temporary,
                 workspace.scratch_volume_binding.as_ref(),
-                discard_temporary,
+                true,
             ),
         ] {
             if selected.target_gib.is_none() {
                 continue;
             }
+            let discard = temporary && operation.request.discard_temporary();
             if !selected.verified && !discard {
                 return Err(
                     "reclamation requires checksum-verified destination bindings".to_owned(),
@@ -536,13 +596,23 @@ impl KubernetesCoordinator {
                 .destination
                 .as_ref()
                 .ok_or("destination is missing")?;
-            if current != Some(destination) {
-                return Err(
-                    "workspace no longer references the verified destination; refusing reclamation"
-                        .to_owned(),
-                );
+            // Growth changes capacity, not the verified claim's identity. Check
+            // the live PVC against the current size, never the pre-growth size.
+            let current = current
+                .filter(|binding| {
+                    binding.namespace == destination.namespace
+                        && binding.claim_name == destination.claim_name
+                        && binding.claim_uid == destination.claim_uid
+                        && binding.capacity_gib >= destination.capacity_gib
+                })
+                .ok_or(
+                    "workspace no longer references the verified destination; refusing reclamation",
+                )?;
+            // A local project's Home and temporary bindings share the same PV.
+            if !project || !temporary {
+                self.check_reclaim_destination(workspace, operation, selected, current)
+                    .await?;
             }
-            self.shrink_claim(workspace, destination, true).await?;
             let source = selected.source.as_ref().ok_or("source is missing")?;
             if source.claim_uid == destination.claim_uid {
                 return Err("source and destination UID must differ".to_owned());

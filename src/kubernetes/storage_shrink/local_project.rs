@@ -65,7 +65,8 @@ impl KubernetesCoordinator {
             &claim,
             &pv,
             target,
-            binding,
+            &binding.namespace,
+            binding.capacity_gib * (1 << 30),
             move_controller::move_target_node(operation)?,
         )?;
         // A staging Pod must relinquish the claim before either rsync pass.
@@ -141,11 +142,12 @@ pub(super) fn project_consumer_allowed(op: &StorageShrinkOperation, pod: &Pod) -
             .any(|role| pinned(role.resource_name(op, move_manifests::Side::Import)))
 }
 
-fn validate_local_pair(
+pub(super) fn validate_local_pair(
     claim: &PersistentVolumeClaim,
     pv: &PersistentVolume,
     target: &LocalProjectTarget,
-    binding: &WorkspaceHomeVolumeBinding,
+    namespace: &str,
+    capacity_bytes: u64,
     node: &str,
 ) -> Result<(), String> {
     let pvc = claim.spec.as_ref().ok_or("missing shared claim spec")?;
@@ -167,7 +169,7 @@ fn validate_local_pair(
         .and_then(|a| a.required.as_ref())
         .ok_or("local PV requires node affinity")?
         .node_selector_terms;
-    if binding.capacity_gib.checked_mul(1 << 30) != Some(capacity)
+    if capacity != capacity_bytes
         || claim.metadata.uid.as_ref() != Some(&target.claim_uid)
         || claim.metadata.name.as_ref() != Some(&target.claim_name)
         || claim
@@ -197,7 +199,7 @@ fn validate_local_pair(
         || local.fs_type.as_deref().is_some_and(|fs| fs != "ext4")
         || reference.uid.as_ref() != Some(&target.claim_uid)
         || reference.name.as_ref() != Some(&target.claim_name)
-        || reference.namespace.as_ref() != Some(&binding.namespace)
+        || reference.namespace.as_deref() != Some(namespace)
         || terms.is_empty()
         || !terms.iter().all(|term| {
             term.match_expressions.iter().flatten().any(|r| {
@@ -228,12 +230,6 @@ mod tests {
             pv_uid: "p".into(),
             path: "/projects/a".into(),
         };
-        let binding = WorkspaceHomeVolumeBinding {
-            namespace: "tenant".into(),
-            claim_name: "shared".into(),
-            claim_uid: "c".into(),
-            capacity_gib: 20,
-        };
         let claim = serde_json::from_value(json!({
             "metadata":{"name":"shared","uid":"c"}, "spec":{"volumeName":"local"}
         }))
@@ -254,7 +250,8 @@ mod tests {
                 &claim,
                 &serde_json::from_value(value).unwrap(),
                 &target,
-                &binding,
+                "tenant",
+                20 << 30,
                 "east",
             )
             .is_ok()
