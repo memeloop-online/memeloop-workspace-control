@@ -1115,7 +1115,9 @@ impl KubernetesCoordinator {
             .map_err(MoveError::Observe)?
             .is_some()
         {
-            return Err(format!("temporary PVC {name} exists; specify source_temporary_uid").into());
+            return Err(
+                format!("temporary PVC {name} exists; specify source_temporary_uid").into(),
+            );
         }
         Ok(())
     }
