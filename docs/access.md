@@ -48,7 +48,10 @@ They publish an application port inside the workspace as an authenticated
 HTTPS URL:
 
 - `POST /api/v1/workspaces/{workspace_id}/port-mappings` — create a mapping
-  with `internal_port` and an optional `display_name`.
+  with `internal_port` and an optional `display_name`. Send a unique
+  `Idempotency-Key` header and reuse it for retries of the same request.
+- `PUT /api/v1/workspaces/{workspace_id}/port-mappings/{mapping_id}` — edit a
+  user mapping. To rename it, keep its port and subdomain unchanged.
 - `GET /api/v1/workspaces/{workspace_id}/port-mappings` — list mappings with
   status and the stable `https_url`.
 - `POST /api/v1/workspaces/{workspace_id}/port-mappings/{mapping_id}/open` —
@@ -56,7 +59,27 @@ HTTPS URL:
 - `DELETE /api/v1/workspaces/{workspace_id}/port-mappings/{mapping_id}` —
   delete the mapping and immediately invalidate its tickets and sessions.
 
-How it works:
+### Handing a link request to an agent
+
+In **Port mappings**, expand the Agent section and copy the instructions.
+They include the current workspace's API endpoint, not the operator's login.
+
+1. Read `cat "$MWC_PORT_MAPPINGS_FILE"` in the workspace. Match the app's
+   `internal_port` and return its `https_url` if already mapped. The file is
+   updated asynchronously; `MWC_PORT_MAPPINGS_JSON` is a session snapshot.
+   `configured` describes a route, not a successful application health check.
+2. For a new mapping, an agent with an authorized Bearer key can GET the
+   endpoint to check for recent changes, then POST JSON such as
+   `{"internal_port":3000,"display_name":"Research UI"}` while the workspace
+   is ready. Use the app's actual port and the requested label. The key needs
+   `connect_workspace` in the organization and access to the template.
+   A workspace does not receive that permission from the file. Without a
+   credential, ask the user to add the port and label in the console.
+3. The creation response includes `id` and `https_url`. GET the same list
+   endpoint and check the matching `id` for `ready` before reporting success.
+   Share the stable `https_url`; never share a bootstrap ticket or API key.
+
+### How it works
 
 - Copy or bookmark the stable `https_url`, not a one-time launch URL.
   With `MWC_OIDC_ORIGIN` or, for non-SSO deployments, `MWC_PORT_LOGIN_ORIGIN`

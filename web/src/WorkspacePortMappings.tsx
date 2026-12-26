@@ -233,12 +233,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
             </section>
             <details className={styles.portHelp}>
               <summary>{t("portMappingAgentHintTitle")}</summary>
-              <Caption1 block>{t("portMappingAgentHintIntro")}</Caption1>
-              <Caption1 block><code>MWC_PORT_MAPPINGS_FILE</code>{t("portMappingAgentHintFile")}</Caption1>
-              <Caption1 block><code>MWC_PORT_MAPPINGS_JSON</code>{t("portMappingAgentHintJson")}</Caption1>
-              <Caption1 block>{t("portMappingAgentHintStale")}</Caption1>
-              <Caption1 block>{t("portMappingAgentHintAuth")}</Caption1>
-              <AgentHintCommand />
+              <AgentInstructions workspaceId={workspaceId} />
             </details>
             </>}
           </DialogContent>
@@ -260,17 +255,29 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
   </>;
 }
 
-/** Copyable one-liner agents can run inside the workspace to read the live mappings file. */
-function AgentHintCommand() {
+function AgentInstructions({ workspaceId }: { workspaceId: string }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const [copied, setCopied] = useState(false);
-  const command = 'cat "$MWC_PORT_MAPPINGS_FILE"';
+  const instructions = [
+    t("portMappingAgentRead", { command: 'cat "$MWC_PORT_MAPPINGS_FILE"' }),
+    t("portMappingAgentNoCredentials"),
+    t("portMappingAgentCreate"),
+    `POST ${window.location.origin}/api/v1/workspaces/${workspaceId}/port-mappings`,
+    `Authorization: Bearer <${t("portMappingAgentToken")}>`,
+    "Content-Type: application/json",
+    `Idempotency-Key: <${t("portMappingAgentIdempotency")}>`,
+    '{"internal_port":3000,"display_name":"…"}',
+    t("portMappingAgentWait"),
+  ].join("\n");
   async function copy() {
-    try { await navigator.clipboard.writeText(command); setCopied(true); window.setTimeout(() => setCopied(false), 1_200); }
-    catch { /* Clipboard permissions are optional; the command remains selectable. */ }
+    try { await navigator.clipboard.writeText(instructions); setCopied(true); window.setTimeout(() => setCopied(false), 1_200); }
+    catch { /* Clipboard permissions are optional; the instructions remain selectable. */ }
   }
-  return <div className={styles.toolbarGroup}><code className={styles.code}>{command}</code><Button type="button" appearance="subtle" size="small" icon={<CopyRegular />} onClick={() => void copy()}>{copied ? t("copied") : t("portMappingCopyCommand")}</Button></div>;
+  return <>
+    <pre className={styles.copyValue}><code>{instructions}</code></pre>
+    <Button type="button" appearance="subtle" size="small" icon={<CopyRegular />} onClick={() => void copy()}>{copied ? t("copied") : t("portMappingCopyForAgent")}</Button>
+  </>;
 }
 
 function PortMappingRow({ api, workspaceId, workspaceReady, item, busy, deleting, editing, onEdit, onDelete, onError }: { api: PortMappingsApi; workspaceId: string; workspaceReady: boolean; item: PortMapping; busy: boolean; deleting: boolean; editing: boolean; onEdit: () => void; onDelete: () => void; onError: (error: unknown) => void }) {

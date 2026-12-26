@@ -47,7 +47,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   let growth = null;
   let finishGrowth = false;
   try {
-    const context = await browser.newContext();
+    const context = await browser.newContext({ permissions: ["clipboard-read", "clipboard-write"] });
     await context.addInitScript(({ organizationId }) => {
       sessionStorage.setItem("mwc.api-token", "editing-fixture-token");
       localStorage.setItem("mwc.locale", "en");
@@ -275,11 +275,20 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByText("stopped-workspace", { exact: true }).waitFor();
     assert.equal(await dialog.getByLabel(messages.internalPort, { exact: true }).count(), 0);
     assert.equal(await dialog.getByRole("button", { name: messages.addMapping, exact: true }).count(), 0);
-    assert.equal(await dialog.getByText("MWC_PORT_MAPPINGS_FILE", { exact: true }).isVisible(), false);
+    const copyAgent = dialog.getByRole("button", { name: messages.portMappingCopyForAgent, exact: true });
+    assert.equal(await copyAgent.isVisible(), false);
     await dialog.getByText(messages.portMappingAgentHintTitle, { exact: true }).click();
-    await dialog.getByText("MWC_PORT_MAPPINGS_FILE", { exact: true }).waitFor();
-    await dialog.getByText("MWC_PORT_MAPPINGS_JSON", { exact: true }).waitFor();
-    await dialog.getByText('cat "$MWC_PORT_MAPPINGS_FILE"', { exact: true }).waitFor();
+    const beforeCopy = writes.length;
+    await copyAgent.click();
+    await dialog.getByRole("button", { name: messages.copied, exact: true }).waitFor();
+    const instructions = await page.evaluate(() => navigator.clipboard.readText());
+    assert.equal(instructions, await dialog.locator("details pre code").textContent());
+    const endpoint = `${new URL(baseUrl).origin}/api/v1/workspaces/${stopped.id}/port-mappings`;
+    for (const part of ['cat "$MWC_PORT_MAPPINGS_FILE"', endpoint, "GET", "POST", "Idempotency-Key", "internal_port", "display_name", "https_url", "ready"]) {
+      assert.ok(instructions.includes(part), `Agent handoff includes ${part}`);
+    }
+    assert.doesNotMatch(instructions, /editing-fixture-token|ready-workspace|ticket=/);
+    assert.equal(writes.length, beforeCopy, "copying instructions never publishes a port");
     await dialog.getByRole("button", { name: messages.edit, exact: true }).click();
     const name = dialog.getByLabel(messages.displayNameOptional, { exact: true });
     const subdomain = dialog.getByLabel(messages.portMappingSubdomainOptional, { exact: true });
