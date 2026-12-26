@@ -13,11 +13,22 @@ fetch() {
   curl -fsSL --retry 3 -o "$dir/$1" "$2"
   printf '%s  %s\n' "$3" "$dir/$1" | sha256sum -c
 }
-fetch kind https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64 \
-  eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa
-chmod +x "$dir/kind"
-fetch calico.yaml https://raw.githubusercontent.com/projectcalico/calico/v3.31.3/manifests/calico.yaml \
-  4b2e4053abc87427c214128f0e1b065d2f0dbadeb6be4ca3bdc6754e33af0ca7
+workers=(move-worker move-worker2)
+chart_args=()
+if [[ ${MWC_CI_STARTUP_K3S:-false} == true ]]; then
+  workers=(move-worker)
+  # A second controller cannot be scheduled beside the first on a single node.
+  chart_args+=(--set-string controller.updateStrategy.type=Recreate)
+  fetch k3s https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s \
+    65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de
+  chmod +x "$dir/k3s"
+else
+  fetch kind https://github.com/kubernetes-sigs/kind/releases/download/v0.31.0/kind-linux-amd64 \
+    eb244cbafcc157dff60cf68693c14c9a75c4e6e6fedaf9cd71c58117cb93e3fa
+  chmod +x "$dir/kind"
+  fetch calico.yaml https://raw.githubusercontent.com/projectcalico/calico/v3.31.3/manifests/calico.yaml \
+    4b2e4053abc87427c214128f0e1b065d2f0dbadeb6be4ca3bdc6754e33af0ca7
+fi
 fetch chart.tgz https://github.com/topolvm/topolvm/releases/download/topolvm-chart-v17.2.0/topolvm-17.2.0.tgz \
   4b6c070da0b38f098c9ef6b6a38ef4e2dfff52adecedc280ad92bfab408f90ee
 # Use the same host-lvmd topology as v0.41.1 test/e2e/Makefile's kind
@@ -31,7 +42,7 @@ storage_diagnostics() {
   local rc=$?
   trap - EXIT
   if ((rc)); then
-    for n in 1 2; do
+    for ((n=1; n<=${#workers[@]}; n++)); do
       sudo journalctl -u "mwc-ci-lvmd$n" --no-pager -n 80 > "$dir/evidence/lvmd$n.log" || true
     done
     if [[ -s $KUBECONFIG ]]; then
@@ -44,10 +55,13 @@ storage_diagnostics() {
   exit "$rc"
 }
 trap storage_diagnostics EXIT
-for n in 1 2; do
-  mkdir "$dir/kubelet$n" "$dir/lvmd$n"
-  sudo mount --bind "$dir/kubelet$n" "$dir/kubelet$n"
-  sudo mount --make-rshared "$dir/kubelet$n"
+for ((n=1; n<=${#workers[@]}; n++)); do
+  mkdir "$dir/lvmd$n"
+  if [[ ${MWC_CI_STARTUP_K3S:-false} != true ]]; then
+    mkdir "$dir/kubelet$n"
+    sudo mount --bind "$dir/kubelet$n" "$dir/kubelet$n"
+    sudo mount --make-rshared "$dir/kubelet$n"
+  fi
   for role in home scratch; do
     disk=$dir/$n-$role.raw
     # Startup places eight 2 GiB shared PVCs per worker on Home alone.
@@ -65,25 +79,41 @@ for n in 1 2; do
     "thin-pool":{name:"pool","overprovision-ratio":4}}))}' > "$dir/lvmd$n.json"
   sudo systemd-run --unit="mwc-ci-lvmd$n" "$dir/lvmd" --config="$dir/lvmd$n.json" --metrics-bind-address=
 done
-jq -n --arg dir "$dir" '
-  {kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",
-   networking:{disableDefaultCNI:true,podSubnet:"192.168.0.0/16"},
-   nodes:([{role:"control-plane"}]+[1,2|{role:"worker",extraMounts:[
-     {hostPath:"/dev",containerPath:"/dev"},
-     {hostPath:($dir+"/lvmd"+tostring),containerPath:"/tmp/topolvm"},
-     {hostPath:($dir+"/kubelet"+tostring),containerPath:"/var/lib/kubelet",propagation:"Bidirectional"}]}])}
-' > "$dir/kind.json"
-"$dir/kind" create cluster --name move --config "$dir/kind.json" --kubeconfig "$KUBECONFIG" \
-  --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
-kubectl apply --server-side -f "$dir/calico.yaml"
+if [[ ${MWC_CI_STARTUP_K3S:-false} == true ]]; then
+  # Run user-namespaced Pods directly on the runner, as in local-quota.sh.
+  sudo systemd-run --unit=mwc-startup-k3s --property=Delegate=yes "$dir/k3s" server \
+    --data-dir "$dir/k3s-data" --write-kubeconfig "$dir/k3s.yaml" --node-name "${workers[0]}" \
+    --disable=traefik,servicelb,metrics-server,local-storage --prefer-bundled-bin
+  for _ in {1..60}; do
+    if sudo "$dir/k3s" kubectl --kubeconfig "$dir/k3s.yaml" --request-timeout=2s get node "${workers[0]}" >/dev/null 2>&1; then break; fi
+    sleep 1
+  done
+  sudo install -m 600 -o "$(id -u)" "$dir/k3s.yaml" "$KUBECONFIG"
+  kubectl config rename-context default mwc-startup-k3s
+  socket=$dir/lvmd1/lvmd.sock
+  test -S "$socket"
+else
+  jq -n --arg dir "$dir" '
+    {kind:"Cluster",apiVersion:"kind.x-k8s.io/v1alpha4",
+     networking:{disableDefaultCNI:true,podSubnet:"192.168.0.0/16"},
+     nodes:([{role:"control-plane"}]+[1,2|{role:"worker",extraMounts:[
+       {hostPath:"/dev",containerPath:"/dev"},
+       {hostPath:($dir+"/lvmd"+tostring),containerPath:"/tmp/topolvm"},
+       {hostPath:($dir+"/kubelet"+tostring),containerPath:"/var/lib/kubelet",propagation:"Bidirectional"}]}])}
+  ' > "$dir/kind.json"
+  "$dir/kind" create cluster --name move --config "$dir/kind.json" --kubeconfig "$KUBECONFIG" \
+    --image kindest/node:v1.35.0@sha256:452d707d4862f52530247495d180205e029056831160e22870e37e3f6c1ac31f
+  kubectl apply --server-side -f "$dir/calico.yaml"
+  socket=/tmp/topolvm/lvmd.sock
+  for node in "${workers[@]}"; do
+    docker exec "$node" test -S "$socket"
+  done
+fi
 kubectl wait --for=condition=Ready node --all --timeout=5m
-kubectl label node move-worker move-worker2 mwc-ci-storage=true
-for node in move-worker move-worker2; do
-  docker exec "$node" test -S /tmp/topolvm/lvmd.sock
-done
+kubectl label node "${workers[@]}" mwc-ci-storage=true
 helm install topolvm "$dir/chart.tgz" -n topolvm-system --create-namespace \
   -f tests/runtime-product-vm/topolvm-values.yaml --set lvmd.managed=false \
-  --set-string node.nodeSelector.mwc-ci-storage=true,node.lvmdSocket=/tmp/topolvm/lvmd.sock --wait --timeout=6m
+  --set-string "node.nodeSelector.mwc-ci-storage=true,node.lvmdSocket=$socket" "${chart_args[@]}" --wait --timeout=6m
 if [[ ${MWC_CI_STARTUP:-false} == true ]]; then
   controller_profile=${MWC_CI_STARTUP_STORAGE_CONTROLLER:-released}
   controller_image=$image
@@ -109,7 +139,7 @@ if [[ ${MWC_CI_STARTUP:-false} == true ]]; then
 fi
 kubectl get node -o wide > "$dir/evidence/nodes.txt"
 sudo lvs -o vg_name,vg_uuid,lv_name,lv_uuid > "$dir/evidence/lvm.txt"
-for n in move-worker move-worker2; do
+for n in "${workers[@]}"; do
   kubectl wait --for=jsonpath='{.metadata.labels.topology\.topolvm\.io/node}'="$n" "node/$n" --timeout=3m
   kubectl get "csinode/$n" -o json | jq -e \
     'any(.spec.drivers[]?; .name=="topolvm.io" and (.topologyKeys|index("topology.topolvm.io/node")!=null))' >/dev/null
@@ -117,18 +147,19 @@ done
 # Check WFFC for the claims used by the selected fixture on each worker.
 claims='{"mwc-ci-home":1,"mwc-ci-scratch":1}'
 if [[ ${MWC_CI_STARTUP:-false} == true ]]; then claims='{"mwc-ci-home":2}'; fi
+worker_nodes=$(jq -nc '$ARGS.positional' --args "${workers[@]}")
 for attempt in {1..60}; do
   kubectl get csistoragecapacities.storage.k8s.io -n topolvm-system -o json |
     jq '[.items[]|{storageClassName,nodeTopology,capacity,maximumVolumeSize}]' > "$dir/evidence/advertised-capacity.json"
-  if jq -e --argjson claims "$claims" '
+  if jq -e --argjson claims "$claims" --argjson nodes "$worker_nodes" '
     def bytes: capture("^(?<n>[0-9]+)(?<u>Ki|Mi|Gi|Ti)?$") |
       (.n|tonumber) * ({"Ki":1024,"Mi":1048576,"Gi":1073741824,"Ti":1099511627776}[.u//""]//1);
-    . as $all | all(("move-worker","move-worker2"); . as $n |
+    . as $all | all($nodes[]; . as $n |
       all($claims|to_entries[]; .key as $c | (.value*1073741824) as $size | any($all[];
         .nodeTopology.matchLabels["topology.topolvm.io/node"]==$n and .storageClassName==$c
         and ((.capacity//"0"|bytes)>=$size) and ((.maximumVolumeSize//.capacity//"0"|bytes)>=$size))))' \
       "$dir/evidence/advertised-capacity.json" >/dev/null; then break; fi
-  if ((attempt==60)); then echo "TopoLVM did not advertise $claims GiB on both workers" >&2; exit 1; fi
+  if ((attempt==60)); then echo "TopoLVM did not advertise $claims GiB on ${workers[*]}" >&2; exit 1; fi
   sleep 2
 done
 

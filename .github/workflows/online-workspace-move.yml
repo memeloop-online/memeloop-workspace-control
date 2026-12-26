@@ -9,7 +9,7 @@ on:
         options: [move, move-with-timeout, startup]
         default: move
       startup_wave:
-        description: Startup only — baseline, 8 or 16, Pod/PVC polling comparison, or TopoLVM worker comparison
+        description: Startup only — native K3s for baseline and 8, two-worker kind for 16 and comparisons
         type: choice
         options: [baseline, '8', '16', poll-ab, poll-ba, node-workers-ab]
         default: baseline
@@ -53,6 +53,8 @@ jobs:
     needs: controller
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    env:
+      MWC_CI_STARTUP_K3S: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && (inputs.startup_wave == 'baseline' || inputs.startup_wave == '8') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -67,7 +69,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends lvm2 thin-provisioning-tools xfsprogs
           sudo modprobe dm_thin_pool
           chmod +x "$RUNNER_TEMP/online-move-bin/memeloop-workspace-control"
-      - name: Create an isolated two-worker TopoLVM cluster
+      - name: Create an isolated TopoLVM cluster
         env:
           MWC_CI_STARTUP: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' }}
           MWC_CI_STARTUP_STORAGE_CONTROLLER: ${{ inputs.startup_storage_controller }}
@@ -101,6 +103,9 @@ jobs:
         env:
           MWC_CI_STARTUP_WAVE: node-workers-ab
         run: bash tests/online-workspace-move/startup.sh
+      - name: Stop the native startup fixture
+        if: always() && env.MWC_CI_STARTUP_K3S == 'true'
+        run: sudo systemctl stop mwc-startup-k3s mwc-ci-lvmd1 || true
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         if: always() && github.event_name == 'workflow_dispatch' && inputs.mode == 'startup'
         with:
