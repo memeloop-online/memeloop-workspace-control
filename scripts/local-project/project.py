@@ -127,6 +127,26 @@ def load(parent, device):
     return json.loads(record.read_text())
 
 
+def allocation_records(root, device, policy, workspace, claim_uid=None):
+    require(load(root, device) == policy and attributes(root) == (0, False),
+            "filesystem, range or store attributes changed")
+    first, last = policy["range"]
+    entries = {}
+    reserved = set()
+    for child in root.iterdir():
+        if child.name == "record" or child.name.startswith(".stage-"):
+            continue
+        item = load(child, device)
+        project = item["project"]
+        require(item["workspace"] == child.name and first <= project <= last
+                and project not in reserved, "conflicting allocation records")
+        if claim_uid and item.get("claimUID") == str(claim_uid):
+            require(child.name == workspace, "PVC already allocated to a different workspace")
+        reserved.add(project)
+        entries[child.name] = item
+    return entries, reserved
+
+
 def create(parent, name, data, volume=False):
     # Publish the record and exact directory identities together. An interrupted
     # staging directory has neither a project nor a quota and is never adopted.
@@ -147,15 +167,22 @@ def volume_paths(slot):
     return pv, pv / "home", pv / "temporary"
 
 
-def inspect(slot, entry, report):
+def inspect(slot, entry, report, *, removing=False):
     project = entry["project"]
     paths = volume_paths(slot)
     device = slot.stat().st_dev
     fresh = entry["limits"] is None
     child_owners = (0, 1000) if fresh else (1000,)
-    inodes = [volume_root(paths[0], device)]
-    inodes.extend(directory(p, device, child_owners) for p in paths[1:])
-    require(inodes == entry["inodes"], "volume directory replaced")
+    expected = entry["inodes"]
+    require(len(expected) == len(paths) and volume_root(paths[0], device) == expected[0],
+            "volume directory replaced")
+    checked = [paths[0]]
+    for path, inode in zip(paths[1:], expected[1:]):
+        # A prior removal may already have unlinked one of the two subdirectories.
+        if removing and not os.path.lexists(path):
+            continue
+        require(directory(path, device, child_owners) == inode, "volume directory replaced")
+        checked.append(path)
 
     hard, ihard, soft, isoft, blocks, files = report.get(project, [0] * 6)
     require(not soft and not isoft, "unexpected soft limits")
@@ -171,9 +198,9 @@ def inspect(slot, entry, report):
                 and files == sum(pid == project for pid, _ in attrs)
                 and (files or not blocks), "project already in use")
     else:
-        require(all(attributes(p) == (project, True) for p in paths),
+        require(all(attributes(p) == (project, True) for p in checked),
                 "project or inheritance drift")
-        require(files >= len(paths), "missing project accounting")
+        require(files >= len(checked), "missing project accounting")
     return current
 
 
@@ -243,21 +270,8 @@ def main():
         report = quotas(mount)
         if apply and not root.exists():
             create(mount, root.name, policy)
-        require(load(root, device) == policy and attributes(root) == (0, False),
-                "filesystem, range or store attributes changed")
-        entries = {}
-        reserved = set()
-        for child in root.iterdir():
-            if child.name == "record" or child.name.startswith(".stage-"):
-                continue
-            item = load(child, device)
-            project = item["project"]
-            require(item["workspace"] == child.name and first <= project <= last
-                    and project not in reserved, "conflicting allocation records")
-            if allocate and item.get("claimUID") == str(args.claim_uid):
-                require(child.name == workspace, "PVC already allocated to a different workspace")
-            reserved.add(project)
-            entries[child.name] = item
+        entries, reserved = allocation_records(root, device, policy, workspace,
+                                                args.claim_uid if allocate else None)
         if workspace not in entries:
             require(apply, "workspace not allocated")
             project = next((p for p in range(first, last + 1)
@@ -273,6 +287,7 @@ def main():
             create(root, workspace, item, volume=True)
             entries[workspace] = item
         entry = entries[workspace]
+        require("reclaimPV" not in entry, "project retired for reclamation")
         if args.namespace_uid:
             require(entry.get("namespaceUID") == str(args.namespace_uid),
                     "project was not allocated for this namespace")

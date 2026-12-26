@@ -138,3 +138,38 @@ PVC 的 `volumeName`。确认双方 `Bound` 后返回与静态模式相同的 JS
 `storage-class.example.yaml` 不会改动集群默认类。先验证测试工作区的供应、重试和
 额度，再通过 `workspace.sharedStorageClassByNodePool` 仅为已部署供应器的节点池选择
 `mwc-local-project`。同池所有可调度节点均须能供应该类。存量卷和停机工作区不自动回收。
+
+## 显式回收一个已删除测试工作区的动态项目卷
+
+`Retain` 不变。只在管理员已确认 MWC 中的测试工作区**已永久删除**、无需恢复时使用。
+不要用于停止、迁移、备份、静态卷或未发布 PV 的分配。事先保存工作区 UUID、原 PVC
+的 `metadata.uid` 和 PV **自身**的 `metadata.uid`，不要根据同名新对象猜测。
+命令不查 MWC 数据库，`--deleted-workspace` 是管理员对删除状态的确认。
+
+在实际节点的宿主机上以 root 运行，须能读取完整的宿主 `/proc`。使用已有管理员
+`KUBECONFIG`（读取 Node、Namespace、StorageClass、StatefulSet，列出该命名空间的
+Pod 和全局 PVC/PV；执行时还需删除、观察目标 PV）。不要给 `supply.py` 增权。
+把 `reclaim.py` 和同版本的 `project.py`、`provision.py` 放在同一个 root 管理目录。
+检查到执行结束期间，禁止其他管理员更改相关对象、挂载或访问目录。
+同一项目盘的文件系统根若另挂在其他路径（包括整盘 bind），本次拒绝回收，避免漏掉别名
+下的 PV 或打开文件。目录树的去重 inode 数与项目计数一致只是交叉检查，不能单独证明
+每个 inode 都属于该项目；仍须独占项目号并保持项目继承和写入隔离。
+
+```bash
+# 在脚本目录运行，替换为本节点实际配置及之前保存的三个 UID。
+args=(--node "$NODE" --namespace "$NAMESPACE" --installation-id "$INSTALLATION_ID"
+      --mount "$MOUNT" --filesystem-uuid "$FS_UUID" --range "$FIRST_ID" "$LAST_ID"
+      --storage-class mwc-local-project --deleted-workspace "$WORKSPACE_UUID"
+      --claim-uid "$PVC_UID" --pv-uid "$PV_UID")
+sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}"
+# 只有核对 checked 结果后才执行；数据删除不可撤销。
+sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}" --execute
+```
+
+首次必须有匹配的 `Released`、`Retain`、`pvc-<PVC UID>`，且原工作区和 PVC 无存活引用。
+检查挂载、分配记录、目录身份和配额后，执行模式先将 PV UID 写入 `record.reclaimPV`，
+再按 UID 和资源版本删除这个 PV。首次和中断续跑都在目录扫描后、删除前复查 PV 已消失
+且无活动引用、挂载或进程占用。只移除该槽位的 `volume`，确认块和
+inode 用量都为零后清除限额。保留 `record` 永久占用原项目号；不要手工删除记录。
+中断时排除报错原因，按**相同参数**重试。未写回收标记的记录缺少 PV 时拒绝执行；
+已经完成的重复执行仍返回 `reclaimed`。
