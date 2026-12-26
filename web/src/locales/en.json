@@ -931,6 +931,8 @@
   "shrinkStorage": "Shrink storage",
   "workspaceHomeStorageGiB": "Home capacity (GiB)",
   "workspaceStorageCurrent": "Current: {{size}} GiB",
+  "workspaceStorageShrinkUnavailable": "This workspace does not support shrinking storage in place.",
+  "workspaceLocationWithoutMove": "Saving the location does not move the disk. Choose a location that can access the current disk.",
   "workspaceStorageTmpPurpose": "Used for the default TMP directories /tmp and /var/tmp, and for build caches.",
   "workspaceStorageUsageWarning": "Recent usage may not fit. The operation checks actual usage.",
   "workspaceStorageContinueRecovery": "Continue recovery",

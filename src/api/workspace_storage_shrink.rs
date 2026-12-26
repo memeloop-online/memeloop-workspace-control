@@ -511,7 +511,7 @@ mod tests {
 
     #[test]
     fn static_project_requires_unrestricted_system_operator() {
-        let (workspace, mut actor, mut request) = move_fixture();
+        let (mut workspace, mut actor, mut request) = move_fixture();
         assert!(authorize_create(&actor, &workspace, &request).is_ok());
         request.move_to.as_mut().unwrap().local_project =
             Some(crate::storage::LocalProjectTarget {
@@ -529,6 +529,21 @@ mod tests {
         actor.api_key_scopes = vec![ApiKeyScope::ManageSystem];
         assert!(authorize_create(&actor, &workspace, &request).is_ok());
         assert!(request.validate(&workspace).is_ok());
+        workspace.template.storage_policy.temporary_storage_gib = 0;
+        let target = request
+            .move_to
+            .as_mut()
+            .unwrap()
+            .local_project
+            .as_mut()
+            .unwrap();
+        target.source_temporary_uid = target.source_home_uid.clone();
+        target.discard_temporary = true;
+        assert!(request.validate(&workspace).is_ok());
+        assert!(authorize_create(&actor, &workspace, &request).is_ok());
+        actor.system_admin = false;
+        assert!(authorize_create(&actor, &workspace, &request).is_err());
+        actor.system_admin = true;
         actor.allowed_template_ids = Some(vec![workspace.template_id.unwrap()]);
         assert!(authorize_create(&actor, &workspace, &request).is_err());
         request

@@ -11,10 +11,16 @@ shrink it and keep the files on it. The control plane creates smaller
 claims, stops the workspace, copies the contents offline, verifies the
 replacement, and atomically exchanges the bindings. A workspace that was
 originally Ready is restored; one that was stopped stays stopped. Both durable
-Home and CSI temporary storage can be shrunk. Workspaces created with
-`temporary_storage_gib: 0` share a single volume for Home and temporary data;
-the two-volume copy path requires independent source volumes, so shrink and
-move requests for these workspaces are rejected, including Home-only moves.
+Home and CSI temporary storage can be shrunk when they use separate volumes.
+
+Ordinary shrink and node moves require independent source volumes. This rules
+out both dynamic single-volume workspaces (`temporary_storage_gib: 0`) and
+workspaces whose Home and temporary bindings refer to the same PVC, even if
+both report a positive capacity. Copying the PVC root as Home would include
+the temporary directory and change the layout. Where supported, expanding
+the shared volume increases its total capacity without splitting it. A system
+administrator can move just Home from a shared TopoLVM volume to a prepared
+local ext4 project volume.
 
 ## Enable the feature
 
@@ -36,7 +42,7 @@ the explicit xattr policy unset disables creation with `503`, without stopping
 the workspace. The Helm chart grants the additional PV, StorageClass and Longhorn
 read permissions only when a helper is configured.
 
-Only filesystem CSI claims are supported. A live generic ephemeral scratch claim
+Source claims must be filesystem CSI volumes. A live generic ephemeral scratch claim
 is retained before its Pod is stopped, and subsequently uses an explicit binding.
 Its contents therefore survive the migration and subsequent Pod replacement.
 Node-local `emptyDir` is refused because stopping would destroy its contents.
@@ -100,19 +106,25 @@ before validated Pod owner references are removed from source claims. Lifecycle,
 placement, image and storage mutations are transactionally blocked while an
 operation is active; ordinary reconciliation cannot race the migration.
 
-A move of a running TopoLVM workspace seeds the destination from independent
-Home and temporary volume clones while the workspace keeps running. The seed
+For a running two-volume TopoLVM workspace, the controller seeds the destination
+from separate Home and temporary volume clones while the workspace runs. The seed
 does not authorize cutover. After the source stops and releases its original
 claims, the controller updates both destination volumes from those original
 claims. It exchanges bindings only after all selected volumes pass verification.
 A slow transfer can continue past ten minutes without discarding its progress.
 
-Existing workspaces with two explicit bindings pointing to the same source
-volume can use a Home-only project move with `discard_temporary: true`.
-This exports only `home/` and pins the shared source once. It does not apply to
-workspaces created with `temporary_storage_gib: 0`. Online project moves fully
-verify the snapshot copy while the workspace runs. During downtime the final
-pass compares all paths, sizes and metadata, but hashes only selected contents:
+For a Home-only project move, the shared TopoLVM source can be dynamic
+(`temporary_storage_gib: 0`) or have two explicit bindings to the same PVC.
+A system administrator with `manage_system` and no template restriction sets
+`home_gib` to the target capacity and omits `temporary_storage_gib`. In
+`move_to.local_project`, set both `source_home_uid` and `source_temporary_uid`
+to the actual source PVC UID and `discard_temporary: true`. Only `home/` is
+copied; the target temporary directory starts empty. A running workspace uses
+one Home clone, stops for the final pass and returns to Ready after cutover.
+
+Online project moves fully verify the snapshot copy while the workspace runs.
+During downtime the final pass compares all paths, sizes and metadata, but
+hashes only selected contents:
 files changed since operation creation (by source change time with a clock
 margin), changed directory subtrees and hardlink contents.
 

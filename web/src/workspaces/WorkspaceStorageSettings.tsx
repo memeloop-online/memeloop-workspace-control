@@ -81,12 +81,15 @@ export function WorkspaceStorageSettings({
   const locationDraft = location ?? currentLocation;
   const locationChanged = (locationDraft.node_pool ?? placement.default_node_pool) !== workspace.node_pool
     || locationDraft.node_name !== (workspace.node_name ?? undefined);
-  const moveTo = canMove && locationChanged && locationDraft.node_pool && locationDraft.node_name && locationDraft.node_name !== source
+  const sharedStorage = sharedHomeScratchClaim(workspace);
+  const canStartMove = canMove && !sharedStorage;
+  const canStartShrink = canShrink && !sharedStorage;
+  const canSaveLocation = canManage && stopped;
+  const moveTo = canStartMove && locationChanged && locationDraft.node_pool && locationDraft.node_name && locationDraft.node_name !== source
     ? { node_pool: locationDraft.node_pool, node_name: locationDraft.node_name }
     : null;
   const originalHome = workspace.resources.disk_gib;
   const originalTemporary = workspace.storage_policy.temporary_storage_gib;
-  const sharedStorage = sharedHomeScratchClaim(workspace);
   const homeLabel = t(sharedStorage ? "workspaceStorage" : "homeStorage");
   const currentHome = t("workspaceStorageCurrent", { size: originalHome });
   const parsedHome = parseGiBTarget(home ?? "");
@@ -99,7 +102,8 @@ export function WorkspaceStorageSettings({
   const liveUsage = ready ? runtime : undefined;
   const exceedsUsageFloor = (used: number | null | undefined, current: number, next: number) =>
     used != null && next < current && next * GIB <= used;
-  const homeError = parsedHome === null ? t("shrinkErrorInvalid") : undefined;
+  const homeError = parsedHome === null ? t("shrinkErrorInvalid")
+    : sharedStorage && nextHome < originalHome ? t("workspaceStorageShrinkUnavailable") : undefined;
   const temporaryError = parsedTemporary === null ? t("shrinkErrorInvalid") : undefined;
   const homeFitWarning = !homeError && exceedsUsageFloor(liveUsage?.persistent_storage?.used_bytes, originalHome, nextHome);
   const temporaryFitWarning = !temporaryError && exceedsUsageFloor(liveUsage?.temporary_storage?.used_bytes, originalTemporary, nextTemporary);
@@ -107,7 +111,7 @@ export function WorkspaceStorageSettings({
   const canSetTemporary = stopped && canManage && !workspace.scratch_volume_binding;
   const shrinkHome = homeChanged && nextHome < originalHome;
   const shrinkTemporary = temporaryChanged && nextTemporary < originalTemporary && !canSetTemporary;
-  const canShrinkInPlace = canShrink && !moveTo && (shrinkHome || shrinkTemporary) && eligible && !recovering;
+  const canShrinkInPlace = canStartShrink && !moveTo && (shrinkHome || shrinkTemporary) && eligible && !recovering;
   const request: Pick<StorageShrinkRequest, "home_gib" | "temporary_storage_gib"> = {
     ...(homeChanged ? { home_gib: nextHome } : {}),
     ...(temporaryChanged ? { temporary_storage_gib: nextTemporary } : {}),
@@ -233,7 +237,7 @@ export function WorkspaceStorageSettings({
     { label: t(sharedSource ? "workspaceStorage" : "homeStorage"), volume: operation.home },
     ...(sharedSource ? [] : [{ label: t("temporaryStorage"), volume: operation.temporary }]),
   ].filter(({ volume }) => volume.target_gib !== null) : [];
-  const homeFieldDisabled = busy || recovering || !eligible || (!canShrink && !canManage);
+  const homeFieldDisabled = busy || recovering || !eligible || (!canStartShrink && !canManage);
   const temporaryFieldDisabled = busy || recovering || !eligible || (!canShrink && !canManage);
   const manualHosts = new Set(workspace.automatic_excluded_hosts);
   const workspacePools = nodePools.map((pool) => {
@@ -245,7 +249,7 @@ export function WorkspaceStorageSettings({
 
   return <section className={styles.dialogSection} aria-label={t("workspaceStorageSettings")}>
     <Text weight="semibold">{t("workspaceStorageSettings")}</Text>
-    {canMove && <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus} nodesOnly={!canManage}
+    {(canStartMove || canSaveLocation) && <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus} nodesOnly={!canManage}
       placement={placement} value={locationDraft} disabled={busy || recovering || !eligible}
       onChange={setLocation} onRetry={onNodePoolsRetry} />}
     <div className={styles.formGrid}>
@@ -269,6 +273,7 @@ export function WorkspaceStorageSettings({
       {" · "}{t("workspaceMoveCutoverHint")}
     </Caption1>}
     {canManage && ready && locationChanged && !moveTo && <Caption1>{t("workspaceLocationChangeHelp")}</Caption1>}
+    {sharedStorage && canSaveLocation && locationChanged && <Caption1>{t("workspaceLocationWithoutMove")}</Caption1>}
     {canShrinkInPlace && <>
       <Caption1>{t("shrinkStorageDowntime")}</Caption1>
       <Checkbox checked={reclaimSource} label={t("shrinkStorageAutoReclaim")} disabled={changeDisabled}
@@ -282,7 +287,7 @@ export function WorkspaceStorageSettings({
         {t("workspaceMoveClearTarget")}
       </Button>}
       {!moveTo && <>
-        {canManage && stopped && locationChanged && <Button disabled={changeDisabled} onClick={() => void perform(async () => {
+        {canSaveLocation && locationChanged && <Button disabled={changeDisabled} onClick={() => void perform(async () => {
           const updated = await api.updateWorkspacePlacement(workspace.id, { ...locationDraft, expected_generation: expectedGeneration });
           onUpdated(updated);
           setLocation(undefined);
@@ -331,7 +336,7 @@ export function WorkspaceStorageSettings({
         onClick={() => setRollbackId(operation.id)}>{t("workspaceMoveRollback")}</Button>}
     </div>}
     {movePaused && operation?.switched && <Caption1>{t("workspaceMoveSwitchedContinueHint")}</Caption1>}
-    {operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && mayManageOperation && <Button appearance="subtle" disabled={busy}
+    {operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && !sharedStorage && mayManageOperation && <Button appearance="subtle" disabled={busy}
       onClick={() => editFailedRequest(operation)}>{t("workspaceEditFailedStorageRequest")}</Button>}
     {mayResume && operation && <Button disabled={busy} onClick={() => void perform(async () => {
       setOperation(await api.retryStorageShrinkResume(workspace.id, operation.id));

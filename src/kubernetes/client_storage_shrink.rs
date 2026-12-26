@@ -942,6 +942,18 @@ impl KubernetesCoordinator {
         {
             return Err("Home target is not smaller than actual source capacity".to_owned());
         }
+        if workspace.template.storage_policy.temporary_storage_gib == 0
+            && operation.request.shared_source()
+        {
+            // Dynamic single-volume workspaces have no scratch PVC. Pin the
+            // same observed source for both roles; project adoption checks
+            // both requested UIDs against it before any copy or stop.
+            if operation.temporary.source.is_none() {
+                operation.temporary.source = Some(home.clone());
+                operation.temporary.source_volume = operation.home.source_volume.clone();
+            }
+            return Ok(transfer);
+        }
         if operation.temporary.source.is_none() {
             self.discover_scratch_source(workspace, operation).await?;
         }
