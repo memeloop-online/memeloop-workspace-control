@@ -34,8 +34,13 @@ backed by ttyd:
 
 1. The client requests a short-lived, single-use ticket with
    `POST /api/v1/workspaces/{workspace_id}/web-shell-tickets`.
-2. The browser connects to the workspace's ttyd endpoint, which validates the
-   ticket against the control plane's internal authorization endpoint.
+2. The browser loads the terminal page. The gateway checks the ticket with
+   the control plane when the browser opens the WebSocket, consuming it once.
+
+With the MWC ttyd image, the first connection starts ttyd on demand. Each
+terminal opens its own SSH session. Closing one tab leaves the others running;
+ttyd exits shortly after the last connection closes. Opening a new terminal
+does not restart the workspace or interrupt port mappings.
 
 The hop into the workspace uses mutual TLS; the ttyd server build validates
 client certificates, so only the platform proxy can reach the shell upstream.

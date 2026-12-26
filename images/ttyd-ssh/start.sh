@@ -2,7 +2,7 @@
 set -eu
 
 # Kubernetes invokes this wrapper only when the HTTP proxy is configured.
-# The image's default entrypoint remains stock ttyd.
+# Keep supervising the listener across Web Shell sessions.
 routes_revision=$(readlink /etc/mwc-http-routes/..data 2>/dev/null || true)
 nginx -t -q -c /etc/mwc-http-proxy.conf
 nginx -c /etc/mwc-http-proxy.conf -g 'daemon off;' &
