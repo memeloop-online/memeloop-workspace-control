@@ -17,6 +17,7 @@ fn update(workspace: &Workspace, cpu_millis: u64) -> WorkspaceSettingsUpdate {
         memory_mib: workspace.template.resources.memory_mib,
         gpu_count: workspace.template.resources.gpu_count,
         buildkit: None,
+        buildkit_on_start: None,
         expected_generation: workspace.generation,
         allow_live_memory_increase: false,
         actor_user_id: workspace.owner_id,
@@ -175,6 +176,12 @@ async fn exercise(database: Database) {
     ));
     assert_eq!(database.get_workspace(ready.id).await.unwrap(), renamed);
     assert_eq!(database.job_counts().await.unwrap().pending, jobs);
+    let mut scheduled = update(&renamed, 1_000);
+    scheduled.buildkit_on_start = Some(!renamed.template.buildkit);
+    database
+        .update_workspace_settings(ready.id, scheduled)
+        .await
+        .unwrap();
     let mut extra_memory = update(&renamed, 1_000);
     extra_memory.allow_live_memory_increase = true;
     extra_memory.memory_mib = 3_072;
@@ -185,6 +192,11 @@ async fn exercise(database: Database) {
     assert_eq!(enlarged.state, WorkspaceState::Ready);
     assert_eq!(enlarged.generation, renamed.generation + 1);
     assert_eq!(enlarged.template.resources.memory_mib, 3_072);
+    assert_eq!(enlarged.template.buildkit, renamed.template.buildkit);
+    assert_eq!(
+        enlarged.template.buildkit_on_start,
+        Some(!renamed.template.buildkit)
+    );
     assert_eq!(
         enlarged.template.pod_requests,
         renamed.template.pod_requests
@@ -377,6 +389,77 @@ async fn exercise(database: Database) {
         .await
         .unwrap();
     assert_eq!(starting.template, switched.template);
+    exercise_buildkit_on_start(&database, starting).await;
+}
+
+async fn exercise_buildkit_on_start(database: &Database, starting: Workspace) {
+    let id = starting.id;
+    let actor = starting.owner_id;
+    let ready = database
+        .record_workspace_observation(
+            id,
+            starting.generation,
+            WorkspaceObservation::Ready,
+            actor,
+            27,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let jobs = database.job_counts().await.unwrap().pending;
+    let active = ready.template.buildkit;
+    let cpu = ready.template.resources.cpu_millis;
+    let schedule = |value| WorkspaceSettingsUpdate {
+        buildkit_on_start: Some(value),
+        ..update(&ready, cpu)
+    };
+    for desired in [!active, active, !active] {
+        let saved = database
+            .update_workspace_settings(id, schedule(desired))
+            .await
+            .unwrap();
+        assert_eq!(saved.generation, ready.generation);
+        assert_eq!(saved.template.buildkit, active);
+        assert_eq!(
+            saved.template.buildkit_on_start,
+            (desired != active).then_some(desired)
+        );
+        assert_eq!(database.get_workspace(id).await.unwrap(), saved);
+    }
+    let mut rename = update(&ready, cpu);
+    rename.name = "Keep pending setting".into();
+    let renamed = database
+        .update_workspace_settings(id, rename)
+        .await
+        .unwrap();
+    assert_eq!(renamed.template.buildkit_on_start, Some(!active));
+    assert_eq!(database.job_counts().await.unwrap().pending, jobs);
+    let stopping = database
+        .request_workspace_action(id, WorkspaceAction::Stop, actor, 28)
+        .await
+        .unwrap();
+    let stopped = database
+        .record_workspace_observation(
+            id,
+            stopping.generation,
+            WorkspaceObservation::Stopped,
+            actor,
+            29,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stopped.template.buildkit, active);
+    assert_eq!(stopped.template.buildkit_on_start, Some(!active));
+    let next = database
+        .request_workspace_action(id, WorkspaceAction::Start, actor, 30)
+        .await
+        .unwrap();
+    assert_eq!(next.generation, stopped.generation + 1);
+    assert_eq!(next.template.buildkit, !active);
+    assert_eq!(next.template.buildkit_on_start, None);
+    assert_eq!(database.get_workspace(id).await.unwrap(), next);
+    assert!(!snapshot(database, id).await.contains("buildkit_on_start"));
 }
 
 #[tokio::test]

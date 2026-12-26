@@ -6,19 +6,24 @@ use super::{
     workspace_store::{decode_postgres, decode_sqlite, select_workspace_sql},
 };
 use crate::{
-    templates::WorkspaceTemplateDocument,
+    templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::{Workspace, WorkspaceState},
 };
 
 pub(crate) const LIVE_MEMORY_INCREASE: &str = "memory_limit_increase";
+
+#[cfg(test)]
+mod tests;
 
 pub struct WorkspaceSettingsUpdate {
     pub name: String,
     pub cpu_millis: u64,
     pub memory_mib: u64,
     pub gpu_count: u32,
-    /// None preserves the current BuildKit setting.
+    /// Immediate setting for a stopped workspace.
     pub buildkit: Option<bool>,
+    /// None preserves an existing choice unless an immediate setting supersedes it.
+    pub buildkit_on_start: Option<bool>,
     pub expected_generation: u64,
     pub allow_live_memory_increase: bool,
     pub actor_user_id: Uuid,
@@ -101,7 +106,7 @@ async fn update_sqlite(
     sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'workspace.settings_updated', ?6, ?7)")
         .bind(Uuid::now_v7().to_string()).bind(installation_id.as_str()).bind(update.actor_user_id.to_string())
         .bind(workspace.organization_id.to_string()).bind(workspace_id.to_string())
-        .bind(serde_json::json!({"name":workspace.name,"resources":workspace.template.resources,"buildkit":workspace.template.buildkit,"generation":workspace.generation}).to_string())
+        .bind(settings_audit(&workspace))
         .bind(update.now).execute(&mut *tx).await?;
     super::workspace_events::insert_sqlite(
         &mut tx,
@@ -164,7 +169,7 @@ async fn update_postgres(
     sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1, $2, $3, $4, $5, 'workspace.settings_updated', $6, $7)")
         .bind(Uuid::now_v7().to_string()).bind(installation_id.as_str()).bind(update.actor_user_id.to_string())
         .bind(workspace.organization_id.to_string()).bind(workspace_id.to_string())
-        .bind(serde_json::json!({"name":workspace.name,"resources":workspace.template.resources,"buildkit":workspace.template.buildkit,"generation":workspace.generation}).to_string())
+        .bind(settings_audit(&workspace))
         .bind(update.now).execute(&mut *tx).await?;
     super::workspace_events::insert_postgres(
         &mut tx,
@@ -199,11 +204,17 @@ fn apply(
     resources.cpu_millis = update.cpu_millis;
     resources.memory_mib = update.memory_mib;
     resources.gpu_count = update.gpu_count;
-    let buildkit = update.buildkit.unwrap_or(workspace.template.buildkit);
-    let buildkit_changed = buildkit != workspace.template.buildkit;
-    if buildkit_changed && workspace.state != WorkspaceState::Stopped {
-        return Err(StorageError::WorkspaceSettingsUpdateConflict);
-    }
+    let mut snapshot = WorkspaceTemplateDocument::parse(snapshot_yaml)
+        .map_err(|_| StorageError::InvalidWorkspace)?;
+    snapshot.spec.resources = resources;
+    apply_buildkit(
+        &mut snapshot.spec,
+        workspace.state,
+        update.buildkit,
+        update.buildkit_on_start,
+    )?;
+    // Only the effective setting affects this generation's Pod.
+    let buildkit_changed = snapshot.spec.buildkit != workspace.template.buildkit;
     let previous = workspace.template.resources;
     let resources_changed = resources != previous;
     let job_reason = if !resources_changed && !buildkit_changed {
@@ -219,14 +230,10 @@ fn apply(
     } else {
         return Err(StorageError::WorkspaceSettingsUpdateConflict);
     };
-    let mut snapshot = WorkspaceTemplateDocument::parse(snapshot_yaml)
+    let yaml = snapshot
+        .to_yaml()
         .map_err(|_| StorageError::InvalidWorkspace)?;
-    snapshot.spec.resources = resources;
-    snapshot.spec.buildkit = buildkit;
-    snapshot
-        .validate()
-        .map_err(|_| StorageError::InvalidWorkspace)?;
-    workspace.template = snapshot.spec.clone();
+    workspace.template = snapshot.spec;
     workspace.name = name.to_owned();
     if job_reason.is_some() {
         workspace.generation = workspace
@@ -236,12 +243,54 @@ fn apply(
     }
     workspace.updated_at = update.now;
     Ok(WorkspaceSettingsMutation {
-        yaml: snapshot
-            .to_yaml()
-            .map_err(|_| StorageError::InvalidWorkspace)?,
+        yaml,
         job_reason,
         resources_changed,
     })
+}
+
+fn apply_buildkit(
+    spec: &mut WorkspaceTemplateSpec,
+    state: WorkspaceState,
+    immediate: Option<bool>,
+    on_start: Option<bool>,
+) -> Result<(), StorageError> {
+    if matches!((immediate, on_start), (Some(a), Some(b)) if a != b) {
+        return Err(StorageError::WorkspaceSettingsUpdateConflict);
+    }
+    if state == WorkspaceState::Stopped {
+        if let Some(enabled) = immediate.or(on_start) {
+            spec.buildkit = enabled;
+            spec.buildkit_on_start = None;
+        }
+        return Ok(());
+    }
+    if immediate.is_some_and(|enabled| enabled != spec.buildkit) {
+        return Err(StorageError::WorkspaceSettingsUpdateConflict);
+    }
+    if let Some(enabled) = on_start {
+        if enabled != spec.buildkit {
+            let mut future = spec.clone();
+            future.buildkit = enabled;
+            future.buildkit_on_start = None;
+            future
+                .validate()
+                .map_err(|_| StorageError::InvalidWorkspace)?;
+        }
+        spec.buildkit_on_start = (enabled != spec.buildkit).then_some(enabled);
+    }
+    Ok(())
+}
+
+fn settings_audit(workspace: &Workspace) -> String {
+    serde_json::json!({
+        "name": workspace.name,
+        "resources": workspace.template.resources,
+        "buildkit": workspace.template.buildkit,
+        "buildkit_on_start": workspace.template.buildkit_on_start,
+        "generation": workspace.generation,
+    })
+    .to_string()
 }
 
 struct WorkspaceSettingsMutation {

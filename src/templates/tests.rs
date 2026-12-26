@@ -54,9 +54,40 @@ spec:
     temporary_storage_gib: 30
 "#;
     let document = WorkspaceTemplateDocument::parse(yaml).unwrap();
+    assert_eq!(document.spec.buildkit_on_start, None);
     assert_eq!(document.spec.storage_policy.temporary_storage_gib, 30);
     assert!(!document.spec.storage_policy.use_longhorn);
     assert_eq!(document.spec.placement, WorkspacePlacement::default());
+}
+
+#[test]
+fn next_start_buildkit_round_trips_only_in_workspace_snapshots() {
+    let mut document = WorkspaceTemplateDocument::new(
+        "development",
+        WorkspaceTemplateSpec::standard(
+            "registry.example/dev:latest",
+            AccessMode::Internal,
+            Resources {
+                cpu_millis: 1_000,
+                memory_mib: 1_024,
+                gpu_count: 0,
+                disk_gib: 20,
+            },
+        ),
+    );
+    let yaml = document.to_yaml().unwrap();
+    assert!(!yaml.contains("buildkit_on_start"));
+    WorkspaceTemplateDocument::parse_catalog(&yaml).unwrap();
+    for next in [false, true] {
+        document.spec.buildkit = !next;
+        document.spec.buildkit_on_start = Some(next);
+        let snapshot = document.to_yaml().unwrap();
+        assert_eq!(
+            WorkspaceTemplateDocument::parse(&snapshot).unwrap(),
+            document
+        );
+        assert!(WorkspaceTemplateDocument::parse_catalog(&snapshot).is_err());
+    }
 }
 
 #[test]

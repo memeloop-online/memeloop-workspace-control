@@ -323,6 +323,8 @@ export interface Workspace {
   workspace_user: string;
   workspace_home: string;
   buildkit: boolean;
+  /** Saved choice for the next start from stopped; absent on older servers. */
+  buildkit_on_start?: boolean | null;
   restricted_ssh?: boolean;
   storage_policy: WorkspaceStoragePolicy;
   cluster_access: boolean;
