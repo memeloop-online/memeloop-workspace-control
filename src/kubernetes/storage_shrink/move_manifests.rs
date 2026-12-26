@@ -291,7 +291,7 @@ fn render_pod<'a>(
     let mut container = json!({
         "name":"migrate", "image":plan.image, "command":["/usr/bin/python3","-I",format!("/usr/local/lib/mwc/{script}")], "args":args,
         "securityContext":{"allowPrivilegeEscalation":false,"privileged":false,"readOnlyRootFilesystem":true,"capabilities":{"drop":["ALL"],"add":["CHOWN","DAC_OVERRIDE","FOWNER","FSETID"]}},
-        "resources":{"requests":{"cpu":"100m","memory":"128Mi"},"limits":{"cpu":"1000m","memory":"512Mi"}},
+        "resources":{"requests":{"cpu":"100m","memory":"128Mi"}},
         "terminationMessagePolicy":"File", "volumeMounts":mounts
     });
     let mut env = Vec::new();

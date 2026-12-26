@@ -155,6 +155,9 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
             assert!(!enabled(&final_pod, "MWC_MOVE_SEED"));
             assert!(enabled(&final_pod, "MWC_DELTA_QUICK"));
             let spec = pod.spec.as_ref().unwrap();
+            let resources = spec.containers[0].resources.as_ref().unwrap();
+            assert!(resources.requests.is_some());
+            assert!(resources.limits.is_none());
             let args = spec.containers[0].args.as_ref().unwrap();
             assert_eq!(args[3], clone.claim_uid);
             assert_eq!(args[4], "shared-uid");
