@@ -64,12 +64,20 @@ spec:
     - domain:
         # The suffix is shared with other services; only reserved p-* mapping hosts use this auth policy.
         - {{ printf "*.%s" .Values.public.portMappingDomain | quote }}
+        {{- with .Values.public.portMappingTransitionDomain }}
+        - {{ printf "*.%s" . | quote }}
+        {{- end }}
       config:
         match_type: blacklist
         match_list:
           - match_rule_domain: {{ printf "p-*.%s" .Values.public.portMappingDomain | quote }}
             match_rule_path: /
             match_rule_type: prefix
+          {{- with .Values.public.portMappingTransitionDomain }}
+          - match_rule_domain: {{ printf "p-*.%s" . | quote }}
+            match_rule_path: /
+            match_rule_type: prefix
+          {{- end }}
         failure_mode_allow: false
         status_on_error: 503
         http_service:

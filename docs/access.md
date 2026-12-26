@@ -64,8 +64,10 @@ How it works:
   a link in a fresh browser takes you to MWC for sign-in and access checks,
   then returns to the mapped path and query. The gateway forwards `Accept`
   and Fetch Metadata to distinguish page navigation from API requests.
-- Each mapping receives a dedicated hostname
-  `p-<subdomain>.<portMappingDomain>`, routed by the Higress gateway to a
+- Each mapping receives a dedicated hostname under the MWC console domain.
+  For `https://workspace.example.com`, set `public.portMappingDomain` to
+  `workspace.example.com`. A mapping with subdomain `preview` opens at
+  `https://p-preview.workspace.example.com`. Higress routes it to a
   ClusterIP Service in front of the workspace. Mappings never use NodePort or
   hostPort.
 - The one-time launch URL performs a single browser exchange and then sets a
@@ -76,3 +78,19 @@ How it works:
   certificate configured centrally in the Higress `credentialConfig` (with
   `fallbackForInvalidSecret`). Certificate private keys are never copied into
   workspace namespaces.
+
+When changing the domain, provision DNS and TLS for the new wildcard first.
+For example, `*.example.com` does not cover `p-preview.workspace.example.com`.
+The API serves one suffix. First set `public.portMappingTransitionDomain`
+to the new suffix and confirm gateway authorization covers both domains.
+Then swap `public.portMappingDomain` and `public.portMappingTransitionDomain`
+so the old routes remain protected during the transition.
+The old hosts may return 401 once the API uses the new suffix.
+After updating the console configuration, refresh each running workspace's
+routes by saving one user-managed mapping with its existing settings.
+If all mappings are managed by the desktop template, restart the workspace
+at a convenient time. Stopped workspaces refresh on their next start.
+Check that the API's
+`https_url` and the Ingress host agree and that a fresh browser must sign in.
+Retire old routes before clearing `public.portMappingTransitionDomain`. A bookmark
+redirect, if needed, should match only the previously assigned hosts.

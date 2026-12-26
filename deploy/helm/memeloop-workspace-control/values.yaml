@@ -122,8 +122,12 @@ public:
   apiDomain: ""
   webShellDomain: ""
   webShellOrigin: ""
-  # DNS suffix for p-<mapping-subdomain>.<suffix>. It requires wildcard DNS/TLS.
+  # Use the console host (e.g. workspace.example.com) for p-preview.workspace.example.com.
+  # Provision wildcard DNS/TLS for *.workspace.example.com before enabling mappings.
   portMappingDomain: ""
+  # During a domain change, also require gateway authorization on this suffix.
+  # This does not issue links or grant access on the additional domain.
+  portMappingTransitionDomain: ""
 
 higress:
   namespace: higress-system
