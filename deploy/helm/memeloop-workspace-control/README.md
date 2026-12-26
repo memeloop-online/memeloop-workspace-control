@@ -151,10 +151,18 @@ and `public.apiDomain` is set, the chart sets `MWC_PORT_LOGIN_ORIGIN` to
 
 With `public.portMappingDomain` set and `serviceAccount.rbacScope: cluster`
 (the default scope), workspaces can manage their own port mappings through
-the `mwc-<installationId>-workspace-ports` ClusterIP Service. Its TCP 8082
-listener accepts traffic only from this installation's workspace Pods in the
-same namespace. The controller gains `create` on `tokenreviews` for this API.
+the `mwc-<installationId>-workspace-ports` ClusterIP Service. By default its
+TCP 8082 listener requires the source IP of the authenticated workspace Pod.
+The controller gains `create` on `tokenreviews` for this API.
 No public route or workspace cluster access is required for the listener.
+
+If the cluster rewrites the source to the workspace node IP, set
+`workspace.portApiSnatIPs` to the affected node IPs (e.g. `["192.0.2.10"]`;
+default `[]`). The chart allows those individual addresses only on TCP 8082
+and passes the same list to the controller. The peer must match the live,
+token-bound Pod's `status.hostIP` and the Pod must have an assigned IP.
+Sources sharing a node IP are distinguished only by the short-lived
+`mwc-workspace-ports` token. Leave the list empty when Pod IPs are preserved.
 
 ## Workspace networking
 

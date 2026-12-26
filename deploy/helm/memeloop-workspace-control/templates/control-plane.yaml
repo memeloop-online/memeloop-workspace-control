@@ -196,6 +196,10 @@ spec:
             {{- with include "mwc.workspacePortService" . }}
             - name: MWC_WORKSPACE_PORT_API
               value: "http://{{ . }}.{{ $.Release.Namespace }}.svc:8082/api/v1/self/port-mappings"
+            {{- with $.Values.workspace.portApiSnatIPs }}
+            - name: MWC_WORKSPACE_PORT_API_SNAT_IPS_JSON
+              value: {{ . | toJson | quote }}
+            {{- end }}
             {{- end }}
             {{- if .Values.workspace.storageClassName }}
             - name: MWC_STORAGE_CLASS_NAME

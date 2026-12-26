@@ -89,8 +89,11 @@ function renderPublic(overrides: string) {
   ], { encoding: "utf8" }));
 }
 
-const noMappings = renderPublic("public.portMappingDomain=");
-const namespaced = renderPublic("serviceAccount.rbacScope=namespace,workspace.clusterAccess=false");
+const snatIPs = ["192.0.2.10", "2001:db8::1"];
+const snat = `workspace.portApiSnatIPs={${snatIPs.join(",")}}`;
+const withSnat = renderPublic(snat);
+const noMappings = renderPublic(`public.portMappingDomain=,${snat}`);
+const namespaced = renderPublic(`serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,${snat}`);
 for (const rendered of [noMappings, namespaced]) {
   assert.doesNotMatch(JSON.stringify(rendered), /MWC_WORKSPACE_PORT_API|workspace-ports|\b8082\b|tokenreviews/);
 }
@@ -99,6 +102,7 @@ const basePolicy = noMappings.find((doc) => doc.kind === "NetworkPolicy").spec;
 for (const [rendered, baseline] of [
   [enabled, noMappings],
   [disabled, noMappings],
+  [withSnat, noMappings],
   [renderPublic("workspace.clusterAccess=false"), renderPublic("workspace.clusterAccess=false,public.portMappingDomain=")],
 ]) {
   const baseRole = baseline.find((doc) => doc.kind === "ClusterRole");
@@ -119,6 +123,10 @@ for (const [rendered, baseline] of [
   assert.deepEqual(container.env.filter((entry) => entry.name === "MWC_WORKSPACE_PORT_API"), [{
     name: "MWC_WORKSPACE_PORT_API", value: `http://${serviceName}.${namespace}.svc:8082/api/v1/self/port-mappings`,
   }]);
+  assert.deepEqual(container.env.filter((entry) => entry.name === "MWC_WORKSPACE_PORT_API_SNAT_IPS_JSON"),
+    rendered === withSnat ? [{ name: "MWC_WORKSPACE_PORT_API_SNAT_IPS_JSON", value: JSON.stringify(snatIPs) }] : []);
+  const nodePeers = rendered === withSnat
+    ? [{ ipBlock: { cidr: "192.0.2.10/32" } }, { ipBlock: { cidr: "2001:db8::1/128" } }] : [];
   const other = rendered.filter((doc) => doc !== service &&
     (["Service", "Ingress", "WasmPlugin"].includes(doc.kind) || doc.kind.endsWith("Route")));
   assert.doesNotMatch(JSON.stringify(other), /workspace-ports|\b8082\b|\/api\/v1\/self\/port-mappings/);
@@ -133,7 +141,7 @@ for (const [rendered, baseline] of [
           "workspace.memeloop.dev/owner-installation": "public-a",
         },
         matchExpressions: [{ key: "workspace.memeloop.dev/workspace-id", operator: "Exists" }],
-      } }],
+      } }, ...nodePeers],
       ports: [{ protocol: "TCP", port: 8082 }],
     }],
   }]);
