@@ -23,7 +23,16 @@ function item(id, state) {
 
 test("workspace settings and mapping editing retain drafts, stable addresses and current generations", { timeout: 120_000 }, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
-  const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped")];
+  const dynamic = item("dynamic-volume", "stopped");
+  dynamic.workspace.storage_policy.temporary_storage_gib = 0;
+  const shared = item("shared-volume", "stopped");
+  const claim = { namespace: "fixture", claim_name: "shared", claim_uid: "new", capacity_gib: 30 };
+  shared.workspace.resources.disk_gib = claim.capacity_gib;
+  shared.workspace.storage_policy.temporary_storage_gib = claim.capacity_gib;
+  shared.workspace.home_volume_binding = claim;
+  shared.workspace.scratch_volume_binding = claim;
+  const movedVolume = { source: { ...claim, claim_name: "previous", claim_uid: "old" }, destination: claim, target_gib: 30, used_bytes: null, verified: true };
+  const workspaces = [item("ready-workspace", "ready"), item("stopped-workspace", "stopped"), dynamic, shared];
   const moving = {
     id: "real-copy-during-queued-phase",
     workspace_id: "ready-workspace",
@@ -75,6 +84,10 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         }
         else if (/^\/api\/v1\/workspaces\/[^/]+\/storage-shrink$/.test(path)) {
           if (path.includes("/ready-workspace/") && moveStarted) body = moving;
+          else if (path.includes("/dynamic-volume/")) body = null;
+          else if (path.includes("/shared-volume/")) body = {
+            phase: "completed", request: moving.request, home: movedVolume, temporary: movedVolume,
+          };
           else {
             status = 503;
             body = { error: { code: "service_unavailable", message: "optional migration details unavailable" } };
@@ -92,7 +105,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available", node_name: "source-worker" },
         }];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
-        else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 2, state_counts: { ready: 1, stopped: 1 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 2, eligible_workspaces: 1, template_label_coverage: "complete" } };
+        else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 4, state_counts: { ready: 1, stopped: 3 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 4, eligible_workspaces: 1, template_label_coverage: "complete" } };
         else if (path === "/api/v1/templates") body = [{ id: "fixture-template", name: "Fixture", enabled: true, placement: currentPlacement }];
         else if (path === "/api/v1/node-pools") body = [
           { name: "default", display_name: "Default", selectable: true, nodes: [] },
@@ -183,6 +196,24 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await stoppedSummary.getByText(messages.persistentDisk, { exact: true }).waitFor();
     await stoppedSummary.getByText(/20 GiB/).waitFor();
     await stoppedSummary.getByText(messages.temporaryStorageReleased, { exact: true }).waitFor();
+    for (const { workspace } of [dynamic, shared]) {
+      const card = page.getByRole("article", { name: workspace.name, exact: true });
+      const size = String(workspace.resources.disk_gib);
+      await card.getByText(messages.workspaceStorage, { exact: true }).waitFor();
+      await card.getByText(`${size} GiB`, { exact: true }).waitFor();
+      assert.equal(await card.getByText("0 GiB", { exact: true }).count(), 0);
+      assert.equal(await card.getByText(messages.temporaryStorage, { exact: true }).count(), 0);
+      await card.getByRole("button", { name: messages.editParameters, exact: true }).click();
+      const settings = page.getByRole("dialog");
+      assert.equal(await settings.getByLabel(messages.workspaceStorageGiB, { exact: true }).inputValue(), size);
+      await settings.getByText(messages.workspaceStorageCurrent.replace("{{size}}", size), { exact: true }).waitFor();
+      assert.equal(await settings.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).count(), 0);
+      if (workspace === shared.workspace) {
+        await settings.getByText(`${messages.workspaceStorage} · 30 GiB`, { exact: true }).waitFor();
+        assert.equal(await settings.getByText(`${messages.temporaryStorage} · 30 GiB`, { exact: true }).count(), 0);
+      }
+      await settings.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+    }
     const readyActions = page.getByRole("group", { name: "ready-workspace", exact: true });
     await readyActions.getByRole("button", { name: messages.editParameters, exact: true }).click();
     let dialog = page.getByRole("dialog");
@@ -395,6 +426,8 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
       dialog.getByRole("button", { name: messages.workspaceMoveSubmit.replace("{{node}}", "test-worker"), exact: true }).click(),
     ]);
     await dialog.getByText(messages.workspaceMoveCopyingTemporary, { exact: true }).waitFor();
+    await dialog.getByText(`${messages.homeStorage} · 18 GiB`, { exact: true }).waitFor();
+    await dialog.getByText(`${messages.temporaryStorage} · 10 GiB`, { exact: true }).waitFor();
     await dialog.getByText(messages.workspaceMoveTransferred.replace("{{size}}", "3.0 GiB"), { exact: false }).waitFor();
     await dialog.getByText(messages.workspaceMoveToNode.replace("{{node}}", "test-worker"), { exact: true }).waitFor();
     await dialog.getByText(messages.workspaceMoveAvailable, { exact: true }).waitFor();

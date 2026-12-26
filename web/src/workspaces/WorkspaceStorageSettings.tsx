@@ -14,7 +14,7 @@ import {
   storageMovePaused, storageShrinkInFlight, storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
-import { sharedHomeScratchClaim } from "./workspaceStorage";
+import { sameStorageClaim, sharedHomeScratchClaim } from "./workspaceStorage";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -87,6 +87,8 @@ export function WorkspaceStorageSettings({
   const originalHome = workspace.resources.disk_gib;
   const originalTemporary = workspace.storage_policy.temporary_storage_gib;
   const sharedStorage = sharedHomeScratchClaim(workspace);
+  const homeLabel = t(sharedStorage ? "workspaceStorage" : "homeStorage");
+  const currentHome = t("workspaceStorageCurrent", { size: originalHome });
   const parsedHome = parseGiBTarget(home ?? "");
   // A shared claim has one capacity; the temporary volume is never adjusted on its own.
   const parsedTemporary = sharedStorage ? undefined : parseGiBTarget(temporary ?? "");
@@ -224,9 +226,12 @@ export function WorkspaceStorageSettings({
   const movePauseDisabled = disabled || writing;
   const mayReclaim = operation && (operation.request.move_to || runtimeUpgrade ? canManage : canShrink)
     && storageShrinkReclaimable(operation);
+  // Two independent sources may have moved to a single destination.
+  const sharedSource = operation && operation.home.target_gib !== null
+    && sameStorageClaim(operation.home.source, operation.temporary.source);
   const volumeDetails = operation ? [
-    { label: t("homeStorage"), volume: operation.home },
-    { label: t("temporaryStorage"), volume: operation.temporary },
+    { label: t(sharedSource ? "workspaceStorage" : "homeStorage"), volume: operation.home },
+    ...(sharedSource ? [] : [{ label: t("temporaryStorage"), volume: operation.temporary }]),
   ].filter(({ volume }) => volume.target_gib !== null) : [];
   const homeFieldDisabled = busy || recovering || !eligible || (!canShrink && !canManage);
   const temporaryFieldDisabled = busy || recovering || !eligible || (!canShrink && !canManage);
@@ -236,7 +241,7 @@ export function WorkspaceStorageSettings({
       .map((node) => ({ ...node, manual_only: node.manual_only || manualHosts.has(node.name) }));
     return { ...pool, nodes, selectable: nodes.length ? nodes.some((node) => !node.manual_only) : pool.selectable };
   });
-  const growthDisk = t(growth?.volume === "home" ? "homeStorage" : "temporaryStorage");
+  const growthDisk = growth?.volume === "home" ? homeLabel : t("temporaryStorage");
 
   return <section className={styles.dialogSection} aria-label={t("workspaceStorageSettings")}>
     <Text weight="semibold">{t("workspaceStorageSettings")}</Text>
@@ -246,7 +251,7 @@ export function WorkspaceStorageSettings({
     <div className={styles.formGrid}>
       <Field label={t(sharedStorage ? "workspaceStorageGiB" : "workspaceHomeStorageGiB")} validationState={homeError ? "error" : homeFitWarning ? "warning" : undefined}
         validationMessage={homeError ?? (homeFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
-        hint={`${t("workspaceStorageCurrent", { size: originalHome })} · ${t(sharedStorage ? "workspaceStorageSharedHelp" : "workspaceHomeStorageHelp")}`}>
+        hint={sharedStorage ? currentHome : `${currentHome} · ${t("workspaceHomeStorageHelp")}`}>
         <Input type="number" disabled={homeFieldDisabled} placeholder={String(originalHome)} value={home ?? String(originalHome)}
           contentAfter="GiB" onChange={(_, data) => setHome(data.value)} />
       </Field>
@@ -259,7 +264,7 @@ export function WorkspaceStorageSettings({
     </div>
     {moveTo && !recovering && <Caption1>
       {source && <>{source} → </>}{moveTo.node_name}
-      {homeChanged && <> · {t("homeStorage")} {originalHome} → {nextHome} GiB</>}
+      {homeChanged && <> · {homeLabel} {originalHome} → {nextHome} GiB</>}
       {temporaryChanged && <> · {t("temporaryStorage")} {originalTemporary} → {nextTemporary} GiB</>}
       {" · "}{t("workspaceMoveCutoverHint")}
     </Caption1>}
@@ -291,7 +296,7 @@ export function WorkspaceStorageSettings({
         {canShrinkInPlace && <Button disabled={changeDisabled || !valid}
           onClick={() => void perform(() => startMoveOrShrink(null))}>{t("shrinkStorageSubmit")}</Button>}
         {canManage && ready && homeChanged && nextHome > originalHome && <Button disabled={changeDisabled || Boolean(homeError)}
-          onClick={() => void perform(() => startGrowth("home"))}>{t("workspaceGrowHome")}</Button>}
+          onClick={() => void perform(() => startGrowth("home"))}>{t(sharedStorage ? "storageGrowthAction" : "workspaceGrowHome")}</Button>}
         {canManage && ready && temporaryChanged && nextTemporary > originalTemporary && <Button disabled={changeDisabled || Boolean(temporaryError)}
           onClick={() => void perform(() => startGrowth("temporary_storage"))}>{t("workspaceGrowTemporary")}</Button>}
       </>}

@@ -4,6 +4,12 @@ import { sharedHomeScratchClaim, storageDraftsAfterEdit, syncedHomeFromTotal, sy
 
 const binding = { namespace: "workspaces", claim_name: "claim-a", claim_uid: "uid-a", capacity_gib: 30 };
 
+test("dynamic volumes use the storage policy before any claims are bound", () => {
+  const unbound = { home_volume_binding: null, scratch_volume_binding: null };
+  assert.equal(sharedHomeScratchClaim({ ...unbound, storage_policy: { temporary_storage_gib: 0 } }), true);
+  assert.equal(sharedHomeScratchClaim({ ...unbound, storage_policy: { temporary_storage_gib: 10 } }), false);
+});
+
 test("home and scratch bound to the same claim count as shared storage", () => {
   assert.equal(sharedHomeScratchClaim({ home_volume_binding: binding, scratch_volume_binding: binding }), true);
   assert.equal(sharedHomeScratchClaim({ home_volume_binding: binding, scratch_volume_binding: { ...binding } }), true);

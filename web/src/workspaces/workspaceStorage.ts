@@ -1,12 +1,19 @@
 import type { WorkspaceHomeVolumeBinding } from "../types";
 
-/** True when the workspace Home and temporary volumes are bound to the same persistent volume claim. */
+/** Dynamic single-volume workspaces have no explicit claim bindings. */
 export function sharedHomeScratchClaim(workspace: {
+  storage_policy?: { temporary_storage_gib: number };
   home_volume_binding?: WorkspaceHomeVolumeBinding | null;
   scratch_volume_binding?: WorkspaceHomeVolumeBinding | null;
 }): boolean {
-  const home = workspace.home_volume_binding;
-  const scratch = workspace.scratch_volume_binding;
+  return workspace.storage_policy?.temporary_storage_gib === 0
+    || sameStorageClaim(workspace.home_volume_binding, workspace.scratch_volume_binding);
+}
+
+export function sameStorageClaim(
+  home: WorkspaceHomeVolumeBinding | null | undefined,
+  scratch: WorkspaceHomeVolumeBinding | null | undefined,
+): boolean {
   return home != null
     && scratch != null
     && home.namespace === scratch.namespace
