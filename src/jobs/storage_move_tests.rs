@@ -41,7 +41,27 @@ fn online_move() -> StorageShrinkOperation {
 }
 
 #[test]
-fn cutover_retries_only_transient_reads_with_a_deadline() {
+fn repair_reuses_the_same_destination_once_per_transfer_phase() {
+    let mut operation = online_move();
+    operation
+        .helper_pod_uids
+        .insert("helper".into(), "pinned".into());
+    operation.phase = StorageShrinkPhase::Queued;
+    assert!(can_repair_delta(&operation, &json!({})));
+    let seed_repaired = json!({"repaired_delta": "queued"});
+    assert!(!can_repair_delta(&operation, &seed_repaired));
+    operation.phase = StorageShrinkPhase::Copying;
+    assert!(can_repair_delta(&operation, &seed_repaired));
+    assert!(!can_repair_delta(
+        &operation,
+        &json!({"repaired_delta":"copying"})
+    ));
+    operation.phase = StorageShrinkPhase::Switching;
+    assert!(!can_repair_delta(&operation, &json!({})));
+}
+
+#[test]
+fn cutover_retries_only_transient_reads_inline() {
     let mut operation = online_move();
     let status = |code: u16| {
         kube::Error::Api(Box::new(
@@ -232,7 +252,6 @@ async fn transient_stop_and_switch_reads_keep_the_original_cutover_window() {
     assert!(operation.error.is_none());
     assert_eq!(operation.updated_at, 100);
     assert_eq!(operation.move_cutover_deadline, Some(700));
-    assert!(operation.move_cutover_expired(700));
 
     operation.resume = false;
     operation.move_cutover_deadline = None;

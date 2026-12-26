@@ -316,6 +316,13 @@ export class ApiClient {
     });
   }
 
+  /** Resume a paused storage migration, or roll it back before cutover. */
+  recoverStorageMove(workspaceId: string, operationId: string, rollback: boolean): Promise<StorageShrinkOperation> {
+    return this.request(`/api/v1/workspaces/${workspaceId}/storage-shrink/recover`, {
+      method: "POST", body: JSON.stringify({ operation_id: operationId, rollback }), idempotent: true,
+    });
+  }
+
   audit(organizationId: string | undefined, options: { limit?: number; offset?: number; action?: string; actor?: string; workspace?: string; q?: string } = {}): Promise<AuditPage> {
     const query = new URLSearchParams();
     if (organizationId) query.set("organization_id", organizationId);

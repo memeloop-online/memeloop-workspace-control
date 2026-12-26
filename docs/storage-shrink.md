@@ -104,11 +104,8 @@ A move of a running TopoLVM workspace seeds the destination from independent
 Home and temporary volume clones while the workspace keeps running. The seed
 does not authorize cutover. After the source stops and releases its original
 claims, the controller updates both destination volumes from those original
-claims. It exchanges bindings only if all selected volumes pass verification
-within the same ten-minute cutover window. If the window expires, the controller
-starts the workspace on its original volumes and cleans unused replacements
-afterwards. This limits when a cutover may occur; it cannot guarantee when an
-unavailable cluster will let the source start.
+claims. It exchanges bindings only after all selected volumes pass verification.
+A slow transfer can continue past ten minutes without discarding its progress.
 
 Existing workspaces with two explicit bindings pointing to the same source
 volume can use a Home-only project move with `discard_temporary: true`.
@@ -157,14 +154,15 @@ remain allocated while the product claims to have freed space.
 
 ## Failures and recovery
 
-Copy/checksum failures never exchange bindings. Cleanup removes helper Pods and
-their NetworkPolicy before releasing the operation guard. Before switching, a
-failed migration restores source bindings. A previously running cross-node move
-requests a start on those original volumes; an originally stopped workspace
-stays stopped. Preflight failures clean up without changing its original state.
-After switching, a recovery failure stops on the verified replacements and keeps
-both replacements and originals: it does not throw away writes made on a new
-volume by silently reverting to an older copy.
+For a cross-node move, the worker retries from the recorded phase. If retries
+run out, the move pauses with an error, retaining the source, destination and
+operation lock. A workspace already stopped for cutover stays offline.
+After fixing the cause, use **Continue migration** or POST to
+`/api/v1/workspaces/{workspace_id}/storage-shrink/recover` with
+`{"operation_id":"…","rollback":false}`. This reuses the same operation.
+Before switching, an explicit rollback (`rollback:true`) abandons the move
+and restores the original workspace state. After switching, resume on the
+destination to preserve new writes.
 
 Reclamation failures return to `completed` with an error and leave the recovered
 workspace running. Confirmation may be retried safely even if one old claim has

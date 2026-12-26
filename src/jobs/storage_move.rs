@@ -3,7 +3,52 @@ use crate::kubernetes::KubernetesCoordinator;
 
 const LIVE_CUTOVER_SECONDS: i64 = 10 * 60;
 
+pub(super) fn can_repair_delta(
+    operation: &StorageShrinkOperation,
+    payload: &serde_json::Value,
+) -> bool {
+    operation.request.move_to.is_some()
+        && !operation.switched
+        && operation.block_transfer.is_none()
+        && payload["reset_delta"] != true
+        && !operation.helper_pod_uids.is_empty()
+        && (operation.phase == StorageShrinkPhase::Copying
+            || (operation.phase == StorageShrinkPhase::Queued && !operation.move_seed_complete))
+        && payload["repaired_delta"] != serde_json::json!(operation.phase)
+}
+
 impl WorkspaceReconcileHandler {
+    pub(super) async fn reset_delta_helpers(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+        job: &ClaimedJob,
+    ) -> Result<(), JobHandlerError> {
+        if !operation.helper_pod_uids.is_empty() {
+            if !self
+                .coordinator
+                .remove_shrink_helpers(workspace, operation)
+                .await
+                .map_err(job_error)?
+            {
+                return pending("waiting for failed transfer helpers to unmount");
+            }
+            operation.helper_pod_uids.clear();
+            self.database
+                .save_storage_shrink(operation, ShrinkWorkspaceUpdate::None)
+                .await
+                .map_err(job_error)?;
+        }
+        let mut payload = job.payload.clone();
+        payload["reset_delta"] = false.into();
+        payload["repaired_delta"] = serde_json::json!(operation.phase);
+        Err(JobHandlerError::PendingWithCheckpoint {
+            message: "resuming the transfer with the existing destination".into(),
+            payload,
+            short_retry: true,
+        })
+    }
+
     async fn provision_move_destinations(
         &self,
         workspace: &Workspace,

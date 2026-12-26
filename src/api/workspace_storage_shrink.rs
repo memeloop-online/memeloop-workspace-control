@@ -108,6 +108,22 @@ pub(super) struct ConfirmStorageShrinkRequest {
     pub operation_id: Uuid,
 }
 
+#[derive(Debug, Serialize, Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RecoverStorageMoveRequest {
+    pub operation_id: Uuid,
+    /// Set to true to roll back the move, or false to continue it.
+    pub rollback: bool,
+}
+
+// Hash the original request body, including rollback for recovery.
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ResumeRequest {
+    Retry(ConfirmStorageShrinkRequest),
+    Recover(RecoverStorageMoveRequest),
+}
+
 #[utoipa::path(
     post,
     path = "/api/v1/workspaces/{workspace_id}/storage-shrink/retry",
@@ -121,16 +137,57 @@ pub(super) async fn retry(
     Path(workspace_id): Path<Uuid>,
     Json(request): Json<ConfirmStorageShrinkRequest>,
 ) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
+    resume(
+        &state,
+        &headers,
+        workspace_id,
+        ResumeRequest::Retry(request),
+    )
+    .await
+}
+
+#[utoipa::path(
+    post,
+    path = "/api/v1/workspaces/{workspace_id}/storage-shrink/recover",
+    request_body = RecoverStorageMoveRequest,
+    params(("workspace_id" = Uuid, Path), ("Idempotency-Key" = String, Header)),
+    responses((status = 202, body = StorageShrinkOperation), (status = 400, body = super::ErrorEnvelope), (status = 401, body = super::ErrorEnvelope), (status = 403, body = super::ErrorEnvelope), (status = 404, body = super::ErrorEnvelope), (status = 409, body = super::ErrorEnvelope), (status = 422, body = super::ErrorEnvelope), (status = 503, body = super::ErrorEnvelope))
+)]
+pub(super) async fn recover(
+    State(state): State<Arc<AppState>>,
+    headers: HeaderMap,
+    Path(workspace_id): Path<Uuid>,
+    Json(request): Json<RecoverStorageMoveRequest>,
+) -> Result<Response, ApiError> {
+    resume(
+        &state,
+        &headers,
+        workspace_id,
+        ResumeRequest::Recover(request),
+    )
+    .await
+}
+
+async fn resume(
+    state: &AppState,
+    headers: &HeaderMap,
+    workspace_id: Uuid,
+    request: ResumeRequest,
+) -> Result<Response, ApiError> {
+    let actor = principal(state, headers).await?;
     let workspace = state.database.get_workspace(workspace_id).await?;
     let access = maintenance_access(&actor, &workspace)?;
     state.check_workspace_cluster_access(workspace.template.cluster_access)?;
     if state.kubernetes_client.is_none() {
         return Err(ApiError::KubernetesUnavailable);
     }
-    let key = idempotency_key(&headers)?;
+    let key = idempotency_key(headers)?;
     let request_hash = hash(&(workspace_id, &request))?;
-    let scope = format!("{}:workspace-storage-shrink-retry", actor.user_id);
+    let action = match &request {
+        ResumeRequest::Retry(_) => "retry",
+        ResumeRequest::Recover(_) => "recover",
+    };
+    let scope = format!("{}:workspace-storage-shrink-{action}", actor.user_id);
     let now = unix_timestamp()?;
     match state
         .database
@@ -150,17 +207,34 @@ pub(super) async fn retry(
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
     }
-    let operation = match state
-        .database
-        .retry_storage_shrink_resume(
-            workspace_id,
-            request.operation_id,
-            actor.user_id,
-            access,
-            now,
-        )
-        .await
-    {
+    let result = match request {
+        ResumeRequest::Retry(request) => {
+            state
+                .database
+                .retry_storage_shrink_resume(
+                    workspace_id,
+                    request.operation_id,
+                    actor.user_id,
+                    access,
+                    now,
+                )
+                .await
+        }
+        ResumeRequest::Recover(request) => {
+            state
+                .database
+                .recover_storage_move(
+                    workspace_id,
+                    request.operation_id,
+                    actor.user_id,
+                    access,
+                    request.rollback,
+                    now,
+                )
+                .await
+        }
+    };
+    let operation = match result {
         Ok(operation) => operation,
         Err(error) => {
             state
@@ -557,6 +631,61 @@ mod tests {
             role: Role::Member,
         };
         assert!(authorize_create(&actor, &workspace, &request).is_ok());
+    }
+
+    #[test]
+    fn resume_hash_preserves_retry_keys_and_distinguishes_rollback() {
+        let workspace_id = Uuid::now_v7();
+        let operation_id = Uuid::now_v7();
+        let retry = ConfirmStorageShrinkRequest { operation_id };
+        let original = hash(&(workspace_id, &retry)).unwrap();
+        assert_eq!(
+            hash(&(workspace_id, ResumeRequest::Retry(retry))).unwrap(),
+            original
+        );
+        let recover = |rollback| {
+            let request = ResumeRequest::Recover(RecoverStorageMoveRequest {
+                operation_id,
+                rollback,
+            });
+            hash(&(workspace_id, request)).unwrap()
+        };
+        assert_ne!(recover(false), recover(true));
+    }
+
+    #[tokio::test]
+    async fn resume_replay_rechecks_access_and_keeps_public_recovery_status() {
+        use http_body_util::BodyExt;
+        let (workspace, actor, request) = move_fixture();
+        let mut operation = StorageShrinkOperation::new(workspace.id, request, actor.user_id, 1);
+        operation.resume = true;
+        operation.error = Some("copy interrupted".into());
+        operation.block_transfer_challenge = Some(Uuid::now_v7());
+        let replay = IdempotencyReplay {
+            status_code: StatusCode::ACCEPTED.as_u16(),
+            response_json: serde_json::to_string(&operation.public_status()).unwrap(),
+        };
+        let workspace_access = maintenance_access(&actor, &workspace).unwrap();
+        assert!(matches!(
+            replay_maintenance(
+                replay.clone(),
+                workspace_access,
+                StorageMaintenanceAccess::allows_retry
+            ),
+            Err(ApiError::Forbidden)
+        ));
+        let operator = StorageMaintenanceAccess {
+            shrink: false,
+            move_node: true,
+        };
+        let response =
+            replay_maintenance(replay, operator, StorageMaintenanceAccess::allows_retry).unwrap();
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(status["error"], "copy interrupted");
+        assert_eq!(status["resume"], true);
+        assert!(status.get("block_transfer_challenge").is_none());
     }
 
     #[test]

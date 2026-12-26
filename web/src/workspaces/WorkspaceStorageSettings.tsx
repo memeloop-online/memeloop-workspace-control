@@ -11,7 +11,7 @@ import type {
 } from "../types";
 import { WorkspaceMoveProgress } from "./WorkspaceMoveProgress";
 import {
-  storageShrinkInFlight, storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
+  storageMovePaused, storageShrinkInFlight, storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
 import { sharedHomeScratchClaim } from "./workspaceStorage";
@@ -65,6 +65,7 @@ export function WorkspaceStorageSettings({
   const [writing, setWriting] = useState(false);
   const [reclaimSource, setReclaimSource] = useState(false);
   const [confirmReclaim, setConfirmReclaim] = useState(false);
+  const [rollbackId, setRollbackId] = useState<string | null>(null);
   const [readVersion, setReadVersion] = useState(0);
   const epoch = useRef(0);
   const refresh = useRef(onSettled);
@@ -173,6 +174,7 @@ export function WorkspaceStorageSettings({
       setError(failure instanceof Error ? failure.message : t("operationFailed"));
     } finally {
       setWriting(false);
+      setReadVersion((version) => version + 1);
       onBusyChange(false);
     }
   }
@@ -210,12 +212,16 @@ export function WorkspaceStorageSettings({
     phase: operation.phase,
     target_node: operation.request.move_to.node_name,
     progress: operation.move_progress ?? null,
+    paused: storageMovePaused(operation),
   } : !operation ? item.storage_move : null;
   const runtimeUpgrade = operation?.request.upgrade_scratch_runtime === true;
   const mayManageOperation = operation?.request.move_to ? canMove : runtimeUpgrade ? canManage : canShrink;
   const mayResume = operation && mayManageOperation && (operation.request.move_to
     ? recovering && operation.resume && operation.sources_retained && !operation.reclaimable && eligible
     : storageShrinkResumable(operation, workspace));
+  const movePaused = operation !== null && storageMovePaused(operation)
+    && (canManage || (operation.switched && canShrink));
+  const movePauseDisabled = disabled || writing;
   const mayReclaim = operation && (operation.request.move_to || runtimeUpgrade ? canManage : canShrink)
     && storageShrinkReclaimable(operation);
   const volumeDetails = operation ? [
@@ -312,6 +318,14 @@ export function WorkspaceStorageSettings({
     {operation?.error && <Text role="alert">
       {operation.phase === "completed" && operation.reclaimable && <>{t("shrinkReclaimFailed")} </>}{operation.error}
     </Text>}
+    {movePaused && operation && <div className={styles.formActions}>
+      <Button appearance="primary" disabled={movePauseDisabled} onClick={() => void perform(async () => {
+        setOperation(await api.recoverStorageMove(workspace.id, operation.id, false));
+      })}>{t("workspaceMoveContinue")}</Button>
+      {!operation.switched && <Button appearance="subtle" disabled={movePauseDisabled}
+        onClick={() => setRollbackId(operation.id)}>{t("workspaceMoveRollback")}</Button>}
+    </div>}
+    {movePaused && operation?.switched && <Caption1>{t("workspaceMoveSwitchedContinueHint")}</Caption1>}
     {operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && mayManageOperation && <Button appearance="subtle" disabled={busy}
       onClick={() => editFailedRequest(operation)}>{t("workspaceEditFailedStorageRequest")}</Button>}
     {mayResume && operation && <Button disabled={busy} onClick={() => void perform(async () => {
@@ -335,6 +349,13 @@ export function WorkspaceStorageSettings({
       onConfirm={() => void perform(async () => {
         setOperation(await api.confirmStorageShrinkReclaim(workspace.id, operation.id));
         setConfirmReclaim(false);
+      })} />}
+    {movePaused && operation && !operation.switched && <ConfirmDialog open={rollbackId === operation.id} title={t("workspaceMoveRollback")}
+      description={t("workspaceMoveRollbackWarning")} confirmLabel={t("workspaceMoveRollbackConfirm")}
+      cancelLabel={t("cancel")} busy={writing} danger onClose={() => setRollbackId(null)}
+      onConfirm={() => void perform(async () => {
+        setOperation(await api.recoverStorageMove(workspace.id, operation.id, true));
+        setRollbackId(null);
       })} />}
   </section>;
 }

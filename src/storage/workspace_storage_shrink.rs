@@ -343,10 +343,15 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) move_seed_complete: bool,
+    // A paused worker may still need to unmount failed helpers before copying.
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    reset_delta: bool,
     /// Inclusive numeric ID ceiling actually tested on both project subpaths.
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) project_idmap_max: Option<u32>,
+    // Scheduling marker only; external authorization has its own expiry.
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) move_cutover_deadline: Option<i64>,
@@ -397,12 +402,12 @@ pub(crate) enum ShrinkWorkspaceUpdate {
 }
 
 macro_rules! storage_backend {
-    ($pool:expr, $installation:expr, $decode:ident, $suffix:expr, $body:expr) => {{
-        let mut transaction = $pool.begin().await?;
+    ($begin:expr, $installation:expr, $decode:ident, $suffix:expr, $workspace_id:expr) => {{
+        let mut transaction = $begin;
         let select = format!("{}{}", select_workspace_sql("$1", "$2"), $suffix);
         let row = sqlx::query(&select)
             .bind($installation.as_str())
-            .bind($body.workspace_id.to_string())
+            .bind($workspace_id.to_string())
             .fetch_optional(&mut *transaction)
             .await?
             .ok_or(StorageError::WorkspaceNotFound)?;
@@ -420,9 +425,22 @@ macro_rules! save_storage_shrink_backend {
             operation: &StorageShrinkOperation,
             update: ShrinkWorkspaceUpdate,
         ) -> Result<(), StorageError> {
-            let (mut transaction, mut workspace, yaml) = storage_backend!(pool, installation, $decode, $suffix, operation);
+            let (mut transaction, mut workspace, yaml) = storage_backend!(pool.begin().await?, installation, $decode, $suffix, operation.workspace_id);
             let previous: String = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND id = $2 AND workspace_id = $3 AND active = 1")
                 .bind(installation.as_str()).bind(operation.id.to_string()).bind(workspace.id.to_string()).fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
+            let previous: StorageShrinkOperation = serde_json::from_str(&previous)?;
+            if previous.move_paused() {
+                // Only the explicitly requested preflight cleanup can still record
+                // captured volume identities and then finish a paused Queued move.
+                if !previous.preflight_cleanup_update(operation, update) {
+                    return Err(StorageError::WorkspaceStorageShrinkConflict);
+                }
+                let payload: Option<String> = sqlx::query_scalar("SELECT payload_json FROM jobs WHERE installation_id = $1 AND workspace_id = $2 AND kind = 'workspace_storage_shrink' AND status = 'running'")
+                    .bind(installation.as_str()).bind(workspace.id.to_string()).fetch_optional(&mut *transaction).await?;
+                if !previous.manual_rollback_job(payload.as_deref())? {
+                    return Err(StorageError::WorkspaceStorageShrinkConflict);
+                }
+            }
             let target = operation.move_cutover_target(update);
             let mut recorded = operation.prepare_save(&workspace, &previous, update)?;
             if let Some(target) = target {
@@ -447,7 +465,12 @@ macro_rules! save_storage_shrink_backend {
                     .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
                     .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
             }
-            if target.is_some() { operation.ensure_cutover_window_open()?; }
+            if target.is_some()
+                && let Some(transfer) = &previous.block_transfer
+                && super::migration::unix_timestamp()? >= transfer.expires_at
+            {
+                return Err(StorageError::WorkspaceStorageShrinkConflict);
+            }
             transaction.commit().await?;
             Ok(())
         }
@@ -527,7 +550,7 @@ impl Database {
     ) -> Result<(), StorageError> {
         macro_rules! save_cleanup {
             ($pool:expr, $installation:expr, $decode:ident, $suffix:expr) => {{
-                let (mut transaction, workspace, _) = storage_backend!($pool, $installation, $decode, $suffix, operation);
+                let (mut transaction, workspace, _) = storage_backend!($pool.begin().await?, $installation, $decode, $suffix, operation.workspace_id);
                 if workspace.state != WorkspaceState::Deleting || operation.phase.active() {
                     return Err(StorageError::WorkspaceStorageShrinkConflict);
                 }
@@ -578,22 +601,9 @@ impl Database {
         access: StorageMaintenanceAccess,
         now: i64,
     ) -> Result<StorageShrinkOperation, StorageError> {
-        let context = StorageShrinkOperation::new(
-            workspace_id,
-            StorageShrinkRequest {
-                home_gib: None,
-                temporary_storage_gib: None,
-                expected_generation: 0,
-                reclaim_source: false,
-                move_to: None,
-                upgrade_scratch_runtime: false,
-            },
-            actor_user_id,
-            now,
-        );
         macro_rules! confirm {
             ($pool:expr, $installation:expr, $decode:ident, $suffix:expr) => {{
-                let (mut transaction, workspace, _) = storage_backend!($pool, $installation, $decode, $suffix, context);
+                let (mut transaction, workspace, _) = storage_backend!($pool.begin().await?, $installation, $decode, $suffix, workspace_id);
                 let json: String = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
                     .bind($installation.as_str()).bind(workspace_id.to_string()).fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
                 let mut operation: StorageShrinkOperation = serde_json::from_str(&json)?;
@@ -866,7 +876,7 @@ impl Database {
                     let workspace_id = placeholder.workspace_id;
                     let actor_user_id = placeholder.actor_user_id;
                     let now = placeholder.created_at;
-                    let (mut transaction, workspace, _) = storage_backend!(pool, installation, $decode, $suffix, placeholder);
+                    let (mut transaction, workspace, _) = storage_backend!(pool.begin().await?, installation, $decode, $suffix, workspace_id);
                     super::workspace_storage_growth::$growth_guard(&mut transaction, installation.as_str(), workspace_id).await?;
                     let active: Option<String> = sqlx::query_scalar("SELECT operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 AND active = 1")
                         .bind(installation.as_str()).bind(workspace_id.to_string()).fetch_optional(&mut *transaction).await?;
@@ -944,26 +954,6 @@ impl Database {
         operation: &StorageShrinkOperation,
         update: ShrinkWorkspaceUpdate,
     ) -> Result<(), StorageError> {
-        save_storage_shrink_backend!(
-            save_sqlite,
-            update_sqlite_workspace,
-            sqlx::Sqlite,
-            decode_sqlite,
-            "",
-            current_placement_sqlite,
-            select_node_pool_sqlite,
-            admit_sqlite
-        );
-        save_storage_shrink_backend!(
-            save_postgres,
-            update_postgres_workspace,
-            sqlx::Postgres,
-            decode_postgres,
-            " FOR UPDATE",
-            current_placement_postgres,
-            select_node_pool_postgres,
-            admit_postgres
-        );
         match self {
             Self::Sqlite {
                 pool,
@@ -977,6 +967,29 @@ impl Database {
     }
 }
 
+save_storage_shrink_backend!(
+    save_sqlite,
+    update_sqlite_workspace,
+    sqlx::Sqlite,
+    decode_sqlite,
+    "",
+    current_placement_sqlite,
+    select_node_pool_sqlite,
+    admit_sqlite
+);
+save_storage_shrink_backend!(
+    save_postgres,
+    update_postgres_workspace,
+    sqlx::Postgres,
+    decode_postgres,
+    " FOR UPDATE",
+    current_placement_postgres,
+    select_node_pool_postgres,
+    admit_postgres
+);
+
+mod recovery;
+
 impl StorageShrinkOperation {
     pub(crate) fn enable_scratch_layout_reuse(&mut self) -> Result<(), StorageError> {
         if self.scratch_layout_token.is_none() {
@@ -988,18 +1001,6 @@ impl StorageShrinkOperation {
                     .simple()
                     .to_string(),
             );
-        }
-        Ok(())
-    }
-
-    pub(crate) fn move_cutover_expired(&self, now: i64) -> bool {
-        self.move_cutover_deadline
-            .is_some_and(|deadline| now >= deadline)
-    }
-
-    fn ensure_cutover_window_open(&self) -> Result<(), StorageError> {
-        if self.move_cutover_expired(super::migration::unix_timestamp()?) {
-            return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
         Ok(())
     }
@@ -1062,11 +1063,10 @@ impl StorageShrinkOperation {
     fn prepare_save(
         &self,
         workspace: &Workspace,
-        previous_json: &str,
+        previous: &Self,
         update: ShrinkWorkspaceUpdate,
     ) -> Result<Self, StorageError> {
         let mut recorded = self.clone();
-        let previous: Self = serde_json::from_str(previous_json)?;
         if self.project_idmap_max != previous.project_idmap_max
             && !(previous.project_idmap_max.is_none()
                 && self.request.local_project().is_some()
@@ -1104,7 +1104,7 @@ impl StorageShrinkOperation {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
         if self.request.upgrade_scratch_runtime || previous.request.upgrade_scratch_runtime {
-            return self.prepare_scratch_runtime_upgrade(workspace, &previous, update);
+            return self.prepare_scratch_runtime_upgrade(workspace, previous, update);
         }
         if self.request.move_to.is_none() {
             return Ok(recorded);
@@ -1145,10 +1145,7 @@ impl StorageShrinkOperation {
                 && (previous.move_cutover_deadline.is_some()
                     || !previous.move_seed_complete
                     || !freezing
-                    || !previous.resume
-                    || self
-                        .move_cutover_deadline
-                        .is_none_or(|deadline| deadline <= self.updated_at)))
+                    || !previous.resume))
             || self.switched != (previous.switched || switching_move)
             || previous.switched && matches!(update, ShrinkWorkspaceUpdate::Rollback)
             || !previous.switched && previous.move_generation != Some(workspace.generation)
@@ -1156,7 +1153,7 @@ impl StorageShrinkOperation {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
         if switching_move {
-            validate_move_switch(workspace, &previous, self)?;
+            validate_move_switch(workspace, previous, self)?;
             recorded.move_generation = None;
         } else {
             recorded.move_generation = previous.move_generation.map(|generation| {
@@ -1398,6 +1395,7 @@ impl StorageShrinkOperation {
         self.block_transfer = None;
         self.move_seeds.clear();
         self.move_seed_complete = false;
+        self.reset_delta = false;
         self.move_cutover_deadline = None;
         self.scratch_layout_token = None;
         self.scratch_layout_restored = false;
@@ -1437,6 +1435,7 @@ impl StorageShrinkOperation {
             block_transfer_challenge: None,
             move_seeds: BTreeMap::new(),
             move_seed_complete: false,
+            reset_delta: false,
             project_idmap_max: None,
             move_cutover_deadline: None,
             scratch_layout_token: None,

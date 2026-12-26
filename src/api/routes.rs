@@ -261,6 +261,10 @@ fn workspace_routes(router: ApiRouter) -> ApiRouter {
             post(workspace_storage_shrink::retry),
         )
         .route(
+            "/api/v1/workspaces/{workspace_id}/storage-shrink/recover",
+            post(workspace_storage_shrink::recover),
+        )
+        .route(
             "/api/v1/workspaces/{workspace_id}/placement",
             axum::routing::put(workspace_placement::update),
         )

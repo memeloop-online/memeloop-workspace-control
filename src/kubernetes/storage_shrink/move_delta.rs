@@ -17,6 +17,29 @@ fn needs_copy(op: &StorageShrinkOperation, volume: DeltaVolume) -> bool {
 }
 
 impl KubernetesCoordinator {
+    pub(crate) async fn failed_delta_helper(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+    ) -> Result<bool, MoveError> {
+        let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        for volume in DeltaVolume::ALL {
+            for side in [Side::Import, Side::Export] {
+                let name = volume.resource_name(operation, side);
+                let Some(uid) = operation.helper_pod_uids.get(&name) else {
+                    continue;
+                };
+                if let Some(pod) = pods.get_opt(&name).await.map_err(MoveError::Observe)?
+                    && pod.metadata.uid.as_ref() == Some(uid)
+                    && move_pod_failed(&pod)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn advance_move_delta(
         &self,
         workspace: &Workspace,

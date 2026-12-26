@@ -291,7 +291,13 @@ impl<H: JobHandler> JobWorker<H> {
             self.handler.on_terminal_failure(job, &error, now).await?;
             self.database.fail_job(job.id, &self.lease_owner, now).await
         } else {
-            let delay = retry_delay(job.attempts);
+            // A storage transfer may already own a stopped workspace. Keep
+            // retries on its normal polling cadence rather than sleeping minutes.
+            let delay = if job.kind == "workspace_storage_shrink" {
+                retry_delay(job.attempts).min(PENDING_JOB_DELAY_SECONDS)
+            } else {
+                retry_delay(job.attempts)
+            };
             self.database
                 .defer_job(job.id, &self.lease_owner, now.saturating_add(delay), now)
                 .await
