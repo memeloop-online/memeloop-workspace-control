@@ -4,7 +4,7 @@ import type { ApiClient } from "../api";
 import type { WorkspaceProcess, WorkspaceRuntimeView } from "../types";
 import { useI18n } from "../i18n";
 import { formatBytes } from "../shared";
-import { diagnosticActionTarget, diagnosticTargetLabelKey, diagnosticFactKey, primaryDiagnostic } from "../workspaceDiagnostics";
+import { diagnosticActionTarget, diagnosticTargetLabelKey, diagnosticFactKey, primaryDiagnostic, sshTimeoutRescue } from "../workspaceDiagnostics";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -15,21 +15,35 @@ interface Props {
   refresh: () => Promise<void>;
   events: () => void;
   settings?: () => void;
+  /** Restarts the workspace through the card's usual confirmation flow. */
+  restart?: () => void;
+  /**
+   * Lifted open state: the card keys this panel by inspect support, so a
+   * remount on support change discards stale state and in-flight sampling
+   * without closing the panel the user opened.
+   */
+  open: boolean;
+  setOpen: (open: boolean) => void;
 }
 
-export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, events, settings }: Props) {
+export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart, open, setOpen }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
-  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<{ rows: WorkspaceProcess[]; time: string }>();
   const [error, setError] = useState("");
+  // Distinguishes a failed sample from a failed termination: only the former
+  // may be blamed on the SSH timeout.
+  const [sampleFailed, setSampleFailed] = useState(false);
   const [confirming, setConfirming] = useState<WorkspaceProcess>();
   const [notice, setNotice] = useState("");
   const terminating = useRef(false);
   const findings = runtime?.diagnostics ?? [];
   const primary = primaryDiagnostic(findings);
   const sshTimeout = !runtime?.diagnostics && runtime?.ssh_endpoint_health === "unavailable";
+  // The banner keeps the historical definition; the rescue only needs the
+  // probe result, so coexisting diagnostics cannot make it unreachable.
+  const rescueTimeout = runtime?.ssh_endpoint_health === "unavailable";
   const suggested = primary ? diagnosticActionTarget(primary, inspect) : "refresh";
   const target = suggested === "resource_settings" && !settings ? "refresh" : suggested;
 
@@ -41,10 +55,16 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
     setNotice(noticeAfter);
     try {
       const result = await api.workspaceRuntimeProcesses(id);
-      if (!result.top_processes) setError(t("topProcessesUnavailable"));
-      else setSnapshot({ rows: result.top_processes, time: new Date().toLocaleTimeString() });
+      if (!result.top_processes) {
+        setError(t(rescueTimeout ? "diagnosticSshTimeoutSamplingFailed" : "topProcessesUnavailable"));
+        setSampleFailed(true);
+      } else {
+        setSnapshot({ rows: result.top_processes, time: new Date().toLocaleTimeString() });
+        setSampleFailed(false);
+      }
     } catch {
-      setError(t("topProcessesUnavailable"));
+      setError(t(rescueTimeout ? "diagnosticSshTimeoutSamplingFailed" : "topProcessesUnavailable"));
+      setSampleFailed(true);
     } finally {
       setBusy(false);
     }
@@ -64,6 +84,7 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
     setBusy(true);
     setError("");
     setNotice("");
+    setSampleFailed(false);
     setSnapshot(current => current && {
       ...current,
       rows: current.rows.map(row => row === target ? { ...row, termination_token: null } : row),
@@ -87,6 +108,13 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
   const run = { inspect_processes: sample, resource_settings: settings ?? recheck, view_events: events, refresh: recheck }[target];
   const retrySample = inspect && open && !!error;
   const hasProcessActions = snapshot?.rows.some(row => !!row.termination_token) ?? false;
+  const rescue = sshTimeoutRescue(runtime, {
+    samplingFailed: inspect && sampleFailed,
+    // Only a genuinely successful state counts: a failed termination clears
+    // the tokens optimistically and must not masquerade as view-only.
+    rows: inspect && !error && !busy ? snapshot?.rows.length ?? 0 : 0,
+    terminatable: hasProcessActions,
+  });
   return <>
     {(primary || sshTimeout) && <MessageBar intent="warning">
       <MessageBarBody>
@@ -135,6 +163,10 @@ export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, event
           }}>{t("terminateProcess")}</Button>}</td>}
         </tr>)}</tbody>
       </table> : <Text>{t("topProcessesEmpty")}</Text>)}
+      {rescue && (rescue === "view_only" || restart) && <div className={styles.toolbarGroup}>
+        {rescue === "view_only" && <Text>{t("diagnosticSshTimeoutViewOnly")}</Text>}
+        {restart && <Button size="small" appearance="primary" disabled={busy} onClick={restart}>{t("restart")}</Button>}
+      </div>}
     </section>}
   </>;
 }
