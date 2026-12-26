@@ -88,8 +88,11 @@ not proof of which person or agent initiated a request. Treat code running
 in the workspace accordingly.
 
 - The `endpoint` file points at a separate ClusterIP listener on TCP 8082.
-  Keep this traffic on the trusted cluster network. The direct path must
-  preserve the Pod IP. Do not put the listener behind ingress, NAT or a proxy.
+  Keep it on the trusted cluster network, without ingress or a proxy.
+  By default the TCP peer must be a Pod IP. If the cluster applies node
+  SNAT, `workspace.portApiSnatIPs` can explicitly allow the bound Pod's
+  `status.hostIP`. For sources sharing that node IP, only the short-lived,
+  Pod-bound token distinguishes the caller.
 - The `token` file is a rotating Pod-bound service account token with the
   dedicated `mwc-workspace-ports` audience. Read it afresh for each request;
   never paste it into prompts or logs. Only the controller needs TokenReview.
