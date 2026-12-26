@@ -19,26 +19,44 @@ The same resource summary and lifecycle actions adapt to narrow screens:
 
 ## Workspace diagnostics
 
-The runtime API reports independent observations. A running workspace can
-still time out while sending its SSH identification line. This check is from
-the controller network, not a login from the user's desktop. Memory is the
-workspace container's working set relative to its live limit (95% or more).
-Storage alerts use fresh critical samples for each volume. These observations
-do not identify a root cause.
+If SSH stops responding while the workspace shows **Running**, open **Workspaces**
+and select **Diagnostics** on its card. This refreshes runtime data without an
+SSH login. The controller checks for an SSH greeting. A timeout, high memory
+use (at least 95% of the container limit) and disk alerts are separate clues,
+not a diagnosis.
 
-Process snapshots are optional. The Helm value `workspace.processInspectionPods`
-defaults to an empty list. Adding an exact workspace Pod name grants the
-controller **Kubernetes exec access to that entire named Pod**, including
-other containers. Only opt in where that trust is acceptable. Remove the
-name to revoke the grant. No exec access is needed for routine diagnostics.
+1. Select **View top processes** in Diagnostics or on the memory alert. Each
+   click samples up to five processes by resident memory (RSS). Check the
+   name and PID; shared memory can count more than once.
+2. To stop a job you recognize, select **End process → Confirm** on its row.
+   Unsaved work may be lost. MWC sends `SIGTERM` to that process and samples
+   again automatically. **Termination request sent** does not guarantee exit.
+3. If sampling fails, the selection expires or delivery is uncertain, select
+   **Retry sampling** and check the new list. A fallback sample is read-only;
+   select **View top processes** again for a fresh sample.
 
-With read and connect permissions, `GET /api/v1/workspaces/{workspace_id}/runtime?processes=true`
-requests a single sample from a ready, unrestricted, opted-in workspace.
-It runs a fixed `/bin/sh` and `/usr/bin/awk` collector against `/proc` inside
-the workspace container. Only PID, short name and RSS for up to five processes
-are returned. Shared pages can count toward several processes. The workspace
-controls this output. If it cannot run the collector, the normal runtime
-response remains available without `top_processes`.
+**No “View top processes” button?** Inspection requires a running workspace without
+Restricted SSH, administrator opt-in, and read and connect access. Use
+**Diagnostics → View events** or **Refresh runtime data**. A memory alert
+may offer **Review resource settings** instead.
+
+**No “End process” button?** Administrators must also enable `workspace.processTermination`.
+Only the workspace owner, organization admins and system admins with the above
+access can end eligible workspace-user processes. If the container denies
+signals, the list is read-only. **Restart** requires permission to change
+workspace state and interrupts **all programs and terminals**.
+
+`GET /api/v1/workspaces/{workspace_id}/runtime?processes=true` returns
+`top_processes` when available. Eligible rows may include a single-use
+`termination_token` valid for 60 seconds.
+
+**Administrators:** Routine diagnostics require no exec access.
+Helm defaults to `workspace.processInspectionMode: named`.
+In `named` mode, an empty `workspace.processInspectionPods` list disables inspection; each exact
+Pod name grants the controller exec access to **all containers in that Pod**.
+For automatic coverage, follow the [guarded rescue guide](https://github.com/memeloop-online/memeloop-workspace-control/blob/main/deploy/guarded-rescue/README.md).
+Independently protect and verify the admission policy and binding before
+granting namespace-wide exec and enabling `guarded`.
 
 ## Lifecycle
 
@@ -83,6 +101,7 @@ Templates define a class of workspaces. Key fields of `spec`:
 | `resources` / `pod_requests` | CPU, memory, GPU, and disk allocation. |
 | `workspace_user` / `workspace_home` | In-container user and home path. |
 | `codex_daemon_uid` | Optional numeric UID of `workspace_user` in the image. Gives Codex a private 1 MiB socket mount independent of ordinary temporary storage. For Restricted SSH use its fixed UID `1000`. |
+| `prepull_image` | System administrators only. When enabled, only nodes eligible for automatic scheduling in allowed pools pre-pull the template image and automatically pull updates. |
 | `buildkit` | Enable an in-workspace BuildKit daemon for image builds. It starts alongside SSH and reports its own health. |
 | `storage_policy.temporary_storage_gib` | Extra GiB from older clients, included in the total disk size at creation. For new templates set it to `0` and put the total in `resources.disk_gib`. |
 | `cluster_access` | Whether the workspace receives Kubernetes API credentials. |
