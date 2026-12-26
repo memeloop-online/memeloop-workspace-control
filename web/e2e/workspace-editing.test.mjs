@@ -473,7 +473,9 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await renamedCard.waitFor();
 
     await page.getByRole("group", { name: "dynamic-volume", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
-    assert.equal(await dialog.getByLabel(messages.workspaceStorageGiB, { exact: true }).isDisabled(), true);
+    await dialog.getByText(messages.workspaceStorageContactAdmin, { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceStorageCurrent.replace("{{size}}", String(dynamic.workspace.resources.disk_gib)), { exact: true }).waitFor();
+    assert.equal(await dialog.getByLabel(messages.workspaceStorageGiB, { exact: true }).count(), 0);
     assert.equal(await dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) }).count(), 0);
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 

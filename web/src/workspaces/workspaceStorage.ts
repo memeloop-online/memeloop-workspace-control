@@ -1,4 +1,17 @@
-import type { WorkspaceHomeVolumeBinding } from "../types";
+import type { WorkspaceHomeVolumeBinding, WorkspaceStorageTelemetry } from "../types";
+
+/** Match the card's capacity source without using a measurement as a resize target. */
+export function storageCapacityReading(
+  requestedGiB: number,
+  telemetry?: Pick<WorkspaceStorageTelemetry, "coverage" | "capacity_bytes" | "configured_bytes">,
+) {
+  const observed = telemetry?.coverage === "exact" || telemetry?.coverage === "stale" ? telemetry.capacity_bytes : null;
+  const bytes = observed ?? telemetry?.configured_bytes;
+  if (bytes == null || (observed == null && bytes === requestedGiB * 1024 ** 3)) return null;
+  const label = observed == null ? "configuredCapacity"
+    : telemetry?.coverage === "stale" ? "workspaceStorageLastCapacity" : "workspaceStorageCapacity";
+  return { label, bytes } as const;
+}
 
 /** Dynamic single-volume workspaces have no explicit claim bindings. */
 export function sharedHomeScratchClaim(workspace: {
