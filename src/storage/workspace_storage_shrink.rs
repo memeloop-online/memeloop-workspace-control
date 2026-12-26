@@ -1054,6 +1054,10 @@ impl StorageShrinkOperation {
             .all(|role| self.move_seeds.contains_key(*role))
     }
 
+    pub(crate) fn uses_project_seed(&self) -> bool {
+        self.request.local_project().is_some() && self.resume && self.move_seed_complete
+    }
+
     pub(crate) fn source_bindings(&self) -> impl Iterator<Item = &WorkspaceHomeVolumeBinding> {
         self.home.source.iter().chain(
             self.temporary

@@ -1,5 +1,6 @@
 """One fenced source and one exclusive, seeded destination. Not a cutover API."""
 import asyncio
+import fcntl
 import hashlib
 import ipaddress
 import json
@@ -28,6 +29,7 @@ SEED = os.environ.get("MWC_MOVE_SEED") == "1"
 RSYNC_OPTIONS = [option for option in OPTIONS if not QUICK or option != "--checksum"]
 INODE = struct.Struct("!IQ")
 PROGRESS_INTERVAL = 10
+FS_IOC_GETVERSION = 0x80087601  # Linux _IOR('v', 1, long), amd64/arm64
 
 
 def progress_reporter(operation, role, volume):
@@ -125,11 +127,40 @@ async def prepare_target(reader, writer, root, progress):
     progress("hardlinks", scanned_entries=scanned_total[0])
 
 
-def changed_since_start(operation):
+def directory_identity(root, name):
+    # Neither the clone nor the stopped source may redirect a lookup through
+    # a symlink. open_parent rejects absolute paths and dot components.
+    parent, leaf = open_parent(root, name)
+    try:
+        directory = os.open(leaf, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+    finally:
+        os.close(parent)
+    try:
+        meta = os.fstat(directory)
+        generation = fcntl.ioctl(directory, FS_IOC_GETVERSION, bytes(4))
+        return meta.st_dev, meta.st_ino, generation
+    finally:
+        os.close(directory)
+
+
+def changed_since_start(operation, root=None, snapshot="/seed-volume"):
     # Operation UUIDv7 predates the snapshot. Allow five minutes of clock skew.
     uid = uuid.UUID(operation)
     cutoff = ((uid.int >> 80) - 300_000) * 1_000_000 if uid.version == 7 else 0
     subtree = None
+    have_snapshot = root is not None and os.path.ismount(snapshot)
+
+    def same_directory(name, meta):
+        if not have_snapshot:
+            return False
+        try:
+            # TopoLVM thin clones preserve inode numbers and generations on a
+            # distinct device. Inode numbers alone can be recycled after unlink.
+            device, inode, generation = directory_identity(snapshot, name)
+            return (device != meta.st_dev and inode == meta.st_ino
+                    and directory_identity(root, name) == (meta.st_dev, inode, generation))
+        except (OSError, ValueError):
+            return False  # Missing, unsafe, or unsupported: keep the whole subtree.
 
     def changed(name, meta):
         nonlocal subtree
@@ -140,7 +171,7 @@ def changed_since_start(operation):
             return False
         # A replaced subtree can have old children even if a later sibling
         # edit also advanced the directory's mtime.
-        if name and stat.S_ISDIR(meta.st_mode):
+        if name and stat.S_ISDIR(meta.st_mode) and not same_directory(name, meta):
             subtree = name + "/"
         return True
 
@@ -169,9 +200,9 @@ async def describe_source(reader, writer, root, operation):
     # and the source does not retain a volume-sized table of inode identities.
     async def marked_entries():
         recent = []
-        changed = changed_since_start(operation)
+        changed = changed_since_start(operation, root) if QUICK else None
         for name, path, meta in entries(root):
-            if QUICK and changed(name, meta) and stat.S_ISREG(meta.st_mode):
+            if changed and changed(name, meta) and stat.S_ISREG(meta.st_mode):
                 recent.append((name, meta.st_size, meta.st_mtime_ns))
                 if len(recent) == 32:
                     await send(writer, encoded(recent))

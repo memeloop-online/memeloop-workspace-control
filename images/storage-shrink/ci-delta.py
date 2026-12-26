@@ -13,9 +13,10 @@ import sys
 import time
 import uuid
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from storage_move import canonical_proof
-from storage_delta import changed_since_start, force_delta
+from storage_delta import changed_since_start, directory_identity, force_delta
 from delta_links import linked_names, source_ids, split_stale_links
 
 
@@ -177,6 +178,19 @@ def quick_mode(base):
     assert (target / "tree" / "child").read_bytes() == b"edited"
     assert compare(source, target, "home")[0]
 
+    # Unknown identities and recycled inode numbers must keep cold children
+    # eligible. A stable directory never suppresses a file's own recent ctime.
+    meta = (source / "tree").stat()
+    current = (meta.st_dev, meta.st_ino, b"new!")
+    clone = (meta.st_dev + 1, meta.st_ino, b"new!")
+    with patch("os.path.ismount", return_value=True):
+        for previous in (clone, current, (*clone[:2], b"old!"), PermissionError()):
+            with patch("storage_delta.directory_identity", side_effect=[previous, current]):
+                recent = changed_since_start(operation, source, base / "snapshot")
+                assert recent("tree", meta)
+                assert recent("tree/child", old) == (previous != clone)
+                assert recent("tree/sibling", (source / "tree" / "sibling").stat())
+
     changed.write_bytes(b"altered")
     timestamp(changed, TIMESTAMP + 1)
     checksum = copy(source, target, delta=True)
@@ -185,6 +199,15 @@ def quick_mode(base):
     assert matched, "regular checksum mode did not copy a same-size-and-mtime change"
     print(json.dumps({"phase": "checksum-identical-metadata", "volume": "home",
                       "canonical_proof_equal": True, **checksum}), flush=True)
+
+    (source / "redirect").symlink_to("tree")
+    (source / "tree" / "nested").mkdir()
+    for unsafe in ("redirect", "redirect/nested", "/tree", "../tree", "tree/./nested"):
+        try:
+            directory_identity(source, unsafe)
+        except (ValueError, OSError):
+            continue
+        raise AssertionError("snapshot lookup followed an unsafe path")
 
 
 def exercise(base):
@@ -255,6 +278,15 @@ def exercise(base):
         assert not (target / "fifo").samefile(target / "fifo-alias")
         print(json.dumps({"phase": "reconciled-hardlink-splits", "volume": role,
                           "canonical_proof_equal": matched, **timing}), flush=True)
+
+    # ci-move.sh swaps these directories after the authenticated Home seed.
+    tree = base / "source-home" / "tree"
+    os.link(tree / "split", tree / "cold-alias")
+    for name, data in (("replaced", b"before"), ("prepared", b"edited")):
+        (tree / name).mkdir()
+        child = tree / name / "child"
+        child.write_bytes(data)
+        timestamp(child)
 
 
 if __name__ == "__main__":

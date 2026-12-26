@@ -61,6 +61,33 @@ fn repair_reuses_the_same_destination_once_per_transfer_phase() {
 }
 
 #[test]
+fn lost_quick_snapshot_checkpoints_a_fresh_transfer_even_after_a_helper_repair() {
+    let mut operation = online_move();
+    operation.phase = StorageShrinkPhase::Copying;
+    operation
+        .helper_pod_uids
+        .insert("export".into(), "succeeded".into());
+    let payload = json!({"operation_id": operation.id, "repaired_delta": "copying"});
+    assert!(!can_repair_delta(&operation, &payload));
+    let result = Err(transfer_error(MoveError::QuickSeedLost, &payload));
+    let Err(JobHandlerError::PendingCutover {
+        checkpoint: Some(checkpoint),
+        ..
+    }) = online_move_retry_result(&operation, result)
+    else {
+        panic!("lost snapshot must invalidate the completed attempt");
+    };
+    assert_eq!(
+        checkpoint,
+        json!({"operation_id": operation.id, "repaired_delta": "copying", "reset_delta": true})
+    );
+    assert!(matches!(
+        transfer_error(MoveError::from("clone UID changed"), &payload),
+        JobHandlerError::Failed(_)
+    ));
+}
+
+#[test]
 fn cutover_retries_only_transient_reads_inline() {
     let mut operation = online_move();
     let status = |code: u16| {

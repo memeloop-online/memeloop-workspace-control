@@ -287,7 +287,24 @@ impl KubernetesCoordinator {
         }
         self.ensure_delta_policy(pair, plan.side, metadata.clone(), actual.is_some())
             .await?;
-        let desired = delta_move_pod(pair.operation, metadata, plan, pair.volume)?;
+        let quick_export = plan.side == Side::Export && quick_delta(pair.operation);
+        let adopting = actual.is_some() && expected_uid.is_none();
+        let mount_snapshot = if quick_export {
+            if let Some(pod) = &actual {
+                // An older controller may have already deleted the clone and
+                // started a plain QUICK exporter. Validate its exact manifest.
+                pod.spec
+                    .iter()
+                    .flat_map(|s| s.volumes.iter().flatten())
+                    .any(|v| v.name == "seed")
+            } else {
+                self.observe_quick_seed(pair.workspace, pair.operation, pair.volume.name(), false)
+                    .await?
+            }
+        } else {
+            false
+        };
+        let desired = delta_move_pod(pair.operation, metadata, plan, pair.volume, mount_snapshot)?;
         let pod = match actual {
             Some(pod) => pod,
             None => {
@@ -318,6 +335,20 @@ impl KubernetesCoordinator {
         }
         if expected_uid.is_none() {
             pins.insert(name, uid);
+        }
+        let phase = pod.status.as_ref().and_then(|s| s.phase.as_deref());
+        // A deleting claim can prevent scheduling indefinitely. Observe it
+        // while waiting for assignment as well as before trusting a receipt.
+        if quick_export && (adopting || phase != Some("Running")) {
+            // Pin the validated helper first so a lost mounted clone can
+            // invalidate this attempt without adopting an unrelated Pod.
+            self.observe_quick_seed(
+                pair.workspace,
+                pair.operation,
+                pair.volume.name(),
+                mount_snapshot,
+            )
+            .await?;
         }
         Ok(pod)
     }

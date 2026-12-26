@@ -53,6 +53,7 @@ mod workload_apply;
 pub(crate) enum MoveError {
     Observe(kube::Error),
     Write(kube::Error),
+    QuickSeedLost,
     Fail(String),
 }
 
@@ -108,6 +109,9 @@ impl std::fmt::Display for MoveError {
                 status.code
             ),
             Self::Write(_) => f.write_str("Kubernetes storage move write failed"),
+            Self::QuickSeedLost => f.write_str(
+                "mounted move seed is missing or being removed; discarding the delta receipts",
+            ),
             Self::Fail(error) => f.write_str(error),
         }
     }
@@ -815,6 +819,19 @@ impl KubernetesCoordinator {
         binding: &WorkspaceHomeVolumeBinding,
         bound: bool,
     ) -> Result<PersistentVolumeClaim, MoveError> {
+        let claim = self.read_shrink_binding(workspace, binding, bound).await?;
+        self.shrink_owned(&claim.metadata, workspace)?;
+        Ok(claim)
+    }
+
+    // Callers must additionally validate ownership and deletion state. A
+    // mounted QUICK clone can be Terminating until its exporter is removed.
+    async fn read_shrink_binding(
+        &self,
+        workspace: &Workspace,
+        binding: &WorkspaceHomeVolumeBinding,
+        bound: bool,
+    ) -> Result<PersistentVolumeClaim, MoveError> {
         if !binding.is_valid() || binding.namespace != workspace.runtime.namespace() {
             return Err("invalid storage migration claim namespace or binding".into());
         }
@@ -826,7 +843,6 @@ impl KubernetesCoordinator {
             .get(&binding.claim_name)
             .await
             .map_err(MoveError::Observe)?;
-        self.shrink_owned(&claim.metadata, workspace)?;
         let spec = claim.spec.as_ref().ok_or("claim spec is missing")?;
         let bytes = binding
             .capacity_gib

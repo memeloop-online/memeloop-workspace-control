@@ -182,10 +182,7 @@ pub(super) struct MovePod<'a> {
 }
 
 pub(super) fn quick_delta(operation: &StorageShrinkOperation) -> bool {
-    operation.request.local_project().is_some()
-        && operation.resume
-        && operation.move_seed_complete
-        && operation.phase == crate::storage::StorageShrinkPhase::Copying
+    operation.uses_project_seed() && operation.phase == crate::storage::StorageShrinkPhase::Copying
 }
 
 pub(super) fn move_pod(
@@ -212,6 +209,7 @@ pub(super) fn delta_move_pod(
     metadata: ObjectMeta,
     plan: &MovePod<'_>,
     volume: DeltaVolume,
+    mount_snapshot: bool,
 ) -> Result<Pod, String> {
     let role = volume.name();
     let source = side_binding(Side::Export, volume.binding(operation))?;
@@ -234,13 +232,18 @@ pub(super) fn delta_move_pod(
             source
         }
     };
+    let mut claims = vec![(role, claim)];
+    if mount_snapshot && plan.side == Side::Export && quick_delta(operation) {
+        let snapshot = operation.move_seeds.get(role).ok_or("missing move seed")?;
+        claims.push(("seed", snapshot));
+    }
     render_pod(
         operation,
         delta_move_metadata(operation, volume, plan.side, metadata),
         plan,
         "storage_delta.py",
         args,
-        [(role, claim)],
+        claims,
     )
 }
 
@@ -283,7 +286,8 @@ fn render_pod<'a>(
             let mut mount =
                 json!({"name":role,"mountPath":format!("/{role}-volume"),"readOnly":true});
             if operation.request.shared_source() {
-                mount["subPath"] = json!(role);
+                // Shared sources export only Home, including its snapshot.
+                mount["subPath"] = json!("home");
             }
             mounts.push(mount);
         }

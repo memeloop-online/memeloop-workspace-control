@@ -8,7 +8,7 @@ use std::{
 
 use axum::{
     Json, Router,
-    http::{Method, Uri},
+    http::{Method, StatusCode, Uri},
 };
 use serde_json::Value;
 use tokio::{io::AsyncReadExt, net::TcpListener};
@@ -82,6 +82,7 @@ async fn project_seed_recovers_only_the_exact_importer_after_create_before_save(
             seed: true,
         },
         role,
+        false,
     )
     .unwrap();
     let recovery = Some((&seed, image));
@@ -158,6 +159,141 @@ async fn project_seed_recovers_only_the_exact_importer_after_create_before_save(
             .await
             .unwrap()
             .is_empty()
+    );
+    server.abort();
+}
+
+#[tokio::test]
+async fn quick_seed_rejects_source_aliases_and_replaced_claims_on_retry_and_cleanup() {
+    use super::super::super::move_seed_claims::seed_claim_name;
+    use crate::storage::StorageShrinkPhase;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = mock_coordinator(listener.local_addr().unwrap());
+    let workspace = super::super::super::tests::workspace();
+    let mut op = online_project_operation();
+    op.workspace_id = workspace.id;
+    op.phase = StorageShrinkPhase::Copying;
+    op.move_seed_complete = true;
+    op.home.source_volume = Some(StorageVolumeIdentity {
+        pv_name: "original".into(),
+        pv_uid: "original-uid".into(),
+        csi_driver: "topolvm.io".into(),
+        csi_volume_handle: "original-lv".into(),
+        storage_class_name: "local".into(),
+        longhorn_volume_uid: None,
+        longhorn_namespace: None,
+    });
+    let name = seed_claim_name(&op, "home");
+    op.move_seeds.get_mut("home").unwrap().claim_name = name.clone();
+    let seed = &op.move_seeds["home"];
+    let mut labels = coordinator.builder.labels(workspace.id);
+    labels.insert(OPERATION_LABEL.into(), op.id.to_string());
+    labels.insert(STORAGE_ROLE_LABEL.into(), "move-seed".into());
+    let claim = Arc::new(Mutex::new(json!({
+        "metadata": {"name": name, "namespace": seed.namespace, "uid": seed.claim_uid,
+            "labels": labels, "annotations": {"workspace.memeloop.dev/move-seed-source-uid": "uid-home-source"}},
+        "spec": {"storageClassName": "local", "volumeMode": "Filesystem", "volumeName": "clone",
+            "dataSource": {"kind": "PersistentVolumeClaim", "name": "home-source"},
+            "resources": {"requests": {"storage": "10Gi"}}},
+        "status": {"phase": "Bound", "capacity": {"storage": "10Gi"}}
+    })));
+    let pv = json!({
+        "metadata": {"name": "clone", "uid": "clone-uid"},
+        "spec": {"storageClassName": "local", "csi": {"driver": "topolvm.io", "volumeHandle": "clone-lv"},
+            "claimRef": {"namespace": seed.namespace, "name": name, "uid": seed.claim_uid}}
+    });
+    let fault = Arc::new(Mutex::new(None::<(&str, StatusCode)>));
+    let router = Router::new().fallback({
+        let claim = claim.clone();
+        let fault = fault.clone();
+        move |method: Method, uri: Uri| {
+            assert_eq!(method, Method::GET);
+            let response = match uri.path() {
+                "/api/v1/persistentvolumes/clone" => pv.clone(),
+                "/apis/storage.k8s.io/v1/storageclasses/local" => {
+                    json!({"metadata":{"name":"local"},"provisioner":"topolvm.io"})
+                }
+                path if path.ends_with(&name) => claim.lock().unwrap().clone(),
+                path => panic!("unexpected seed lookup: {path}"),
+            };
+            let failed = fault
+                .lock()
+                .unwrap()
+                .filter(|&(path, _)| uri.path().contains(path));
+            async move {
+                if let Some((_, status)) = failed {
+                    let error = json!({
+                        "status": "Failure", "message": "lookup failed", "reason": "Test",
+                        "code": status.as_u16()
+                    });
+                    (status, Json(error))
+                } else {
+                    (StatusCode::OK, Json(response))
+                }
+            }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    op.error = Some("interrupted".into());
+    assert!(op.move_paused());
+    let mut op: StorageShrinkOperation = serde_json::from_value(json!(op)).unwrap();
+    op.error = None;
+    assert!(op.uses_project_seed());
+    let observe = |mounted| coordinator.observe_quick_seed(&workspace, &op, "home", mounted);
+    assert!(observe(false).await.unwrap());
+    assert!(observe(true).await.unwrap());
+    *fault.lock().unwrap() = Some(("/persistentvolumes/", StatusCode::NOT_FOUND));
+    assert!(matches!(observe(false).await, Err(MoveError::Observe(_))));
+    *fault.lock().unwrap() = Some(("/persistentvolumeclaims/", StatusCode::SERVICE_UNAVAILABLE));
+    assert!(observe(false).await.unwrap_err().retryable_observation());
+    *fault.lock().unwrap() = Some(("/persistentvolumeclaims/", StatusCode::NOT_FOUND));
+    // The old controller's missing clone permits a plain QUICK exporter.
+    // The very same 404 invalidates a receipt from a mounted exporter.
+    assert!(!observe(false).await.unwrap());
+    assert!(matches!(observe(true).await, Err(MoveError::QuickSeedLost)));
+    assert!(!observe(false).await.unwrap());
+    *fault.lock().unwrap() = None;
+    let mut aliased = op.clone();
+    aliased
+        .home
+        .source_volume
+        .as_mut()
+        .unwrap()
+        .csi_volume_handle = "clone-lv".into();
+    assert!(matches!(
+        coordinator
+            .observe_quick_seed(&workspace, &aliased, "home", false)
+            .await,
+        Err(MoveError::Fail(_))
+    ));
+    // PVC protection can leave the mounted clone Terminating rather than 404.
+    claim.lock().unwrap()["metadata"]["deletionTimestamp"] = json!("2026-12-26T00:00:00Z");
+    assert!(matches!(observe(true).await, Err(MoveError::QuickSeedLost)));
+    // After resetting a Pending or completed exporter, a replacement can
+    // use the conservative path even while PVC protection is clearing.
+    assert!(!observe(false).await.unwrap());
+    assert!(matches!(
+        coordinator
+            .observe_quick_seed(&workspace, &aliased, "home", true)
+            .await,
+        Err(MoveError::Fail(_))
+    ));
+    claim.lock().unwrap()["metadata"]["labels"][OPERATION_LABEL] = json!("foreign");
+    assert!(matches!(observe(true).await, Err(MoveError::Fail(_))));
+    claim.lock().unwrap()["metadata"]["labels"][OPERATION_LABEL] = json!(op.id);
+    claim.lock().unwrap()["metadata"]["uid"] = json!("replaced");
+    assert!(matches!(observe(false).await, Err(MoveError::Fail(_))));
+    assert!(matches!(observe(true).await, Err(MoveError::Fail(_))));
+    claim.lock().unwrap()["metadata"]["deletionTimestamp"] = Value::Null;
+    assert!(matches!(observe(true).await, Err(MoveError::Fail(_))));
+    op.phase = StorageShrinkPhase::RollingBack;
+    assert!(op.uses_project_seed());
+    assert!(
+        coordinator
+            .remove_move_seed_claim(&workspace, &op, "home")
+            .await
+            .is_err()
     );
     server.abort();
 }

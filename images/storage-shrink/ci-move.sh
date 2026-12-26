@@ -26,7 +26,7 @@ cleanup() {
   docker network rm "$run" >/dev/null 2>&1 || true
   if [[ -n $mode ]]; then
     if live="$(docker container ls -aq --filter "name=^/?${run}-(import|export)$")" && [[ -z $live ]]; then
-      for mountpoint in "$temp"/{source,target}-{home,tmp}; do
+      for mountpoint in "$temp"/{source,target}-{home,tmp} "$temp/seed-home"; do
         if [[ ! -d $mountpoint ]]; then
           continue
         fi
@@ -153,6 +153,9 @@ start_export() {
   local mounts=()
   if [[ $mode != --xfs-delta || $4 == home ]]; then mounts+=(-v "$temp/source-home:/home-volume:ro"); fi
   if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/source-tmp:/temporary-volume:ro"); fi
+  if [[ $mode == --xfs-delta && $4 == home && ${quick_delta:-0} == 1 ]]; then
+    mounts+=(-v "$temp/seed-home:/seed-volume:ro")
+  fi
   docker run -d --name "$run-export" --network "$run" --read-only "${caps[@]}" \
     -e "MWC_DELTA_QUICK=${quick_delta:-0}" \
     -e "MWC_MOVE_SEED=${seed_delta:-0}" \
@@ -192,7 +195,9 @@ with tempfile.TemporaryDirectory() as directory:
         seed = move.canonical_proof(directory, "home", seed=True)
         assert "seed_metadata_sha256" in seed and "sha256" not in seed
 PY
-  operation="$(python3 -c 'import time, uuid; print(uuid.UUID(int=(time.time_ns() // 1000000 << 80) | (7 << 76) | (2 << 62)))')"
+  # Put the QUICK cutoff just after fixture creation without waiting out the
+  # five-minute skew allowance. Only later mutations have recent ctime.
+  operation="$(python3 -c 'import time, uuid; print(uuid.UUID(int=((time.time_ns() // 1000000 + 300001) << 80) | (7 << 76) | (2 << 62)))')"
   for volume in home temporary; do
     source=$source_home target=$target_home directory=$temp/source-home destination=$temp/target-home
     if [[ $volume == temporary ]]; then
@@ -308,6 +313,22 @@ assert proofs[0] == proofs[1]
 print(f"Authenticated {volume} delta {attempt}: matching proofs, {wire_bytes} rsync bytes.")
 PY
       docker rm "$run-import" "$run-export" >/dev/null
+      if [[ $volume:$attempt == home:seed ]]; then
+        # Clone the unmounted XFS image, not its files. As with a TopoLVM thin
+        # clone, the read-only mount has distinct st_dev but preserves inodes.
+        cold_inode="$(sudo stat -c %i "$destination/tree/split")"
+        sudo umount -- "$directory"
+        cp --reflink=auto --sparse=always -- "$temp/source-home.xfs" "$temp/seed-home.xfs"
+        mkdir "$temp/seed-home"
+        sudo mount -t xfs -o loop -- "$temp/source-home.xfs" "$directory"
+        sudo mount -t xfs -o loop,ro,nouuid -- "$temp/seed-home.xfs" "$temp/seed-home"
+        sudo mv -- "$directory/tree/replaced" "$directory/tree/former"
+        sudo mv -- "$directory/tree/prepared" "$directory/tree/replaced"
+        sudo touch "$directory/tree/replaced/new-sibling"
+      elif [[ $volume:$attempt == home:quick ]]; then
+        test "$(sudo stat -c %i "$destination/tree/split")" = "$cold_inode"
+        sudo cmp "$directory/tree/replaced/child" "$destination/tree/replaced/child"
+      fi
     done
   done
   exit

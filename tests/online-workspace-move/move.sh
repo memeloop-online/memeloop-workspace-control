@@ -169,7 +169,7 @@ snapshot_volumes() {
 }
 await_ready
 test "$(pod_node)" = move-worker
-exec_workspace 'for d in /workspace /tmp; do printf "before\n" > "$d/move-marker"; done; sync'
+exec_workspace 'mkdir /workspace/ci-inode; for d in /workspace /tmp; do printf "before\n" > "$d/move-marker"; done; sync'
 w get "pod/$pod" -o json > "$dir/original-pod.json"
 snapshot_volumes original "$dir/original-pod.json"
 
@@ -233,6 +233,33 @@ for scenario in denied completed; do
     w get "pvc/$prefix-$volume-seed" -o json | jq -e \
       '.spec.dataSource.kind=="PersistentVolumeClaim" and .status.phase=="Bound"' >/dev/null
   done
+  if [[ $scenario == completed ]]; then
+    # TopoLVM mounts the device directly. Match the live Home's RW filesystem
+    # at CSI publish time; both container mounts and the seed PVC stay read-only.
+    source_claim=$(w get "pvc/$prefix-home-seed" -o jsonpath='{.spec.dataSource.name}')
+    w get "pod/$prefix-export" -o json | jq --arg name "$prefix-identity" \
+      --arg source "$source_claim" --arg seed "$prefix-home-seed" --arg code '
+import os
+import sys
+sys.path.insert(0, "/usr/local/lib/mwc")
+from storage_delta import directory_identity
+for root in ("/home-volume", "/seed-volume"):
+    assert os.statvfs(root).f_flag & os.ST_RDONLY
+original = directory_identity("/home-volume", "ci-inode")
+snapshot = directory_identity("/seed-volume", "ci-inode")
+assert original[0] != snapshot[0] and original[1:] == snapshot[1:]
+' '
+      .spec as $s | {apiVersion:"v1",kind:"Pod",metadata:{name:$name},spec:{
+        restartPolicy:"Never",automountServiceAccountToken:false,nodeSelector:$s.nodeSelector,
+        securityContext:$s.securityContext,containers:[{name:"identity",image:$s.containers[0].image,
+          securityContext:$s.containers[0].securityContext,command:["/usr/bin/python3","-I","-c",$code],
+          volumeMounts:[{name:"home",mountPath:"/home-volume",readOnly:true},
+                        {name:"seed",mountPath:"/seed-volume",readOnly:true}]}],
+        volumes:[{name:"home",persistentVolumeClaim:{claimName:$source}},
+                 {name:"seed",persistentVolumeClaim:{claimName:$seed,readOnly:true}}]}}' | w create -f -
+    w wait --for=jsonpath='{.status.phase}'=Succeeded "pod/$prefix-identity" --timeout=90s
+    w delete "pod/$prefix-identity" --wait=true
+  fi
   exec_workspace 'for d in /workspace /tmp; do grep -Fx before "$d/move-marker"; printf "%s\n" "$1" >> "$d/move-marker"; done; sync' sh "$op"
   if [[ $scenario == denied ]]; then
     # Reproduce a field-manager conflict on the original workspace before
