@@ -51,7 +51,7 @@ startup_node_phase_finish() {
   claim_rows=$(jq -nc '[inputs|select(.phase=="observed_objects")|
     (input_filename|capture("-(?<sample>[0-9]+)\\.jsonl$").sample|tonumber) as $sample |
     .details as $view | $view.claims[] |
-    select((.role=="home" or .role=="tmp") and .pv!=null and .uid!=null and $view.pod.uid!=null and $view.pod.node!=null) |
+    select(.role=="home" and .pv!=null and .uid!=null and $view.pod.uid!=null and $view.pod.node!=null) |
     {sample:$sample,role,pv,claim_uid:.uid,pod_uid:$view.pod.uid,node:$view.pod.node}]' "${rows[@]}") || return 1
   pv_names=$(jq -er 'map(.pv)|unique[]' <<< "$claim_rows") || return 1
   mapfile -t names <<< "$pv_names"
@@ -99,7 +99,7 @@ startup_node_phase_finish() {
       (map(select(.phase=="node_publish_started")|.at|order_key)) as $start |
       (map(select(.phase=="node_publish_succeeded")|.at|order_key)) as $end |
       select(($start|length)==1 and ($end|length)==1 and $start[0] <= $end[0])] as $complete |
-    {event:"node_publish_coverage",wave:16,expected_volumes:($count*2),complete_volumes:($complete|length)}
+    {event:"node_publish_coverage",wave:16,expected_volumes:$count,complete_volumes:($complete|length)}
   ' "$report") || return 1
   printf '%s\n' "$coverage" >> "$report"
 }

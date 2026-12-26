@@ -33,14 +33,7 @@ export function TemplateForm({ draft, setDraft, canManageSystem, nodePools, node
         <NumberField label={`${t("cpuRequest")} (m)`} value={draft.requestCpu} update={(requestCpu) => setDraft({ ...draft, requestCpu })} />
         <NumberField label={`${t("memoryRequest")} (MiB)`} value={draft.requestMemory} update={(requestMemory) => setDraft({ ...draft, requestMemory })} />
         <NumberField label="GPU" value={draft.gpu} update={(gpu) => setDraft({ ...draft, gpu })} />
-        <NumberField label={`${t("disk")} (GiB)`} value={draft.disk} update={(disk) => setDraft({ ...draft, disk })} />
-      </div>
-    </fieldset>
-    <fieldset className={`${styles.full} ${styles.group}`}>
-      <legend className={styles.groupLegend}><Text weight="semibold">{t("storagePolicyTitle")}</Text></legend>
-      <Caption1 className={styles.muted}>{t("storagePolicyHelp")}</Caption1>
-      <div className={styles.formGrid}>
-        <NumberField label={`${t("temporaryStorage")} (GiB)`} help={t("temporaryStorageHelp")} value={draft.storagePolicy.temporary_storage_gib} update={(temporary_storage_gib) => setDraft({ ...draft, storagePolicy: { ...draft.storagePolicy, temporary_storage_gib } })} />
+        <NumberField label={t("workspaceStorageTotalGiB")} help={t("templateStorageHelp")} value={draft.disk} update={(disk) => setDraft({ ...draft, disk })} />
       </div>
     </fieldset>
     <Field className={styles.full} hint={t("imageBuildServiceHelp")}><Checkbox checked={draft.buildkit} onChange={(_, data) => setDraft({ ...draft, buildkit: Boolean(data.checked) })} label={t("imageBuildService")} /></Field>

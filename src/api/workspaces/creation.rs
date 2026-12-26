@@ -12,12 +12,21 @@ use crate::{
 use super::super::workspace_creation::validate_inline_injections;
 use super::{ApiError, AppState, CreateWorkspaceRequest};
 
-fn single_volume_resources(template: &WorkspaceTemplateSpec) -> Option<Resources> {
-    let mut resources = template.resources;
-    resources.disk_gib = resources
-        .disk_gib
-        .checked_add(template.storage_policy.temporary_storage_gib)?;
-    Some(resources)
+fn single_volume_resources(
+    template: &WorkspaceTemplateSpec,
+    requested: Option<Resources>,
+    extra: Option<u64>,
+) -> Option<Resources> {
+    // Explicit resources describe the whole disk. Two-field requests keep
+    // their combined capacity without provisioning an independent scratch PVC.
+    let extra = match (requested, extra) {
+        (_, Some(gib)) => gib,
+        (None, None) => template.storage_policy.temporary_storage_gib,
+        (Some(_), None) => 0,
+    };
+    let mut resources = requested.unwrap_or(template.resources);
+    resources.disk_gib = resources.disk_gib.checked_add(extra)?;
+    (resources.disk_gib <= crate::workspaces::MAX_VOLUME_GIB).then_some(resources)
 }
 
 pub(super) async fn create_admitted_workspace(
@@ -29,25 +38,22 @@ pub(super) async fn create_admitted_workspace(
 ) -> Result<Workspace, ApiError> {
     let mut command = request.workspace.clone();
     // Resolve the API default once for both plugin admission and the stored snapshot.
-    if command.resources.is_none() && command.temporary_storage_gib.is_none() {
-        command.resources = Some(
-            single_volume_resources(&template.template)
-                .ok_or(crate::storage::StorageError::InvalidWorkspace)?,
-        );
-        command.temporary_storage_gib = Some(0);
-    }
+    let resources = single_volume_resources(
+        &template.template,
+        command.resources,
+        command.temporary_storage_gib,
+    )
+    .ok_or(crate::storage::StorageError::InvalidWorkspace)?;
+    command.resources = Some(resources);
+    command.temporary_storage_gib = Some(0);
     let mut final_template = template.template.clone();
     let cpu_overcommit_ratio = match final_template.cpu_overcommit_ratio {
         Some(ratio) => ratio,
         None => state.database.cpu_overcommit_ratio().await?,
     };
     final_template.cpu_overcommit_ratio = Some(cpu_overcommit_ratio);
-    if let Some(resources) = command.resources {
-        final_template.resources = resources;
-    }
-    if let Some(temporary_storage_gib) = command.temporary_storage_gib {
-        final_template.storage_policy.temporary_storage_gib = temporary_storage_gib;
-    }
+    final_template.resources = resources;
+    final_template.storage_policy.temporary_storage_gib = 0;
     final_template.storage_policy.use_longhorn = command.use_longhorn;
     final_template
         .validate()
@@ -142,9 +148,13 @@ pub(super) async fn authorize_creation(
     {
         // Only the layout may change. Compare the entire resource vector
         // against the admitted template's combined storage budget.
-        let exact = single_volume_resources(&template.template).ok_or(ApiError::Forbidden)?;
-        if command.temporary_storage_gib != Some(0)
-            || command.resources.unwrap_or(template.template.resources) != exact
+        let exact =
+            single_volume_resources(&template.template, None, None).ok_or(ApiError::Forbidden)?;
+        if single_volume_resources(
+            &template.template,
+            command.resources,
+            command.temporary_storage_gib,
+        ) != Some(exact)
         {
             return Err(ApiError::Forbidden);
         }
@@ -171,17 +181,18 @@ mod tests {
     const TOKEN: &str = "creation-test-admin-00000000000000000000000000";
 
     #[tokio::test]
-    async fn creation_combines_template_capacity_only_without_storage_overrides() {
+    async fn creation_resolves_default_custom_and_split_storage_to_one_disk() {
         let (state, actor, mut request, template, _) = setup().await;
         let custom = Resources {
             disk_gib: 27,
             ..template.template.resources
         };
-        for (name, resources, temporary, disk_gib, extra_gib) in [
-            ("default", None, None, 15, 0),
-            ("explicit-resources", Some(custom), None, 27, 10),
-            ("explicit-single", None, Some(0), 5, 0),
-            ("explicit-split", None, Some(3), 5, 3),
+        for (name, resources, temporary, disk_gib) in [
+            ("default", None, None, 15),
+            ("explicit-resources", Some(custom), None, 27),
+            ("explicit-single", None, Some(0), 5),
+            ("explicit-split", None, Some(3), 8),
+            ("split-client", Some(custom), Some(3), 30),
         ] {
             request.workspace.name = name.to_owned();
             request.workspace.resources = resources;
@@ -192,7 +203,7 @@ mod tests {
             let stored = state.database.get_workspace(created.id).await.unwrap();
             assert_eq!(stored.template.resources.disk_gib, disk_gib, "{name}");
             assert_eq!(
-                stored.template.storage_policy.temporary_storage_gib, extra_gib,
+                stored.template.storage_policy.temporary_storage_gib, 0,
                 "{name}"
             );
         }
@@ -231,10 +242,8 @@ mod tests {
             .unwrap();
         assert_eq!(workspace.template.cpu_overcommit_ratio, Some(20));
         assert!(workspace.template.storage_policy.use_longhorn);
-        assert_eq!(
-            workspace.template.storage_policy.temporary_storage_gib,
-            2_049
-        );
+        assert_eq!(workspace.template.resources.disk_gib, 2_054);
+        assert_eq!(workspace.template.storage_policy.temporary_storage_gib, 0);
         assert_eq!(
             state
                 .database

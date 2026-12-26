@@ -4,20 +4,10 @@ import { MAX_VOLUME_GIB } from "../shared/volumeSize.ts";
 
 import type { AccessMode, EgressPolicy, WorkspacePlacement, WorkspaceStoragePolicy, WorkspaceTemplate } from "../types";
 
-export const DEFAULT_STORAGE_POLICY: WorkspaceStoragePolicy = {
-  temporary_storage_gib: 10,
-  use_longhorn: false,
-};
-
 export const DEFAULT_PLACEMENT: WorkspacePlacement = {
   allowed_node_pools: ["default"],
   default_node_pool: "default",
 };
-
-export interface TemplateStoragePolicyDraft {
-  temporary_storage_gib: string;
-  use_longhorn: boolean;
-}
 
 export interface TemplateDraft {
   name: string;
@@ -36,7 +26,7 @@ export interface TemplateDraft {
   codexDaemonUid?: number;
   home: string;
   buildkit: boolean;
-  storagePolicy: TemplateStoragePolicyDraft;
+  storagePolicy: Pick<WorkspaceStoragePolicy, "use_longhorn">;
   clusterAccess: boolean;
   egressPolicy: EgressPolicy;
   runtimeClassName: string;
@@ -113,13 +103,13 @@ export function emptyTemplateDraft(): TemplateDraft {
     cpu: "2000",
     memory: "4096",
     gpu: "0",
-    disk: "50",
+    disk: "30",
     requestCpu: "500",
     requestMemory: "1024",
     user: "workspace",
     home: "/workspace",
     buildkit: false,
-    storagePolicy: storagePolicyDraft(DEFAULT_STORAGE_POLICY),
+    storagePolicy: { use_longhorn: false },
     clusterAccess: false,
     egressPolicy: "unrestricted",
     runtimeClassName: "",
@@ -131,16 +121,17 @@ export function emptyTemplateDraft(): TemplateDraft {
   };
 }
 
-export function templateDraftToYaml(draft: TemplateDraft): string {
+export function templateDraftToYaml(draft: TemplateDraft, purpose: "edit" | "save" = "edit"): string {
   const cpu = parseRequiredNumber(draft.cpu);
   const memory = parseRequiredNumber(draft.memory);
   const gpu = parseRequiredNumber(draft.gpu, 0);
-  const disk = parseRequiredNumber(draft.disk);
+  // Two valid volumes may exceed the single-disk limit. Keep their total editable.
+  const disk = parseRequiredNumber(draft.disk, 1, purpose === "save" ? MAX_VOLUME_GIB : undefined);
   const requestCpu = parseRequiredNumber(draft.requestCpu);
   const requestMemory = parseRequiredNumber(draft.requestMemory);
   const desktopPort = draft.desktopEnabled ? parseDesktopPort(draft.desktopPort) : null;
   const storagePolicy: WorkspaceStoragePolicy = {
-    temporary_storage_gib: parseRequiredNumber(draft.storagePolicy.temporary_storage_gib, 1, MAX_VOLUME_GIB),
+    temporary_storage_gib: 0,
     use_longhorn: draft.storagePolicy.use_longhorn,
   };
   const placement = placementFromDraft(draft);
@@ -204,9 +195,7 @@ export function templateDraftFromYaml(yaml: string): TemplateDraft {
   const spec = requiredRecord(value.spec);
   const resources = requiredRecord(spec.resources);
   const podRequests = requiredRecord(spec.pod_requests);
-  const storagePolicy = spec.storage_policy === undefined
-    ? DEFAULT_STORAGE_POLICY
-    : parseStoragePolicy(spec.storage_policy);
+  const storage = parseTemplateStorage(resources.disk_gib, spec.storage_policy);
   const placement = spec.placement === undefined
     ? DEFAULT_PLACEMENT
     : parsePlacement(spec.placement);
@@ -224,7 +213,7 @@ export function templateDraftFromYaml(yaml: string): TemplateDraft {
     cpu: numberText(resources.cpu_millis),
     memory: numberText(resources.memory_mib),
     gpu: numberText(resources.gpu_count),
-    disk: numberText(resources.disk_gib),
+    disk: storage.disk,
     requestCpu: numberText(podRequests.cpu_millis),
     requestMemory: numberText(podRequests.memory_mib),
     ...(spec.cpu_overcommit_ratio === undefined || spec.cpu_overcommit_ratio === null ? {} : { cpuOvercommitRatio: parseCpuOvercommitRatio(spec.cpu_overcommit_ratio) }),
@@ -232,7 +221,7 @@ export function templateDraftFromYaml(yaml: string): TemplateDraft {
     ...(codexDaemonUid == null ? {} : { codexDaemonUid }),
     home: String(spec.workspace_home ?? ""),
     buildkit: Boolean(spec.buildkit),
-    storagePolicy: storagePolicyDraft(storagePolicy),
+    storagePolicy: storage.storagePolicy,
     clusterAccess: Boolean(spec.cluster_access),
     egressPolicy: spec.egress_policy === "internet_only" ? "internet_only" : "unrestricted",
     runtimeClassName: String(spec.runtime_class_name ?? ""),
@@ -292,16 +281,18 @@ function isDesktopPort(port: number): boolean {
     && ![22, 2222, 7681, 8080, 8081, 8443, 3389].includes(port);
 }
 
-function parseStoragePolicy(value: unknown): WorkspaceStoragePolicy {
-  const policy = requiredRecord(value);
-  const useLonghorn = policy.use_longhorn;
-  if (useLonghorn !== undefined && typeof useLonghorn !== "boolean") {
+function parseTemplateStorage(disk: unknown, value: unknown = {}): Pick<TemplateDraft, "disk" | "storagePolicy"> {
+  // Omitted fields in older YAML inherit the API's 10 GiB. New YAML always writes zero.
+  const { temporary_storage_gib: temporary = 10, use_longhorn: useLonghorn = false } = requiredRecord(value);
+  if (typeof useLonghorn !== "boolean") {
     throw new Error("Invalid WorkspaceTemplate YAML: storage_policy.use_longhorn must be a boolean");
   }
-  return {
-    temporary_storage_gib: Number(policy.temporary_storage_gib ?? DEFAULT_STORAGE_POLICY.temporary_storage_gib),
-    use_longhorn: useLonghorn ?? DEFAULT_STORAGE_POLICY.use_longhorn,
-  };
+  if (typeof disk !== "number" || !Number.isSafeInteger(disk) || disk < 1
+    || typeof temporary !== "number" || !Number.isSafeInteger(temporary) || temporary < 0
+    || !Number.isSafeInteger(disk + temporary)) {
+    throw new TemplateDraftError("invalid_template_number");
+  }
+  return { disk: String(disk + temporary), storagePolicy: { use_longhorn: useLonghorn } };
 }
 
 function parsePrepullImage(value: unknown): boolean {
@@ -329,13 +320,6 @@ function knownFields(value: unknown, schema: TemplateFieldSchema, path: string):
     if (nested !== null) knownFields(record[key], nested, `${path}.${key}`);
   }
   return record;
-}
-
-function storagePolicyDraft(policy: WorkspaceStoragePolicy): TemplateStoragePolicyDraft {
-  return {
-    temporary_storage_gib: String(policy.temporary_storage_gib),
-    use_longhorn: policy.use_longhorn,
-  };
 }
 
 export function templateDraftFromTemplate(template: WorkspaceTemplate): TemplateDraft {

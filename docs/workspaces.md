@@ -84,7 +84,7 @@ Templates define a class of workspaces. Key fields of `spec`:
 | `workspace_user` / `workspace_home` | In-container user and home path. |
 | `codex_daemon_uid` | Optional numeric UID of `workspace_user` in the image. Gives Codex a private 1 MiB socket mount independent of ordinary temporary storage. For Restricted SSH use its fixed UID `1000`. |
 | `buildkit` | Enable an in-workspace BuildKit daemon for image builds. It starts alongside SSH and reports its own health. |
-| `storage_policy.temporary_storage_gib` | Temporary-storage capacity in GiB. `0` shares the Home volume (single-volume layout); the default is a separate 10 GiB scratch PVC. |
+| `storage_policy.temporary_storage_gib` | Extra GiB from older clients, included in the total disk size at creation. For new templates set it to `0` and put the total in `resources.disk_gib`. |
 | `cluster_access` | Whether the workspace receives Kubernetes API credentials. |
 | `egress_policy` | `unrestricted` or `internet_only` network egress. |
 | `runtime_class_name` | Optional Kubernetes RuntimeClass (for example a sandboxed runtime). |
@@ -104,26 +104,16 @@ run local image builds. Restricted SSH workspaces do not support BuildKit.
 
 ## Storage
 
-The single-disk creation form combines the template's capacities. For example,
-20 GiB of Home plus 10 GiB of scratch becomes a single 30 GiB disk. To request
-this layout through the API, set `resources.disk_gib` to the total and
-`temporary_storage_gib` to `0`. Omitting both `resources` and
-`temporary_storage_gib` defaults to the same single volume with the template's
-combined capacity.
+New workspaces use one disk. Home, `/tmp` and build caches share the same
+capacity, counted once in usage and quotas. Home persists across stops and
+starts. When the storage class supports expansion, use the workspace storage
+settings to grow the disk without restarting.
 
-- **Durable home** — a persistent volume mounted at the template's
-  `workspace_home`. It survives stop/start.
-- **Temporary storage** — `temporary_storage_gib` sizes the scratch PVC used by
-  `TMPDIR`, `/tmp`, `/var/tmp`, `/run/lock`, build output and build caches
-  shared across builds. The default policy reserves a separate 10 GiB PVC;
-  setting it to `0` instead places Home and temporary data on one shared
-  volume in separate `home/` and `temporary/` directories. A shared volume is
-  counted once in usage summaries and quotas. Filesystem capacity is enforced
-  by the storage class. When the class supports expansion, the workspace
-  storage settings can grow the disk without restarting. Shrinking pauses a
-  running workspace to copy the data, then starts it again. The two-volume
-  shrink/move workflow rejects templates with zero extra storage. Existing
-  explicitly bound shared volumes can use a Home-only project migration.
+For `POST /api/v1/workspaces`, set `resources.disk_gib` to the total. If you
+use the template defaults, an older template with 20 GiB of Home and 10 GiB
+of scratch gives you a single 30 GiB disk. An older client that explicitly
+sends a positive `temporary_storage_gib` adds those GiB to the disk.
+Existing workspaces retain their layout until [migrated](storage-shrink.md).
 
 On the standard runtime, container logs and writes outside mounted volumes use
 node storage. MWC sets `ephemeral-storage` requests for scheduling, not fixed

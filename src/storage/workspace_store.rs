@@ -37,14 +37,13 @@ pub struct CreateWorkspace {
     /// into one shared volume, keeping the other template resources unchanged.
     #[serde(default)]
     pub resources: Option<Resources>,
-    /// Extra scratch capacity in whole GiB, representable as a signed 64-bit byte count.
-    /// Zero shares Home; a positive value requests a separate volume. With explicit
-    /// resources, omitted or null keeps the template's scratch capacity.
+    /// Extra GiB from older clients added to the single disk. When providing resources,
+    /// omit this field and set resources.disk_gib to the desired total.
     #[serde(default)]
     #[schema(minimum = 0)]
     pub temporary_storage_gib: Option<u64>,
     /// Store the persistent Home on Longhorn with two live replicas.
-    /// Defaults to local storage; a separate scratch volume is always local.
+    /// Defaults to local storage.
     #[serde(default)]
     pub use_longhorn: bool,
     #[serde(default)]

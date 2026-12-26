@@ -91,13 +91,11 @@ For a template with 20 GiB of Home and 10 GiB of scratch, the response reports
 `workspace.resources.disk_gib: 30` and `workspace.storage_policy.temporary_storage_gib: 0`.
 Home and temporary files share those 30 GiB, counted once against disk quota.
 
-If you specify either field, the API keeps the requested capacities:
-
-- `temporary_storage_gib: 0` shares Home. A positive value requests a separate
-  scratch volume of that size in GiB. Without `resources`, Home keeps the
-  template's Home capacity.
-- With `resources` alone, `resources.disk_gib` sets the Home capacity and
-  scratch keeps its template value.
+For a custom disk, set `resources.disk_gib` to the desired total. For example,
+`27` requests one 27 GiB disk regardless of the template's old scratch capacity.
+If an older client explicitly supplies `temporary_storage_gib`, those GiB are
+added to `resources.disk_gib` (or to the template's Home size when `resources`
+is omitted). A request for 20 + 10 GiB creates one 30 GiB volume.
 
 Template-restricted keys also default to one shared volume. Existing authorization
 rules still apply to explicit layouts: these keys can request only a shared volume
@@ -135,7 +133,8 @@ Errors return a JSON body with a machine-readable code and message. Mutating
 endpoints are idempotent where retries are expected (creation, actions), so
 clients can safely retry on network failure.
 
-System administrators can resize a stopped workspace's temporary storage with
+For existing workspaces with a separate scratch volume, system administrators
+can resize that volume while the workspace is stopped with
 `PUT /api/v1/workspaces/{workspace_id}/temporary-storage`, providing
 `temporary_storage_gib` (a positive whole number of GiB whose byte count
 fits in a signed 64-bit integer) and
