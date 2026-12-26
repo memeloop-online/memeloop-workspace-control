@@ -8,14 +8,16 @@ import { parseGiBTarget } from "../shared/volumeSize";
 import type {
   AvailableNodePool, StorageGrowthStatus, StorageGrowthVolume, StorageShrinkOperation,
   StorageShrinkRequest, WorkspaceLocationChoice, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView,
+  WorkspaceStorageTelemetry,
 } from "../types";
+import { formatBytes } from "./StorageMeter";
 import { WorkspaceMoveProgress } from "./WorkspaceMoveProgress";
 import {
   showStorageVolumeStats, storageMoveCutoverErrorKey, storageMovePaused, storageShrinkInFlight,
   storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
-import { sameStorageClaim, sharedHomeScratchClaim } from "./workspaceStorage";
+import { sameStorageClaim, sharedHomeScratchClaim, storageCapacityReading } from "./workspaceStorage";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -92,7 +94,6 @@ export function WorkspaceStorageSettings({
   const originalHome = workspace.resources.disk_gib;
   const originalTemporary = workspace.storage_policy.temporary_storage_gib;
   const homeLabel = t(sharedStorage ? "workspaceStorage" : "homeStorage");
-  const currentHome = t("workspaceStorageCurrent", { size: originalHome });
   const parsedHome = parseGiBTarget(home ?? "");
   // A shared claim has one capacity; the temporary volume is never adjusted on its own.
   const parsedTemporary = sharedStorage ? undefined : parseGiBTarget(temporary ?? "");
@@ -240,8 +241,18 @@ export function WorkspaceStorageSettings({
     { label: t(sharedSource ? "workspaceStorage" : "homeStorage"), volume: operation.home },
     ...(sharedSource ? [] : [{ label: t("temporaryStorage"), volume: operation.temporary }]),
   ].filter(({ volume }) => volume.target_gib !== null) : [];
-  const homeFieldDisabled = busy || recovering || !eligible || (!canStartShrink && !canManage);
-  const temporaryFieldDisabled = busy || recovering || !eligible || (!canShrink && !canManage);
+  function capacityHint(size: number, telemetry?: WorkspaceStorageTelemetry) {
+    const requested = t("workspaceStorageCurrent", { size });
+    const reading = storageCapacityReading(size, telemetry);
+    if (!reading) return requested;
+    const displayed = formatBytes(reading.bytes);
+    const capacity = `${t(reading.label)} ${displayed}`;
+    return displayed === formatBytes(size * GIB) ? capacity : `${capacity} · ${requested}`;
+  }
+  const homeCapacity = capacityHint(originalHome, runtime?.persistent_storage);
+  const temporaryCapacity = capacityHint(originalTemporary, stopped && !workspace.scratch_volume_binding ? undefined : runtime?.temporary_storage);
+  const canEditCapacity = canManage || canStartShrink;
+  const capacityDisabled = busy || recovering || !eligible;
   const manualHosts = new Set(workspace.automatic_excluded_hosts);
   const workspacePools = nodePools.map((pool) => {
     const nodes = pool.nodes.filter((node) => canManage || node.name !== source)
@@ -255,20 +266,24 @@ export function WorkspaceStorageSettings({
     {(canStartMove || canSaveLocation) && <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus} nodesOnly={!canManage}
       placement={placement} value={locationDraft} disabled={busy || recovering || !eligible}
       onChange={setLocation} onRetry={onNodePoolsRetry} />}
-    <div className={styles.formGrid}>
+    {canEditCapacity ? <div className={styles.formGrid}>
       <Field label={t(sharedStorage ? "workspaceStorageGiB" : "workspaceHomeStorageGiB")} validationState={homeError ? "error" : homeFitWarning ? "warning" : undefined}
         validationMessage={homeError ?? (homeFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
-        hint={sharedStorage ? currentHome : `${currentHome} · ${t("workspaceHomeStorageHelp")}`}>
-        <Input type="number" disabled={homeFieldDisabled} placeholder={String(originalHome)} value={home ?? String(originalHome)}
+        hint={sharedStorage ? homeCapacity : `${homeCapacity} · ${t("workspaceHomeStorageHelp")}`}>
+        <Input type="number" disabled={capacityDisabled} placeholder={String(originalHome)} value={home ?? String(originalHome)}
           contentAfter="GiB" onChange={(_, data) => setHome(data.value)} />
       </Field>
       {!sharedStorage && <Field label={t("workspaceTemporaryStorageGiB")} validationState={temporaryError ? "error" : temporaryFitWarning ? "warning" : undefined}
         validationMessage={temporaryError ?? (temporaryFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
-        hint={`${t("workspaceStorageCurrent", { size: originalTemporary })} · ${t("workspaceStorageTmpPurpose")}`}>
-        <Input type="number" disabled={temporaryFieldDisabled} placeholder={String(originalTemporary)} value={temporary ?? String(originalTemporary)}
+        hint={`${temporaryCapacity} · ${t("workspaceStorageTmpPurpose")}`}>
+        <Input type="number" disabled={capacityDisabled} placeholder={String(originalTemporary)} value={temporary ?? String(originalTemporary)}
           contentAfter="GiB" onChange={(_, data) => setTemporary(data.value)} />
       </Field>}
-    </div>
+    </div> : <>
+      <Text>{!sharedStorage && `${homeLabel} · `}{homeCapacity}</Text>
+      {!sharedStorage && <Text>{t("temporaryStorage")} · {temporaryCapacity}</Text>}
+    </>}
+    {!canManage && !moveTo && <Caption1>{t("workspaceStorageContactAdmin")}</Caption1>}
     {moveTo && !recovering && <Caption1>
       {source && <>{source} → </>}{moveTo.node_name}
       {homeChanged && <> · {homeLabel} {originalHome} → {nextHome} GiB</>}

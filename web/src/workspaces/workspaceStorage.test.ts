@@ -1,8 +1,25 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sharedHomeScratchClaim, storageDraftsAfterEdit, syncedHomeFromTotal, syncedStorageTotal, type StorageDrafts } from "./workspaceStorage.ts";
+import { sharedHomeScratchClaim, storageCapacityReading, storageDraftsAfterEdit, syncedHomeFromTotal, syncedStorageTotal, type StorageDrafts } from "./workspaceStorage.ts";
 
 const binding = { namespace: "workspaces", claim_name: "claim-a", claim_uid: "uid-a", capacity_gib: 30 };
+
+test("capacity readings distinguish the card's measured size from the requested size", () => {
+  const volume = { configured_bytes: 42 * 1024 ** 3, capacity_bytes: 49_376_395_264 };
+  assert.deepEqual(storageCapacityReading(42, { ...volume, coverage: "exact" }),
+    { label: "workspaceStorageCapacity", bytes: volume.capacity_bytes });
+  assert.deepEqual(storageCapacityReading(42, { ...volume, coverage: "stale" }),
+    { label: "workspaceStorageLastCapacity", bytes: volume.capacity_bytes });
+});
+
+test("without a usable observation the card's configured size is not presented as measured", () => {
+  const volume = { configured_bytes: 42 * 1024 ** 3, capacity_bytes: 46 * 1024 ** 3 };
+  assert.equal(storageCapacityReading(42), null);
+  assert.equal(storageCapacityReading(42, { ...volume, coverage: "unavailable" }), null);
+  assert.equal(storageCapacityReading(42, { ...volume, coverage: "exact", capacity_bytes: null }), null);
+  assert.deepEqual(storageCapacityReading(40, { ...volume, coverage: "disabled" }),
+    { label: "configuredCapacity", bytes: volume.configured_bytes });
+});
 
 test("dynamic volumes use the storage policy before any claims are bound", () => {
   const unbound = { home_volume_binding: null, scratch_volume_binding: null };
