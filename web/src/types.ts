@@ -553,9 +553,18 @@ export type StorageShrinkPhase =
   | "reclaimed";
 
 export interface StorageMoveProgress {
-  stage: "home" | "temporary" | "verifying";
+  stage: "home" | "temporary" | "verifying"
+    | "delta_connect" | "delta_hardlinks" | "delta_rsync" | "delta_sync" | "delta_proof";
   archive_bytes: number;
   observed_at: number;
+  /** Net bytes received by the delta importer; omitted until the transfer reports them. */
+  transferred_bytes?: number;
+  /** Average receive rate of the running delta stage; omitted when not measurable. */
+  bytes_per_second?: number;
+  /** Destination entries verified during the delta hard-link scan. */
+  scanned_entries?: number;
+  /** Helper-reported runtime of the transfer attempt. */
+  elapsed_ms?: number;
 }
 
 export interface WorkspaceStorageMoveStatus {

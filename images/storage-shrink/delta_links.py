@@ -8,9 +8,13 @@ import tempfile
 from storage_move import entries
 
 
-def linked_names(root):
+def linked_names(root, scanned=None):
     groups = {}
+    count = 0
     for name, _, meta in entries(root):
+        count += 1
+        if scanned is not None:
+            scanned(count)
         if not stat.S_ISDIR(meta.st_mode) and meta.st_nlink > 1:
             groups.setdefault(meta.st_ino, []).append(name)
     return [names for names in groups.values() if len(names) > 1]

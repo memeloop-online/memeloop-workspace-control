@@ -243,13 +243,31 @@ pub(crate) enum StorageMoveProgressStage {
     Home,
     Temporary,
     Verifying,
+    DeltaConnect,
+    DeltaHardlinks,
+    DeltaRsync,
+    DeltaSync,
+    DeltaProof,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
 pub(crate) struct StorageMoveProgress {
     pub stage: StorageMoveProgressStage,
+    /// Compressed archive payload of an offline copy; zero for a live delta transfer.
     pub archive_bytes: u64,
     pub observed_at: i64,
+    /// Net bytes the delta importer received. Omitted until the transfer reports them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transferred_bytes: Option<u64>,
+    /// Average receive rate of the running delta stage, when measurable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_per_second: Option<u64>,
+    /// Destination entries verified during the delta hard-link scan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_entries: Option<u64>,
+    /// Helper-reported runtime of the transfer attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]

@@ -27,21 +27,38 @@ QUICK = os.environ.get("MWC_DELTA_QUICK") == "1"
 SEED = os.environ.get("MWC_MOVE_SEED") == "1"
 RSYNC_OPTIONS = [option for option in OPTIONS if not QUICK or option != "--checksum"]
 INODE = struct.Struct("!IQ")
+PROGRESS_INTERVAL = 10
 
 
 def progress_reporter(operation, role, volume):
     started = time.monotonic()
+    current = [None, started]  # A stage change restarts the rate window.
 
-    def report(stage):
+    def report(stage, transferred_bytes=None, scanned_entries=None):
+        now = time.monotonic()
+        if stage != current[0]:
+            current[0] = stage
+            current[1] = now
+        record = {
+            "event": "storage_delta_progress",
+            "operation_id": operation,
+            "role": role,
+            "volume": volume,
+            # Seeds and the cutover switch reuse helper names. Keep their
+            # log records apart for anyone reading a live transfer.
+            "transfer": "seed" if SEED else "switch",
+            "stage": stage,
+            "elapsed_ms": int((now - started) * 1000),
+        }
+        if transferred_bytes is not None:
+            record["transferred_bytes"] = transferred_bytes
+            elapsed = now - current[1]
+            if transferred_bytes and elapsed:
+                record["bytes_per_second"] = int(transferred_bytes / elapsed)
+        if scanned_entries is not None:
+            record["scanned_entries"] = scanned_entries
         try:
-            os.write(2, encoded({
-                "event": "storage_delta_progress",
-                "operation_id": operation,
-                "role": role,
-                "volume": volume,
-                "stage": stage,
-                "elapsed_ms": int((time.monotonic() - started) * 1000),
-            }) + b"\n")
+            os.write(2, encoded(record) + b"\n")
         except OSError:
             pass  # Observability is not a condition for moving data.
 
@@ -62,8 +79,18 @@ async def receive(reader):
     return await reader.readexactly(size)
 
 
-async def prepare_target(reader, writer, root):
-    groups = linked_names(root)
+async def prepare_target(reader, writer, root, progress):
+    scanned_total = [0]
+    next_report = [time.monotonic() + PROGRESS_INTERVAL]
+
+    def scanned(count):
+        scanned_total[0] = count
+        now = time.monotonic()
+        if now >= next_report[0]:
+            next_report[0] = now + PROGRESS_INTERVAL
+            progress("hardlinks", scanned_entries=count)
+
+    groups = linked_names(root, scanned)
     names = sorted((name for group in groups for name in group), key=lambda n: n.split("/"))
     source = {}
     aliases = set(names) if QUICK else set()
@@ -95,6 +122,7 @@ async def prepare_target(reader, writer, root):
             force_delta(root, *candidate)
         aliases.clear()
         await changes()
+    progress("hardlinks", scanned_entries=scanned_total[0])
 
 
 def changed_since_start(operation):
@@ -175,8 +203,10 @@ async def describe_source(reader, writer, root, operation):
         await send(writer, b"")
 
 
-async def bridge(reader, writer, local_in, local_out, receiver=None, digest=None):
+async def bridge(reader, writer, local_in, local_out, receiver=None, digest=None,
+                 progress=None):
     received = 0
+    next_report = time.monotonic() + PROGRESS_INTERVAL
 
     async def outgoing():
         while data := await local_in.read(BLOCK):
@@ -188,13 +218,16 @@ async def bridge(reader, writer, local_in, local_out, receiver=None, digest=None
         await send(writer, b"")
 
     async def incoming():
-        nonlocal received
+        nonlocal received, next_report
         while data := await receive(reader):
             if digest is not None and receiver is not None:
                 digest.update(data)
             local_out.write(data)
             await local_out.drain()
             received += len(data)
+            if progress is not None and time.monotonic() >= next_report:
+                next_report = time.monotonic() + PROGRESS_INTERVAL
+                progress(received)
         local_out.close()
 
     # TLS cannot half-close. The receiver's zero frame is sent only after its
@@ -269,7 +302,7 @@ async def import_volume(identity, root, progress, proof):
         if await receive(reader) != identity:
             raise ValueError("unexpected transfer identity")
         progress("hardlinks")
-        await prepare_target(reader, writer, root)
+        await prepare_target(reader, writer, root, progress)
         # No module, shell, remotely provided argv, or remotely chosen root.
         progress("rsync")
         receiver = await asyncio.create_subprocess_exec(
@@ -277,7 +310,9 @@ async def import_volume(identity, root, progress, proof):
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             digest = hashlib.sha256() if QUICK else None
-            received = await bridge(reader, writer, receiver.stdout, receiver.stdin, receiver, digest)
+            received = await bridge(reader, writer, receiver.stdout, receiver.stdin, receiver,
+                                    digest, lambda size: progress("rsync", transferred_bytes=size))
+            progress("rsync", transferred_bytes=received)
             if QUICK:
                 proof["transfer_sha256"] = digest.hexdigest()
             return received
