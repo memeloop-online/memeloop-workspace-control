@@ -77,6 +77,7 @@ async function launchFixture({ bootstrapResults, oidcEnabled = true }) {
       const result = bootstrapResults[Math.min(attempts, bootstrapResults.length - 1)];
       attempts += 1;
       events.bootstrap.push(path);
+      if (result.release) await result.release;
       if (result.status === 200) return route.fulfill({ json: { bootstrap_url: result.url } });
       return route.fulfill({ status: result.status, json: { error: { message: "denied" } } });
     }
@@ -87,12 +88,18 @@ async function launchFixture({ bootstrapResults, oidcEnabled = true }) {
 }
 
 test("copied link lands on the dedicated page and returns to the requested path after sign-in", { timeout: 60_000 }, async () => {
+  // Hold only the fixture's launch response while inspecting the loading state.
+  // A fast 200 can otherwise navigate away between the two visibility checks.
+  const launch = Promise.withResolvers();
   const { browser, context, events } = await launchFixture({
-    bootstrapResults: [{ status: 200, url: `${mappingOrigin}/_mwc/bootstrap?ticket=one-time` }],
+    bootstrapResults: [{ status: 200, url: `${mappingOrigin}/_mwc/bootstrap?ticket=one-time`, release: launch.promise }],
   });
   try {
     const page = await context.newPage();
-    await page.goto(`${baseUrl}/${bounceHash("/app/?q=1&r=2")}`);
+    await Promise.all([
+      page.waitForRequest((request) => new URL(request.url()).pathname === bootstrapPath),
+      page.goto(`${baseUrl}/${bounceHash("/app/?q=1&r=2")}`),
+    ]);
     await page.getByText(messages.portMappingLandingTitle, { exact: true }).waitFor();
     await page.getByText(messages.portMappingLandingOpening, { exact: true }).waitFor();
     assert.equal(
@@ -102,6 +109,7 @@ test("copied link lands on the dedicated page and returns to the requested path 
     );
     // The automatic single sign-on round trip returns signed in; the launch
     // then replaces the tab with the one-time URL carrying the original path.
+    launch.resolve();
     await page.waitForURL((url) => url.origin === mappingOrigin, { timeout: 30_000 });
     const destination = new URL(page.url());
     assert.equal(destination.pathname, "/_mwc/bootstrap");
@@ -111,6 +119,7 @@ test("copied link lands on the dedicated page and returns to the requested path 
     assert.deepEqual(events.bootstrap, [bootstrapPath]);
     assert.deepEqual(events.unexpected, []);
   } finally {
+    launch.resolve();
     await browser.close();
   }
 });
