@@ -54,6 +54,9 @@ pub struct WorkspaceTemplateSpec {
     pub workspace_home: String,
     #[serde(default)]
     pub buildkit: bool,
+    /// Workspace-only BuildKit choice for the next start. `buildkit` is the current setting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub buildkit_on_start: Option<bool>,
     /// Isolated SSH-only runtime using the image's non-root workspace account.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub restricted_ssh: bool,
@@ -210,12 +213,13 @@ impl WorkspaceTemplateDocument {
         // The catalog must not persist runtime-only fields, even if serialized as empty.
         let document: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(yaml).map_err(|_| TemplateError::Yaml)?;
-        if document
-            .get("spec")
-            .and_then(|spec| spec.get("automatic_excluded_hosts"))
-            .is_some()
-        {
-            return Err(TemplateError::Placement);
+        if let Some(spec) = document.get("spec") {
+            if spec.get("automatic_excluded_hosts").is_some() {
+                return Err(TemplateError::Placement);
+            }
+            if spec.get("buildkit_on_start").is_some() {
+                return Err(TemplateError::Yaml);
+            }
         }
         Self::parse(yaml)
     }
@@ -334,6 +338,7 @@ impl WorkspaceTemplateSpec {
             codex_daemon_uid: None,
             workspace_home: "/workspace".to_owned(),
             buildkit: false,
+            buildkit_on_start: None,
             prepull_image: false,
             restricted_ssh: false,
             storage_policy: WorkspaceStoragePolicy::default(),

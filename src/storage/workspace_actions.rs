@@ -1,12 +1,18 @@
-use sqlx::{PgConnection, SqliteConnection};
+use sqlx::{PgConnection, Row, SqliteConnection};
 use uuid::Uuid;
 
-use crate::workspaces::{Workspace, WorkspaceAction, WorkspaceObservation, WorkspaceState};
+use crate::{
+    templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
+    workspaces::{Workspace, WorkspaceAction, WorkspaceObservation, WorkspaceState},
+};
 
 use super::{
     Database, StorageError,
     workspace_store::{decode_postgres, decode_sqlite, select_workspace_sql},
 };
+
+#[cfg(test)]
+mod tests;
 
 impl Database {
     pub async fn request_workspace_action(
@@ -81,6 +87,7 @@ impl Database {
                     installation_id.as_str(),
                     &mut workspace,
                     StoredTransition::Observation(WorkspaceObservation::Failed),
+                    None,
                     actor_user_id,
                     now,
                 )
@@ -117,6 +124,7 @@ impl Database {
                     installation_id.as_str(),
                     &mut workspace,
                     StoredTransition::Observation(WorkspaceObservation::Failed),
+                    None,
                     actor_user_id,
                     now,
                 )
@@ -153,6 +161,10 @@ impl Database {
                         Err(StorageError::WorkspaceNotFound)
                     };
                 };
+                let start_yaml = transition
+                    .is_start()
+                    .then(|| row.try_get::<String, _>("template_snapshot_yaml"))
+                    .transpose()?;
                 let mut workspace = decode_sqlite(row, installation_id)?;
                 if expected_generation.is_some_and(|expected| workspace.generation != expected) {
                     return Ok(None);
@@ -162,6 +174,7 @@ impl Database {
                     installation_id.as_str(),
                     &mut workspace,
                     transition,
+                    start_yaml.as_deref(),
                     actor_user_id,
                     now,
                 )
@@ -186,6 +199,10 @@ impl Database {
                         Err(StorageError::WorkspaceNotFound)
                     };
                 };
+                let start_yaml = transition
+                    .is_start()
+                    .then(|| row.try_get::<String, _>("template_snapshot_yaml"))
+                    .transpose()?;
                 let mut workspace = decode_postgres(row, installation_id)?;
                 if expected_generation.is_some_and(|expected| workspace.generation != expected) {
                     return Ok(None);
@@ -195,6 +212,7 @@ impl Database {
                     installation_id.as_str(),
                     &mut workspace,
                     transition,
+                    start_yaml.as_deref(),
                     actor_user_id,
                     now,
                 )
@@ -231,9 +249,36 @@ impl StoredTransition {
         matches!(self, Self::Action(_))
     }
 
+    fn is_start(self) -> bool {
+        matches!(self, Self::Action(WorkspaceAction::Start))
+    }
+
     fn confirms_deletion(self) -> bool {
         matches!(self, Self::Observation(WorkspaceObservation::Deleted))
     }
+}
+
+// Only the Start action supplies YAML. A Start from Failed is recovery, not
+// the normal stopped-to-starting transition that consumes a pending choice.
+fn buildkit_start_snapshot(
+    state: WorkspaceState,
+    template: &mut WorkspaceTemplateSpec,
+    start_yaml: Option<&str>,
+) -> Result<Option<String>, StorageError> {
+    let (WorkspaceState::Stopped, Some(yaml), Some(enabled)) =
+        (state, start_yaml, template.buildkit_on_start)
+    else {
+        return Ok(None);
+    };
+    let mut snapshot =
+        WorkspaceTemplateDocument::parse(yaml).map_err(|_| StorageError::InvalidWorkspace)?;
+    snapshot.spec.buildkit = enabled;
+    snapshot.spec.buildkit_on_start = None;
+    let yaml = snapshot
+        .to_yaml()
+        .map_err(|_| StorageError::InvalidWorkspace)?;
+    *template = snapshot.spec;
+    Ok(Some(yaml))
 }
 
 async fn apply_sqlite(
@@ -241,6 +286,7 @@ async fn apply_sqlite(
     installation_id: &str,
     workspace: &mut Workspace,
     transition: StoredTransition,
+    start_yaml: Option<&str>,
     actor: Uuid,
     now: i64,
 ) -> Result<(), StorageError> {
@@ -250,6 +296,7 @@ async fn apply_sqlite(
     }
     let prior_state = workspace.state;
     let prior_generation = workspace.generation;
+    let snapshot = buildkit_start_snapshot(prior_state, &mut workspace.template, start_yaml)?;
     workspace.state = transition.next_state(prior_state)?;
     if transition.enqueues_reconcile() {
         workspace.generation = workspace
@@ -258,8 +305,8 @@ async fn apply_sqlite(
             .ok_or(StorageError::InvalidWorkspace)?;
     }
     workspace.updated_at = now;
-    let affected = sqlx::query("UPDATE workspaces SET state = ?1, generation = ?2, updated_at = ?3 WHERE installation_id = ?4 AND id = ?5 AND state = ?6 AND generation = ?7")
-        .bind(workspace.state.as_str()).bind(as_i64(workspace.generation)?).bind(now)
+    let affected = sqlx::query("UPDATE workspaces SET state = ?1, generation = ?2, updated_at = ?3, template_snapshot_yaml = COALESCE(?4, template_snapshot_yaml) WHERE installation_id = ?5 AND id = ?6 AND state = ?7 AND generation = ?8")
+        .bind(workspace.state.as_str()).bind(as_i64(workspace.generation)?).bind(now).bind(snapshot)
         .bind(installation_id).bind(workspace.id.to_string()).bind(prior_state.as_str())
         .bind(as_i64(prior_generation)?)
         .execute(&mut *connection).await?.rows_affected();
@@ -286,6 +333,7 @@ async fn apply_postgres(
     installation_id: &str,
     workspace: &mut Workspace,
     transition: StoredTransition,
+    start_yaml: Option<&str>,
     actor: Uuid,
     now: i64,
 ) -> Result<(), StorageError> {
@@ -295,6 +343,7 @@ async fn apply_postgres(
     }
     let prior_state = workspace.state;
     let prior_generation = workspace.generation;
+    let snapshot = buildkit_start_snapshot(prior_state, &mut workspace.template, start_yaml)?;
     workspace.state = transition.next_state(prior_state)?;
     if transition.enqueues_reconcile() {
         workspace.generation = workspace
@@ -303,8 +352,8 @@ async fn apply_postgres(
             .ok_or(StorageError::InvalidWorkspace)?;
     }
     workspace.updated_at = now;
-    let affected = sqlx::query("UPDATE workspaces SET state = $1, generation = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5 AND state = $6 AND generation = $7")
-        .bind(workspace.state.as_str()).bind(as_i64(workspace.generation)?).bind(now)
+    let affected = sqlx::query("UPDATE workspaces SET state = $1, generation = $2, updated_at = $3, template_snapshot_yaml = COALESCE($4, template_snapshot_yaml) WHERE installation_id = $5 AND id = $6 AND state = $7 AND generation = $8")
+        .bind(workspace.state.as_str()).bind(as_i64(workspace.generation)?).bind(now).bind(snapshot)
         .bind(installation_id).bind(workspace.id.to_string()).bind(prior_state.as_str())
         .bind(as_i64(prior_generation)?)
         .execute(&mut *connection).await?.rows_affected();

@@ -112,6 +112,7 @@ fn apply_creation_overrides(
         snapshot.spec.storage_policy.temporary_storage_gib = temporary_storage_gib;
     }
     snapshot.spec.storage_policy.use_longhorn = command.use_longhorn;
+    snapshot.spec.buildkit_on_start = None;
     snapshot.spec.automatic_excluded_hosts = creation.placement.manual_only_nodes.to_vec();
     snapshot.spec.cpu_overcommit_ratio = Some(
         snapshot
