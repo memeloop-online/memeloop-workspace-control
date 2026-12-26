@@ -7,13 +7,41 @@ use crate::{
 #[test]
 fn only_accept_bounded_snapshots() {
     let rows = parse("2048\t123\tnode (vitest 1)\n").unwrap();
-    assert_eq!(rows[0].rss_bytes, 2 * 1024 * 1024);
-    assert_eq!(rows[0].name, "node (vitest 1)");
-    assert!(rows[0].termination_token.is_none());
+    assert_eq!(rows[0].process.rss_bytes, 2 * 1024 * 1024);
+    assert_eq!(rows[0].process.name, "node (vitest 1)");
+    assert!(rows[0].process.termination_token.is_none());
+    assert!(rows[0].target.is_none());
     assert!(parse("").is_none());
     assert!(parse("1\t2\tname\textra").is_none());
     assert!(parse(&"1\t2\tname\n".repeat(6)).is_none());
     assert!(parse("18446744073709551615\t2\tname").is_none());
+}
+
+#[tokio::test]
+async fn hung_python_leaves_time_for_read_only_fallback() {
+    // Start at the primary deadline so there is no six-second sleep in CI.
+    let rows = collect_sample(
+        Instant::now() + FALLBACK_RESERVE,
+        Some(std::future::pending()),
+        async { Some("2048\t42\tnode\n".into()) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[0].process.pid, 42);
+    assert!(rows[0].target.is_none());
+    assert!(rows[0].process.termination_token.is_none());
+}
+
+#[tokio::test]
+async fn usable_python_sample_does_not_start_another_exec() {
+    let rows = collect_sample(
+        Instant::now() + SAMPLE_TIMEOUT,
+        Some(async { Some(SAMPLE.into()) }),
+        async { panic!("unexpected shell fallback") },
+    )
+    .await
+    .unwrap();
+    assert_eq!(rows[1].target.as_ref().unwrap().pid, 42);
 }
 
 fn workspace_fixture() -> Workspace {
@@ -249,6 +277,8 @@ async fn postgres_process_tickets_cross_replicas() {
 #[test]
 fn helper_pins_before_rechecking_and_never_signals_a_replacement() {
     let checks = r#"
+assert 'can_signal_child' not in globals()
+import hashlib
 from unittest.mock import Mock
 calls = []
 os.getpid = lambda: 777
@@ -269,6 +299,8 @@ def read(path, limit=-1):
     return b'42 (node ) x) S ' + b'0 ' * 18 + b'99 0'
 row = inspect(42, 1000, instance(), 100)
 target = row['target']
+identity = [1000, b'node ) x'.hex(), 99, instance()]
+assert target['identity'] == hashlib.sha256(json.dumps(identity).encode()).hexdigest()
 assert row['name'] == 'node ) x' and stat(42)[1] == 99
 assert 'target' not in inspect(42, 1000, instance(), 99)
 assert 'target' not in inspect(1, 1000, instance(), 100)
@@ -329,13 +361,14 @@ calls.clear()
 assert 'target' not in inspect(42, 1000, instance(), 100)
 assert ('read', '/proc/42/cmdline') not in calls
 "#;
-    run_helper_checks(checks);
+    run_helper_checks(TERMINATE_HELPER, checks);
 }
 
 #[cfg(target_os = "linux")]
 #[test]
 fn only_probe_actionable_top_five_and_require_confirmed_sigterm() {
     run_helper_checks(
+        SAMPLE_HELPER,
         r#"
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -399,8 +432,8 @@ assert sample(1000) == readonly
 }
 
 #[cfg(target_os = "linux")]
-fn run_helper_checks(checks: &str) {
-    let script = format!("__name__ = 'helper_test'\n{HELPER}\n{checks}");
+fn run_helper_checks(helper: &str, checks: &str) {
+    let script = format!("__name__ = 'helper_test'\n{helper}\n{checks}");
     let status = std::process::Command::new("python3")
         .args(["-I", "-S", "-B", "-c", &script])
         .status()
