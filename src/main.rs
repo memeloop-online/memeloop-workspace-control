@@ -64,11 +64,11 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         observations,
         background: kubernetes_background_handle,
     } = kubernetes_runtime(
-        &config,
+        kubernetes_enabled.then_some(&config),
         &database,
         &cipher,
-        kubernetes_enabled,
         workspace_cluster_access,
+        manual_only_workspace_nodes.clone(),
         shutdown_tx.subscribe(),
         job_wakeup.clone(),
     )
@@ -243,17 +243,17 @@ fn load_cipher() -> Result<Option<EnvelopeCipher>, Box<dyn std::error::Error>> {
 }
 
 async fn kubernetes_runtime(
-    config: &AppConfig,
+    config: Option<&AppConfig>,
     database: &Database,
     cipher: &Option<EnvelopeCipher>,
-    enabled: bool,
     workspace_cluster_access: bool,
+    manual_only_workspace_nodes: Arc<Vec<String>>,
     shutdown: tokio::sync::watch::Receiver<bool>,
     job_wakeup: Arc<Notify>,
 ) -> Result<KubernetesRuntime, Box<dyn std::error::Error>> {
-    if !enabled {
+    let Some(config) = config else {
         return Ok(KubernetesRuntime::default());
-    }
+    };
     let workspace_cipher = cipher.clone().ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -303,6 +303,7 @@ async fn kubernetes_runtime(
         database.clone(),
         builder.ttyd_image.clone(),
         builder.buildkit_image.clone(),
+        manual_only_workspace_nodes,
         shutdown.clone(),
     );
     let handler = WorkspaceReconcileHandler::new(

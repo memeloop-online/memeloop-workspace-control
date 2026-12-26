@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 
 use k8s_openapi::api::apps::v1::DaemonSet;
 use kube::{
@@ -16,12 +16,14 @@ use crate::{
 };
 
 const OWNER: &str = "workspace.memeloop.dev/prepull";
+const HOSTNAME: &str = "kubernetes.io/hostname";
 
 pub async fn run(
     client: Client,
     db: Database,
     ttyd: String,
     buildkit: String,
+    manual_only_nodes: Arc<Vec<String>>,
     mut stop: watch::Receiver<bool>,
 ) {
     let sets = Api::<DaemonSet>::namespaced(client, WORKSPACE_NAMESPACE);
@@ -31,7 +33,7 @@ pub async fn run(
         tokio::select! {
             _ = stop.changed() => return,
             _ = interval.tick() => {
-                if let Err(error) = reconcile(&sets, &db, &ttyd, &buildkit).await {
+                if let Err(error) = reconcile(&sets, &db, &ttyd, &buildkit, &manual_only_nodes).await {
                     tracing::warn!(%error, "workspace image prepull failed");
                 }
             }
@@ -44,21 +46,32 @@ fn plan(
     pools: &[NodePool],
     ttyd: &str,
     buildkit: &str,
+    manual_only_nodes: &[String],
 ) -> BTreeMap<String, Vec<Value>> {
     let mut images = BTreeMap::<String, Vec<Value>>::new();
     for pool in pools.iter().filter(|p| p.enabled) {
-        let mut terms: Vec<_> = pool
-            .placement
-            .selector
+        let selector = &pool.placement.selector;
+        let hosts = &pool.placement.required_hosts;
+        if selector
+            .get(HOSTNAME)
+            .is_some_and(|host| manual_only_nodes.contains(host))
+            || (!hosts.is_empty() && hosts.iter().all(|host| manual_only_nodes.contains(host)))
+        {
+            continue;
+        }
+        let mut terms: Vec<_> = selector
             .iter()
             .map(|(k, v)| json!({"key":k,"operator":"In","values":[v]}))
             .collect();
-        if !pool.placement.required_hosts.is_empty() {
-            terms.push(json!({"key":"kubernetes.io/hostname","operator":"In",
-                              "values":pool.placement.required_hosts}));
+        if !hosts.is_empty() {
+            terms.push(json!({"key":HOSTNAME,"operator":"In","values":hosts}));
         }
         if terms.is_empty() {
             terms.push(json!({"key":"kubernetes.io/os","operator":"In","values":["linux"]}));
+        }
+        // Pool terms are ORed, so each must enforce automatic placement independently.
+        if !manual_only_nodes.is_empty() {
+            terms.push(json!({"key":HOSTNAME,"operator":"NotIn","values":manual_only_nodes}));
         }
         let term = json!({"matchExpressions":terms});
         for template in templates
@@ -111,6 +124,7 @@ async fn reconcile(
     db: &Database,
     ttyd: &str,
     buildkit: &str,
+    manual_only_nodes: &[String],
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let owner = db.installation_id().as_str();
     let templates = db.prepull_templates().await?;
@@ -123,7 +137,7 @@ async fn reconcile(
         .filter(|ds| ds.name_any().starts_with("mwc-prepull-"))
         .map(|ds| (ds.name_any(), ds))
         .collect();
-    for (image, terms) in plan(&templates, &pools, ttyd, buildkit) {
+    for (image, terms) in plan(&templates, &pools, ttyd, buildkit, manual_only_nodes) {
         let desired = manifest(owner, &image, terms)?;
         if old.remove(&desired.name_any()).is_none() {
             match sets.create(&PostParams::default(), &desired).await {
@@ -157,9 +171,8 @@ mod tests {
     use super::*;
     use crate::{quota::Resources, workspaces::AccessMode};
 
-    #[test]
-    fn only_enabled_templates_and_pools_follow_current_images() {
-        let mut template = WorkspaceTemplateSpec::standard(
+    fn fixture() -> (WorkspaceTemplateSpec, NodePool) {
+        let template = WorkspaceTemplateSpec::standard(
             "repo:v1",
             AccessMode::Internal,
             Resources {
@@ -169,20 +182,28 @@ mod tests {
                 gpu_count: 0,
             },
         );
-        let mut pools = [NodePool {
+        let pool = NodePool {
             name: "default".into(),
             display_name: "Default".into(),
             enabled: true,
             placement: Default::default(),
             created_at: 0,
             updated_at: 0,
-        }];
-        let build = |ts: &[WorkspaceTemplateSpec], ps: &[NodePool]| plan(ts, ps, "tty", "kit");
+        };
+        (template, pool)
+    }
+
+    #[test]
+    fn only_enabled_templates_and_pools_follow_current_images() {
+        let (mut template, pool) = fixture();
+        let mut pools = [pool];
+        let build = |ts: &[WorkspaceTemplateSpec], ps: &[NodePool]| plan(ts, ps, "tty", "kit", &[]);
         assert!(build(&[template.clone()], &pools).is_empty());
         template.prepull_image = true;
         let first = build(&[template.clone(), template.clone()], &pools);
         assert_eq!(first.len(), 2);
-        assert_eq!(first["repo:v1"].len(), 1);
+        let linux = json!({"key":"kubernetes.io/os","operator":"In","values":["linux"]});
+        assert_eq!(first["repo:v1"], vec![json!({"matchExpressions":[linux]})]);
         template.image = "repo:v2".into();
         template.buildkit = true;
         let second = build(&[template.clone()], &pools);
@@ -194,5 +215,59 @@ mod tests {
         assert_eq!(pod.containers[0].image.as_deref(), Some("repo:v2"));
         pools[0].enabled = false;
         assert!(build(&[template], &pools).is_empty());
+    }
+
+    #[test]
+    fn every_pool_term_excludes_manual_nodes_for_all_images() {
+        let (mut template, pool) = fixture();
+        template.prepull_image = true;
+        template.buildkit = true;
+        let mut mixed = pool.clone();
+        mixed.name = "mixed".into();
+        mixed.placement.required_hosts = vec!["manual".into(), "auto".into()];
+        template
+            .placement
+            .allowed_node_pools
+            .push(mixed.name.clone());
+
+        let manual = ["manual".into()];
+        let images = plan(&[template], &[pool, mixed], "tty", "kit", &manual);
+        let exclude =
+            json!({"key":"kubernetes.io/hostname","operator":"NotIn","values":["manual"]});
+        let expected = vec![
+            json!({"matchExpressions":[
+                {"key":"kubernetes.io/os","operator":"In","values":["linux"]}, exclude
+            ]}),
+            json!({"matchExpressions":[
+                {"key":"kubernetes.io/hostname","operator":"In","values":["manual","auto"]}, exclude
+            ]}),
+        ];
+        for image in ["repo:v1", "tty", "kit"] {
+            assert_eq!(images[image], expected);
+        }
+    }
+
+    #[test]
+    fn pools_with_only_manual_hosts_produce_no_prepull_tasks() {
+        let (mut template, mut pool) = fixture();
+        template.prepull_image = true;
+        let mut pinned = pool.clone();
+        pinned.name = "pinned".into();
+        pinned
+            .placement
+            .selector
+            .insert(HOSTNAME.into(), "a".into());
+        pool.placement.required_hosts = vec!["a".into(), "b".into()];
+        template
+            .placement
+            .allowed_node_pools
+            .push(pinned.name.clone());
+
+        let templates = [template];
+        let pools = [pool, pinned];
+        let manual = ["a".into(), "b".into()];
+        let unrestricted = plan(&templates, &pools, "tty", "kit", &[]);
+        assert_eq!(unrestricted["repo:v1"].len(), 2);
+        assert!(plan(&templates, &pools, "tty", "kit", &manual).is_empty());
     }
 }

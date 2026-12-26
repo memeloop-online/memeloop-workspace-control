@@ -93,8 +93,9 @@ Templates define a class of workspaces. Key fields of `spec`:
 
 Update a template with `PUT /api/v1/templates/{template_id}`. Delete it when no workspace references it.
 
-Enable image pre-pulling in the template editor to warm the selected node
-pools. MWC follows template image and placement changes and removes obsolete
+Enable image pre-pulling in the template editor to warm automatically selectable
+nodes in the allowed pools. Manual-only nodes can still be selected explicitly
+when creating a workspace. MWC follows template image and placement changes and removes obsolete
 pre-pull jobs. Images shared by other enabled templates stay in the plan.
 
 Stop the workspace, change **Build service → Image building** in its settings,
