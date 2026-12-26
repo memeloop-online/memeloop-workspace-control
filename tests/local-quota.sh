@@ -823,6 +823,62 @@ refuse_alias_pv "$alias_home"
 refuse_open_file "$alias_home/probe" 'project filesystem has a root alias'
 sudo umount "$dir/held-bind"
 refuse_open_file "$slot/volume/home/probe" 'project still open by a process'
+
+# A monitoring Pod can see the whole disk at another path. Keep its namespace
+# alive while the host runs the real dry check, without sharing any mount back.
+namespace_check() {
+  local -a reclaim_script=(-c '
+import runpy, subprocess, sys
+holder = """
+import mmap, os, subprocess, sys
+mount, alias, home, neighbor, mode = sys.argv[1:]
+subprocess.run(["mount", "--bind", mount, alias], check=True)
+if mode == "neighbor":
+    os.open(neighbor, os.O_RDONLY)
+elif mode == "bind":
+    subprocess.run(["mount", "--bind", home, alias], check=True)
+elif mode == "cwd":
+    os.chdir(home)
+elif mode == "root":
+    os.chroot(home)
+elif mode == "exe":
+    os.execl(home + "/reader", "reader")
+elif mode == "fd":
+    os.open(home + "/probe", os.O_RDONLY)
+elif mode == "maps":
+    held = mmap.mmap(os.open(home + "/probe", os.O_RDONLY), 0, access=mmap.ACCESS_READ)
+    os.closerange(3, os.sysconf("SC_OPEN_MAX"))  # Close the duplicate held by mmap too.
+print(sys.stdin.readline(), end="", flush=True)
+sys.stdin.read()
+"""
+args = sys.argv[1:6]
+del sys.argv[1:6]
+with subprocess.Popen(["unshare", "--mount", "--propagation", "private",
+                       sys.executable, "-I", "-c", holder, *args],
+                      stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+    child.stdin.write("ready\n")
+    child.stdin.flush()
+    assert child.stdout.readline() == "ready\n"  # Also echoed by the copied cat executable.
+    runpy.run_path("scripts/local-project/reclaim.py", run_name="__main__")
+' "$project_mount" "$dir/held-bind" "$alias_home" "$dir/held-bind/${path#"$project_mount"/}/home/probe" "$1")
+  reclaim
+}
+sudo cp /bin/cat "$slot/volume/home/reader"
+namespace_check idle | jq -e '.result == "checked"'
+namespace_check neighbor | jq -e '.result == "checked"'
+for mode in bind cwd root exe fd maps; do
+  case "$mode" in
+    bind) expected='project still mounted' ;;
+    maps) expected='project still mapped by a process' ;;
+    *) expected='project still open by a process' ;;
+  esac
+  if err=$(namespace_check "$mode" 2>&1); then
+    echo "Missed $mode reference in another mount namespace" >&2
+    exit 1
+  fi
+  grep -Fx "$expected" <<<"$err"
+done
+sudo unlink "$slot/volume/home/reader"
 sudo mv "$slot/volume/temporary" "$slot/saved"
 sudo mkdir "$slot/volume/temporary"
 refuse_reclaim
@@ -852,22 +908,60 @@ if reclaim --execute; then
 fi
 test -z "$(kubectl get pv "pvc-$uid" --ignore-not-found -o name)"
 sudo chattr -i "$slot/volume/temporary/probe"
-# On retry there is no PV. Open a surviving file only after the real tree walk.
+# On retry there is no PV. Intervene after the first walk or during the final cluster check.
 (
-  reclaim_script=(-c '
+  for file in probe late replace cluster; do
+    reclaim_script=(-c '
 import os, sys
 sys.path.insert(0, "scripts/local-project")
 import reclaim
+name, mount, project = sys.argv[1:4]
+del sys.argv[1:4]
 scan = reclaim.check_inodes
+def hold_file(volume, charged, inodes):
+    path = volume / "temporary" / name
+    if name in ("replace", "cluster"):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, name.encode())
+        target = path.with_name("probe")
+        os.replace(path, target)
+        held = os.fstat(fd).st_ino
+        assert held == target.stat().st_ino and held not in inodes
+        assert reclaim.project.quotas(mount)[int(project)][5] == charged
+    else:
+        os.open(path, os.O_RDONLY | os.O_CREAT, 0o600)
+
 def scan_then_open(volume, charged):
-    scan(volume, charged)
-    os.open(volume / "temporary/probe", os.O_RDONLY)
+    reclaim.check_inodes = scan
+    inodes = scan(volume, charged)
+    if name == "cluster":
+        # Replace the file as the next kubectl response arrives, before
+        # check_cluster returns. A tree snapshot taken before that call is stale.
+        kube = reclaim.provision.kube
+        def query_then_replace(*args):
+            reclaim.provision.kube = kube
+            result = kube(*args)
+            hold_file(volume, charged, inodes)
+            return result
+        reclaim.provision.kube = query_then_replace
+    else:
+        hold_file(volume, charged, inodes)
+    return inodes
 reclaim.check_inodes = scan_then_open
 reclaim.main()
-')
-  if err=$(reclaim --execute 2>&1); then exit 1; fi
-  grep -Fxq 'project still open by a process' <<<"$err"
-  test "$(sudo cat "$slot/volume/temporary/probe")" = shared
+' "$file" "$project_mount" "$number")
+    if err=$(reclaim --execute 2>&1); then exit 1; fi
+    if [[ $file == late ]]; then
+      grep -Fxq 'project inode usage changed' <<<"$err"
+    else
+      grep -Fxq 'project still open by a process' <<<"$err"
+    fi
+    if [[ $file == replace || $file == cluster ]]; then
+      test "$(sudo cat "$slot/volume/temporary/probe")" = "$file"
+    else
+      test "$(sudo cat "$slot/volume/temporary/probe")" = shared
+    fi
+  done
 )
 reclaim --execute | jq -e '.result == "reclaimed"'
 reclaim --execute | jq -e '.result == "reclaimed"'

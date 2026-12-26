@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Check one deleted workspace's retained dynamic project. Only --execute reclaims it."""
 import argparse
+from array import array
 import fcntl
 import json
 import os
@@ -74,12 +75,14 @@ def delete_pv(meta):
                    stdout=subprocess.DEVNULL, check=True)
 
 
-def check_users(mount, volume):
+def process_inodes(mount, volume):
     # A kubelet bind can survive a Pod, including in another mount namespace.
+    host = os.readlink("/proc/1/ns/mnt")
     device = mount.stat().st_dev
     dev = f"{os.major(device)}:{os.minor(device)}".encode()
+    maps_dev = f"{os.major(device):02x}:{os.minor(device):02x}".encode()
     root = b"/" + os.fsencode(volume.relative_to(mount))
-    prefix = os.fsencode(volume) + b"/"
+    opened, mapped = set(), set()
     seen = set()
     for proc in Path("/proc").iterdir():
         if not proc.name.isdecimal():
@@ -92,7 +95,9 @@ def check_users(mount, volume):
                     if source != dev:
                         continue
                     if base == b"/":
-                        # A second filesystem root hides PV and process paths behind an alias.
+                        # Only a host alias can hide another local PV's path.
+                        if ns != host:
+                            continue
                         target = re.sub(rb"\\([0-7]{3})", lambda m: bytes([int(m[1], 8)]), target)
                         require(target == os.fsencode(mount), "project filesystem has a root alias")
                     else:
@@ -100,37 +105,50 @@ def check_users(mount, volume):
                                 and not (root + b"/").startswith(base + b"/"),
                                 "project still mounted")
                 seen.add(ns)
-            # Mappings can outlive the file descriptor that created them.
-            require(prefix not in (proc / "maps").read_bytes(), "project still mapped by a process")
+            # Paths differ across namespaces. Compare file identities, including
+            # mappings that outlive the descriptor that created them.
+            with (proc / "maps").open("rb") as mappings:
+                for line in mappings:
+                    source, inode = line.split(None, 5)[3:5]
+                    if source == maps_dev:
+                        mapped.add(int(inode))
             for link in (proc / "cwd", proc / "root", proc / "exe", *(proc / "fd").iterdir()):
                 try:
-                    path = Path(os.readlink(link))
+                    info = link.stat()
                 except FileNotFoundError:
                     continue  # Closed descriptor.
-                require(not path.is_relative_to(volume), "project still open by a process")
+                if info.st_dev == device:
+                    opened.add(info.st_ino)
         except (FileNotFoundError, ProcessLookupError):
             continue  # Process exited.
+    return opened, mapped
+
+
+def check_users(inodes, users):
+    opened, mapped = users
+    require(opened.isdisjoint(inodes), "project still open by a process")
+    require(mapped.isdisjoint(inodes), "project still mapped by a process")
 
 
 def check_inodes(volume, charged):
     # Count a hard-linked inode once, and require every link to be inside this volume.
-    count = 0
+    root = volume.stat()
+    # Keep only the current walk's identities, at 8 bytes per inode.
+    inodes = array("Q", [root.st_ino])
     links = {}
-    device = volume.stat().st_dev
     for _, dirs, files, fd in os.fwalk(volume, onerror=lambda _: sys.exit("cannot inspect volume")):
-        count += 1
         for name in dirs + files:
             info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-            require(info.st_dev == device, "nested filesystem in volume")
-            if stat.S_ISDIR(info.st_mode):
-                continue
-            if info.st_nlink == 1:
-                count += 1
+            require(info.st_dev == root.st_dev, "nested filesystem in volume")
+            if stat.S_ISDIR(info.st_mode) or info.st_nlink == 1:
+                inodes.append(info.st_ino)
             else:
                 links.setdefault(info.st_ino, info.st_nlink)
                 links[info.st_ino] -= 1
-    require(not any(links.values()) and count + len(links) == charged,
-            "project inode usage outside the volume or drift")
+    inodes.extend(links)
+    require(not any(links.values()), "project hard link outside the volume")
+    require(len(inodes) == charged, "project inode usage changed")
+    return inodes
 
 
 def reclaim(a, slot, entry, ns_uid, mount_fd):
@@ -139,7 +157,7 @@ def reclaim(a, slot, entry, ns_uid, mount_fd):
     require(entry.get("reclaimPV", str(a.pv_uid)) == str(a.pv_uid), "different reclamation UID")
     volume, home, temporary = project.volume_paths(slot)
     meta = check_cluster(a, entry, volume)
-    check_users(a.mount, volume)
+    users = process_inodes(a.mount, volume)
     number = entry["project"]
     report = project.quotas(a.mount)
     present = os.path.lexists(volume)
@@ -147,7 +165,7 @@ def reclaim(a, slot, entry, ns_uid, mount_fd):
         project.inspect(slot, entry, report, removing=meta is None)
         require(shutil.rmtree.avoids_symlink_attacks, "need fd-based directory removal")
         require(set(volume.iterdir()) <= {home, temporary}, "unexpected top-level volume entry")
-        check_inodes(volume, report[number][5])
+        check_users(check_inodes(volume, report[number][5]), users)
     else:
         require(meta is None and report.get(number, [0] * 6) in
                 ([0] * 6, [*entry["limits"], 0, 0, 0, 0]), "missing volume or unexpected quota")
@@ -164,9 +182,12 @@ def reclaim(a, slot, entry, ns_uid, mount_fd):
     if meta:
         delete_pv(meta)
     if present:
-        # The scan may take time, even on retries where the PV is already gone.
+        # Finish cluster requests before sampling references: a rename during
+        # those requests can replace an inode without changing the charged count.
         require(check_cluster(a, entry, volume) is None, "PV replaced during removal")
-        check_users(a.mount, volume)
+        require(project.quotas(a.mount)[number][5] == report[number][5], "project inode usage changed")
+        users = process_inodes(a.mount, volume)
+        check_users(check_inodes(volume, report[number][5]), users)
         shutil.rmtree(volume)
         with project.directory_fd(slot) as fd:
             os.fsync(fd)
