@@ -44,6 +44,223 @@ fn mock_coordinator(address: std::net::SocketAddr) -> KubernetesCoordinator {
 }
 
 #[tokio::test]
+async fn reclaim_accepts_completed_growth_only_on_the_verified_destination() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = mock_coordinator(listener.local_addr().unwrap());
+    let mut workspace = super::super::super::tests::workspace();
+    let mut op = operation(false);
+    op.workspace_id = workspace.id;
+    op.phase = crate::storage::StorageShrinkPhase::Reclaiming;
+    op.switched = true;
+    op.sources_retained = true;
+    op.home.target_gib = Some(10);
+    op.home.verified = true;
+    let source_uid = Uuid::now_v7();
+    op.home.source.as_mut().unwrap().claim_uid = source_uid.to_string();
+    workspace.home_volume_binding = op.home.destination.clone();
+    workspace.home_volume_binding.as_mut().unwrap().capacity_gib = 15;
+
+    let namespace = workspace.runtime.namespace();
+    let core = format!("/api/v1/namespaces/{namespace}");
+    let labels = coordinator.builder.labels(workspace.id);
+    // Neither the original StorageClass nor a controller for it is required.
+    let mut objects = BTreeMap::from([(
+        format!("{core}/pods"),
+        json!({"apiVersion":"v1","kind":"PodList","metadata":{},"items":[]}),
+    )]);
+    for (binding, size, identity) in [
+        (&op.home.source, "10Gi", &mut op.home.source_volume),
+        (
+            &op.home.destination,
+            "15Gi",
+            &mut op.home.destination_volume,
+        ),
+    ] {
+        let binding = binding.as_ref().unwrap();
+        let name = &binding.claim_name;
+        let uid = &binding.claim_uid;
+        let record = StorageVolumeIdentity {
+            pv_name: format!("pv-{name}"),
+            pv_uid: format!("pv-uid-{name}"),
+            csi_driver: "topolvm.io".into(),
+            csi_volume_handle: format!("lv-{name}"),
+            storage_class_name: "thin".into(),
+            longhorn_namespace: None,
+            longhorn_volume_uid: None,
+        };
+        objects.insert(format!("{core}/persistentvolumeclaims/{name}"), json!({
+            "apiVersion":"v1","kind":"PersistentVolumeClaim",
+            "metadata":{"name":name,"uid":uid,"namespace":namespace,"labels":labels,"resourceVersion":"7"},
+            "spec":{"volumeName":record.pv_name,"storageClassName":"thin","resources":{"requests":{"storage":size}}},
+            "status":{"phase":"Bound","capacity":{"storage":size}}
+        }));
+        objects.insert(
+            format!("/api/v1/persistentvolumes/{}", record.pv_name),
+            json!({
+                "metadata":{"name":record.pv_name,"uid":record.pv_uid},
+                "spec":{"storageClassName":"thin","persistentVolumeReclaimPolicy":"Delete",
+                    "claimRef":{"namespace":namespace,"name":name,"uid":uid},
+                    "csi":{"driver":"topolvm.io","volumeHandle":record.csi_volume_handle}}
+            }),
+        );
+        *identity = Some(record);
+    }
+
+    let objects = Arc::new(Mutex::new(objects));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new().fallback({
+        let objects = objects.clone();
+        let writes = writes.clone();
+        move |method: Method, uri: Uri, body: axum::body::Bytes| {
+            assert!(!uri.path().contains("/storageclasses/"));
+            if method != Method::GET {
+                let params: Value = serde_json::from_slice(&body).unwrap();
+                writes.lock().unwrap().push((
+                    method,
+                    uri.path().to_owned(),
+                    params["preconditions"].clone(),
+                ));
+            }
+            let object = objects.lock().unwrap()[uri.path()].clone();
+            async move { Json(object) }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    for change in [
+        "smaller",
+        "uid",
+        "pv",
+        "csi",
+        "missing",
+        "source",
+        "unconfirmed",
+    ] {
+        let mut changed = op.clone();
+        let mut current = workspace.clone();
+        let home = &mut changed.home;
+        match change {
+            "smaller" => {
+                home.target_gib = Some(16);
+                home.destination.as_mut().unwrap().capacity_gib = 16;
+            }
+            "uid" => home.destination.as_mut().unwrap().claim_uid = "other".into(),
+            "pv" => home.destination_volume.as_mut().unwrap().pv_uid = "other".into(),
+            "csi" => home.destination_volume.as_mut().unwrap().csi_volume_handle = "other".into(),
+            "missing" => home.destination_volume = None,
+            "source" => home.source_volume.as_mut().unwrap().pv_uid = "other".into(),
+            "unconfirmed" => current.home_volume_binding.as_mut().unwrap().capacity_gib = 16,
+            _ => unreachable!(),
+        }
+        assert!(
+            coordinator
+                .reclaim_shrink_sources(&current, &changed)
+                .await
+                .is_err(),
+            "{change}"
+        );
+        assert!(writes.lock().unwrap().is_empty(), "{change}");
+    }
+    let expected = (
+        Method::DELETE,
+        format!("{core}/persistentvolumeclaims/home-source"),
+        json!({"uid":source_uid,"resourceVersion":"7"}),
+    );
+    let destination = format!("{core}/persistentvolumeclaims/home-destination");
+    for applied in ["14Gi", "15Gi", "16Gi"] {
+        objects.lock().unwrap().get_mut(&destination).unwrap()["status"]["capacity"]["storage"] =
+            json!(applied);
+        let result = coordinator.reclaim_shrink_sources(&workspace, &op).await;
+        if applied == "14Gi" {
+            assert!(result.is_err());
+            assert!(writes.lock().unwrap().is_empty());
+        } else {
+            assert!(!result.unwrap());
+            assert_eq!(
+                std::mem::take(&mut *writes.lock().unwrap()),
+                [expected.clone()]
+            );
+        }
+    }
+
+    // A single shared source moves to one retained, non-CSI project PV.
+    let mut project = op;
+    let uid = Uuid::now_v7();
+    project.request.home_gib = project.home.target_gib;
+    project.request.move_to.as_mut().unwrap().local_project =
+        Some(crate::storage::LocalProjectTarget {
+            source_home_uid: source_uid.to_string(),
+            source_temporary_uid: source_uid.to_string(),
+            discard_temporary: true,
+            claim_name: "shared".into(),
+            claim_uid: uid.to_string(),
+            pv_name: "local".into(),
+            pv_uid: "pv-uid".into(),
+            path: "/projects/a".into(),
+        });
+    let shared = project.home.destination.as_mut().unwrap();
+    shared.claim_name = "shared".into();
+    shared.claim_uid = uid.to_string();
+    project.home.destination_volume = None;
+    project.temporary = project.home.clone();
+    project.temporary.verified = false;
+    workspace.home_volume_binding = project.home.destination.clone();
+    workspace.home_volume_binding.as_mut().unwrap().capacity_gib = 15;
+    {
+        let mut objects = objects.lock().unwrap();
+        objects.insert(
+            format!("{core}/persistentvolumeclaims/shared"),
+            json!({
+                "metadata":{"name":"shared","uid":uid,"namespace":namespace,"labels":labels},
+                "spec":{"volumeName":"local","resources":{"requests":{"storage":"15Gi"}}},
+                "status":{"phase":"Bound","capacity":{"storage":"16Gi"}}
+            }),
+        );
+        objects.insert(
+            "/api/v1/persistentvolumes/local".into(),
+            json!({
+                "metadata":{"name":"local","uid":"pv-uid"}, "status":{"phase":"Bound"},
+                "spec":{"local":{"path":"/projects/a"},"persistentVolumeReclaimPolicy":"Retain",
+                    "capacity":{"storage":"16Gi"},
+                    "claimRef":{"namespace":namespace,"name":"shared","uid":uid},
+                    "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                        {"key":"kubernetes.io/hostname","operator":"In","values":["chenhouse"]}
+                    ]}]}}
+                }
+            }),
+        );
+    }
+    assert!(
+        coordinator
+            .reclaim_shrink_sources(&workspace, &project)
+            .await
+            .is_err()
+    );
+    workspace.scratch_volume_binding = workspace.home_volume_binding.clone();
+    assert!(writes.lock().unwrap().is_empty());
+    assert!(
+        !coordinator
+            .reclaim_shrink_sources(&workspace, &project)
+            .await
+            .unwrap()
+    );
+    assert_eq!(std::mem::take(&mut *writes.lock().unwrap()), [expected]);
+    objects
+        .lock()
+        .unwrap()
+        .get_mut("/api/v1/persistentvolumes/local")
+        .unwrap()["metadata"]["uid"] = json!("other");
+    assert!(
+        coordinator
+            .reclaim_shrink_sources(&workspace, &project)
+            .await
+            .is_err()
+    );
+    assert!(writes.lock().unwrap().is_empty());
+    server.abort();
+}
+
+#[tokio::test]
 async fn project_seed_recovers_only_the_exact_importer_after_create_before_save() {
     use super::super::super::move_manifests::{DeltaVolume, delta_move_pod, delta_move_policy};
 
