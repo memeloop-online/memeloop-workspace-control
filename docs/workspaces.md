@@ -93,6 +93,14 @@ Templates define a class of workspaces. Key fields of `spec`:
 
 Update a template with `PUT /api/v1/templates/{template_id}`. Delete it when no workspace references it.
 
+Enable image pre-pulling in the template editor to warm the selected node
+pools. MWC follows template image and placement changes and removes obsolete
+pre-pull jobs. Images shared by other enabled templates stay in the plan.
+
+Stop the workspace, change **Build service → Image building** in its settings,
+then start it again. Leave BuildKit off if CI builds your images and you don't
+run local image builds. Restricted SSH workspaces do not support BuildKit.
+
 ## Storage
 
 The single-disk creation form combines the template's capacities. For example,
@@ -114,21 +122,16 @@ this layout through the API, set `resources.disk_gib` to the total and
   shrink/move workflow rejects templates with zero extra storage. Existing
   explicitly bound shared volumes can use a Home-only project migration.
 
-On the standard container runtime, writes outside these volumes and container
-logs use node storage. The workspace container carries a separate local
-`ephemeral-storage` request (512 MiB) and limit (2 GiB); the optional BuildKit
-sidecar has its own request (256 MiB) and limit (1 GiB). Exceeding a
-container's limit can make the kubelet evict the Pod even if Home has space.
-A memory limit can instead cause an out-of-memory kill. On nodes configured for `mwc-native` or
-`mwc-runsc`, the workspace's writable layer and logs use its temporary disk
-instead and the fixed container limit is dropped. Writes that fill that disk
-are rejected with a filesystem error; a full disk does not by itself evict the
-Pod, but Kubernetes can still evict for pressure on the node itself, such as
-a full image filesystem.
+On the standard runtime, container logs and writes outside mounted volumes use
+node storage. MWC sets `ephemeral-storage` requests for scheduling, not fixed
+limits for the workspace or BuildKit containers. These requests do not reduce
+the workspace disk capacity. Existing Pods retain their original settings
+until replaced.
 
-A planned release removes the fixed 2 GiB/1 GiB `ephemeral-storage` limits so
-requests only guide scheduling. Until that release ships, the limits above
-apply. Node disk pressure can evict Pods before and after the change.
+When an ext4 project reaches its space or inode quota, writes to that project
+fail with `EDQUOT`. Free space or remove unneeded files within the workspace
+to resume writing. Node-wide disk pressure can still cause Kubernetes to evict
+Pods, and a memory limit can cause an out-of-memory kill.
 
 ## Placement and node pools
 

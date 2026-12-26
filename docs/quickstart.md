@@ -117,7 +117,8 @@ working kubeconfig or service account and set:
 
 ```bash
 export MWC_KUBERNETES_ENABLED=true
-export MWC_TTYD_IMAGE='tsl0922/ttyd:1.7.7'
+# Publish images/ttyd-ssh to a registry accessible to your nodes first.
+export MWC_TTYD_IMAGE='registry.example.com/mwc/ttyd-ssh:1'
 export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 ```
 

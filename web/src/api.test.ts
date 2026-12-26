@@ -208,3 +208,19 @@ test("workspace and temporary settings carry the current generation in separate 
     }
   } finally { globalThis.fetch = prior; }
 });
+
+test("workspace settings carry the BuildKit switch only when it is provided", async () => {
+  const prior = globalThis.fetch;
+  const bodies: unknown[] = [];
+  globalThis.fetch = async (_input, init) => {
+    bodies.push(JSON.parse(String(init?.body)));
+    return Response.json({ workspace: { generation: 4 } });
+  };
+  try {
+    const api = new ApiClient("fixture-token");
+    const unchanged = { name: "构建环境", cpu_millis: 2000, memory_mib: 4096, gpu_count: 0, expected_generation: 3 };
+    await api.updateWorkspaceSettings("workspace-one", unchanged);
+    await api.updateWorkspaceSettings("workspace-one", { ...unchanged, buildkit: true });
+    assert.deepEqual(bodies, [unchanged, { ...unchanged, buildkit: true }]);
+  } finally { globalThis.fetch = prior; }
+});

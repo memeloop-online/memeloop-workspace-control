@@ -1045,6 +1045,8 @@
   "workspaceStorageSharedHelp": "Temporary data shares this volume; one capacity covers both.",
   "workspaceName": "Name",
   "workspaceSettingsComputeNeedsStop": "Stop the workspace to change CPU, memory, or GPU. This dialog never stops or restarts it for you.",
+  "workspaceBuildkitSettings": "Build service",
+  "workspaceBuildkitNeedsStop": "Stop the workspace to turn image building on or off. The change applies on the next start.",
   "workspaceSettingsMemoryLiveResizeHint": "Increase the memory limit while the workspace stays running. Stop it to lower memory or change CPU or GPU.",
   "workspaceSettingsMemoryIncreaseMin": "Enter at least the saved limit of {{value}} MiB.",
   "workspaceSettingsMemoryResizeFailed": "The memory increase could not be applied. The workspace was not restarted.",

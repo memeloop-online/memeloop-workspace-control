@@ -50,6 +50,12 @@ sidebar_position: 3
 
 通过 `PUT /api/v1/templates/{template_id}` 更新模板。没有工作区引用的模板可以直接删除。
 
+管理员可以在模板编辑页启用镜像预拉取。MWC 根据模板镜像和节点池变化更新任务，
+清理过期任务，并保留其他已启用模板仍需预拉的镜像。
+
+已有工作区可先停止，在设置中切换 **构建服务 → 镜像构建**，再启动。只通过 CI
+构建镜像时，可以关闭工作区内的 BuildKit。受限 SSH 工作区不支持 BuildKit。
+
 ## 存储
 
 单盘创建页会把模板中的两项容量相加。例如，20 GiB 主目录和 10 GiB 临时空间合并为
@@ -68,18 +74,13 @@ sidebar_position: 3
   重新启动。额外容量为零的新工作区不能使用双卷缩容和迁移流程。
   已显式绑定同一源卷的存量工作区支持仅迁移 Home 到项目配额目录。
 
-在标准容器 runtime 上，卷外写入和容器日志占用节点存储。主容器另有独立的
-本地 `ephemeral-storage` request（512 MiB）和 limit（2 GiB）；可选的
-BuildKit sidecar 有自己的 request（256 MiB）和 limit（1 GiB）。即使 Home
-还有空间，超过本地存储上限也可能导致 kubelet 驱逐 Pod。内存超限则可能
-导致进程被终止（OOM）。在配置为 `mwc-native` 或
-`mwc-runsc` 的节点上，工作区可写层和日志改写到其临时盘，容器固定上限
-随之移除。写满该盘的写入只会收到文件系统错误，盘满本身不会驱逐 Pod；
-但节点自身压力（例如镜像文件系统写满）仍可能导致 Kubernetes 驱逐。
+在标准容器运行时上，卷外写入和容器日志占用节点存储。MWC 为主容器和 BuildKit
+保留 `ephemeral-storage` 调度请求，已移除固定上限。调度请求不扣减工作区磁盘
+容量。已有 Pod 在替换前仍沿用原配置。
 
-后续版本计划移除主容器和 BuildKit 的固定 2 GiB/1 GiB `ephemeral-storage`
-limit，request 仅用于调度。在该版本发布前，上述上限仍然有效；无论变更
-与否，节点磁盘压力都可能驱逐 Pod。
+ext4 项目容量或 inode 配额用尽时，向该项目写入会返回 `EDQUOT`。清理工作区内
+的文件、腾出空间或 inode 后即可继续写入。节点整体磁盘压力仍可能导致 Kubernetes
+驱逐 Pod；内存超限可能导致进程被终止（OOM）。
 
 ## 调度与节点池
 

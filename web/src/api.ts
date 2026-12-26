@@ -256,6 +256,8 @@ export class ApiClient {
     cpu_millis: number;
     memory_mib: number;
     gpu_count: number;
+    /** Omitted values keep the current BuildKit setting; switches apply while stopped. */
+    buildkit?: boolean;
     expected_generation: number;
   }): Promise<WorkspaceResponse> {
     return this.request(`/api/v1/workspaces/${workspaceId}/settings`, {
