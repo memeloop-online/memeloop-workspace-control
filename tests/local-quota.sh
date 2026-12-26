@@ -755,6 +755,40 @@ before=$(sudo jq -ce --arg uid "$uid" --arg ns "$namespace_uid" '
 target=$(bind_wffc "$uid")
 wait_supply_log '*' "$target"
 
+pv_uid=$(jq -er .pv_uid <<<"$target")
+reclaim_script=(scripts/local-project/reclaim.py)
+reclaim() {
+  sudo env KUBECONFIG="$KUBECONFIG" python3 -I "${reclaim_script[@]}" \
+    --node mwc-quota-ci --namespace default --installation-id "$installation" \
+    --mount "$project_mount" --filesystem-uuid "$fs_uuid" --range 20000 29999 \
+    --deleted-workspace "$workspace" --claim-uid "$uid" --pv-uid "$pv_uid" "$@"
+}
+refuse_reclaim() {
+  if reclaim --execute "$@"; then
+    echo "Unexpectedly reclaimed an unsafe target" >&2
+    exit 1
+  fi
+  test "$before" = "$(sudo jq -c . "$slot/record")"
+  test "$(sudo cat "$slot/volume/home/probe")" = retained
+  test "$(kubectl get pv "pvc-$uid" -o jsonpath='{.metadata.uid}')" = "$pv_uid"
+}
+refuse_open_file() {
+  local -a reclaim_script=(-c '
+import os, runpy, sys
+os.open(sys.argv.pop(1), os.O_RDONLY)
+runpy.run_path("scripts/local-project/reclaim.py", run_name="__main__")
+' "$1")
+  refuse_reclaim 2>&1 | grep -Fx "$2"
+}
+refuse_alias_pv() {
+  kubectl get pv "pvc-$uid" -o json | jq --arg path "$1" '
+    {apiVersion,kind,metadata:{name:"mwc-static-alias"},spec}
+    | .spec.storageClassName = "" | del(.spec.claimRef) | .spec.local.path = $path' |
+    kubectl create -f -
+  refuse_reclaim
+  kubectl delete pv mwc-static-alias --wait --timeout=60s
+}
+refuse_reclaim
 kubectl scale sts "$supply_sts" --replicas=0
 kubectl wait --for=delete "pod/$supply_sts-0" --timeout=60s
 kubectl delete pvc "$claim" --wait --timeout=60s
@@ -769,3 +803,87 @@ done
 check_wffc_retained
 test "$before" = "$(sudo jq -c . "$slot/record")"
 echo "Concurrent supply bound one shared volume and refused a replacement PVC UID"
+
+refuse_reclaim
+kubectl delete sts "$supply_sts" --cascade=foreground --wait --timeout=60s
+refuse_reclaim  # The replacement PVC is still present.
+kubectl delete pvc "$claim" --wait --timeout=60s
+refuse_reclaim --pv-uid "$(uuidgen)"
+refuse_reclaim --claim-uid "$(uuidgen)"
+refuse_reclaim --deleted-workspace "$(uuidgen)"
+refuse_reclaim --filesystem-uuid "$(uuidgen)"
+mkdir "$dir/held-bind"
+sudo mount --bind "$slot/volume/home" "$dir/held-bind"
+refuse_reclaim
+sudo umount "$dir/held-bind"
+sudo mount --bind "$project_mount" "$dir/held-bind"
+alias_home="$dir/held-bind/.mwc-projects/$workspace/volume/home"
+refuse_reclaim
+refuse_alias_pv "$alias_home"
+refuse_open_file "$alias_home/probe" 'project filesystem has a root alias'
+sudo umount "$dir/held-bind"
+refuse_open_file "$slot/volume/home/probe" 'project still open by a process'
+sudo mv "$slot/volume/temporary" "$slot/saved"
+sudo mkdir "$slot/volume/temporary"
+refuse_reclaim
+sudo rmdir "$slot/volume/temporary"
+sudo mv "$slot/saved" "$slot/volume/temporary"
+refuse_alias_pv "$slot/volume/home"
+number=$(jq -er .project <<<"$before")
+sudo touch "$project_mount/other-use"
+sudo chattr -p "$number" "$project_mount/other-use"
+refuse_reclaim
+sudo unlink "$project_mount/other-use"
+sudo ln "$slot/volume/home/probe" "$project_mount/outside-link"
+refuse_reclaim
+sudo unlink "$project_mount/outside-link"
+sudo ln "$slot/volume/home/probe" "$slot/volume/temporary/shared-link"
+
+# A tenant symlink must never be followed to the retained static project.
+sudo ln -s "$path/home/probe" "$slot/volume/home/link"
+reclaim | jq -e '.result == "checked"'
+test "$(sudo jq -c . "$slot/record")" = "$before"
+kubectl get pv "pvc-$uid" -o json | jq -e '.status.phase == "Released"'
+# Force an interruption after the preconditioned PV deletion, while removing data.
+sudo chattr +i "$slot/volume/temporary/probe"
+if reclaim --execute; then
+  echo "Reported success despite an immutable file" >&2
+  exit 1
+fi
+test -z "$(kubectl get pv "pvc-$uid" --ignore-not-found -o name)"
+sudo chattr -i "$slot/volume/temporary/probe"
+# On retry there is no PV. Open a surviving file only after the real tree walk.
+(
+  reclaim_script=(-c '
+import os, sys
+sys.path.insert(0, "scripts/local-project")
+import reclaim
+scan = reclaim.check_inodes
+def scan_then_open(volume, charged):
+    scan(volume, charged)
+    os.open(volume / "temporary/probe", os.O_RDONLY)
+reclaim.check_inodes = scan_then_open
+reclaim.main()
+')
+  if err=$(reclaim --execute 2>&1); then exit 1; fi
+  grep -Fxq 'project still open by a process' <<<"$err"
+  test "$(sudo cat "$slot/volume/temporary/probe")" = shared
+)
+reclaim --execute | jq -e '.result == "reclaimed"'
+reclaim --execute | jq -e '.result == "reclaimed"'
+test -z "$(kubectl get pv "pvc-$uid" --ignore-not-found -o name)"
+sudo test ! -e "$slot/volume"
+sudo jq -e --arg id "$pv_uid" --argjson old "$before" \
+  '. == ($old + {reclaimPV:$id})' "$slot/record"
+sudo repquota -Pnv -O csv "$project_mount" |
+  awk -F, -v id="#$number" '$1==id && ($4 || $5 || $6 || $8 || $9 || $10) {exit 1}'
+test "$(sudo cat "$path/home/probe")" = home
+kubectl get pod wffc -o json | jq -e '.status.phase == "Running"'
+if provision "$fs_uuid"; then
+  echo "Reissued a retired workspace" >&2
+  exit 1
+fi
+workspace=$(uuidgen)
+provision "$fs_uuid" | jq -e --arg old "$slot/volume" '.path != $old'
+sudo jq -e --argjson old "$number" '.project != $old' "$project_mount/.mwc-projects/$workspace/record"
+echo "Explicit release removed only the selected dynamic volume and reserved its project ID"

@@ -29,7 +29,7 @@ def kube(*args, manifest=None):
     return json.loads(result.stdout) if result.stdout.strip() else None
 
 
-def check(obj, desired):
+def check(obj, desired, *, released=False):
     """Compare the same spec we create, allowing API-managed reference fields."""
     kind = desired["kind"]
     meta = obj["metadata"]
@@ -44,9 +44,43 @@ def check(obj, desired):
     labels = meta.get("labels") or {}
     for key, value in (desired["metadata"].get("labels") or {}).items():
         require(labels.get(key) == value, f"{kind} label {key} does not match")
-    require(obj.get("status", {}).get("phase") not in ("Lost", "Released", "Failed"),
-            f"{kind} is no longer bindable")
+    phase = obj.get("status", {}).get("phase")
+    if released:
+        require(phase == "Released", "expected a Released PV")
+    else:
+        require(phase not in ("Lost", "Released", "Failed"), f"{kind} is no longer bindable")
     return meta["uid"]
+
+
+def check_node(name):
+    node = kube("get", "node", name)
+    addresses = {entry["address"] for entry in node["status"]["addresses"]
+                 if entry["type"] == "InternalIP"}
+    local = subprocess.check_output(["hostname", "-I"], text=True).split()
+    require(node["metadata"]["labels"].get("kubernetes.io/hostname") == name
+            and addresses.intersection(local), "target node does not match this host")
+
+
+def capacity_gib(size):
+    for suffix in ("Gi", "Ti", "Pi", "Ei"):
+        if size % 1024:
+            break
+        size //= 1024
+    return {"storage": f"{size}{suffix}"}
+
+
+def volume_manifest(node, name, storage_class, capacity, claim_ref, path):
+    selector = {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
+    return {
+        "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": name},
+        "spec": {
+            "accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem",
+            "storageClassName": storage_class or "", "capacity": capacity,
+            "persistentVolumeReclaimPolicy": "Retain", "claimRef": claim_ref,
+            "local": {"path": path, "fsType": "ext4"},
+            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [selector]}]}},
+        },
+    }
 
 
 def wffc_class_uid(name):
@@ -128,12 +162,7 @@ def main():
     existing = any(value is not None for value in binding)
     if existing and not all(binding):
         parser.error("--existing-claim, --claim-uid and --storage-class must be supplied together")
-    node = kube("get", "node", a.node)
-    addresses = {entry["address"] for entry in node["status"]["addresses"]
-                 if entry["type"] == "InternalIP"}
-    local = subprocess.check_output(["hostname", "-I"], text=True).split()
-    require(node["metadata"]["labels"].get("kubernetes.io/hostname") == a.node
-            and addresses.intersection(local), "target node does not match this host")
+    check_node(a.node)
     namespace_obj = kube("get", "namespace", a.namespace)
     namespace_uid = namespace_obj["metadata"]["uid"]
     ownership = workspace_labels(a.namespace, namespace_obj, a.workspace, a.installation_id)
@@ -158,12 +187,7 @@ def main():
             "--range", *map(str, a.range), "--workspace", str(a.workspace),
             "--kib", str(a.gib * 1024 * 1024), "--inodes", str(a.inodes),
             "--namespace-uid", namespace_uid, *extra], text=True))
-    size = a.gib
-    for suffix in ("Gi", "Ti", "Pi", "Ei"):
-        if size % 1024:
-            break
-        size //= 1024
-    capacity = {"storage": f"{size}{suffix}"}
+    capacity = capacity_gib(a.gib)
     common = {"accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem",
               "storageClassName": a.storage_class or ""}
     claim_meta = {"name": claim, "namespace": a.namespace}
@@ -179,16 +203,8 @@ def main():
     action = "verify" if pv else ("allocate" if existing else "bind")
     record = project(action, "--claim-uid", claim_uid)
     path = str(a.mount / record["relativePath"])
-    selector = {"key": "kubernetes.io/hostname", "operator": "In", "values": [a.node]}
-    wanted_volume = {
-        "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": volume},
-        "spec": {
-            **common, "capacity": capacity, "persistentVolumeReclaimPolicy": "Retain",
-            "claimRef": {**claim_meta, "uid": claim_uid},
-            "local": {"path": path, "fsType": "ext4"},
-            "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [selector]}]}},
-        },
-    }
+    wanted_volume = volume_manifest(a.node, volume, a.storage_class, capacity,
+                                      {**claim_meta, "uid": claim_uid}, path)
     if existing and not pv:
         # A claim can be deleted or rescheduled during node-side allocation.
         require(wffc_class_uid(a.storage_class) == class_uid, "StorageClass replaced")
