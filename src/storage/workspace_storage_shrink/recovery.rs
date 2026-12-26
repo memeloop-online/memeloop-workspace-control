@@ -1,6 +1,23 @@
 use super::*;
 
 impl StorageShrinkOperation {
+    fn recovery_job(&mut self, rollback: bool, now: i64) -> serde_json::Value {
+        let mut payload = serde_json::json!({"operation_id": self.id});
+        self.updated_at = now;
+        if !rollback {
+            self.error = None;
+            if self.reset_delta {
+                payload["reset_delta"] = true.into();
+            }
+        } else if self.phase == StorageShrinkPhase::Queued {
+            payload["manual_rollback"] = true.into();
+        } else {
+            self.phase = StorageShrinkPhase::RollingBack;
+        }
+        self.reset_delta = false;
+        payload
+    }
+
     fn authorize_recovery(
         &self,
         access: StorageMaintenanceAccess,
@@ -164,18 +181,8 @@ impl Database {
                     return Err(StorageError::WorkspaceStorageShrinkConflict);
                 }
                 let mut operation = previous.clone();
-                operation.updated_at = now;
-                operation.reset_delta = false;
-                let mut payload = serde_json::json!({"operation_id": operation_id});
-                if !rollback {
-                    operation.error = None;
-                    if previous.reset_delta {
-                        payload["reset_delta"] = true.into();
-                    }
-                } else if previous.phase == StorageShrinkPhase::Queued {
-                    payload["manual_rollback"] = true.into();
-                } else {
-                    operation.phase = StorageShrinkPhase::RollingBack;
+                let payload = operation.recovery_job(rollback, now);
+                if operation.phase == StorageShrinkPhase::RollingBack {
                     let update = ShrinkWorkspaceUpdate::Stopping;
                     operation = operation.prepare_save(&workspace, &previous, update)?;
                     $update_workspace(&mut transaction, $installation, &mut workspace, &yaml, &operation, update).await?;
