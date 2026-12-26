@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MAX_VOLUME_GIB, parseGiBTarget } from "../shared/volumeSize.ts";
 import {
+  showStorageVolumeStats,
+  storageMoveCutoverErrorKey,
   storageMovePaused,
   storageShrinkInFlight,
   storageShrinkPhaseActive,
@@ -274,6 +276,39 @@ test("resume and reclaim stay mutually exclusive", () => {
   assert.equal(storageShrinkReclaimable(completed), true);
   assert.equal(storageShrinkResumable(switchedFailure({ phase: "completed" }), readyWorkspace), false);
   assert.equal(storageShrinkReclaimable({ ...switchedFailure(), reclaimable: true }), false);
+});
+
+test("historical cutover timeouts describe the recorded outcome, not the old rollback message", () => {
+  const move = {
+    request: { move_to: { node_name: "worker-2", node_pool: "pool" }, expected_generation: 1 },
+    error: "online migration exceeded its cutover window; restoring the original volumes",
+    phase: "failed",
+    switched: false,
+  } as const;
+  assert.equal(storageMoveCutoverErrorKey(move), "workspaceMoveCutoverFailed");
+  assert.equal(storageMoveCutoverErrorKey({ ...move, switched: true }), "workspaceMoveCutoverFailedSwitched");
+  assert.equal(storageMoveCutoverErrorKey({ ...move, phase: "rolling_back" }), "workspaceMoveCutoverRollingBack");
+  assert.equal(storageMoveCutoverErrorKey({ ...move, phase: "switching" }), "workspaceMoveCutoverTimeout");
+  assert.equal(storageMoveCutoverErrorKey({ ...move, error: `${move.error}: another failure` }), null);
+  assert.equal(storageMoveCutoverErrorKey({ ...move, request: { expected_generation: 1 } }), null);
+});
+
+test("queued moves omit empty volume stats before and during live transfer progress", () => {
+  const queued = {
+    phase: "queued",
+    request: { expected_generation: 1, move_to: { node_name: "worker-2", node_pool: "pool" } },
+    move_progress: null,
+  } as const;
+  const scanning = {
+    ...queued,
+    move_progress: { stage: "delta_hardlinks", archive_bytes: 0, observed_at: 1, scanned_entries: 182_836 },
+  } as const;
+  const empty = { used_bytes: null, verified: false };
+  assert.equal(showStorageVolumeStats(queued, empty), false);
+  assert.equal(showStorageVolumeStats(scanning, empty), false);
+  assert.equal(showStorageVolumeStats(scanning, { ...empty, used_bytes: 0 }), true);
+  assert.equal(showStorageVolumeStats(queued, { ...empty, verified: true }), true);
+  assert.equal(showStorageVolumeStats({ phase: "queued", request: { expected_generation: 1 } }, empty), true);
 });
 
 test("a move operation with an error on an active phase is paused for recovery", () => {
