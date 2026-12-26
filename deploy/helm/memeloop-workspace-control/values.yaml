@@ -122,7 +122,8 @@ public:
   apiDomain: ""
   webShellDomain: ""
   webShellOrigin: ""
-  # DNS suffix for p-<mapping-subdomain>.<suffix>. It requires wildcard DNS/TLS.
+  # Use the console host (e.g. workspace.example.com) for p-preview.workspace.example.com.
+  # Provision wildcard DNS/TLS for *.workspace.example.com before enabling mappings.
   portMappingDomain: ""
 
 higress:
