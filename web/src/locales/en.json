@@ -350,6 +350,8 @@
   "topProcesses": "Top processes by memory",
   "topProcessesEmpty": "No process data",
   "topProcessesUnavailable": "Process sampling failed",
+  "diagnosticProcessSignalDenied": "You can’t end individual processes in this workspace. Restarting the workspace stops all running programs.",
+  "diagnosticProcessFallback": "This fallback sample is view-only. You can sample again.",
   "retryProcessSampling": "Retry sampling",
   "terminateProcess": "End process",
   "terminateProcessConfirm": "End process {{name}} (PID {{pid}})? Stopping it may lose unsaved work.",

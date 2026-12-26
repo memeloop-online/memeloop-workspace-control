@@ -18,6 +18,8 @@ def can_signal_child():
         fd = os.pidfd_open(pid)
         try:
             signal.pidfd_send_signal(fd, signal.SIGTERM)
+        except PermissionError:
+            return False
         finally:
             os.close(fd)
     finally:
@@ -29,7 +31,10 @@ def can_signal_child():
             if time.monotonic() >= deadline:
                 raise TimeoutError("probe child did not exit")
             time.sleep(0.005)
-    return os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM
+    # A natural exit is inconclusive. Only an explicitly denied send is False.
+    if os.WIFSIGNALED(status) and os.WTERMSIG(status) == signal.SIGTERM:
+        return True
+    return None
 
 
 def resident_pages():
@@ -59,15 +64,19 @@ def sample(uid):
         if row["rss_bytes"] and row["name"]:
             rows.append(row)
     rows.sort(key=lambda row: -row["rss_bytes"])
+    result = dict(rows=rows)
     if any("target" in row for row in rows):
         try:
-            if can_signal_child():
-                return rows
+            supported = can_signal_child()
+            if supported:
+                return result
+            if supported is False:
+                result["signal_denied"] = True
         except (AttributeError, OSError):
             pass
         for row in rows:
             row.pop("target", None)
-    return rows
+    return result
 
 
 if __name__ == "__main__":

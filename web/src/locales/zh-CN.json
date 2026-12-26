@@ -350,6 +350,8 @@
   "topProcesses": "高占用进程",
   "topProcessesEmpty": "暂无进程数据",
   "topProcessesUnavailable": "本次进程采样失败",
+  "diagnosticProcessSignalDenied": "当前工作区无法单独结束进程。重启工作区会停止所有正在运行的程序。",
+  "diagnosticProcessFallback": "本次使用备用采样，进程列表仅供查看。可重新采样。",
   "retryProcessSampling": "重新采样",
   "terminateProcess": "结束进程",
   "terminateProcessConfirm": "结束进程 {{name}}（PID {{pid}}）？停止该进程可能丢失未保存的工作。",
