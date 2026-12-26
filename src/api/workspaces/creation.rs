@@ -171,6 +171,29 @@ mod tests {
     const TOKEN: &str = "creation-test-admin-00000000000000000000000000";
 
     #[tokio::test]
+    async fn workspace_response_keeps_next_start_buildkit_separate_from_current() {
+        let (state, actor, request, template, _) = setup().await;
+        let mut workspace = create_admitted_workspace(&state, &actor, &request, &template, 10)
+            .await
+            .unwrap();
+        assert_eq!(workspace.template.buildkit_on_start, None);
+        for (current, next) in [(false, None), (true, Some(false)), (false, Some(true))] {
+            workspace.template.buildkit = current;
+            workspace.template.buildkit_on_start = next;
+            let response = super::super::workspace_response(&state, workspace.clone(), false)
+                .await
+                .unwrap();
+            let body = serde_json::to_value(response).unwrap();
+            let fields = &body["workspace"];
+            assert_eq!(fields["buildkit"], current);
+            assert_eq!(
+                fields.get("buildkit_on_start"),
+                next.map(serde_json::Value::Bool).as_ref()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn creation_combines_template_capacity_only_without_storage_overrides() {
         let (state, actor, mut request, template, _) = setup().await;
         let custom = Resources {

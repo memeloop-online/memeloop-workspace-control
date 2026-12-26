@@ -97,9 +97,16 @@ Enable image pre-pulling in the template editor to warm the selected node
 pools. MWC follows template image and placement changes and removes obsolete
 pre-pull jobs. Images shared by other enabled templates stay in the plan.
 
-Stop the workspace, change **Build service → Image building** in its settings,
-then start it again. Leave BuildKit off if CI builds your images and you don't
-run local image builds. Restricted SSH workspaces do not support BuildKit.
+Change **Build service → Image building** in workspace settings. While running,
+the selection applies the next time you stop and start the workspace. SSH and
+current builds keep running. Select the current value again to cancel the change.
+While stopped, the setting applies directly. Leave BuildKit off if CI handles
+all your image builds. Restricted SSH workspaces do not support BuildKit.
+
+For `PUT /api/v1/workspaces/{workspace_id}/settings`, send `buildkit_on_start`
+to schedule a change while running, or `buildkit` to change a stopped workspace.
+The workspace response reports `buildkit` separately from the pending
+`buildkit_on_start`. Omit both when editing unrelated settings.
 
 ## Storage
 

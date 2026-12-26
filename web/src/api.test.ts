@@ -240,6 +240,7 @@ test("workspace settings carry the BuildKit switch only when it is provided", as
     const unchanged = { name: "构建环境", cpu_millis: 2000, memory_mib: 4096, gpu_count: 0, expected_generation: 3 };
     await api.updateWorkspaceSettings("workspace-one", unchanged);
     await api.updateWorkspaceSettings("workspace-one", { ...unchanged, buildkit: true });
-    assert.deepEqual(bodies, [unchanged, { ...unchanged, buildkit: true }]);
+    await api.updateWorkspaceSettings("workspace-one", { ...unchanged, buildkit_on_start: false });
+    assert.deepEqual(bodies, [unchanged, { ...unchanged, buildkit: true }, { ...unchanged, buildkit_on_start: false }]);
   } finally { globalThis.fetch = prior; }
 });
