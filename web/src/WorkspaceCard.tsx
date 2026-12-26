@@ -47,6 +47,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
   const [detailView, setDetailView] = useState<DetailView | null>(null);
+  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [eventsLoading, setEventsLoading] = useState(false);
   const [openingDesktop, setOpeningDesktop] = useState(false);
   const workspace = item.workspace;
@@ -74,6 +75,8 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
     alert={<WorkspaceDiagnostics key={`${workspace.id}:${inspect}`} api={api} runtime={runtime} id={workspace.id}
       inspect={inspect}
+      open={diagnosticsOpen}
+      setOpen={setDiagnosticsOpen}
       refresh={() => onRequestRuntime(workspace.id)}
       events={() => { if (detailView !== "events") toggleDetail("events"); }}
       settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined}

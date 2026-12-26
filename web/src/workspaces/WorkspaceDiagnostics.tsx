@@ -17,12 +17,18 @@ interface Props {
   settings?: () => void;
   /** Restarts the workspace through the card's usual confirmation flow. */
   restart?: () => void;
+  /**
+   * Lifted open state: the card keys this panel by inspect support, so a
+   * remount on support change discards stale state and in-flight sampling
+   * without closing the panel the user opened.
+   */
+  open: boolean;
+  setOpen: (open: boolean) => void;
 }
 
-export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart }: Props) {
+export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart, open, setOpen }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
-  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<{ rows: WorkspaceProcess[]; time: string }>();
   const [error, setError] = useState("");
