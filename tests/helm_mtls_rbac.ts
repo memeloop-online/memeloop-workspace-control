@@ -1,12 +1,13 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { existsSync, readFileSync } from "node:fs";
 import { parseAllDocuments } from "../web/node_modules/yaml/dist/index.js";
 
 const [enabledPath, disabledPath] = process.argv.slice(2);
 assert(enabledPath && disabledPath, "provide enabled and disabled Helm render paths");
 
-function documents(path: string) {
-  return parseAllDocuments(readFileSync(path, "utf8")).map((document) => {
+function documents(yaml: string) {
+  return parseAllDocuments(yaml).map((document) => {
     assert.equal(document.errors.length, 0, `invalid rendered YAML: ${document.errors}`);
     return document.toJS();
   }).filter(Boolean);
@@ -17,8 +18,8 @@ function permitsFilters(rule: { apiGroups?: string[]; resources?: string[] }) {
     && rule.resources?.some((resource) => ["*", "envoyfilters"].includes(resource));
 }
 
-const enabled = documents(enabledPath);
-const disabled = documents(disabledPath);
+const enabled = documents(readFileSync(enabledPath, "utf8"));
+const disabled = documents(readFileSync(disabledPath, "utf8"));
 for (const rendered of [enabled, disabled]) {
   const rules = rendered.filter((document) => document.kind === "WasmPlugin")
     .flatMap((document) => document.spec?.matchRules ?? []);
@@ -73,3 +74,68 @@ assert(enabled.some((document) => document.kind === "ServiceAccount" && document
 assert(!disabled.some((document) => document.kind === "Role" && document.rules?.some(permitsFilters)),
   "disabled deployment must not require a gateway Role");
 console.log("ttyd mTLS RBAC render checks passed");
+
+const namespace = "memeloop-workspace-control";
+const chart = "deploy/helm/memeloop-workspace-control";
+const controller = "mwc-public-a";
+const serviceName = `${controller}-workspace-ports`;
+const selector = { "app.kubernetes.io/name": "memeloop-workspace-control", "app.kubernetes.io/instance": controller };
+
+function renderPublic(overrides: string) {
+  const helm = existsSync("linux-amd64/helm") ? "linux-amd64/helm" : "helm";
+  return documents(execFileSync(helm, [
+    "template", "public", chart, "--namespace", namespace,
+    "-f", `${chart}/values.example.yaml`, "--set", overrides,
+  ], { encoding: "utf8" }));
+}
+
+const noMappings = renderPublic("public.portMappingDomain=");
+const namespaced = renderPublic("serviceAccount.rbacScope=namespace,workspace.clusterAccess=false");
+for (const rendered of [noMappings, namespaced]) {
+  assert.doesNotMatch(JSON.stringify(rendered), /MWC_WORKSPACE_PORT_API|workspace-ports|\b8082\b|tokenreviews/);
+}
+
+const basePolicy = noMappings.find((doc) => doc.kind === "NetworkPolicy").spec;
+for (const [rendered, baseline] of [
+  [enabled, noMappings],
+  [disabled, noMappings],
+  [renderPublic("workspace.clusterAccess=false"), renderPublic("workspace.clusterAccess=false,public.portMappingDomain=")],
+]) {
+  const baseRole = baseline.find((doc) => doc.kind === "ClusterRole");
+  assert.deepEqual(rendered.find((doc) => doc.kind === "ClusterRole" && doc.metadata.name === controller).rules, [
+    ...baseRole.rules, { apiGroups: ["authentication.k8s.io"], resources: ["tokenreviews"], verbs: ["create"] },
+  ]);
+  const bindings = rendered.filter((doc) => doc.kind === "ClusterRoleBinding" && doc.roleRef.name === controller);
+  assert.deepEqual(bindings.flatMap((doc) => doc.subjects), [{ kind: "ServiceAccount", name: controller, namespace }]);
+  const service = rendered.find((doc) => doc.kind === "Service" && doc.metadata.name === serviceName);
+  assert.deepEqual(service.spec, {
+    type: "ClusterIP", selector,
+    ports: [{ name: "workspace-ports", protocol: "TCP", port: 8082, targetPort: "workspace-ports" }],
+  });
+  const plane = rendered.find((doc) => doc.kind === "Deployment" && doc.metadata.name === controller);
+  const container = plane.spec.template.spec.containers.find((item) => item.name === "control-plane");
+  assert.deepEqual(container.ports.filter((port) => port.containerPort === 8082),
+    [{ name: "workspace-ports", protocol: "TCP", containerPort: 8082 }]);
+  assert.deepEqual(container.env.filter((entry) => entry.name === "MWC_WORKSPACE_PORT_API"), [{
+    name: "MWC_WORKSPACE_PORT_API", value: `http://${serviceName}.${namespace}.svc:8082/api/v1/self/port-mappings`,
+  }]);
+  const other = rendered.filter((doc) => doc !== service &&
+    (["Service", "Ingress", "WasmPlugin"].includes(doc.kind) || doc.kind.endsWith("Route")));
+  assert.doesNotMatch(JSON.stringify(other), /workspace-ports|\b8082\b|\/api\/v1\/self\/port-mappings/);
+  assert.deepEqual(rendered.filter((doc) => doc.kind === "NetworkPolicy").map((doc) => doc.spec), [{
+    podSelector: { matchLabels: selector },
+    policyTypes: ["Ingress"],
+    ingress: [...basePolicy.ingress, {
+      from: [{ podSelector: {
+        matchLabels: {
+          "app.kubernetes.io/component": "workspace",
+          "app.kubernetes.io/managed-by": "memeloop-workspace-control",
+          "workspace.memeloop.dev/owner-installation": "public-a",
+        },
+        matchExpressions: [{ key: "workspace.memeloop.dev/workspace-id", operator: "Exists" }],
+      } }],
+      ports: [{ protocol: "TCP", port: 8082 }],
+    }],
+  }]);
+}
+console.log("workspace port API isolation render checks passed");

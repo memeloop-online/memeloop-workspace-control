@@ -8,7 +8,7 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::LabelSelector, util::intstr::IntOrString},
 };
 
-use super::{InternetEgressConfig, namespaced_metadata};
+use super::{InternetEgressConfig, OWNER_INSTALLATION_LABEL, namespaced_metadata};
 use crate::{
     templates::EgressPolicy, workspace_runtime::WorkspaceRuntimeNames, workspaces::AccessMode,
 };
@@ -50,6 +50,7 @@ pub(super) fn build(
     access_mode: AccessMode,
     egress_policy: EgressPolicy,
     internal_ssh_node_port_enabled: bool,
+    workspace_port_api_enabled: bool,
 ) -> NetworkPolicy {
     let ssh_rule = match access_mode {
         AccessMode::Public => ingress_rule(jump_host_namespace, jump_host_pod_labels, 2222),
@@ -84,9 +85,29 @@ pub(super) fn build(
                 ssh_rule,
             ]),
             egress: internet_only.then(|| {
-                internet_egress_rules(internet_egress.expect(
+                let mut rules = internet_egress_rules(internet_egress.expect(
                     "ResourceBuilder rejects internet_only templates without egress config",
-                ))
+                ));
+                if workspace_port_api_enabled {
+                    // Match the Helm Service's mwc.selectorLabels in this installation.
+                    let installation = &ownership_labels[OWNER_INSTALLATION_LABEL];
+                    let labels = BTreeMap::from([
+                        (
+                            "app.kubernetes.io/name".to_owned(),
+                            "memeloop-workspace-control".to_owned(),
+                        ),
+                        (
+                            "app.kubernetes.io/instance".to_owned(),
+                            format!("mwc-{installation}"),
+                        ),
+                    ]);
+                    rules.push(pod_egress_rule(
+                        &runtime.namespace,
+                        &labels,
+                        vec![network_port("TCP", 8082)],
+                    ));
+                }
+                rules
             }),
         }),
     }
@@ -94,9 +115,10 @@ pub(super) fn build(
 
 fn internet_egress_rules(config: &InternetEgressConfig) -> Vec<NetworkPolicyEgressRule> {
     let blocked_cidrs = config.blocked_cidrs();
-    let mut rules = vec![dns_egress_rule(
+    let mut rules = vec![pod_egress_rule(
         &config.dns_namespace,
         &config.dns_pod_labels,
+        vec![network_port("UDP", 53), network_port("TCP", 53)],
     )];
     if let Some(rule) = public_egress_rule("0.0.0.0/0", PRIVATE_OR_RESERVED_IPV4, &blocked_cidrs) {
         rules.push(rule);
@@ -107,9 +129,10 @@ fn internet_egress_rules(config: &InternetEgressConfig) -> Vec<NetworkPolicyEgre
     rules
 }
 
-fn dns_egress_rule(
+fn pod_egress_rule(
     namespace: &str,
     pod_labels: &BTreeMap<String, String>,
+    ports: Vec<NetworkPolicyPort>,
 ) -> NetworkPolicyEgressRule {
     NetworkPolicyEgressRule {
         to: Some(vec![NetworkPolicyPeer {
@@ -126,7 +149,7 @@ fn dns_egress_rule(
             }),
             ..NetworkPolicyPeer::default()
         }]),
-        ports: Some(vec![network_port("UDP", 53), network_port("TCP", 53)]),
+        ports: Some(ports),
     }
 }
 

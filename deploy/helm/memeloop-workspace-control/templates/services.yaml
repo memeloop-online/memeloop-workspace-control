@@ -33,3 +33,21 @@ spec:
     - name: auth
       port: 8081
       targetPort: internal-auth
+{{- with include "mwc.workspacePortService" . }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ . }}
+  labels:
+    {{- include "mwc.labels" $ | nindent 4 }}
+spec:
+  type: ClusterIP
+  selector:
+    {{- include "mwc.selectorLabels" $ | nindent 4 }}
+  ports:
+    - name: workspace-ports
+      protocol: TCP
+      port: 8082
+      targetPort: workspace-ports
+{{- end }}

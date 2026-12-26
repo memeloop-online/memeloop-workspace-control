@@ -28,6 +28,8 @@ mod organization_usage;
 mod organizations;
 mod plugins;
 mod port_mappings;
+mod workspace_ports;
+pub use workspace_ports::workspace_port_router;
 mod routes;
 mod runtime;
 mod ssh;

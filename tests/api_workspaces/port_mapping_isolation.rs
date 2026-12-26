@@ -12,6 +12,9 @@ use tower::service_fn;
 
 use super::*;
 
+#[path = "workspace_ports.rs"]
+mod workspace_ports;
+
 const DOMAIN: &str = "apps.example.test";
 const LIVE_IMAGE: &str = "registry.example/workspace:older-running";
 
@@ -34,6 +37,9 @@ impl KubernetesFixture {
             "workspace.memeloop.dev/owner-installation": database.installation_id().as_str(),
             "workspace.memeloop.dev/workspace-id": workspace.id,
         });
+        let mut pod_labels = labels.clone();
+        pod_labels["app.kubernetes.io/component"] = json!("workspace");
+        pod_labels["app.kubernetes.io/managed-by"] = json!("memeloop-workspace-control");
         let pod = names.resources.pod_ordinal_zero();
         let workspace_config = names.resources.workspace_config;
         assert_ne!(workspace.template.image, LIVE_IMAGE);
@@ -62,8 +68,16 @@ impl KubernetesFixture {
                 format!("/api/v1/namespaces/{}/pods/{pod}", names.namespace),
                 json!({
                     "apiVersion":"v1","kind":"Pod",
-                    "metadata":{"name":pod,"labels":labels,"uid":"original-pod","resourceVersion":"1"},
-                    "spec":{"containers":[{"name":"workspace","image":LIVE_IMAGE}]}
+                    "metadata":{
+                        "name":pod,"namespace":names.namespace,"labels":pod_labels,
+                        "uid":"original-pod","resourceVersion":"1",
+                        "ownerReferences":[{
+                            "apiVersion":"apps/v1","kind":"StatefulSet","controller":true,
+                            "name":names.resources.stateful_set,"uid":"set-uid"
+                        }]
+                    },
+                    "spec":{"serviceAccountName":"default","containers":[{"name":"workspace","image":LIVE_IMAGE}]},
+                    "status":{"podIP":"10.0.0.1"}
                 }),
             ),
         ]);
@@ -337,6 +351,27 @@ async fn ready_workspace(database: &Database, owner: Uuid, now: i64) -> Workspac
         .unwrap()
 }
 
+fn port_state(database: &Database, client: kube::Client) -> AppState {
+    let mut state = AppState::new(
+        AppConfig {
+            installation_id: database.installation_id().clone(),
+            listen_address: SocketAddr::from(([127, 0, 0, 1], 0)),
+            database_url: "sqlite::memory:".into(),
+            replica_count: 1,
+            instance_id: "test".into(),
+            ssh_public_host: None,
+            internal_ssh_host: None,
+            web_shell_public_origin: None,
+            port_mapping_public_domain: Some(DOMAIN.into()),
+            prometheus_url: None,
+            plugin_dir: None,
+        },
+        database.clone(),
+    );
+    state.set_kubernetes_client(client);
+    state
+}
+
 #[tokio::test]
 async fn editing_port_mappings_applies_routes_without_reconciling_staged_workload() {
     let now = SystemTime::now()
@@ -362,24 +397,7 @@ async fn editing_port_mappings_applies_routes_without_reconciling_staged_workloa
         WebhookDeliveryHandler::new(database.clone(), cipher, Default::default()).unwrap(),
     );
     let worker = JobWorker::new(database.clone(), Arc::new(handler), "route-worker".into());
-    let mut state = AppState::new(
-        AppConfig {
-            installation_id: database.installation_id().clone(),
-            listen_address: SocketAddr::from(([127, 0, 0, 1], 0)),
-            database_url: "sqlite::memory:".into(),
-            replica_count: 1,
-            instance_id: "test".into(),
-            ssh_public_host: None,
-            internal_ssh_host: None,
-            web_shell_public_origin: None,
-            port_mapping_public_domain: Some(DOMAIN.into()),
-            prometheus_url: None,
-            plugin_dir: None,
-        },
-        database.clone(),
-    );
-    state.set_kubernetes_client(kube.client());
-    let app = router(Arc::new(state));
+    let app = router(Arc::new(port_state(&database, kube.client())));
     let uri = format!("/api/v1/workspaces/{}/port-mappings", workspace.id);
     let response = app
         .clone()

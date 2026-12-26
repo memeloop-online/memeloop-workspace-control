@@ -86,14 +86,21 @@ pub(super) async fn list(
     {
         return Err(ApiError::Forbidden);
     }
-    let mappings = state.database.list_port_mappings(workspace_id).await?;
+    list_for(&state, &workspace).await
+}
+
+pub(super) async fn list_for(
+    state: &AppState,
+    workspace: &crate::workspaces::Workspace,
+) -> Result<Json<Vec<PortMappingResponse>>, ApiError> {
+    let mappings = state.database.list_port_mappings(workspace.id).await?;
     let mut responses = Vec::with_capacity(mappings.len());
     for mapping in &mappings {
         responses.push(response(
-            &state,
+            state,
             mapping,
-            mapping_status(&state, &workspace, mapping).await,
-            purpose_for(&workspace, mapping),
+            mapping_status(state, workspace, mapping).await,
+            purpose_for(workspace, mapping),
         )?);
     }
     Ok(Json(responses))
@@ -119,20 +126,7 @@ pub(super) async fn create(
     {
         return Err(ApiError::Forbidden);
     }
-    if workspace.template.restricted_ssh {
-        return Err(ApiError::BadRequest(
-            "port mappings are unavailable for SSH-only workspaces",
-        ));
-    }
-    if workspace.state != crate::workspaces::WorkspaceState::Ready {
-        return Err(ApiError::WorkspaceNotConnectable);
-    }
-    if is_desktop_port(&workspace, request.internal_port) {
-        return Err(ApiError::BadRequest(
-            "the template-owned desktop port mapping cannot be created by users",
-        ));
-    }
-    mapping_domain(&state)?;
+    validate_create(&state, &workspace, request.internal_port)?;
     let now = unix_timestamp()?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&request)?;
@@ -153,39 +147,15 @@ pub(super) async fn create(
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
     }
-    let result = async {
-        let mapping = state
-            .database
-            .create_port_mapping(
-                workspace.organization_id,
-                workspace.id,
-                request.internal_port,
-                request.display_name.as_deref(),
-                request.subdomain.as_deref(),
-                actor.user_id,
-                now,
-            )
-            .await?;
-        state
-            .database
-            .record_audit(
-                Some(actor.user_id),
-                Some(workspace.organization_id),
-                Some(workspace.id),
-                "workspace.port_mapping.create",
-                serde_json::json!({"mapping_id": mapping.id, "internal_port": mapping.internal_port}),
-                now,
-            )
-            .await?;
-        response(
-            &state,
-            &mapping,
-            "provisioning",
-            PortMappingPurpose::User,
-        )
-    }
-    .await;
-    let response = match result {
+    let response = match create_for(
+        &state,
+        &workspace,
+        request,
+        Creator::User(actor.user_id),
+        now,
+    )
+    .await
+    {
         Ok(response) => response,
         Err(error) => {
             state
@@ -208,6 +178,77 @@ pub(super) async fn create(
         )
         .await?;
     json_response(StatusCode::CREATED, response_json)
+}
+
+pub(super) fn validate_create(
+    state: &AppState,
+    workspace: &crate::workspaces::Workspace,
+    port: u16,
+) -> Result<(), ApiError> {
+    if workspace.template.restricted_ssh {
+        return Err(ApiError::BadRequest(
+            "port mappings are unavailable for SSH-only workspaces",
+        ));
+    }
+    if workspace.state != crate::workspaces::WorkspaceState::Ready {
+        return Err(ApiError::WorkspaceNotConnectable);
+    }
+    if is_desktop_port(workspace, port) {
+        return Err(ApiError::BadRequest(
+            "the template-owned desktop port mapping cannot be created by users",
+        ));
+    }
+    mapping_domain(state)?;
+    Ok(())
+}
+
+pub(super) enum Creator {
+    User(Uuid),
+    Pod(String),
+}
+
+pub(super) async fn create_for(
+    state: &AppState,
+    workspace: &crate::workspaces::Workspace,
+    request: CreatePortMappingRequest,
+    creator: Creator,
+    now: i64,
+) -> Result<PortMappingResponse, ApiError> {
+    let (actor, pod_uid) = match creator {
+        Creator::User(id) => (Some(id), None),
+        Creator::Pod(uid) => (None, Some(uid)),
+    };
+    let mapping = state
+        .database
+        .create_port_mapping(
+            workspace.organization_id,
+            workspace.id,
+            request.internal_port,
+            request.display_name.as_deref(),
+            request.subdomain.as_deref(),
+            // The binding requires a user FK. A workload's mapping belongs
+            // to its owner; the audit actor is the pod, never that user.
+            actor.unwrap_or(workspace.owner_id),
+            now,
+        )
+        .await?;
+    let mut metadata =
+        serde_json::json!({"mapping_id": mapping.id, "internal_port": mapping.internal_port});
+    if let Some(uid) = pod_uid {
+        metadata["pod_uid"] = uid.into();
+    }
+    state
+        .database
+        .record_audit(
+            actor,
+            Some(workspace.organization_id),
+            Some(workspace.id),
+            "workspace.port_mapping.create",
+            metadata,
+            now,
+        )
+        .await?;
+    response(state, &mapping, "provisioning", PortMappingPurpose::User)
 }
 
 #[utoipa::path(

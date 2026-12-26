@@ -14,6 +14,12 @@ app.kubernetes.io/name: memeloop-workspace-control
 app.kubernetes.io/instance: {{ include "mwc.name" . }}
 {{- end -}}
 
+{{- define "mwc.workspacePortService" -}}
+{{- if and .Values.public.portMappingDomain (eq .Values.serviceAccount.rbacScope "cluster") -}}
+{{- include "mwc.name" . }}-workspace-ports
+{{- end -}}
+{{- end -}}
+
 {{- define "mwc.controlPlaneImage" -}}
 {{- if .Values.image.digest -}}
 {{- printf "%s@%s" .Values.image.repository .Values.image.digest -}}

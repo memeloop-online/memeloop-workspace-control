@@ -1,9 +1,9 @@
-use std::{io, num::NonZeroU16, sync::Arc};
+use std::{io, net::SocketAddr, num::NonZeroU16, sync::Arc};
 
 use clap::Parser;
 use memeloop_workspace_control::{
     admin::{Cli, Command, execute_admin, execute_database},
-    api::{AppState, internal_router, router},
+    api::{AppState, internal_router, router, workspace_port_router},
     config::AppConfig,
     crypto::EnvelopeCipher,
     jobs::{ControlPlaneJobHandler, JobWorker, WebhookDeliveryHandler, WorkspaceReconcileHandler},
@@ -108,23 +108,24 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         state.observability(),
         job_wakeup,
     )?;
-    let internal_listen_address =
-        internal_listener_address(kubernetes_enabled, diagnostics_enabled)?;
     let worker_handle = worker.map(|worker| {
         let shutdown = shutdown_tx.subscribe();
         tokio::spawn(async move { worker.run_pool_until_shutdown(shutdown).await })
     });
-    let internal_handle = start_internal_listener(
-        internal_listen_address,
-        state.clone(),
+    let state = Arc::new(state);
+    let listeners = start_listeners(
+        &state,
+        kubernetes_enabled,
+        diagnostics_enabled,
+        config.port_mapping_public_domain.is_some(),
         shutdown_tx.subscribe(),
     )
     .await?;
-    let app = router(Arc::new(state));
+    let app = router(state);
     info!(%address, %installation_id, kubernetes_enabled, "control plane listening");
     let server_result = serve_http(listener, app, shutdown_tx.clone()).await;
     let _ = shutdown_tx.send(true);
-    await_background_tasks(worker_handle, internal_handle, kubernetes_background_handle).await?;
+    await_background_tasks(worker_handle, listeners, kubernetes_background_handle).await?;
     for handle in [
         incident_handle,
         storage_metrics_handle,
@@ -166,6 +167,37 @@ struct KubernetesRuntime {
     background: Option<KubernetesBackgroundHandle>,
 }
 
+async fn start_listeners(
+    state: &Arc<AppState>,
+    kubernetes: bool,
+    diagnostics: bool,
+    port_domain: bool,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<[Option<InternalServerHandle>; 2], Box<dyn std::error::Error>> {
+    let address = internal_listener_address(kubernetes, diagnostics)?;
+    let internal =
+        start_internal_listener(address, state.as_ref().clone(), shutdown.clone()).await?;
+    let ports = start_port_listener(kubernetes && port_domain, state.clone(), shutdown).await?;
+    Ok([internal, ports])
+}
+
+async fn start_port_listener(
+    enabled: bool,
+    state: Arc<AppState>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<InternalServerHandle>, io::Error> {
+    if !enabled || kubernetes_config::workspace_port_api().is_none() {
+        return Ok(None);
+    }
+    let socket = TcpListener::bind("0.0.0.0:8082").await?;
+    let routes = workspace_port_router(state).into_make_service_with_connect_info::<SocketAddr>();
+    Ok(Some(tokio::spawn(async move {
+        axum::serve(socket, routes)
+            .with_graceful_shutdown(wait_for_shutdown(shutdown))
+            .await
+    })))
+}
+
 async fn start_internal_listener(
     address: Option<std::net::SocketAddr>,
     mut state: AppState,
@@ -187,13 +219,13 @@ async fn start_internal_listener(
 
 async fn await_background_tasks(
     worker: Option<WorkerHandle>,
-    internal: Option<InternalServerHandle>,
+    internal: [Option<InternalServerHandle>; 2],
     kubernetes_background: Option<KubernetesBackgroundHandle>,
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(handle) = worker {
         handle.await??;
     }
-    if let Some(handle) = internal {
+    for handle in internal.into_iter().flatten() {
         handle.await??;
     }
     if let Some(handle) = kubernetes_background {

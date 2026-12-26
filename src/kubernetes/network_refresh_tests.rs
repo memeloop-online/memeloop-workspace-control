@@ -13,6 +13,8 @@ use tower::service_fn;
 use super::*;
 #[path = "http_proxy_tests.rs"]
 mod http_proxy;
+#[path = "workspace_port_api_tests.rs"]
+mod workspace_port_api;
 use crate::{
     kubernetes::{InternetEgressConfig, ResourceBuilder},
     quota::Resources,

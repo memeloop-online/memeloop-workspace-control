@@ -233,7 +233,7 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
             </section>
             <details className={styles.portHelp}>
               <summary>{t("portMappingAgentHintTitle")}</summary>
-              <AgentInstructions workspaceId={workspaceId} />
+              <AgentInstructions />
             </details>
             </>}
           </DialogContent>
@@ -255,21 +255,14 @@ export function WorkspacePortMappings({ api, workspaceId, workspaceName, workspa
   </>;
 }
 
-function AgentInstructions({ workspaceId }: { workspaceId: string }) {
+function AgentInstructions() {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const [copied, setCopied] = useState(false);
-  const instructions = [
-    t("portMappingAgentRead", { command: 'cat "$MWC_PORT_MAPPINGS_FILE"' }),
-    t("portMappingAgentNoCredentials"),
-    t("portMappingAgentCreate"),
-    `POST ${window.location.origin}/api/v1/workspaces/${workspaceId}/port-mappings`,
-    `Authorization: Bearer <${t("portMappingAgentToken")}>`,
-    "Content-Type: application/json",
-    `Idempotency-Key: <${t("portMappingAgentIdempotency")}>`,
-    '{"internal_port":3000,"display_name":"…"}',
-    t("portMappingAgentWait"),
-  ].join("\n");
+  const instructions = t("portMappingAgentInstructions", {
+    guide: "cat /var/run/mwc-ports/guide.md",
+    mappings: 'cat "$MWC_PORT_MAPPINGS_FILE"',
+  });
   async function copy() {
     try { await navigator.clipboard.writeText(instructions); setCopied(true); window.setTimeout(() => setCopied(false), 1_200); }
     catch { /* Clipboard permissions are optional; the instructions remain selectable. */ }

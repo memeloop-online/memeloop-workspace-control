@@ -54,6 +54,11 @@ spec:
               containerPort: 8080
             - name: internal-auth
               containerPort: 8081
+            {{- if include "mwc.workspacePortService" . }}
+            - name: workspace-ports
+              containerPort: 8082
+              protocol: TCP
+            {{- end }}
           env:
             - name: MWC_INSTANCE_ID
               valueFrom:
@@ -187,6 +192,10 @@ spec:
             - name: MWC_PORT_LOGIN_ORIGIN
               value: {{ printf "https://%s" . | quote }}
             {{- end }}
+            {{- end }}
+            {{- with include "mwc.workspacePortService" . }}
+            - name: MWC_WORKSPACE_PORT_API
+              value: "http://{{ . }}.{{ $.Release.Namespace }}.svc:8082/api/v1/self/port-mappings"
             {{- end }}
             {{- if .Values.workspace.storageClassName }}
             - name: MWC_STORAGE_CLASS_NAME
