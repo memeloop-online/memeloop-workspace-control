@@ -44,6 +44,29 @@ export function storageMovePaused(
     && operation.phase !== "reclaiming";
 }
 
+// Older controllers kept this text after rollback. Only the recorded phase
+// describes what is happening now; the operation has no separate error code.
+export function storageMoveCutoverErrorKey(
+  operation: Pick<StorageShrinkOperation, "request" | "error" | "phase" | "switched">,
+): MessageKey | null {
+  if (!operation.request.move_to
+    || operation.error !== "online migration exceeded its cutover window; restoring the original volumes") return null;
+  if (operation.phase === "failed") {
+    return operation.switched ? "workspaceMoveCutoverFailedSwitched" : "workspaceMoveCutoverFailed";
+  }
+  if (operation.phase === "rolling_back" && !operation.switched) return "workspaceMoveCutoverRollingBack";
+  return "workspaceMoveCutoverTimeout";
+}
+
+// Queued moves can already report transfer progress before per-volume usage exists.
+export function showStorageVolumeStats(
+  operation: Pick<StorageShrinkOperation, "phase" | "request"> | null,
+  volume: Pick<StorageShrinkVolume, "used_bytes" | "verified">,
+): boolean {
+  return operation?.phase !== "queued" || !operation.request.move_to
+    || volume.used_bytes !== null || volume.verified;
+}
+
 export interface StorageShrinkResumeOperation {
   phase: StorageShrinkPhase;
   switched: boolean;

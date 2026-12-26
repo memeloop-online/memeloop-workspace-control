@@ -11,7 +11,8 @@ import type {
 } from "../types";
 import { WorkspaceMoveProgress } from "./WorkspaceMoveProgress";
 import {
-  storageMovePaused, storageShrinkInFlight, storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
+  showStorageVolumeStats, storageMoveCutoverErrorKey, storageMovePaused, storageShrinkInFlight,
+  storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
 import { sameStorageClaim, sharedHomeScratchClaim } from "./workspaceStorage";
@@ -222,6 +223,8 @@ export function WorkspaceStorageSettings({
   } : !operation ? item.storage_move : null;
   const runtimeUpgrade = operation?.request.upgrade_scratch_runtime === true;
   const mayManageOperation = operation?.request.move_to ? canMove : runtimeUpgrade ? canManage : canShrink;
+  const canEditFailedRequest = operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && !sharedStorage && mayManageOperation;
+  const cutoverError = operation && storageMoveCutoverErrorKey(operation);
   const mayResume = operation && mayManageOperation && (operation.request.move_to
     ? recovering && operation.resume && operation.sources_retained && !operation.reclaimable && eligible
     : storageShrinkResumable(operation, workspace));
@@ -318,15 +321,19 @@ export function WorkspaceStorageSettings({
     {volumeDetails.length > 0 && <div className={styles.dialogFacts}>
       {volumeDetails.map(({ label, volume }) => <div className={styles.dialogFact} key={label}>
         <Text weight="semibold">{label} · {volume.target_gib} GiB</Text>
-        <Caption1>{volume.used_bytes === null ? t("usageNotObserved") : `${t("shrinkStorageUsed")} ${formatBytesAsGiB(volume.used_bytes)} GiB`}
+        {showStorageVolumeStats(operation, volume) && <Caption1>
+          {volume.used_bytes === null ? t("usageNotObserved") : `${t("shrinkStorageUsed")} ${formatBytesAsGiB(volume.used_bytes)} GiB`}
           {" · "}<Badge appearance="tint" color={volume.verified ? "success" : "informative"}>
             {t(volume.verified ? "shrinkVolumeVerified" : "shrinkVolumeNotVerified")}
           </Badge>
-        </Caption1>
+        </Caption1>}
       </div>)}
     </div>}
     {operation?.error && <Text role="alert">
-      {operation.phase === "completed" && operation.reclaimable && <>{t("shrinkReclaimFailed")} </>}{operation.error}
+      {operation.phase === "completed" && operation.reclaimable && <>{t("shrinkReclaimFailed")} </>}
+      {cutoverError ? t(cutoverError) : operation.error}
+      {cutoverError && operation.phase === "failed" && operation.sources_retained && <> {t("workspaceStorageSourcesRetained")}</>}
+      {cutoverError && canEditFailedRequest && eligible && !changeDisabled && <> {t("workspaceMoveCutoverRetry", { action: t("workspaceEditFailedStorageRequest") })}</>}
     </Text>}
     {movePaused && operation && <div className={styles.formActions}>
       <Button appearance="primary" disabled={movePauseDisabled} onClick={() => void perform(async () => {
@@ -336,7 +343,7 @@ export function WorkspaceStorageSettings({
         onClick={() => setRollbackId(operation.id)}>{t("workspaceMoveRollback")}</Button>}
     </div>}
     {movePaused && operation?.switched && <Caption1>{t("workspaceMoveSwitchedContinueHint")}</Caption1>}
-    {operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && !sharedStorage && mayManageOperation && <Button appearance="subtle" disabled={busy}
+    {canEditFailedRequest && <Button appearance="subtle" disabled={busy}
       onClick={() => editFailedRequest(operation)}>{t("workspaceEditFailedStorageRequest")}</Button>}
     {mayResume && operation && <Button disabled={busy} onClick={() => void perform(async () => {
       setOperation(await api.retryStorageShrinkResume(workspace.id, operation.id));
