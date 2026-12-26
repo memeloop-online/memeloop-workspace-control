@@ -179,7 +179,7 @@ mod tests {
         };
         for (name, resources, temporary, disk_gib, extra_gib) in [
             ("default", None, None, 15, 0),
-            ("legacy-resources", Some(custom), None, 27, 10),
+            ("explicit-resources", Some(custom), None, 27, 10),
             ("explicit-single", None, Some(0), 5, 0),
             ("explicit-split", None, Some(3), 5, 3),
         ] {
