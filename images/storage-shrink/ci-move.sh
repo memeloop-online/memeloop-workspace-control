@@ -279,10 +279,15 @@ for role, uid in (("import", target), ("export", source)):
     records = [json.loads(line) for line in logs.decode().splitlines()]
     assert records
     for record in records:
-        assert set(record) == {"event", "operation_id", "role", "volume", "stage", "elapsed_ms"}
+        assert {"event", "operation_id", "role", "volume", "transfer", "stage",
+                "elapsed_ms"} <= set(record) <= {
+                    "event", "operation_id", "role", "volume", "transfer", "stage",
+                    "elapsed_ms", "transferred_bytes", "bytes_per_second", "scanned_entries"}
         assert (record["event"], record["operation_id"], record["role"], record["volume"]) == (
             "storage_delta_progress", op, role, volume)
+        assert record["transfer"] == ("seed" if attempt == "seed" else "switch")
         assert type(record["elapsed_ms"]) is int
+        assert "bytes_per_second" not in record or record.get("transferred_bytes")
     elapsed = [record["elapsed_ms"] for record in records]
     assert elapsed[0] >= 0 and elapsed == sorted(elapsed)
     stages = [record["stage"] for record in records]
@@ -290,6 +295,15 @@ for role, uid in (("import", target), ("export", source)):
     if role == "import":
         wire_bytes = receipt["rsync_received_bytes"]
         assert 0 < wire_bytes < 1 << 20, wire_bytes  # 4 MiB of existing incompressible data
+        transferred = [record["transferred_bytes"] for record in records
+                       if "transferred_bytes" in record]
+        assert transferred == sorted(transferred) and transferred[-1] == wire_bytes
+        scanned = [record["scanned_entries"] for record in records
+                   if "scanned_entries" in record]
+        assert scanned and scanned == sorted(scanned)
+    else:
+        assert all("transferred_bytes" not in record and "scanned_entries" not in record
+                   for record in records)
 assert proofs[0] == proofs[1]
 print(f"Authenticated {volume} delta {attempt}: matching proofs, {wire_bytes} rsync bytes.")
 PY
