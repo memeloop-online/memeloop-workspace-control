@@ -168,6 +168,7 @@ for key in client wrong; do
 done
 jq -n --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile key "$dir/client.pub" '
   {organization_id:$org,owner_id:$owner,template_id:$template,name:"restricted-ssh-ci",
+   temporary_storage_gib:10,
    inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",
      target:"/workspace/.ssh/authorized_keys",value:{encoding:"utf8",value:$key},
      sensitive:false,locked:false,version:1}]}

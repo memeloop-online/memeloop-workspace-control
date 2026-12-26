@@ -113,6 +113,7 @@ ssh-keygen -q -t ed25519 -N '' -f "$dir/client"
 api workspaces -H 'Idempotency-Key: move-workspace' -d \
   "$(jq -nc --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile pub "$dir/client.pub" \
     '{organization_id:$org,owner_id:$owner,template_id:$template,name:"ci-move",node_pool:"default",node_name:"move-worker",
+      temporary_storage_gib:1,
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
         value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1},
         {key:"ci-recovery-config",kind:"config_file",target:"/workspace/ci-recovery.conf",

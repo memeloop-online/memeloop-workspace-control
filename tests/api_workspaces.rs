@@ -779,16 +779,19 @@ async fn template_restricted_key_filters_catalog_and_enforces_http_boundaries() 
         "{}",
         String::from_utf8_lossy(&bytes)
     );
+    let allowed: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(allowed["workspace"]["resources"]["disk_gib"], 30);
     assert_eq!(
-        serde_json::from_slice::<Value>(&bytes).unwrap()["workspace"]["storage_policy"]["temporary_storage_gib"],
-        template_a.template.storage_policy.temporary_storage_gib
+        allowed["workspace"]["storage_policy"]["temporary_storage_gib"],
+        0
     );
-    let workspace_id = Uuid::parse_str(
-        serde_json::from_slice::<Value>(&bytes).unwrap()["workspace"]["id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let usage = database
+        .workspace_usage_summary(organization.id, Some(&[template_a.id]))
+        .await
+        .unwrap();
+    assert_eq!(usage.requested.disk_gib, 30);
+    assert_eq!(usage.requested.temporary_storage_gib, 0);
+    let workspace_id = Uuid::parse_str(allowed["workspace"]["id"].as_str().unwrap()).unwrap();
     let blocked = app
         .clone()
         .oneshot(request(
@@ -812,13 +815,15 @@ async fn template_restricted_key_filters_catalog_and_enforces_http_boundaries() 
         ))
         .await
         .unwrap();
-    let (_, workspace_b_body) = body(workspace_b).await;
-    let workspace_b_id = Uuid::parse_str(
-        serde_json::from_slice::<Value>(&workspace_b_body).unwrap()["workspace"]["id"]
-            .as_str()
-            .unwrap(),
-    )
-    .unwrap();
+    let (status, workspace_b_body) = body(workspace_b).await;
+    assert_eq!(status, StatusCode::CREATED);
+    let workspace_b: Value = serde_json::from_slice(&workspace_b_body).unwrap();
+    assert_eq!(workspace_b["workspace"]["resources"]["disk_gib"], 30);
+    assert_eq!(
+        workspace_b["workspace"]["storage_policy"]["temporary_storage_gib"],
+        0
+    );
+    let workspace_b_id = Uuid::parse_str(workspace_b["workspace"]["id"].as_str().unwrap()).unwrap();
     let overridden = app.clone().oneshot(request(Method::POST, "/api/v1/workspaces", Some(&restricted.token), Some("restricted-resources"), Some(json!({
         "organization_id": organization.id, "owner_id": admin_id, "name": "override", "template_id": template_a.id,
         "resources": { "cpu_millis": 1500, "memory_mib": 2048, "gpu_count": 0, "disk_gib": 20 }

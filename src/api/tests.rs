@@ -402,7 +402,7 @@ async fn openapi_document_contains_versioned_api() {
     assert!(body["paths"]["/api/v1/me/api-keys"]["post"].is_object());
     let temporary_storage =
         &body["components"]["schemas"]["CreateWorkspace"]["properties"]["temporary_storage_gib"];
-    assert_eq!(temporary_storage["minimum"], 1);
+    assert_eq!(temporary_storage["minimum"], 0);
     assert_eq!(
         body["components"]["schemas"]["CreateWorkspace"]["properties"]["use_longhorn"]["type"],
         "boolean"
