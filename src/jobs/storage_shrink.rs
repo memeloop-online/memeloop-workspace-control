@@ -39,6 +39,26 @@ fn cutover_observation_error(
     }
 }
 
+fn delta_reset_checkpoint(payload: &serde_json::Value, message: String) -> JobHandlerError {
+    // Persist intent before deleting either side of a transfer.
+    let mut payload = payload.clone();
+    payload["reset_delta"] = true.into();
+    JobHandlerError::PendingWithCheckpoint {
+        message,
+        payload,
+        short_retry: true,
+    }
+}
+
+fn transfer_error(error: MoveError, payload: &serde_json::Value) -> JobHandlerError {
+    if matches!(error, MoveError::QuickSeedLost) {
+        // Both Pods may have succeeded. A retry must start a fresh transfer,
+        // even if a failed helper was already repaired earlier in this phase.
+        return delta_reset_checkpoint(payload, error.to_string());
+    }
+    move_observation_error(error)
+}
+
 impl WorkspaceReconcileHandler {
     pub(super) async fn handle_storage_shrink(
         &self,
@@ -109,14 +129,10 @@ impl WorkspaceReconcileHandler {
                         .await
                         .map_err(job_error)? =>
             {
-                // Persist intent before deleting either side of a transfer.
-                let mut payload = job.payload.clone();
-                payload["reset_delta"] = true.into();
-                Err(JobHandlerError::PendingWithCheckpoint {
-                    message: "restarting failed transfer helpers on the existing volumes".into(),
-                    payload,
-                    short_retry: true,
-                })
+                Err(delta_reset_checkpoint(
+                    &job.payload,
+                    "restarting failed transfer helpers on the existing volumes".into(),
+                ))
             }
             Err(JobHandlerError::Failed(error))
                 if operation.phase != StorageShrinkPhase::RollingBack
@@ -203,7 +219,7 @@ impl WorkspaceReconcileHandler {
             Phase::Stopping => self.advance_stopping(workspace, operation, now).await,
             Phase::Measuring => self.advance_measuring(workspace, operation, now).await,
             Phase::Copying if operation.request.move_to.is_some() => {
-                self.copy_storage_move(workspace, operation, now).await
+                self.copy_storage_move(workspace, operation, job, now).await
             }
             Phase::Copying | Phase::Verifying => {
                 self.advance_copying_or_verifying(workspace, operation, now)
@@ -641,6 +657,11 @@ impl WorkspaceReconcileHandler {
         } else if operation.request.move_to.is_none() {
             self.reconcile_workspace(workspace, job).await?;
         }
+        // The exporters are gone and the replacement is ready. Keep clone
+        // reclamation off the downtime path and before any source reclaim.
+        if operation.uses_project_seed() && !self.remove_move_seeds(workspace, operation).await? {
+            return pending("removing read-only migration clones after workspace recovery");
+        }
         let mut finished = operation.clone();
         finished.phase = StorageShrinkPhase::Completed;
         finished.reclaimable = !operation.request.upgrade_scratch_runtime;
@@ -862,10 +883,9 @@ impl WorkspaceReconcileHandler {
             );
         }
         if operation.request.move_to.is_some()
-            && (!self.remove_move_seeds(workspace, operation).await?
-                || !self
-                    .clean_failed_move_destinations(workspace, operation)
-                    .await?)
+            && !self
+                .clean_failed_move_destinations(workspace, operation)
+                .await?
         {
             return pending(
                 "removing unreferenced replacement volumes; the workspace remains in its original state",

@@ -134,7 +134,7 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
                 image: "pin",
                 seed: true,
             };
-            let mut pod = delta_move_pod(&seed, ObjectMeta::default(), &plan, role).unwrap();
+            let mut pod = delta_move_pod(&seed, ObjectMeta::default(), &plan, role, true).unwrap();
             let enabled = |pod: &Pod, name: &str| {
                 pod.spec.as_ref().unwrap().containers[0]
                     .env
@@ -147,13 +147,56 @@ fn online_project_seed_uses_clones_and_only_pinned_shifted_importers() {
             plan.seed = false;
             let mut copying = op.clone();
             copying.phase = StorageShrinkPhase::Copying;
-            let full = delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap();
+            let full = delta_move_pod(&copying, ObjectMeta::default(), &plan, role, true).unwrap();
             assert!(!enabled(&full, "MWC_MOVE_SEED"));
             assert!(!enabled(&full, "MWC_DELTA_QUICK"));
             copying.move_seed_complete = true;
-            let final_pod = delta_move_pod(&copying, ObjectMeta::default(), &plan, role).unwrap();
+            let final_pod =
+                delta_move_pod(&copying, ObjectMeta::default(), &plan, role, true).unwrap();
             assert!(!enabled(&final_pod, "MWC_MOVE_SEED"));
             assert!(enabled(&final_pod, "MWC_DELTA_QUICK"));
+            let legacy =
+                delta_move_pod(&copying, ObjectMeta::default(), &plan, role, false).unwrap();
+            let snapshot = |pod: &Pod| {
+                pod.spec
+                    .as_ref()
+                    .unwrap()
+                    .volumes
+                    .iter()
+                    .flatten()
+                    .any(|v| v.name == "seed")
+            };
+            assert!(!snapshot(&pod) && !snapshot(&full) && !snapshot(&legacy));
+            assert_eq!(snapshot(&final_pod), side == Side::Export);
+            assert_eq!(
+                validate_helper_spec(&legacy, &final_pod).is_ok(),
+                side == Side::Import
+            );
+            let final_spec = final_pod.spec.as_ref().unwrap();
+            let final_helper = &final_spec.containers[0];
+            let source = role.binding(&op).source.as_ref().unwrap();
+            assert_eq!(final_helper.args.as_ref().unwrap()[3], source.claim_uid);
+            if side == Side::Export {
+                let volumes = final_spec.volumes.as_ref().unwrap();
+                let pvc = volumes
+                    .iter()
+                    .find(|v| v.name == "seed")
+                    .unwrap()
+                    .persistent_volume_claim
+                    .as_ref()
+                    .unwrap();
+                assert_eq!(pvc.claim_name, clone.claim_name);
+                assert_eq!(pvc.read_only, Some(true));
+                let mount = final_helper
+                    .volume_mounts
+                    .iter()
+                    .flatten()
+                    .find(|m| m.name == "seed")
+                    .unwrap();
+                assert_eq!(mount.mount_path, "/seed-volume");
+                assert_eq!(mount.read_only, Some(true));
+                assert!(mount.sub_path.is_none());
+            }
             let spec = pod.spec.as_ref().unwrap();
             let resources = spec.containers[0].resources.as_ref().unwrap();
             assert!(resources.requests.is_some());
@@ -206,7 +249,7 @@ fn project_delta_mounts_only_the_role_subdirectory_on_import() {
                 image: "pin",
                 seed: false,
             };
-            let pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role).unwrap();
+            let pod = delta_move_pod(&op, ObjectMeta::default(), &plan, role, false).unwrap();
             let spec = pod.spec.as_ref().unwrap();
             assert_eq!(spec.host_users, Some(side == Side::Export));
             assert_eq!(
@@ -258,6 +301,9 @@ fn shared_project_delta_exports_only_the_home_subdirectory() {
     let seed = KubernetesCoordinator::seed_view(&op).unwrap();
     assert!(seed.temporary.source.is_none());
 
+    op.resume = true;
+    op.move_seed_complete = true;
+    op.phase = crate::storage::StorageShrinkPhase::Copying;
     for (operation, source_claim) in [(&seed, home_seed.claim_name.as_str()), (&op, "home-source")]
     {
         let pod = delta_move_pod(
@@ -271,6 +317,7 @@ fn shared_project_delta_exports_only_the_home_subdirectory() {
                 seed: false,
             },
             DeltaVolume::Home,
+            true,
         )
         .unwrap();
         validate_helper_spec(&pod, &pod).unwrap();
@@ -282,7 +329,7 @@ fn shared_project_delta_exports_only_the_home_subdirectory() {
             .flatten()
             .filter_map(|volume| volume.persistent_volume_claim.as_ref())
             .collect();
-        assert_eq!(claims.len(), 1);
+        assert_eq!(claims.len(), if operation.resume { 2 } else { 1 });
         assert_eq!(claims[0].claim_name, source_claim);
         assert_eq!(claims[0].read_only, Some(true));
         let mount = spec.containers[0]
@@ -295,6 +342,16 @@ fn shared_project_delta_exports_only_the_home_subdirectory() {
         assert_eq!(mount.mount_path, "/home-volume");
         assert_eq!(mount.read_only, Some(true));
         assert_eq!(mount.sub_path.as_deref(), Some("home"));
+        if operation.resume {
+            assert_eq!(claims[1].claim_name, home_seed.claim_name);
+            let snapshot = spec.containers[0]
+                .volume_mounts
+                .iter()
+                .flatten()
+                .find(|mount| mount.name == "seed")
+                .unwrap();
+            assert_eq!(snapshot.sub_path.as_deref(), Some("home"));
+        }
     }
 }
 

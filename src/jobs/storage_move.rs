@@ -355,12 +355,15 @@ impl WorkspaceReconcileHandler {
                 .await
                 .map_err(job_error)?;
         }
+        // QUICK reuses the verified clones for directory identities. Unmount
+        // the seed helpers now, but keep the PVCs across pauses and retries.
         if !self
             .coordinator
             .remove_shrink_helpers(workspace, operation)
             .await
             .map_err(job_error)?
-            || !self.remove_move_seeds(workspace, operation).await?
+            || (!operation.uses_project_seed()
+                && !self.remove_move_seeds(workspace, operation).await?)
         {
             return pending("unmounting the verified seed before stopping the source workspace");
         }
@@ -393,6 +396,7 @@ impl WorkspaceReconcileHandler {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
+        job: &ClaimedJob,
         now: i64,
     ) -> Result<(), JobHandlerError> {
         let previous = operation.helper_pod_uids.len();
@@ -424,7 +428,7 @@ impl WorkspaceReconcileHandler {
                     "waiting for both authenticated volume copies and digest verification",
                 );
             }
-            Err(error) => return Err(move_observation_error(error)),
+            Err(error) => return Err(transfer_error(error, &job.payload)),
         }
         let mut switching = operation.clone();
         switching.phase = StorageShrinkPhase::Switching;
@@ -441,6 +445,11 @@ impl WorkspaceReconcileHandler {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, JobHandlerError> {
+        if (operation.phase == StorageShrinkPhase::Queued || operation.uses_project_seed())
+            && !self.remove_move_seeds(workspace, operation).await?
+        {
+            return Ok(false);
+        }
         if operation.request.local_project().is_some() {
             return Ok(true); // Administrator-owned Retain target, even on preflight failure.
         }

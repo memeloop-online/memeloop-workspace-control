@@ -11,6 +11,41 @@ const SEED_ROLE: &str = "move-seed";
 const SEED_SOURCE_UID_ANNOTATION: &str = "workspace.memeloop.dev/move-seed-source-uid";
 
 impl KubernetesCoordinator {
+    pub(super) async fn observe_quick_seed(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        role: &str,
+        mounted: bool,
+    ) -> Result<bool, MoveError> {
+        let seed = operation.move_seeds.get(role).ok_or("missing move seed")?;
+        let claim = match self.read_shrink_binding(workspace, seed, true).await {
+            // Older controllers removed the clone before stopping. Only a
+            // missing PVC (not a missing PV or storage class) permits fallback.
+            Err(MoveError::Observe(kube::Error::Api(status))) if status.code == 404 => {
+                return if mounted {
+                    Err(MoveError::QuickSeedLost)
+                } else {
+                    Ok(false)
+                };
+            }
+            result => result?,
+        };
+        self.validate_seed_claim(workspace, operation, role, &claim)?;
+        let identity = self.volume_identity_for_claim(seed, &claim).await?;
+        validate_seed_volume(operation, &identity)?;
+        if claim.metadata.deletion_timestamp.is_some() {
+            // PVC protection can keep this exact clone alive until reset
+            // removes the exporter. Never start a new mount during deletion.
+            return if mounted {
+                Err(MoveError::QuickSeedLost)
+            } else {
+                Ok(false)
+            };
+        }
+        Ok(true)
+    }
+
     pub(crate) async fn ensure_move_seed_claim(
         &self,
         workspace: &Workspace,
@@ -159,24 +194,7 @@ impl KubernetesCoordinator {
         }
         if spec.volume_name.is_some() {
             let identity = self.shrink_volume_identity(workspace, seed).await?;
-            if identity.csi_driver != "topolvm.io" {
-                return Err("move seed is bound to a non-TopoLVM volume".into());
-            }
-            if [
-                operation.home.source_volume.as_ref(),
-                operation.home.destination_volume.as_ref(),
-                operation.temporary.source_volume.as_ref(),
-                operation.temporary.destination_volume.as_ref(),
-            ]
-            .into_iter()
-            .flatten()
-            .any(|protected| {
-                protected.pv_uid == identity.pv_uid
-                    || (protected.csi_driver == identity.csi_driver
-                        && protected.csi_volume_handle == identity.csi_volume_handle)
-            }) {
-                return Err("move seed PV or storage backend matches a source or destination; refusing removal".into());
-            }
+            validate_seed_volume(operation, &identity)?;
             // This path verifies the bound PV and handles its reclaim policy before deletion.
             return Ok(self.delete_shrink_claim(workspace, seed, &identity).await?);
         }
@@ -261,6 +279,31 @@ impl KubernetesCoordinator {
         }
         Ok(spec)
     }
+}
+
+fn validate_seed_volume(
+    operation: &StorageShrinkOperation,
+    identity: &StorageVolumeIdentity,
+) -> Result<(), MoveError> {
+    if identity.csi_driver != "topolvm.io" {
+        return Err("move seed is bound to a non-TopoLVM volume".into());
+    }
+    if [
+        operation.home.source_volume.as_ref(),
+        operation.home.destination_volume.as_ref(),
+        operation.temporary.source_volume.as_ref(),
+        operation.temporary.destination_volume.as_ref(),
+    ]
+    .into_iter()
+    .flatten()
+    .any(|protected| {
+        protected.pv_uid == identity.pv_uid
+            || (protected.csi_driver == identity.csi_driver
+                && protected.csi_volume_handle == identity.csi_volume_handle)
+    }) {
+        return Err("move seed PV or storage backend matches a source or destination".into());
+    }
+    Ok(())
 }
 
 fn seed_binding(
