@@ -1118,13 +1118,11 @@ impl StorageShrinkOperation {
             && self.temporary.source_volume.is_none()
     }
 
-    fn prepare_save(
+    fn validate_project_update(
         &self,
-        workspace: &Workspace,
         previous: &Self,
         update: ShrinkWorkspaceUpdate,
-    ) -> Result<Self, StorageError> {
-        let mut recorded = self.clone();
+    ) -> Result<(), StorageError> {
         if self.project_idmap_max != previous.project_idmap_max
             && !(previous.project_idmap_max.is_none()
                 && self.request.local_project().is_some()
@@ -1157,6 +1155,17 @@ impl StorageShrinkOperation {
                 return Err(StorageError::WorkspaceStorageShrinkConflict);
             }
         }
+        Ok(())
+    }
+
+    fn prepare_save(
+        &self,
+        workspace: &Workspace,
+        previous: &Self,
+        update: ShrinkWorkspaceUpdate,
+    ) -> Result<Self, StorageError> {
+        self.validate_project_update(previous, update)?;
+        let mut recorded = self.clone();
         if self.block_transfer_challenge != previous.block_transfer_challenge {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
