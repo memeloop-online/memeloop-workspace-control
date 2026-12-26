@@ -1718,12 +1718,9 @@ fn scratch_capacity_matches(gib: u64, requested: u64, applied: u64, shared: bool
     let Some(bytes) = gib.checked_mul(1 << 30) else {
         return false;
     };
-    if shared {
-        // The same PVC is the workspace's entire billed disk budget.
-        requested == bytes && applied == bytes
-    } else {
-        requested >= bytes && applied >= bytes
-    }
+    // A completed PVC expansion can outlive its workspace update. Restarting
+    // the same volume neither requests more storage nor changes its binding.
+    requested >= bytes && applied >= bytes && (!shared || requested == applied)
 }
 
 fn binding_from_claim(

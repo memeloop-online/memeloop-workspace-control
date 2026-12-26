@@ -17,7 +17,10 @@ mod field_manager;
 mod workload_apply;
 
 #[test]
-fn shared_capacity_requires_exact_requested_and_applied_bytes() {
+fn shared_capacity_allows_completed_growth_but_not_partial_or_smaller_volumes() {
+    let grown = 46_u64 << 30;
+    assert!(scratch_capacity_matches(42, grown, grown, true));
+    assert!(!scratch_capacity_matches(47, grown, grown, true));
     let bytes = 80_u64 << 30;
     assert!(scratch_capacity_matches(80, bytes, bytes, true));
     for drift in [bytes - 1, bytes + 1] {
