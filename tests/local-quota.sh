@@ -26,6 +26,11 @@ cleanup() {
     kubectl exec tenant-101 -- cat /sys/fs/cgroup/memory.events || true
   fi
   if [[ -n ${k3s_started:-} ]]; then
+    if [[ -n ${supply_sts:-} ]]; then
+      sudo systemctl stop mwc-supply-ci-{1,2} || true
+      sudo journalctl -u mwc-supply-ci-1 -u mwc-supply-ci-2 -o cat || true
+      kubectl delete sts "$supply_sts" --cascade=foreground --ignore-not-found --timeout=60s || true
+    fi
     kubectl delete pod tenant-102 tenant-103 tenant-103-seed idmap-regression provisioned wffc --ignore-not-found --wait --timeout=45s || true
     sudo systemctl stop mwc-quota-ci || true
   else
@@ -562,13 +567,41 @@ spec:
   resources: {requests: {storage: 1Gi}}
 EOF
 }
-schedule_wffc() {
-  shared_pod wffc "$claim"
+wait_selected() {
+  kubectl wait --for=create "pvc/$claim" --timeout=60s
   kubectl wait --for=jsonpath='{.metadata.annotations.volume\.kubernetes\.io/selected-node}'=mwc-quota-ci \
     "pvc/$claim" --timeout=60s
 }
+schedule_wffc() {
+  shared_pod wffc "$claim"
+  wait_selected
+}
 bind_wffc() {
   provision "$fs_uuid" default --existing-claim "$claim" --claim-uid "$1" --storage-class mwc-local-project
+}
+check_wffc_binding() {
+  kubectl wait --for=condition=Ready "pod/$1" --timeout=90s
+  kubectl exec "$1" -- sh -ec 'echo retained >/workspace/probe; echo shared >/temporary/probe'
+  kubectl get pvc -l "workspace.memeloop.dev/workspace-id=$workspace" -o json | jq -e --arg uid "$uid" '
+    .items | length == 1 and .[0].metadata.uid == $uid and
+    .[0].status.phase == "Bound" and .[0].spec.volumeName == ("pvc-" + $uid)'
+  test -z "$(kubectl get pvc "mwc-project-$workspace" --ignore-not-found -o name)"
+  kubectl get pv -o json | jq -e --arg uid "$uid" --arg path "$slot/volume" '
+    [.items[] | select(.spec.claimRef.uid == $uid or .spec.local.path == $path)] |
+    select(length == 1) | .[0] | .metadata.name == ("pvc-" + $uid) and
+    .spec.claimRef.uid == $uid and .spec.storageClassName == "mwc-local-project" and
+    .spec.persistentVolumeReclaimPolicy == "Retain" and .spec.capacity.storage == "1Gi" and
+    .spec.local.path == $path and .spec.local.fsType == "ext4" and .status.phase == "Bound"'
+}
+check_wffc_retained() {
+  test "$replacement" != "$uid"
+  kubectl get pvc "$claim" -o json | jq -e --arg uid "$replacement" '
+    .metadata.uid == $uid and .status.phase == "Pending" and (.spec.volumeName | not)'
+  kubectl get pv -o json | jq -e --arg uid "$uid" --arg new "$replacement" --arg path "$slot/volume" '
+    [.items[] | select(.spec.local.path == $path or .spec.claimRef.uid == $new or .metadata.name == ("pvc-" + $new))] |
+    length == 1 and .[0].spec.claimRef.uid == $uid and .[0].status.phase == "Released"'
+  test "$(sudo cat "$slot/volume/home/probe")" = retained
+  test "$(sudo cat "$slot/volume/temporary/probe")" = shared
 }
 create_wffc_claim
 uid=$(kubectl get pvc "$claim" -o jsonpath='{.metadata.uid}')
@@ -586,15 +619,8 @@ bind_wffc "$uid" &
 worker=$!
 target=$(bind_wffc "$uid")
 wait "$worker"
-kubectl wait --for=condition=Ready pod/wffc --timeout=90s
-kubectl exec wffc -- sh -ec 'echo retained >/workspace/probe; echo shared >/temporary/probe'
+check_wffc_binding wffc
 test "$target" = "$(bind_wffc "$uid")"
-test "$(kubectl get pvc "$claim" -o jsonpath='{.spec.volumeName}')" = "pvc-$uid"
-test -z "$(kubectl get pvc "mwc-project-$workspace" --ignore-not-found -o name)"
-kubectl get pv "pvc-$uid" -o json | jq -e --arg uid "$uid" --arg path "$slot/volume" '
-  .spec.claimRef.uid == $uid and .spec.storageClassName == "mwc-local-project" and
-  .spec.persistentVolumeReclaimPolicy == "Retain" and .spec.capacity.storage == "1Gi" and
-  .spec.local.path == $path and .spec.local.fsType == "ext4" and .status.phase == "Bound"'
 kubectl delete pod wffc --wait --timeout=60s
 kubectl delete pvc "$claim" --wait --timeout=60s
 kubectl wait --for=jsonpath='{.status.phase}'=Released "pv/pvc-$uid" --timeout=60s
@@ -605,9 +631,7 @@ if bind_wffc "$replacement"; then
   echo "Reissued a retained project to a replacement PVC"
   exit 1
 fi
-test -z "$(kubectl get pv "pvc-$replacement" --ignore-not-found -o name)"
-test "$(sudo cat "$slot/volume/home/probe")" = retained
-test "$(sudo cat "$slot/volume/temporary/probe")" = shared
+check_wffc_retained
 kubectl delete pod wffc --wait --timeout=60s
 
 # Simulate a stop after the durable UID allocation but before PV publication.
@@ -627,3 +651,121 @@ test -z "$(kubectl get pv "pvc-$uid" --ignore-not-found -o name)"
 bind_wffc "$uid"
 test "$before" = "$(sudo jq -c . "$record")"
 kubectl wait --for=condition=Ready pod/wffc --timeout=90s
+
+# Issue a dedicated node identity from this disposable K3s, not its admin kubeconfig.
+user=mwc-supply:$installation:default:mwc-quota-ci
+tls=$dir/data/server/tls
+sudo openssl req -new -newkey ed25519 -noenc -subj "/CN=$user" -keyout "$dir/node.key" |
+  sudo openssl x509 -req -days 1 -CA "$tls/client-ca.crt" -CAkey "$tls/client-ca.key" -out "$dir/node.crt"
+node_config() {
+  sudo "$dir/k3s" kubectl --kubeconfig "$dir/node.yaml" config "$@"
+}
+node_config set-cluster ci --server=https://127.0.0.1:6443 --certificate-authority="$tls/server-ca.crt" --embed-certs
+node_config set-credentials node --client-certificate="$dir/node.crt" --client-key="$dir/node.key" --embed-certs
+node_config set-context ci --cluster=ci --user=node
+node_config use-context ci
+kubectl create -f - <<'YAML'
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: mwc-supply}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [list]}
+  - {apiGroups: [""], resources: [persistentvolumeclaims], verbs: [get, list]}
+  - {apiGroups: [apps], resources: [statefulsets], verbs: [get]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: mwc-supply-read}
+rules:
+  - {apiGroups: [""], resources: [nodes], resourceNames: [mwc-quota-ci], verbs: [get]}
+  - {apiGroups: [""], resources: [namespaces], resourceNames: [default], verbs: [get]}
+  - {apiGroups: [storage.k8s.io], resources: [storageclasses], resourceNames: [mwc-local-project], verbs: [get]}
+YAML
+kubectl create rolebinding mwc-supply --role=mwc-supply --user="$user"
+kubectl create clusterrole mwc-supply-pv --verb=get,create --resource=persistentvolumes
+for role in mwc-supply-read mwc-supply-pv; do
+  kubectl create clusterrolebinding "$role" --clusterrole="$role" --user="$user"
+done
+
+# Let the StatefulSet controller create both the single Home claim and its consumer.
+workspace=4975e189-4555-4732-b765-8c57324a9a8d
+supply_sts=w-b7658c57324a9a8d
+claim=workspace-data-$supply_sts-0
+slot=$project_mount/.mwc-projects/$workspace
+kubectl label namespace default workspace.memeloop.dev/owner-installation="$installation" \
+  app.kubernetes.io/managed-by=memeloop-workspace-control
+kubectl create -f - <<EOF
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: $supply_sts
+  labels: &workspace
+    app.kubernetes.io/managed-by: memeloop-workspace-control
+    workspace.memeloop.dev/owner-installation: $installation
+    workspace.memeloop.dev/workspace-id: $workspace
+spec:
+  serviceName: $supply_sts
+  replicas: 1
+  selector: {matchLabels: *workspace}
+  template:
+    metadata:
+      labels: {<<: *workspace, app.kubernetes.io/component: workspace}
+    spec:
+      hostUsers: false
+      terminationGracePeriodSeconds: 0
+      automountServiceAccountToken: false
+      containers:
+      - name: user
+        image: mwc-quota:ci
+        imagePullPolicy: Never
+        command: ["sleep", "600"]
+        securityContext: {runAsUser: 1000, runAsGroup: 1000, allowPrivilegeEscalation: false}
+        volumeMounts:
+        - {name: workspace-data, mountPath: /workspace, subPath: home}
+        - {name: workspace-data, mountPath: /temporary, subPath: temporary}
+  volumeClaimTemplates:
+  - metadata:
+      name: workspace-data
+      labels: {<<: *workspace, workspace.memeloop.dev/storage-role: home}
+    spec:
+      storageClassName: mwc-local-project
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 1Gi}}
+EOF
+wait_selected
+uid=$(kubectl get pvc "$claim" -o jsonpath='{.metadata.uid}')
+wait_supply_log() {
+  for _ in {1..45}; do
+    if sudo journalctl -u "mwc-supply-ci-$1" -o cat | grep -Fx "$2"; then return; fi
+    sleep 1
+  done
+  echo "Missing supply result from worker $1: $2" >&2
+  return 1
+}
+for worker in 1 2; do
+  sudo systemd-run --unit="mwc-supply-ci-$worker" /usr/bin/python3 -I "$PWD/scripts/local-project/supply.py" \
+    --kubeconfig "$dir/node.yaml" --namespace default --installation-id "$installation" \
+    --node mwc-quota-ci --storage-class mwc-local-project --tenant-userns \
+    --mount "$project_mount" --filesystem-uuid "$fs_uuid" --range 20000 29999 --inodes-per-gib 10000
+done
+check_wffc_binding "$supply_sts-0"
+assert_userns "$supply_sts-0"
+before=$(sudo jq -ce --arg uid "$uid" --arg ns "$namespace_uid" '
+  select(.claimUID == $uid and .namespaceUID == $ns and .limits == [1048576, 10000])' "$slot/record")
+target=$(bind_wffc "$uid")
+wait_supply_log '*' "$target"
+
+kubectl scale sts "$supply_sts" --replicas=0
+kubectl wait --for=delete "pod/$supply_sts-0" --timeout=60s
+kubectl delete pvc "$claim" --wait --timeout=60s
+kubectl wait --for=jsonpath='{.status.phase}'=Released "pv/pvc-$uid" --timeout=60s
+kubectl scale sts "$supply_sts" --replicas=1
+wait_selected
+replacement=$(kubectl get pvc "$claim" -o jsonpath='{.metadata.uid}')
+# Require a real retry from each polling process, not just a still-Pending PVC.
+for worker in 1 2; do
+  wait_supply_log "$worker" 'retained project belongs to a different PVC'
+done
+check_wffc_retained
+test "$before" = "$(sudo jq -c . "$slot/record")"
+echo "Concurrent supply bound one shared volume and refused a replacement PVC UID"
