@@ -1081,8 +1081,8 @@
   "apiKeyNameTooLong": "API 密钥名称最多 80 个字符。",
   "workspaceTemporaryStorageBoundVolume": "此工作区使用保留的临时卷，缩容请使用存储调整流程，暂不支持在此直接改容量。",
   "portMappingLandingTitle": "正在打开工作区应用",
-  "portMappingLandingOpening": "你打开的是工作区中应用的预览链接。完成登录和访问检查后，会自动回到你要访问的页面。",
-  "portMappingLandingSignInHint": "这是工作区中应用的预览链接。登录后继续访问，登录成功会自动回到你要访问的页面。",
+  "portMappingLandingOpening": "正在确认访问权限，完成后会自动打开应用。",
+  "portMappingLandingSignInHint": "请先登录 MWC，登录后会自动打开应用。",
   "portMappingLandingDenied": "当前账号没有访问这个工作区应用的权限。请确认登录的账号是否正确，或联系工作区所有者开通权限。",
   "portMappingLandingConsole": "返回控制台"
 }
