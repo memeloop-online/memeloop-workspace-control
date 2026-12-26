@@ -165,6 +165,15 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
             if (match[2] === "settings") {
               target.workspace.name = input.name;
               Object.assign(target.workspace.resources, { cpu_millis: input.cpu_millis, memory_mib: input.memory_mib, gpu_count: input.gpu_count });
+              if ("buildkit_on_start" in input) {
+                assert.equal(target.workspace.state, "ready");
+                assert.equal("buildkit" in input, false);
+                target.workspace.buildkit_on_start = input.buildkit_on_start === target.workspace.buildkit ? null : input.buildkit_on_start;
+              } else if ("buildkit" in input) {
+                assert.equal(target.workspace.state, "stopped");
+                target.workspace.buildkit = input.buildkit;
+                target.workspace.buildkit_on_start = null;
+              }
             } else if (match[2] === "placement") {
               assert.equal(target.workspace.state, "stopped");
               target.workspace.node_pool = input.node_pool ?? currentPlacement.default_node_pool;
@@ -249,9 +258,16 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     let dialog = page.getByRole("dialog");
     await dialog.getByText(messages.workspaceStorageOperationUnavailable, { exact: false }).waitFor();
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).isDisabled(), true);
+    const buildkit = dialog.getByRole("checkbox", { name: messages.imageBuildService, exact: true });
+    const scheduled = dialog.getByText(messages.workspaceBuildkitScheduled.replace("{{value}}", messages.enabled));
+    const saveSettings = dialog.getByRole("button", { name: messages.saveSettings, exact: true });
+    await dialog.getByText(messages.workspaceBuildkitNextStart, { exact: true }).waitFor();
+    await buildkit.check();
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("支付工作区");
-    await dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click();
+    await saveSettings.click();
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor();
+    assert.equal(await buildkit.isChecked(), true);
+    assert.equal(await scheduled.count(), 0, "a rejected draft is not a confirmed schedule");
     assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "支付工作区");
     assert.equal(await dialog.getByRole("button", { name: messages.saveSettings, exact: true }).isDisabled(), true);
     assert.deepEqual(detailReads, []);
@@ -259,9 +275,23 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor({ state: "hidden" });
     assert.deepEqual(detailReads, ["ready-workspace"]);
     assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "ready-workspace");
+    assert.equal(await buildkit.isChecked(), false);
+    await buildkit.check();
+    await saveSettings.click();
+    await scheduled.waitFor();
+    await dialog.getByText(messages.workspaceBuildkitCurrent.replace("{{value}}", messages.disabled)).waitFor();
+    assert.equal(writes.at(-1).input.buildkit_on_start, true);
+    assert.equal(await saveSettings.isDisabled(), true);
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("支付工作区");
-    await Promise.all([page.waitForResponse((response) => response.url().endsWith("/settings") && response.status() === 200), dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click()]);
+    await Promise.all([page.waitForResponse((response) => response.url().endsWith("/settings") && response.status() === 200), saveSettings.click()]);
     await dialog.getByRole("heading", { name: messages.workspaceSettingsTitle.replace("{{name}}", "支付工作区") }).waitFor();
+    assert.equal("buildkit_on_start" in writes.at(-1).input, false);
+    assert.equal(await buildkit.isChecked(), true);
+    await buildkit.uncheck();
+    await saveSettings.click();
+    await scheduled.waitFor({ state: "hidden" });
+    assert.equal(writes.at(-1).input.buildkit_on_start, false);
+    assert.equal(workspaces[0].workspace.buildkit, false);
     const homeStorage = dialog.getByLabel(messages.workspaceHomeStorageGiB, { exact: true });
     const temporaryStorage = dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true });
     await homeStorage.fill("24");
@@ -286,6 +316,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).fill("12");
     const writesBeforeRefresh = writes.length;
     stopped.resources.cpu_millis = 3000;
+    stopped.buildkit_on_start = true;
     stopped.generation += 1;
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor({ timeout: 20_000 });
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).inputValue(), "2000");
@@ -298,9 +329,13 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor({ state: "hidden" });
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).inputValue(), "3000");
     assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "10");
+    assert.equal(await buildkit.isChecked(), true);
+    await buildkit.uncheck();
     await dialog.getByLabel(messages.workspaceMemoryMiB, { exact: true }).fill("6144");
     await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).fill("12");
     await Promise.all([page.waitForResponse((response) => response.url().endsWith("/settings") && response.status() === 200), dialog.getByRole("button", { name: messages.saveSettings, exact: true }).click()]);
+    await scheduled.waitFor({ state: "hidden" });
+    assert.equal(writes.at(-1).input.buildkit, false, "the current value cancels pending BuildKit when stopped");
     assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "12");
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("another unsaved rename");
     await dialog.getByRole("button", { name: messages.saveTemporaryStorage, exact: true }).click();

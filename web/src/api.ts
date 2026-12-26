@@ -250,14 +250,16 @@ export class ApiClient {
     });
   }
 
-  /** Rename and resize a workspace's compute; compute changes apply while stopped. */
+  /** Update the workspace name, compute limits and optional image building settings. */
   updateWorkspaceSettings(workspaceId: string, input: {
     name: string;
     cpu_millis: number;
     memory_mib: number;
     gpu_count: number;
-    /** Omitted values keep the current BuildKit setting; switches apply while stopped. */
+    /** Apply while stopped and clear any scheduled change. */
     buildkit?: boolean;
+    /** While ready, schedule the next start or send the current value to cancel. */
+    buildkit_on_start?: boolean;
     expected_generation: number;
   }): Promise<WorkspaceResponse> {
     return this.request(`/api/v1/workspaces/${workspaceId}/settings`, {

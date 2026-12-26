@@ -20,7 +20,7 @@ import type { ApiClient } from "../api";
 import { useI18n } from "../i18n";
 import type { AvailableNodePool, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView } from "../types";
 import type { NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
-import { buildkitUpdateValue } from "./buildkitSettings";
+import { buildkitTarget, buildkitUpdate } from "./buildkitSettings";
 import { useWorkspaceStyles } from "./workspaceStyles";
 import { WorkspaceStorageSettings } from "./WorkspaceStorageSettings";
 
@@ -47,7 +47,7 @@ interface Draft {
   cpu: string;
   memory: string;
   gpu: string;
-  buildkit: boolean;
+  buildkit: boolean | null;
 }
 
 function draftFor(item: WorkspaceResponse): Draft {
@@ -57,7 +57,7 @@ function draftFor(item: WorkspaceResponse): Draft {
     cpu: String(workspace.resources.cpu_millis),
     memory: String(workspace.resources.memory_mib),
     gpu: String(workspace.resources.gpu_count),
-    buildkit: workspace.buildkit,
+    buildkit: null,
   };
 }
 
@@ -71,7 +71,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
   const styles = useWorkspaceStyles();
   const workspaceId = item?.workspace.id ?? null;
   const [draftGeneration, setDraftGeneration] = useState(item?.workspace.generation ?? 0);
-  const [draft, setDraft] = useState<Draft>(() => item ? draftFor(item) : { name: "", cpu: "", memory: "", gpu: "", buildkit: false });
+  const [draft, setDraft] = useState<Draft>(() => item ? draftFor(item) : { name: "", cpu: "", memory: "", gpu: "", buildkit: null });
   const [savingSettings, setSavingSettings] = useState(false);
   const [savingStorage, setSavingStorage] = useState(false);
   const [storageFormRevision, setStorageFormRevision] = useState(0);
@@ -117,6 +117,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
   if (!item) return null;
   const workspace = item.workspace;
   const stopped = workspace.state === "stopped";
+  const ready = workspace.state === "ready";
   const settingsBusy = savingSettings || reloading;
   const busy = settingsBusy || savingStorage;
   const stale = draftGeneration !== settingsGeneration || saveConflict;
@@ -124,7 +125,9 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
   const cpu = Number(draft.cpu);
   const memory = Number(draft.memory);
   const gpu = Number(draft.gpu);
-  const buildkitChange = buildkitUpdateValue(stopped, workspace.buildkit, draft.buildkit);
+  // Pending choices can change in another tab without rolling the Pod generation.
+  const savedBuildkit = buildkitTarget(workspace);
+  const buildkitChange = buildkitUpdate(workspace, draft.buildkit ?? savedBuildkit);
   const currentMemory = memoryObservation?.id === workspaceId && memoryObservation.generation === settingsGeneration ? memoryObservation : null;
   const appliedMemory = currentMemory?.applied ?? null;
   const resizeFailure = currentMemory?.failed ?? false;
@@ -137,7 +140,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
     || (stopped && (cpu !== workspace.resources.cpu_millis || memory !== requestedMemory || gpu !== workspace.resources.gpu_count))
     || (liveResizeEligible && !stopped && memoryValid && memory !== requestedMemory)
     || buildkitChange !== null;
-  const settingsValid = (stopped || workspace.state === "ready") && !nameInvalid
+  const settingsValid = (stopped || ready) && !nameInvalid
     && (stopped ? cpuValid && memoryValid && gpuValid : !liveResizeEligible || memoryValid);
   async function saveSettings() {
     if (!canChangeState || !settingsValid || !settingsChanged || busy || stale) return;
@@ -148,7 +151,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
         cpu_millis: stopped ? cpu : workspace.resources.cpu_millis,
         memory_mib: stopped || liveResizeEligible ? memory : workspace.resources.memory_mib,
         gpu_count: stopped ? gpu : workspace.resources.gpu_count,
-        ...(buildkitChange === null ? {} : { buildkit: buildkitChange }),
+        ...buildkitChange,
         expected_generation: draftGeneration,
       });
       setDraftGeneration(updated.workspace.generation);
@@ -222,10 +225,16 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
             </section>
             {!workspace.restricted_ssh && <section className={styles.dialogSection} aria-label={t("workspaceBuildkitSettings")}>
               <Text weight="semibold">{t("workspaceBuildkitSettings")}</Text>
-              {!stopped && <Caption1 className={styles.summaryLabel}>{t("workspaceBuildkitNeedsStop")}</Caption1>}
+              <Caption1 className={styles.summaryLabel} aria-live="polite">
+                {t("workspaceBuildkitCurrent", { value: t(workspace.buildkit ? "enabled" : "disabled") })}{" "}
+                {workspace.buildkit_on_start != null && t("workspaceBuildkitScheduled", { value: t(workspace.buildkit_on_start ? "enabled" : "disabled") })}
+              </Caption1>
               <Field hint={t("imageBuildServiceHelp")}>
-                <Checkbox checked={draft.buildkit} disabled={!stopped || !canChangeState || busy} onChange={(_, data) => setDraft((current) => ({ ...current, buildkit: Boolean(data.checked) }))} label={t("imageBuildService")} />
+                <Checkbox checked={draft.buildkit ?? savedBuildkit} disabled={(!stopped && !ready) || !canChangeState || busy}
+                  onChange={(_, data) => setDraft((current) => ({ ...current, buildkit: data.checked === savedBuildkit ? null : Boolean(data.checked) }))}
+                  label={t("imageBuildService")} />
               </Field>
+              {ready && <Caption1 className={styles.summaryLabel}>{t("workspaceBuildkitNextStart")}</Caption1>}
             </section>}
             <WorkspaceStorageSettings key={`${workspace.id}:${storageFormRevision}`} api={api} item={item} runtime={runtime}
               templatePlacement={templatePlacement} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus}
