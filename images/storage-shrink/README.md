@@ -81,7 +81,8 @@ offline tree walk. The original remains read-only and retained for later
 verification. This relies on synchronized clocks and exclusive target ownership;
 silent corruption of unchanged target payloads is not detected at cutover.
 Other delta copies use checksum mode and full payload proofs. The controller accepts cutover only
-after both sides agree for every selected volume and the cutover window is still open.
+after both sides agree for every selected volume. Slow transfers keep their progress;
+only an explicit rollback request abandons a paused move before cutover.
 
 The existing GitHub Actions helper verification steps also exercise the direct
 transport on an isolated Docker network. They reject a client certificate with

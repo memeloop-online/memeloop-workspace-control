@@ -211,9 +211,7 @@ jq -e '.ssh_connection' "$dir/workspace.json" > "$dir/ssh.json"
 jq -er '.known_hosts_entry' "$dir/ssh.json" > "$dir/known_hosts"
 exec_workspace 'id -u workspace' > "$dir/expected-uid"
 check_original_ssh original
-scenarios=(denied)
-if [[ ${MWC_CI_CUTOVER_TIMEOUT:-false} == true ]]; then scenarios+=(timeout); fi
-for scenario in "${scenarios[@]}" completed; do
+for scenario in denied completed; do
   outcome=failed
   if [[ $scenario == completed ]]; then outcome=completed; fi
   generation=$(jq -er .workspace.generation "$dir/workspace.json")
@@ -244,8 +242,9 @@ for scenario in "${scenarios[@]}" completed; do
       > "$dir/original-injected-files.json"
     w patch configmap "$files" --type=merge --field-manager=kubectl-patch \
       -p "$(jq -c '{data:map_values(. + "\n")}' "$dir/original-injected-files.json")"
-    # Reject only this operation's final Home exporter. Allow the seed, all
-    # source restarts, and all subsequent operations on the same workspace.
+  fi
+  # Exercise both recovery choices against a real admission denial.
+  {
     jq -n --arg name "$prefix-delta-home-export" --arg ns "$ns" '
       {apiVersion:"admissionregistration.k8s.io/v1",kind:"ValidatingAdmissionPolicy",
        metadata:{name:"ci-final-denial"},spec:{failurePolicy:"Fail",matchConstraints:{resourceRules:[
@@ -264,10 +263,10 @@ YAML
       sleep 1
     done
     grep -Fq 'CI final exporter denial' "$dir/denial.log"
-  fi
+  }
   kill -CONT "$controller"
-  if [[ $scenario == timeout ]]; then
-    # Exercise the real ten-minute cutover deadline, without editing the clock or database.
+  if [[ $scenario == completed && ${MWC_CI_CUTOVER_TIMEOUT:-false} == true ]]; then
+    # The same operation must finish even beyond the former cutover deadline.
     w wait --for=delete "pod/$pod" --timeout=2m
     kill -STOP "$controller"
     paused=$SECONDS
@@ -276,12 +275,29 @@ YAML
   fi
   resumed=$SECONDS
   until_s=$((SECONDS+760))
+  requested=false
   while ((SECONDS < until_s)); do
     api "$shrink" > "$dir/operation.json"
     phase=$(jq -er .phase "$dir/operation.json")
+    if [[ $phase == copying && $requested == false ]] &&
+      jq -e --arg id "$op" '.id==$id and .switched==false and (.error // "" | contains("403"))' "$dir/operation.json" >/dev/null; then
+      for volume in home temporary; do
+        read -r claim uid < <(jq -er --arg v "$volume" '.[$v].destination|[.claim_name,.claim_uid]|@tsv' "$dir/operation.json")
+        test "$(w get "pvc/$claim" -o jsonpath='{.metadata.uid}')" = "$uid"
+      done
+      kubectl delete validatingadmissionpolicybinding ci-final-denial
+      kubectl delete validatingadmissionpolicy ci-final-denial
+      jq '[.home.destination.claim_uid,.temporary.destination.claim_uid]' "$dir/operation.json" > "$dir/paused-uids.json"
+      api "$shrink/recover" -H "Idempotency-Key: recover-$op" \
+        -d "$(jq -nc --arg id "$op" --arg s "$scenario" '{operation_id:$id,rollback:($s=="denied")}')" |
+        jq -e --arg id "$op" --arg s "$scenario" \
+          '.id==$id and .phase==(if $s=="denied" then "rolling_back" else "copying" end)' >/dev/null
+      requested=true
+    fi
     if [[ $phase == completed || $phase == failed ]]; then break; fi
     sleep 1
   done
+  test "$requested" = true
   jq -e --arg op "$op" --arg outcome "$outcome" '.id==$op and .phase==$outcome' "$dir/operation.json" >/dev/null
   await_ready
   check_original_ssh "$scenario"
@@ -294,10 +310,11 @@ YAML
   if [[ $outcome == failed ]]; then
     test "$(pod_node)" = move-worker
     expected_error=403
-    if [[ $scenario == timeout ]]; then expected_error='exceeded its cutover window'; fi
     jq -e --arg error "$expected_error" '.switched==false and (.error | contains($error))' "$dir/operation.json" >/dev/null
     side=source
   else
+    jq -e --slurpfile uids "$dir/paused-uids.json" \
+      '[.home.destination.claim_uid,.temporary.destination.claim_uid]==$uids[0]' "$dir/operation.json" >/dev/null
     test "$(pod_node)" = move-worker2
     jq -e '.switched and all(.home,.temporary; .verified and (.digest|length)==64 and
       .source_volume.csi_volume_handle != .destination_volume.csi_volume_handle)' "$dir/operation.json" >/dev/null

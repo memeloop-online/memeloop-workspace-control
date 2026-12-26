@@ -329,6 +329,44 @@ async fn termination_requires_authentication_without_an_idempotency_header() {
 }
 
 #[tokio::test]
+async fn recover_requires_operation_id_rollback_and_authentication() {
+    use serde_json::json;
+    use uuid::Uuid;
+
+    let app = test_app().await;
+    let path = format!(
+        "/api/v1/workspaces/{}/storage-shrink/recover",
+        Uuid::now_v7()
+    );
+    let id = Uuid::now_v7();
+    let post = |body: serde_json::Value| {
+        app.clone().oneshot(
+            Request::post(path.as_str())
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    for invalid in [
+        json!({"rollback": false}),
+        json!({"operation_id": id}),
+        json!({"operation_id": id, "rollback": "false"}),
+        json!({"operation_id": id, "rollback": true, "reclaim_source": true}),
+    ] {
+        assert_eq!(
+            post(invalid).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+    }
+    for rollback in [false, true] {
+        let response = post(json!({"operation_id": id, "rollback": rollback}))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
+}
+
+#[tokio::test]
 async fn openapi_document_contains_versioned_api() {
     let response = test_app()
         .await
@@ -350,6 +388,15 @@ async fn openapi_document_contains_versioned_api() {
         assert!(terminate["responses"][code].is_object());
     }
     assert!(terminate["responses"]["204"].get("content").is_none());
+    let recover =
+        &body["paths"]["/api/v1/workspaces/{workspace_id}/storage-shrink/recover"]["post"];
+    assert!(recover["responses"]["202"].is_object());
+    let required = body["components"]["schemas"]["RecoverStorageMoveRequest"]["required"]
+        .as_array()
+        .unwrap();
+    for field in ["operation_id", "rollback"] {
+        assert!(required.iter().any(|name| name == field));
+    }
     assert!(body["paths"]["/api/v1/plugins"].is_object());
     assert!(body["paths"]["/api/v1/me/profile"]["put"].is_object());
     assert!(body["paths"]["/api/v1/me/api-keys"]["post"].is_object());

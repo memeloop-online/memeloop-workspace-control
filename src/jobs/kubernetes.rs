@@ -933,12 +933,7 @@ impl JobHandler for WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), StorageError> {
         if job.kind == "workspace_storage_shrink" {
-            if matches!(error, JobHandlerError::Rejected(_)) {
-                // Admission failed before storage work. Keep the recorded phase
-                // and its lock: an earlier run may already have touched volumes.
-                return Ok(());
-            }
-            return self.storage_shrink_terminal_failure(job, now).await;
+            return self.storage_shrink_terminal_failure(job, error, now).await;
         }
         if job.kind == "reconcile_workspace"
             && job.payload["reason"].as_str() == Some(LIVE_MEMORY_INCREASE)

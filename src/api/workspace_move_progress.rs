@@ -21,6 +21,7 @@ const KEEP_OBSERVATIONS: Duration = Duration::from_secs(300);
 #[derive(Debug, Serialize, ToSchema)]
 pub(super) struct WorkspaceStorageMoveStatus {
     phase: StorageShrinkPhase,
+    paused: bool,
     target_node: String,
     progress: Option<StorageMoveProgress>,
 }
@@ -47,6 +48,7 @@ impl MoveProgressCache {
         }
         Some(WorkspaceStorageMoveStatus {
             phase: operation.phase,
+            paused: operation.move_paused(),
             target_node,
             progress: client.and_then(|client| self.observe(client, namespace, operation)),
         })
@@ -61,6 +63,7 @@ impl MoveProgressCache {
         // Only the snapshot copy and a full offline copy emit archive records.
         // Cutover runs a separate delta transfer; don't show old archive bytes then.
         if operation.request.move_to.is_none()
+            || operation.move_paused()
             || operation.move_seed_complete
             || !matches!(
                 operation.phase,

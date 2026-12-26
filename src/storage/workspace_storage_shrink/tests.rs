@@ -15,6 +15,10 @@ const SHRINK_ACCESS: StorageMaintenanceAccess = StorageMaintenanceAccess {
     shrink: true,
     move_node: false,
 };
+const MOVE_ACCESS: StorageMaintenanceAccess = StorageMaintenanceAccess {
+    shrink: false,
+    move_node: true,
+};
 const REPLACEMENT_IMAGE: &str = "registry.example/workspace@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 
 async fn stopped_workspace() -> (Database, Workspace, Uuid) {
@@ -601,11 +605,7 @@ async fn online_project_stop_requires_both_recorded_clones_and_completed_seed() 
         stopping.phase = StorageShrinkPhase::Stopping;
         stopping.move_cutover_deadline = Some(stopping.updated_at + 600);
         stopping
-            .prepare_save(
-                &ready,
-                &serde_json::to_string(previous).unwrap(),
-                ShrinkWorkspaceUpdate::Stopping,
-            )
+            .prepare_save(&ready, previous, ShrinkWorkspaceUpdate::Stopping)
             .is_ok()
     };
     queued.move_seed_complete = true; // Earlier controllers marked the ID probe as a seed.
@@ -1003,6 +1003,25 @@ async fn assert_atomic_node_move(database: Database) -> Database {
             .await,
         Err(StorageError::WorkspaceStorageShrinkConflict)
     ));
+    complete_fixture_jobs(&database, 10).await;
+    database
+        .pause_storage_move(&recorded, "interrupted".into(), false, 10)
+        .await
+        .unwrap();
+    let switched = database.get_workspace(stopped.id).await.unwrap();
+    assert!(matches!(
+        database
+            .recover_storage_move(stopped.id, recorded.id, actor, MOVE_ACCESS, true, 11)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    let resumed = database
+        .recover_storage_move(stopped.id, recorded.id, actor, SHRINK_ACCESS, false, 11)
+        .await
+        .unwrap();
+    assert!(resumed.switched && resumed.error.is_none());
+    assert_eq!(resumed.phase, StorageShrinkPhase::Resuming);
+    assert_eq!(database.get_workspace(stopped.id).await.unwrap(), switched);
     cutover.phase = StorageShrinkPhase::Completed;
     cutover.reclaimable = true;
     database
@@ -1289,7 +1308,7 @@ async fn rollback_reconcile_job(
 }
 
 #[tokio::test]
-async fn online_cutover_window_is_only_set_at_durable_stop_and_cannot_be_extended() {
+async fn online_cutover_marker_is_recorded_once_at_durable_stop() {
     let (database, ready, mut queued) = move_cutover_fixture(true).await;
     let mut stopping = queued.clone();
     stopping.phase = StorageShrinkPhase::Stopping;
@@ -1396,19 +1415,13 @@ async fn block_transfer_selection_survives_restart_and_cannot_change_engines() {
     }
 }
 
-#[tokio::test]
-async fn expired_online_cutover_keeps_original_bindings_and_rolls_back_to_running() {
-    expired_cutover(false).await;
-    expired_cutover(true).await;
-}
-
-async fn expired_cutover(external: bool) {
+async fn switching_move(expires_at: Option<i64>) -> (Database, Workspace, StorageShrinkOperation) {
     let (database, ready, mut operation) = move_cutover_fixture(true).await;
-    if external {
+    if let Some(expires_at) = expires_at {
         operation.block_transfer = Some(BlockTransfer {
             name: format!("mwc-block-{}", Uuid::now_v7()),
             uid: "secret-uid".to_owned(),
-            expires_at: 600,
+            expires_at,
         });
         let mut selected = operation.clone();
         for volume in [&mut selected.home, &mut selected.temporary] {
@@ -1444,7 +1457,7 @@ async fn expired_cutover(external: bool) {
         .unwrap()
         .unwrap();
     let challenge = operation.block_transfer_challenge;
-    assert_eq!(challenge.is_some(), external);
+    assert_eq!(challenge.is_some(), expires_at.is_some());
     assert_eq!(
         operation
             .clone()
@@ -1459,7 +1472,7 @@ async fn expired_cutover(external: bool) {
             .block_transfer_challenge
             .is_none()
     );
-    if external {
+    if expires_at.is_some() {
         let mut stale = operation.clone();
         stale.block_transfer_challenge = Some(Uuid::now_v7());
         assert!(matches!(
@@ -1493,49 +1506,203 @@ async fn expired_cutover(external: bool) {
         .await
         .unwrap()
         .unwrap();
-    let mut cutover = operation.clone();
-    cutover.phase = StorageShrinkPhase::Resuming;
-    cutover.switched = true;
-    // A stale worker's timestamp cannot open the window after actual wall time.
-    cutover.updated_at = 599;
-    cutover
-        .prepare_save(
-            &original,
-            &serde_json::to_string(&recorded).unwrap(),
-            ShrinkWorkspaceUpdate::Switch,
-        )
-        .unwrap();
-    assert!(matches!(
+    complete_fixture_jobs(&database, 20).await;
+    (database, original, recorded)
+}
+
+#[tokio::test]
+async fn paused_move_rejects_stale_saves_then_continues_past_its_cutover_marker() {
+    for expires_at in [None, Some(i64::MAX)] {
+        let (database, original, operation) = switching_move(expires_at).await;
+        let mut interrupted = operation.clone();
+        interrupted
+            .helper_pod_uids
+            .insert("copy".into(), "unsaved".into());
+        interrupted.home.destination = None;
+        interrupted.block_transfer_challenge = None;
+        database
+            .pause_storage_move(&interrupted, "disconnect".into(), false, 601)
+            .await
+            .unwrap();
+        let paused = database
+            .latest_storage_shrink(original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let mut expected = operation.clone();
+        expected.error = Some("disconnect".into());
+        expected.updated_at = 601;
+        assert_eq!(
+            serde_json::to_value(&paused).unwrap(),
+            serde_json::to_value(&expected).unwrap()
+        );
+        assert!(paused.move_paused());
+        assert!(database.storage_shrink_active(original.id).await.unwrap());
+        assert_eq!(database.get_workspace(original.id).await.unwrap(), original);
+        let mut cutover = operation.clone();
+        cutover.phase = StorageShrinkPhase::Resuming;
+        cutover.switched = true;
+        cutover.updated_at = 603;
+        for (stale, update) in [
+            (&operation, ShrinkWorkspaceUpdate::None),
+            (&cutover, ShrinkWorkspaceUpdate::Switch),
+        ] {
+            assert!(matches!(
+                database.save_storage_shrink(stale, update).await,
+                Err(StorageError::WorkspaceStorageShrinkConflict)
+            ));
+        }
+        let actor = Uuid::now_v7();
+        let resumed = database
+            .recover_storage_move(original.id, operation.id, actor, MOVE_ACCESS, false, 602)
+            .await
+            .unwrap();
+        expected.error = None;
+        expected.updated_at = 602;
+        assert_eq!(
+            serde_json::to_value(resumed).unwrap(),
+            serde_json::to_value(expected).unwrap()
+        );
+        assert_eq!(database.get_workspace(original.id).await.unwrap(), original);
+        let audit = database
+            .list_audit(original.organization_id, 30)
+            .await
+            .unwrap();
+        let event = audit
+            .iter()
+            .find(|e| e.action == "workspace.storage_move_continued")
+            .unwrap();
+        assert_eq!(event.actor_user_id, Some(actor));
+        assert_eq!(event.metadata["prior_error"], "disconnect");
+        assert_eq!(event.metadata["phase"], "switching");
+        let job = database
+            .claim_job("move", 602, std::time::Duration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            job.payload,
+            serde_json::json!({"operation_id": operation.id})
+        );
         database
             .save_storage_shrink(&cutover, ShrinkWorkspaceUpdate::Switch)
+            .await
+            .unwrap();
+        let moved = database.get_workspace(original.id).await.unwrap();
+        assert_eq!(moved.home_volume_binding, cutover.home.destination);
+        assert_eq!(moved.scratch_volume_binding, cutover.temporary.destination);
+    }
+}
+
+#[tokio::test]
+async fn expired_external_authorization_blocks_cutover_even_with_a_stale_worker_timestamp() {
+    let (database, _, mut operation) = switching_move(Some(600)).await;
+    let before = database.export_snapshot(601).await.unwrap();
+    operation.phase = StorageShrinkPhase::Resuming;
+    operation.switched = true;
+    operation.updated_at = 599;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::Switch)
             .await,
         Err(StorageError::WorkspaceStorageShrinkConflict)
     ));
-    assert_eq!(database.get_workspace(ready.id).await.unwrap(), original);
-    let mut reloaded = database
+    assert_eq!(
+        database.export_snapshot(602).await.unwrap().tables,
+        before.tables
+    );
+}
+
+#[tokio::test]
+async fn continuing_a_paused_move_hands_pending_delta_cleanup_to_the_new_job() {
+    let (database, ready, mut operation) = move_cutover_fixture(true).await;
+    operation
+        .helper_pod_uids
+        .insert("copy".into(), "helper-uid".into());
+    database
+        .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    complete_fixture_jobs(&database, 20).await;
+    database
+        .pause_storage_move(&operation, "unmount failed".into(), true, 21)
+        .await
+        .unwrap();
+    let paused = database
         .latest_storage_shrink(ready.id)
         .await
         .unwrap()
         .unwrap();
-    assert_eq!(reloaded.phase, StorageShrinkPhase::Switching);
-    assert!(!reloaded.switched);
-    assert_eq!(reloaded.move_cutover_deadline, Some(600));
+    assert!(paused.reset_delta);
+    for operator in [false, true] {
+        let public =
+            serde_json::to_value(paused.clone().status_for_storage_reader(operator)).unwrap();
+        assert!(public.get("reset_delta").is_none());
+    }
+    let resumed = database
+        .recover_storage_move(
+            ready.id,
+            operation.id,
+            operation.actor_user_id,
+            MOVE_ACCESS,
+            false,
+            22,
+        )
+        .await
+        .unwrap();
+    assert!(!resumed.reset_delta);
+    assert_eq!(resumed.helper_pod_uids, operation.helper_pod_uids);
     assert!(
         !database
-            .list_audit(ready.organization_id, 30)
+            .latest_storage_shrink(ready.id)
             .await
             .unwrap()
-            .iter()
-            .any(|entry| entry.action == "workspace.storage_move_switched")
+            .unwrap()
+            .reset_delta
     );
+    let job = database
+        .claim_job("cleanup", 22, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        job.payload,
+        serde_json::json!({"operation_id": operation.id, "reset_delta": true})
+    );
+}
 
-    reloaded.phase = StorageShrinkPhase::RollingBack;
-    reloaded.updated_at = 601;
+#[tokio::test]
+async fn manual_rollback_stops_before_restarting_on_the_original_volumes() {
+    let (database, original, operation) = switching_move(None).await;
+    database
+        .pause_storage_move(&operation, "copy failed".into(), false, 601)
+        .await
+        .unwrap();
+    let mut reloaded = database
+        .recover_storage_move(
+            original.id,
+            operation.id,
+            operation.actor_user_id,
+            MOVE_ACCESS,
+            true,
+            602,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reloaded.phase, StorageShrinkPhase::RollingBack);
+    assert_eq!(reloaded.error.as_deref(), Some("copy failed"));
+    assert_eq!(reloaded.move_cutover_deadline, Some(600));
+    let stopping = database.get_workspace(original.id).await.unwrap();
+    assert_eq!(stopping.state, WorkspaceState::Stopping);
+    assert_eq!(stopping.generation, original.generation + 1);
+    assert_eq!(reloaded.move_generation, Some(stopping.generation));
+    assert!(!reloaded.move_paused());
+    reloaded.updated_at = 603;
     database
         .save_storage_shrink(&reloaded, ShrinkWorkspaceUpdate::Rollback)
         .await
         .unwrap();
-    let recovering = database.get_workspace(ready.id).await.unwrap();
+    let recovering = database.get_workspace(original.id).await.unwrap();
     assert_eq!(recovering.state, WorkspaceState::Starting);
     assert_eq!(recovering.home_volume_binding, original.home_volume_binding);
     assert_eq!(
@@ -1545,8 +1712,235 @@ async fn expired_cutover(external: bool) {
     assert_eq!(recovering.node_pool, original.node_pool);
     assert_eq!(recovering.node_name, original.node_name);
     assert_eq!(
-        rollback_reconcile_job(&database, ready.id, reloaded.updated_at).await,
+        rollback_reconcile_job(&database, original.id, reloaded.updated_at).await,
         None // The active storage job reconciles the original workspace itself.
+    );
+}
+
+#[tokio::test]
+async fn queued_move_requires_an_explicit_cleanup_job_and_can_report_cleanup_failure() {
+    let (database, ready, operation) = move_cutover_fixture(true).await;
+    let workspace = database.get_workspace(ready.id).await.unwrap();
+    complete_fixture_jobs(&database, 20).await;
+    database
+        .pause_storage_move(&operation, "preflight failed".into(), true, 21)
+        .await
+        .unwrap();
+    let mut stale = database
+        .latest_storage_shrink(ready.id)
+        .await
+        .unwrap()
+        .unwrap();
+    stale.phase = StorageShrinkPhase::Failed;
+    assert!(matches!(
+        database
+            .save_storage_shrink(&stale, ShrinkWorkspaceUpdate::None)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    for (now, error) in [(22, "preflight failed"), (24, "cleanup failed")] {
+        let mut rollback = database
+            .recover_storage_move(
+                ready.id,
+                operation.id,
+                operation.actor_user_id,
+                MOVE_ACCESS,
+                true,
+                now,
+            )
+            .await
+            .unwrap();
+        assert_eq!(rollback.phase, StorageShrinkPhase::Queued);
+        assert_eq!(rollback.error.as_deref(), Some(error));
+        assert_eq!(database.get_workspace(ready.id).await.unwrap(), workspace);
+        let job = database
+            .claim_job("cleanup", now, std::time::Duration::from_secs(60))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.kind, "workspace_storage_shrink");
+        assert_eq!(
+            job.payload,
+            serde_json::json!({"operation_id": operation.id, "manual_rollback": true})
+        );
+        assert!(matches!(
+            database
+                .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+        if now == 22 {
+            database
+                .pause_storage_move(&rollback, "cleanup failed".into(), false, now + 1)
+                .await
+                .unwrap();
+            database.fail_job(job.id, "cleanup", now + 1).await.unwrap();
+        } else {
+            rollback.home.destination = operation.home.destination.clone();
+            database
+                .save_storage_shrink(&rollback, ShrinkWorkspaceUpdate::None)
+                .await
+                .unwrap();
+            rollback.phase = StorageShrinkPhase::Failed;
+            database
+                .save_storage_shrink(&rollback, ShrinkWorkspaceUpdate::None)
+                .await
+                .unwrap();
+            database
+                .complete_job(job.id, "cleanup", now + 1)
+                .await
+                .unwrap();
+        }
+    }
+    assert!(!database.storage_shrink_active(ready.id).await.unwrap());
+    assert_eq!(database.get_workspace(ready.id).await.unwrap(), workspace);
+    let audit = database
+        .list_audit(ready.organization_id, 30)
+        .await
+        .unwrap();
+    assert!(
+        audit
+            .iter()
+            .any(|e| e.action == "workspace.storage_move_rollback_requested"
+                && e.metadata["prior_error"] == "cleanup failed")
+    );
+}
+
+#[tokio::test]
+async fn move_pause_and_recovery_require_the_current_faulted_move_and_idle_workspace() {
+    let (database, ready, operation) = move_cutover_fixture(true).await;
+    let actor = operation.actor_user_id;
+    let mut wrong_id = operation.clone();
+    wrong_id.id = Uuid::now_v7();
+    let mut wrong_phase = operation.clone();
+    wrong_phase.phase = StorageShrinkPhase::Stopping;
+    let mut switched = operation.clone();
+    switched.switched = true;
+    for stale in [wrong_id, wrong_phase, switched] {
+        assert!(matches!(
+            database
+                .pause_storage_move(&stale, "stale".into(), false, 20)
+                .await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+    }
+    complete_fixture_jobs(&database, 20).await;
+    let recover =
+        |id, access| database.recover_storage_move(ready.id, id, actor, access, false, 22);
+    assert!(matches!(
+        recover(operation.id, MOVE_ACCESS).await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    database
+        .pause_storage_move(&operation, "failed".into(), false, 21)
+        .await
+        .unwrap();
+    assert!(matches!(
+        recover(Uuid::now_v7(), MOVE_ACCESS).await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    assert!(matches!(
+        recover(operation.id, SHRINK_ACCESS).await,
+        Err(StorageError::WorkspaceStorageMaintenanceForbidden)
+    ));
+    database
+        .enqueue_job(
+            crate::storage::NewJob {
+                kind: "reconcile_workspace".into(),
+                workspace_id: Some(ready.id),
+                payload: serde_json::json!({}),
+                available_at: 21,
+            },
+            21,
+        )
+        .await
+        .unwrap();
+    for running in [false, true] {
+        if running {
+            database
+                .claim_job("other", 21, std::time::Duration::from_secs(60))
+                .await
+                .unwrap()
+                .unwrap();
+        }
+        let before = database.export_snapshot(21).await.unwrap();
+        assert!(matches!(
+            recover(operation.id, MOVE_ACCESS).await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+        assert_eq!(
+            database.export_snapshot(22).await.unwrap().tables,
+            before.tables
+        );
+    }
+}
+
+#[tokio::test]
+async fn pause_cannot_write_an_active_move_behind_a_newer_record() {
+    let (database, workspace, mut latest) = move_cutover_fixture(false).await;
+    latest.phase = StorageShrinkPhase::Failed;
+    database
+        .save_storage_shrink(&latest, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let mut request = latest.request.clone();
+    request.expected_generation = database
+        .get_workspace(workspace.id)
+        .await
+        .unwrap()
+        .generation;
+    let older = database
+        .enqueue_storage_shrink(
+            workspace.id,
+            request,
+            latest.actor_user_id,
+            latest.created_at - 1,
+        )
+        .await
+        .unwrap();
+    assert!(database.storage_shrink_active(workspace.id).await.unwrap());
+    let before = database.export_snapshot(20).await.unwrap();
+    assert!(matches!(
+        database
+            .pause_storage_move(&older, "stale".into(), false, 21)
+            .await,
+        Err(StorageError::WorkspaceStorageShrinkConflict)
+    ));
+    assert_eq!(
+        database.export_snapshot(22).await.unwrap().tables,
+        before.tables
+    );
+}
+
+#[tokio::test]
+async fn rollback_enqueue_failure_preserves_the_pause_workspace_and_audit() {
+    let (database, original, operation) = switching_move(None).await;
+    database
+        .pause_storage_move(&operation, "failed".into(), false, 21)
+        .await
+        .unwrap();
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!()
+    };
+    sqlx::query("CREATE TRIGGER reject_rollback BEFORE INSERT ON jobs BEGIN SELECT RAISE(ABORT, 'injected enqueue failure'); END")
+        .execute(pool).await.unwrap();
+    let before = database.export_snapshot(21).await.unwrap();
+    assert!(matches!(
+        database
+            .recover_storage_move(
+                original.id,
+                operation.id,
+                operation.actor_user_id,
+                MOVE_ACCESS,
+                true,
+                22
+            )
+            .await,
+        Err(StorageError::Database(_))
+    ));
+    assert_eq!(
+        database.export_snapshot(22).await.unwrap().tables,
+        before.tables
     );
 }
 
@@ -2650,17 +3044,18 @@ async fn retry_fixture(
         .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
         .await
         .unwrap();
+    complete_fixture_jobs(&database, 10).await;
+    (database, ready, operation, actor)
+}
+
+async fn complete_fixture_jobs(database: &Database, now: i64) {
     while let Some(job) = database
-        .claim_job("retry-fixture", 10, std::time::Duration::from_secs(60))
+        .claim_job("fixture", now, std::time::Duration::from_secs(60))
         .await
         .unwrap()
     {
-        database
-            .complete_job(job.id, "retry-fixture", 10)
-            .await
-            .unwrap();
+        database.complete_job(job.id, "fixture", now).await.unwrap();
     }
-    (database, ready, operation, actor)
 }
 
 async fn assert_retry_conflict_unchanged(

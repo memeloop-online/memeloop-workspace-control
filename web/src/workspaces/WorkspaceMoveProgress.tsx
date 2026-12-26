@@ -32,10 +32,11 @@ export function WorkspaceMoveProgress({ move, ready, sourceReady, expandable }: 
 }) {
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
+  const paused = move.paused === true;
   const status = <Badge
     appearance="tint"
-    color={move.phase === "failed" ? "danger" : move.phase === "completed" ? "success" : "informative"}
-  >{t(workspaceMovePhaseLabelKey(move))}</Badge>;
+    color={paused || move.phase === "failed" ? "danger" : move.phase === "completed" ? "success" : "informative"}
+  >{t(paused ? "workspaceMovePaused" : workspaceMovePhaseLabelKey(move))}</Badge>;
   const destination = t("workspaceMoveToNode", { node: move.target_node });
   const progress = move.progress;
   const detail = <div className={styles.moveProgressDetails}>

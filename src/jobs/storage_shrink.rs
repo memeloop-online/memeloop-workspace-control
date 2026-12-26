@@ -12,6 +12,7 @@ use super::{WorkspaceReconcileHandler, job_error, reconcile_error, unix_timestam
 
 #[path = "storage_move.rs"]
 mod storage_move;
+use storage_move::can_repair_delta;
 #[cfg(test)]
 #[path = "storage_move_tests.rs"]
 mod storage_move_tests;
@@ -30,7 +31,6 @@ fn cutover_observation_error(
     operation: &StorageShrinkOperation,
     error: MoveError,
 ) -> JobHandlerError {
-    // handle_storage_shrink checks this durable deadline before every attempt.
     // A lost PATCH/DELETE response is not a failed observation.
     if operation.move_cutover_deadline.is_some() && matches!(error, MoveError::Observe(_)) {
         move_observation_error(error)
@@ -61,6 +61,13 @@ impl WorkspaceReconcileHandler {
         {
             return Ok(());
         }
+        if operation.move_paused()
+            && !(operation.phase == StorageShrinkPhase::Queued
+                && job.payload["manual_rollback"] == true)
+        {
+            // A redelivered job cannot implicitly resume or discard a paused move.
+            return Ok(());
+        }
         let workspace = self
             .database
             .get_workspace(workspace_id)
@@ -79,30 +86,41 @@ impl WorkspaceReconcileHandler {
             || operation.request.upgrade_scratch_runtime)
             && operation.phase == StorageShrinkPhase::Resuming
             && (!operation.resume || workspace.state == WorkspaceState::Ready);
-        let result = if matches!(
-            operation.phase,
-            StorageShrinkPhase::Stopping
-                | StorageShrinkPhase::Copying
-                | StorageShrinkPhase::Switching
-        ) && operation.move_cutover_expired(now)
-        {
-            Err(job_error(
-                "online migration exceeded its cutover window; restoring the original volumes",
-            ))
-        } else if now.saturating_sub(operation.updated_at) > 86_400
+        let result = if now.saturating_sub(operation.updated_at) > 86_400
             && operation.phase != StorageShrinkPhase::RollingBack
             && !runtime_restored
         {
             Err(job_error(
                 "storage migration phase exceeded its 24-hour deadline",
             ))
+        } else if operation.can_pause_move() && job.payload["reset_delta"] == true {
+            self.reset_delta_helpers(&workspace, &mut operation, job)
+                .await
         } else {
             self.advance_storage_shrink(&workspace, &mut operation, job, now)
                 .await
         };
         let result = match result {
+            Err(JobHandlerError::Failed(_))
+                if can_repair_delta(&operation, &job.payload)
+                    && self
+                        .coordinator
+                        .failed_delta_helper(&workspace, &operation)
+                        .await
+                        .map_err(job_error)? =>
+            {
+                // Persist intent before deleting either side of a transfer.
+                let mut payload = job.payload.clone();
+                payload["reset_delta"] = true.into();
+                Err(JobHandlerError::PendingWithCheckpoint {
+                    message: "restarting failed transfer helpers on the existing volumes".into(),
+                    payload,
+                    short_retry: true,
+                })
+            }
             Err(JobHandlerError::Failed(error))
-                if operation.phase != StorageShrinkPhase::RollingBack =>
+                if operation.phase != StorageShrinkPhase::RollingBack
+                    && operation.request.move_to.is_none() =>
             {
                 self.recover_storage_failure(&workspace, &mut operation, error, now)
                     .await
@@ -120,10 +138,7 @@ impl WorkspaceReconcileHandler {
         now: i64,
     ) -> Result<(), JobHandlerError> {
         let phase = operation.phase;
-        let moving = operation.request.move_to.is_some();
-        if (moving || operation.scratch_layout_token.is_some())
-            && phase != StorageShrinkPhase::Reclaiming
-        {
+        if operation.scratch_layout_token.is_some() && phase != StorageShrinkPhase::Reclaiming {
             // A failed DB response does not prove a phase update failed to commit.
             let Some(recorded) = self
                 .database
@@ -151,11 +166,7 @@ impl WorkspaceReconcileHandler {
             StorageShrinkPhase::Queued => ShrinkWorkspaceUpdate::None,
             _ => {
                 operation.phase = StorageShrinkPhase::RollingBack;
-                if moving {
-                    ShrinkWorkspaceUpdate::Stopping
-                } else {
-                    rollback_begin(operation)
-                }
+                rollback_begin(operation)
             }
         };
         self.database
@@ -574,11 +585,6 @@ impl WorkspaceReconcileHandler {
                     .await
                     .map_err(|error| cutover_observation_error(operation, error))?;
             }
-            if operation.move_cutover_expired(unix_timestamp()?) {
-                return Err(job_error(
-                    "online migration exceeded its cutover window; restoring the original volumes",
-                ));
-            }
         }
         let mut replacement = operation.clone();
         replacement.switched = true;
@@ -897,6 +903,7 @@ impl WorkspaceReconcileHandler {
     pub(super) async fn storage_shrink_terminal_failure(
         &self,
         job: &ClaimedJob,
+        error: &JobHandlerError,
         now: i64,
     ) -> Result<(), StorageError> {
         let Some(workspace_id) = job.workspace_id else {
@@ -911,15 +918,29 @@ impl WorkspaceReconcileHandler {
         {
             return Ok(());
         }
+        if operation.can_pause_move() {
+            // The job worker already retried from the durable checkpoint. Keep
+            // the operation and both bindings locked until an operator acts.
+            return self
+                .database
+                .pause_storage_move(
+                    &operation,
+                    error.to_string(),
+                    job.payload["reset_delta"] == true,
+                    now,
+                )
+                .await;
+        }
+        let retry_rollback = operation.phase == StorageShrinkPhase::RollingBack
+            && operation.request.move_to.is_some();
+        if matches!(error, JobHandlerError::Rejected(_)) && !retry_rollback {
+            return Ok(());
+        }
         operation.error.get_or_insert_with(|| {
             "background migration exhausted retries; recovery is preserving all volumes".to_owned()
         });
         operation.updated_at = now;
-        if operation.phase == StorageShrinkPhase::Queued
-            || (operation.phase == StorageShrinkPhase::RollingBack
-                && operation.move_cutover_deadline.is_some()
-                && !operation.switched)
-        {
+        if operation.phase == StorageShrinkPhase::Queued || retry_rollback {
             self.database
                 .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
                 .await?;

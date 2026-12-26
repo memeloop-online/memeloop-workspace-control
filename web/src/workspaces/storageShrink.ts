@@ -28,6 +28,22 @@ export function storageShrinkReclaimable(operation: OperationStatus | null): boo
     && operation.sources_retained;
 }
 
+/**
+ * A move_to operation that keeps its original active phase but carries an error
+ * is paused on failure: the backend waits for the user to continue the
+ * migration or roll it back, instead of rolling back automatically.
+ */
+export function storageMovePaused(
+  operation: Pick<StorageShrinkOperation, "phase" | "error" | "request"> | null,
+): boolean {
+  return operation !== null
+    && operation.request.move_to != null
+    && operation.error != null
+    && storageShrinkPhaseActive(operation.phase)
+    && operation.phase !== "rolling_back"
+    && operation.phase !== "reclaiming";
+}
+
 export interface StorageShrinkResumeOperation {
   phase: StorageShrinkPhase;
   switched: boolean;

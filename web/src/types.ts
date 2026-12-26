@@ -562,6 +562,8 @@ export interface WorkspaceStorageMoveStatus {
   phase: StorageShrinkPhase;
   target_node: string;
   progress: StorageMoveProgress | null;
+  /** Set when the migration paused on a failure and waits for continue/rollback in storage settings. */
+  paused?: boolean;
 }
 
 export interface WorkspaceHomeVolumeBinding {

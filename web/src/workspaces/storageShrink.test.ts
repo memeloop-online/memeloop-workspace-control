@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { MAX_VOLUME_GIB, parseGiBTarget } from "../shared/volumeSize.ts";
 import {
+  storageMovePaused,
   storageShrinkInFlight,
   storageShrinkPhaseActive,
   storageShrinkReclaimable,
@@ -273,4 +274,22 @@ test("resume and reclaim stay mutually exclusive", () => {
   assert.equal(storageShrinkReclaimable(completed), true);
   assert.equal(storageShrinkResumable(switchedFailure({ phase: "completed" }), readyWorkspace), false);
   assert.equal(storageShrinkReclaimable({ ...switchedFailure(), reclaimable: true }), false);
+});
+
+test("a move operation with an error on an active phase is paused for recovery", () => {
+  const moveRequest = { move_to: { node_name: "worker-2", node_pool: "pool" }, expected_generation: 1 };
+  const paused = { phase: "copying", error: "connection reset", request: moveRequest } as const;
+  assert.equal(storageMovePaused(paused), true);
+  assert.equal(storageMovePaused({ ...paused, phase: "switching" }), true);
+  // Rolling back or reclaiming is already recovering, not paused.
+  assert.equal(storageMovePaused({ ...paused, phase: "rolling_back" }), false);
+  assert.equal(storageMovePaused({ ...paused, phase: "reclaiming" }), false);
+  // Terminal phases with an error are ordinary failures, not a pause.
+  assert.equal(storageMovePaused({ ...paused, phase: "failed" }), false);
+  assert.equal(storageMovePaused({ ...paused, phase: "completed" }), false);
+  // No error means the migration is still making progress.
+  assert.equal(storageMovePaused({ phase: "copying", error: null, request: moveRequest }), false);
+  // In-place shrinks never pause for move recovery.
+  assert.equal(storageMovePaused({ phase: "copying", error: "boom", request: { expected_generation: 1 } }), false);
+  assert.equal(storageMovePaused(null), false);
 });

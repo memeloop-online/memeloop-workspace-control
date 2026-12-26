@@ -52,6 +52,25 @@ test("organization usage summary uses the dedicated aggregate endpoint", async (
   } finally { globalThis.fetch = originalFetch; }
 });
 
+test("storage move recovery posts the operation id with the rollback choice", async () => {
+  const originalFetch = globalThis.fetch;
+  const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
+  globalThis.fetch = async (input, init) => {
+    requests.push({ input, init });
+    return Response.json({ id: "op-1", phase: "queued" });
+  };
+  try {
+    const api = new ApiClient("operator-token");
+    await api.recoverStorageMove("workspace-1", "op-1", false);
+    await api.recoverStorageMove("workspace-1", "op-1", true);
+    assert.equal(String(requests[0]?.input), "/api/v1/workspaces/workspace-1/storage-shrink/recover");
+    assert.equal(requests[0]?.init?.method, "POST");
+    assert.deepEqual(JSON.parse(String(requests[0]?.init?.body)), { operation_id: "op-1", rollback: false });
+    assert.deepEqual(JSON.parse(String(requests[1]?.init?.body)), { operation_id: "op-1", rollback: true });
+    assert.ok(new Headers(requests[0]?.init?.headers).get("Idempotency-Key"));
+  } finally { globalThis.fetch = originalFetch; }
+});
+
 test("scaling updates send the job worker concurrency and return the refreshed status", async () => {
   const originalFetch = globalThis.fetch;
   const requests: Array<{ input: RequestInfo | URL; init?: RequestInit }> = [];
