@@ -14,7 +14,9 @@ use utoipa::ToSchema;
 use super::KubernetesCoordinator;
 use super::{home_volume_capacity_bytes, ownership};
 use crate::{
-    config::InstallationId, workspace_runtime::WorkspaceRuntimeNames, workspaces::Workspace,
+    config::InstallationId,
+    workspace_runtime::{WorkspaceResourceNames, WorkspaceRuntimeNames},
+    workspaces::{Workspace, WorkspaceHomeVolumeBinding},
 };
 
 const GIB: u64 = 1 << 30;
@@ -28,6 +30,30 @@ pub(crate) enum GrowthVolume {
 }
 
 impl GrowthVolume {
+    pub(crate) fn target<'a>(
+        self,
+        names: &'a WorkspaceResourceNames,
+        workspace: &'a Workspace,
+    ) -> (&'a str, String, Option<&'a WorkspaceHomeVolumeBinding>) {
+        let (volume, default_name, binding) = match self {
+            Self::Home => (
+                names.data_claim_template.as_str(),
+                names.data_pvc_ordinal_zero(),
+                workspace.home_volume_binding.as_ref(),
+            ),
+            Self::TemporaryStorage => (
+                "workspace-scratch",
+                names.scratch_pvc(),
+                workspace.scratch_volume_binding.as_ref(),
+            ),
+        };
+        (
+            volume,
+            binding.map_or(default_name, |b| b.claim_name.clone()),
+            binding,
+        )
+    }
+
     pub(crate) fn capacity(self, workspace: &Workspace) -> u64 {
         match self {
             Self::Home => workspace.template.resources.disk_gib,
@@ -85,19 +111,7 @@ pub(crate) async fn select_claim(
         WorkspaceRuntimeNames::for_workspace(installation, &workspace.runtime, &workspace.short_id)
             .map_err(|_| GrowthError::ClaimChanged)?
             .resources;
-    let (volume_name, default_claim, binding) = match volume {
-        GrowthVolume::Home => (
-            names.data_claim_template.as_str(),
-            names.data_pvc_ordinal_zero(),
-            workspace.home_volume_binding.as_ref(),
-        ),
-        GrowthVolume::TemporaryStorage => (
-            "workspace-scratch",
-            names.scratch_pvc(),
-            workspace.scratch_volume_binding.as_ref(),
-        ),
-    };
-    let name = binding.map_or(default_claim, |binding| binding.claim_name.clone());
+    let (volume_name, name, binding) = volume.target(&names, workspace);
     let ns = workspace.runtime.namespace();
     let pods = Api::<Pod>::namespaced(client.clone(), ns);
     let claims = Api::<PersistentVolumeClaim>::namespaced(client.clone(), ns);

@@ -343,6 +343,9 @@ pub struct StorageShrinkOperation {
     pub workspace_id: Uuid,
     pub phase: StorageShrinkPhase,
     pub error: Option<String>,
+    /// Whether the operation is waiting for an explicit recovery request.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub paused: Option<bool>,
     pub home: StorageShrinkVolume,
     pub temporary: StorageShrinkVolume,
     pub resume: bool,
@@ -383,6 +386,10 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     reset_delta: bool,
+    // Cleanup and rollback normally carry an error while still running.
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    recovery_paused: bool,
     /// Inclusive numeric ID ceiling actually tested on both project subpaths.
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +460,21 @@ macro_rules! storage_backend {
     }};
 }
 
+macro_rules! record_storage_shrink {
+    ($transaction:ident, $installation:ident, $workspace:ident, $recorded:ident, $switching:expr) => {{
+        let json = serde_json::to_string(&$recorded)?;
+        sqlx::query("UPDATE workspace_storage_shrinks SET operation_json = $1, active = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5")
+            .bind(&json).bind(i64::from($recorded.phase.active())).bind($recorded.updated_at).bind($installation.as_str()).bind($recorded.id.to_string()).execute(&mut *$transaction).await?;
+        if $switching || !$recorded.phase.active() {
+            let action = storage_audit_action(&$recorded, $switching);
+            let now = $recorded.updated_at;
+            sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
+                .bind(Uuid::now_v7().to_string()).bind($installation.as_str()).bind($recorded.actor_user_id.to_string()).bind($workspace.organization_id.to_string()).bind($workspace.id.to_string())
+                .bind(action).bind(serde_json::to_string(&$recorded.public_status())?).bind(now).execute(&mut *$transaction).await?;
+        }
+    }};
+}
+
 macro_rules! save_storage_shrink_backend {
     ($name:ident, $update_workspace:ident, $backend:ty, $decode:ident, $suffix:expr, $current_placement:ident, $select_pool:ident, $admit:ident) => {
         async fn $name(
@@ -468,7 +490,7 @@ macro_rules! save_storage_shrink_backend {
             if previous.move_paused() {
                 // Only the explicitly requested preflight cleanup can still record
                 // captured volume identities and then finish a paused Queued move.
-                if !previous.preflight_cleanup_update(operation, update) {
+                if previous.recovery_paused || !previous.preflight_cleanup_update(operation, update) {
                     return Err(StorageError::WorkspaceStorageShrinkConflict);
                 }
                 let payload: Option<String> = sqlx::query_scalar("SELECT payload_json FROM jobs WHERE installation_id = $1 AND workspace_id = $2 AND kind = 'workspace_storage_shrink' AND status = 'running'")
@@ -493,14 +515,7 @@ macro_rules! save_storage_shrink_backend {
                 sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1,$2,'reconcile_workspace',$3,$4,'pending',$5,NULL,NULL,0,$5,$5)")
                     .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(workspace.id.to_string()).bind(serde_json::json!({"generation": workspace.generation + 1}).to_string()).bind(operation.updated_at).execute(&mut *transaction).await?;
             }
-            let json = serde_json::to_string(&recorded)?;
-            sqlx::query("UPDATE workspace_storage_shrinks SET operation_json = $1, active = $2, updated_at = $3 WHERE installation_id = $4 AND id = $5")
-                .bind(&json).bind(i64::from(operation.phase.active())).bind(operation.updated_at).bind(installation.as_str()).bind(operation.id.to_string()).execute(&mut *transaction).await?;
-            if target.is_some() || !operation.phase.active() {
-                sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)")
-                    .bind(Uuid::now_v7().to_string()).bind(installation.as_str()).bind(operation.actor_user_id.to_string()).bind(workspace.organization_id.to_string()).bind(workspace.id.to_string())
-                    .bind(storage_audit_action(operation, target.is_some())).bind(serde_json::to_string(&recorded.public_status())?).bind(operation.updated_at).execute(&mut *transaction).await?;
-            }
+            record_storage_shrink!(transaction, installation, workspace, recorded, target.is_some());
             if target.is_some()
                 && let Some(transfer) = &previous.block_transfer
                 && super::migration::unix_timestamp()? >= transfer.expires_at
@@ -1458,10 +1473,14 @@ impl StorageShrinkOperation {
     }
 
     pub(crate) fn public_status(self) -> Self {
-        self.status_for_storage_reader(false)
+        let mut status = self.status_for_storage_reader(false);
+        status.paused = None;
+        status
     }
 
     pub(crate) fn status_for_storage_reader(mut self, operator: bool) -> Self {
+        // `operator` grants external transfer details, not general status access.
+        self.paused = Some(self.move_paused());
         if !operator && let Some(target) = &mut self.request.move_to {
             target.local_project = None;
         }
@@ -1475,6 +1494,7 @@ impl StorageShrinkOperation {
         self.move_seeds.clear();
         self.move_seed_complete = false;
         self.reset_delta = false;
+        self.recovery_paused = false;
         self.move_cutover_deadline = None;
         self.scratch_layout_token = None;
         self.scratch_layout_restored = false;
@@ -1515,6 +1535,8 @@ impl StorageShrinkOperation {
             move_seeds: BTreeMap::new(),
             move_seed_complete: false,
             reset_delta: false,
+            paused: None,
+            recovery_paused: false,
             project_idmap_max: None,
             move_cutover_deadline: None,
             scratch_layout_token: None,
