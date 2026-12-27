@@ -130,25 +130,21 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     info!(%address, %installation_id, kubernetes_enabled, "control plane listening");
     let server_result = serve_http(listener, app, shutdown_tx.clone()).await;
     let _ = shutdown_tx.send(true);
-    await_background_tasks(worker_handle, listeners, kubernetes_background_handle).await?;
-    for handle in [
+    let background = [
+        kubernetes_background_handle,
         incident_handle,
         storage_metrics_handle,
         pod_metrics_handle,
         ssh_endpoint_health_handle,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        handle.await?;
-    }
+    ];
+    await_background_tasks(worker_handle, listeners, background).await?;
     server_result.map_err(Into::into)
 }
 
 type InternalServerHandle = tokio::task::JoinHandle<Result<(), io::Error>>;
 type WorkerHandle =
     tokio::task::JoinHandle<Result<(), memeloop_workspace_control::jobs::JobWorkerError>>;
-type KubernetesBackgroundHandle = tokio::task::JoinHandle<()>;
+type BackgroundHandle = tokio::task::JoinHandle<()>;
 
 async fn serve_http(
     listener: TcpListener,
@@ -170,7 +166,7 @@ struct KubernetesRuntime {
     stream_client: Option<kube::Client>,
     handler: Option<WorkspaceReconcileHandler>,
     observations: Option<WorkspaceObservations>,
-    background: Option<KubernetesBackgroundHandle>,
+    background: Option<BackgroundHandle>,
 }
 
 async fn start_listeners(
@@ -226,7 +222,7 @@ async fn start_internal_listener(
 async fn await_background_tasks(
     worker: Option<WorkerHandle>,
     internal: [Option<InternalServerHandle>; 2],
-    kubernetes_background: Option<KubernetesBackgroundHandle>,
+    background: [Option<BackgroundHandle>; 5],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(handle) = worker {
         handle.await??;
@@ -234,7 +230,7 @@ async fn await_background_tasks(
     for handle in internal.into_iter().flatten() {
         handle.await??;
     }
-    if let Some(handle) = kubernetes_background {
+    for handle in background.into_iter().flatten() {
         handle.await?;
     }
     Ok(())
