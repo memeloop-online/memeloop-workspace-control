@@ -9,19 +9,19 @@ use axum::{
     body::Body,
     http::{Method, Request, StatusCode},
 };
-use base64::{Engine, engine::general_purpose::STANDARD};
 use http_body_util::BodyExt;
 use memeloop_workspace_control::{
     api::{AppState, router},
-    auth::ApiKeyScope,
+    auth::{ApiKeyScope, Role},
     config::{AppConfig, InstallationId},
-    storage::Database,
+    storage::{CreateOrganization, Database, StorageError},
 };
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
 const PRIMARY_TOKEN: &str = "settings-primary-token-0000000000000000000000";
 const OTHER_TOKEN: &str = "settings-other-token-000000000000000000000000";
+const PNG_AVATAR: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
 
 async fn app() -> (Router, Database) {
     let now = SystemTime::now()
@@ -76,6 +76,163 @@ fn app_for(database: Database, installation_id: InstallationId) -> Router {
 }
 
 #[tokio::test]
+async fn profile_and_admin_share_unicode_name_limits_and_avatar_edits_preserve_names() {
+    let (app, db) = app().await;
+    let now = unix_timestamp();
+    let name = "🦀".repeat(120);
+    let token = "profile-unicode-token-0000000000000000000000";
+    let user = db
+        .create_user_with_initial_key(
+            &format!("  {name}  "),
+            token,
+            false,
+            ApiKeyScope::initial_key_defaults(false),
+            now + 3600,
+            now,
+        )
+        .await
+        .unwrap();
+    assert_eq!(user.display_name, name);
+    let update = |body| {
+        app.clone().oneshot(request(
+            Method::PUT,
+            "/api/v1/me/profile",
+            token,
+            Some(body),
+        ))
+    };
+    // Another editor renames the account after the avatar editor loads it.
+    let renamed_by_admin = "名".repeat(120);
+    db.update_user(user.user_id, Some(&renamed_by_admin), None, None)
+        .await
+        .unwrap();
+    let uploaded = json_response(
+        update(json!({"avatar_url": PNG_AVATAR})).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(uploaded["display_name"], renamed_by_admin);
+    assert_eq!(uploaded["avatar_url"], PNG_AVATAR);
+    for invalid in [" ".to_owned(), "a\nb".to_owned(), "界".repeat(121)] {
+        assert!(matches!(
+            db.create_user_with_initial_key(
+                &invalid,
+                "invalid-profile-token-0000000000000000000000",
+                false,
+                ApiKeyScope::initial_key_defaults(false),
+                now + 3600,
+                now,
+            )
+            .await,
+            Err(StorageError::InvalidUserProfile)
+        ));
+        assert!(matches!(
+            db.update_user(user.user_id, Some(&invalid), None, None)
+                .await,
+            Err(StorageError::InvalidUserProfile)
+        ));
+        assert_eq!(
+            update(json!({"display_name": invalid}))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let renamed = json_response(
+        update(json!({"display_name": "界".repeat(120)}))
+            .await
+            .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(renamed["avatar_url"], PNG_AVATAR);
+    let cleared = json_response(
+        update(json!({"avatar_url": null})).await.unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    assert_eq!(cleared["display_name"], "界".repeat(120));
+    assert!(
+        cleared["avatar_url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/svg+xml;base64,")
+    );
+}
+
+#[tokio::test]
+async fn member_management_requires_target_role_scope_and_unrestricted_key() {
+    let (app, db) = app().await;
+    let now = unix_timestamp();
+    let actor = db.authenticate(PRIMARY_TOKEN).await.unwrap().unwrap();
+    let other = db.authenticate(OTHER_TOKEN).await.unwrap().unwrap();
+    let create = |name: &str, owner_user_id| {
+        db.create_organization(
+            CreateOrganization {
+                name: name.to_owned(),
+                owner_user_id,
+            },
+            now,
+        )
+    };
+    let managed = create("Managed", actor.user_id).await.unwrap();
+    let joined = create("Joined", other.user_id).await.unwrap();
+    let outside = create("Outside", other.user_id).await.unwrap();
+    db.upsert_membership(joined.id, actor.user_id, Role::Member, now)
+        .await
+        .unwrap();
+    let issue = |templates| {
+        db.create_api_key(
+            actor.user_id,
+            "Members",
+            vec![ApiKeyScope::ManageMembers],
+            Some(now + 3600),
+            templates,
+            now,
+        )
+    };
+    let full = issue(None).await.unwrap();
+    let restricted = issue(Some(vec![uuid::Uuid::now_v7()])).await.unwrap();
+    for (org, token, expected) in [
+        (managed.id, full.token.as_str(), StatusCode::OK),
+        (joined.id, full.token.as_str(), StatusCode::FORBIDDEN),
+        (outside.id, full.token.as_str(), StatusCode::FORBIDDEN),
+        (managed.id, PRIMARY_TOKEN, StatusCode::FORBIDDEN),
+        (managed.id, restricted.token.as_str(), StatusCode::FORBIDDEN),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                Method::GET,
+                &format!("/api/v1/organizations/{org}/members"),
+                token,
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+    let page = json_response(
+        app.oneshot(request(
+            Method::GET,
+            "/api/v1/organizations",
+            PRIMARY_TOKEN,
+            None,
+        ))
+        .await
+        .unwrap(),
+        StatusCode::OK,
+    )
+    .await;
+    let items = page["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    for id in [managed.id, joined.id] {
+        assert!(items.iter().any(|item| item["id"] == id.to_string()));
+    }
+}
+
+#[tokio::test]
 async fn profile_is_self_scoped_persistent_and_uses_a_stable_generated_avatar() {
     let (app, _) = app().await;
     let initial = json_response(
@@ -114,10 +271,6 @@ async fn profile_is_self_scoped_persistent_and_uses_a_stable_generated_avatar() 
     assert_eq!(updated["display_name"], "主要用户");
     assert_eq!(updated["avatar_url"], generated);
 
-    let uploaded_avatar = format!(
-        "data:image/png;base64,{}",
-        STANDARD.encode(b"\x89PNG\r\n\x1a\nuploaded-avatar")
-    );
     let custom = json_response(
         app.clone()
             .oneshot(request(
@@ -126,7 +279,7 @@ async fn profile_is_self_scoped_persistent_and_uses_a_stable_generated_avatar() 
                 PRIMARY_TOKEN,
                 Some(json!({
                     "display_name": "主要用户",
-                    "avatar_url": uploaded_avatar
+                    "avatar_url": PNG_AVATAR
                 })),
             ))
             .await
@@ -134,7 +287,7 @@ async fn profile_is_self_scoped_persistent_and_uses_a_stable_generated_avatar() 
         StatusCode::OK,
     )
     .await;
-    assert_eq!(custom["avatar_url"], uploaded_avatar);
+    assert_eq!(custom["avatar_url"], PNG_AVATAR);
 
     let invalid = app
         .clone()

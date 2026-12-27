@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useEffectEvent, useRef, useState } from "react";
 import {
   Button,
   Checkbox,
@@ -289,8 +289,13 @@ function UserApiKeysPanel({ api, organizationId, principal, userId, isCurrentUse
   const [name, setName] = useState("");
   const [expiresAt, setExpiresAt] = useState(() => defaultExpiry(isCurrentUser ? principal.api_key_expires_at : null));
   const [scopes, setScopes] = useState<ApiKeyScope[]>(() => principal.api_key_scopes.includes("read_workspace") ? ["read_workspace"] : principal.api_key_scopes.slice(0, 1));
-  const [templates, setTemplates] = useState<WorkspaceTemplate[]>([]);
-  const [templateRestriction, setTemplateRestriction] = useState(principal.allowed_template_ids !== null);
+  const [organizationTemplates, setOrganizationTemplates] = useState<WorkspaceTemplate[]>([]);
+  const canReadTemplates = hasApiKeyScope(principal, "read_workspace");
+  const templates = principal.allowed_template_ids === null ? organizationTemplates
+    : organizationTemplates.filter((item) => principal.allowed_template_ids?.includes(item.id));
+  const templateLoadFailed = useEffectEvent((error: unknown) => onError(message(error, t("requestFailed"))));
+  const [restrictTemplates, setRestrictTemplates] = useState(false);
+  const templateRestriction = principal.allowed_template_ids !== null || restrictTemplates;
   const [allowedTemplateIds, setAllowedTemplateIds] = useState<string[]>([]);
   const [copiedKeyId, setCopiedKeyId] = useState<string | null>(null);
   const [copyingKeyId, setCopyingKeyId] = useState<string | null>(null);
@@ -300,13 +305,15 @@ function UserApiKeysPanel({ api, organizationId, principal, userId, isCurrentUse
   useEffect(() => onBusyChange(revoking || creating), [creating, onBusyChange, revoking]);
   useEffect(() => () => onBusyChange(false), [onBusyChange]);
   useEffect(() => {
-    setTemplates([]);
+    setOrganizationTemplates([]);
     setAllowedTemplateIds([]);
-    if (!organizationId || !hasApiKeyScope(principal, "read_workspace")) return;
+    if (!organizationId || !canReadTemplates) return;
     let active = true;
-    void api.templates(organizationId).then((items) => { if (active) setTemplates(principal.allowed_template_ids === null ? items : items.filter((item) => principal.allowed_template_ids?.includes(item.id))); }).catch((error) => { if (active) onError(message(error, t("requestFailed"))); });
+    void api.templates(organizationId).then((items) => {
+      if (active) setOrganizationTemplates(items);
+    }).catch((error) => { if (active) templateLoadFailed(error); });
     return () => { active = false; };
-  }, [api, onError, organizationId, principal.allowed_template_ids, principal.api_key_scopes, t]);
+  }, [api, organizationId, canReadTemplates, userId]);
 
   async function loadPage(cursor: string | null, navigation: "reset" | "next" | "previous" = "reset") {
     setLoading(true);
@@ -353,11 +360,16 @@ function UserApiKeysPanel({ api, organizationId, principal, userId, isCurrentUse
     if (!name.trim() || Array.from(name.trim()).length > 80 || !Number.isFinite(expires) || expires <= Date.now() / 1_000 || (isCurrentUser && principal.api_key_expires_at !== null && expires > principal.api_key_expires_at) || scopes.length === 0) return;
     setCreating(true);
     try {
-      const input = { name: name.trim(), scopes, expires_at: expires, allowed_template_ids: templateRestriction || principal.allowed_template_ids !== null ? allowedTemplateIds.filter((id) => templates.some((template) => template.id === id)) : null };
+      const input = {
+        name: name.trim(), scopes, expires_at: expires,
+        allowed_template_ids: templateRestriction
+          ? allowedTemplateIds.filter((id) => templates.some((template) => template.id === id))
+          : null,
+      };
       const created = isCurrentUser ? await api.createApiKey(input) : await api.createAdminUserApiKey(userId, input);
       setName("");
       setShowCreate(false);
-      setTemplateRestriction(principal.allowed_template_ids !== null);
+      setRestrictTemplates(false);
       setAllowedTemplateIds([]);
       await loadPage(null, "reset");
       setItems((current) => isCurrentUser ? [{ ...created, token: null }, ...current.filter((item) => item.id !== created.id)] : prependCreatedApiKey(current, created));
@@ -387,7 +399,17 @@ function UserApiKeysPanel({ api, organizationId, principal, userId, isCurrentUse
 
   return <>
     <AdminToolbar action={<div className={styles.actions}><Button icon={<AddRegular />} onClick={() => setShowCreate((value) => !value)}>{t("createApiKey")}</Button>{!isCurrentUser && <><Button icon={<ArrowLeftRegular />} disabled={pageNumber <= 1 || loading || revoking || creating} onClick={() => void loadPage(cursorHistory[pageNumber - 2] ?? null, "previous")}>{t("previousPage")}</Button><Button icon={<ArrowRightRegular />} iconPosition="after" disabled={!nextCursor || loading || revoking || creating} onClick={() => void loadPage(nextCursor, "next")}>{t("nextPage")}</Button></>}</div>}><Text size={300}>{isCurrentUser ? `${items.length} ${t("apiKeyCountUnit")}` : formatApiKeyPageStatus(locale, pageNumber, items.length, t)}</Text></AdminToolbar>
-    {showCreate && <div className={styles.stack}><div className={styles.formGrid}><Field label={t("apiKeyName")} required validationState={Array.from(name.trim()).length > 80 ? "error" : undefined} validationMessage={Array.from(name.trim()).length > 80 ? t("apiKeyNameTooLong") : undefined}><Input value={name} onChange={(event) => setName(event.target.value)} /></Field><Field label={t("apiKeyExpires")} required><Input type="datetime-local" value={expiresAt} max={isCurrentUser && principal.api_key_expires_at !== null ? localDateTime(new Date(principal.api_key_expires_at * 1_000)) : undefined} onChange={(event) => setExpiresAt(event.target.value)} /></Field></div><Text weight="semibold">{t("apiKeyPermissions")}</Text><div className={styles.formGrid}>{API_KEY_SCOPES.filter(({ scope }) => principal.api_key_scopes.includes(scope)).map(({ scope, label }) => <Checkbox key={scope} checked={scopes.includes(scope)} onChange={() => toggleScope(scope)} label={t(label)} />)}</div><ApiKeyTemplatePicker templates={templates} selected={allowedTemplateIds} restricted={templateRestriction} disabled={creating} translate={t} onRestrictedChange={(restricted) => setTemplateRestriction(principal.allowed_template_ids !== null || restricted)} onSelectedChange={setAllowedTemplateIds} /><div className={styles.actions}><SaveButton disabled={creating || !name.trim() || Array.from(name.trim()).length > 80 || scopes.length === 0 || !validExpiry} onClick={() => void createKey()}>{creating ? t("saving") : t("createApiKey")}</SaveButton></div></div>}
+    {showCreate && <div className={styles.stack}>
+      <div className={styles.formGrid}>
+        <Field label={t("apiKeyName")} required validationState={Array.from(name.trim()).length > 80 ? "error" : undefined} validationMessage={Array.from(name.trim()).length > 80 ? t("apiKeyNameTooLong") : undefined}><Input value={name} onChange={(event) => setName(event.target.value)} /></Field>
+        <Field label={t("apiKeyExpires")} required><Input type="datetime-local" value={expiresAt} max={isCurrentUser && principal.api_key_expires_at !== null ? localDateTime(new Date(principal.api_key_expires_at * 1_000)) : undefined} onChange={(event) => setExpiresAt(event.target.value)} /></Field>
+      </div>
+      <Text weight="semibold">{t("apiKeyPermissions")}</Text>
+      <div className={styles.formGrid}>{API_KEY_SCOPES.filter(({ scope }) => principal.api_key_scopes.includes(scope)).map(({ scope, label }) => <Checkbox key={scope} checked={scopes.includes(scope)} onChange={() => toggleScope(scope)} label={t(label)} />)}</div>
+      <ApiKeyTemplatePicker templates={templates} selected={allowedTemplateIds} restricted={templateRestriction} disabled={creating} translate={t}
+        onRestrictedChange={principal.allowed_template_ids === null ? setRestrictTemplates : undefined} onSelectedChange={setAllowedTemplateIds} />
+      <div className={styles.actions}><SaveButton disabled={creating || !name.trim() || Array.from(name.trim()).length > 80 || scopes.length === 0 || !validExpiry} onClick={() => void createKey()}>{creating ? t("saving") : t("createApiKey")}</SaveButton></div>
+    </div>}
     {loading && items.length === 0 ? <Spinner label={t("loading")} /> : items.length === 0 ? <Text className={styles.empty}>{t("noApiKeys")}</Text> : <DataGrid items={items} columns={apiKeyColumns({ t, locale, styles, templates, revokingKeyId, revoking, loading, copiedKeyId, copyingKeyId, isCurrentUser, onCopy: copyKey, setRevokingKeyId, setReason })}><DataGridHeader><DataGridRow<AdminApiKey>>{(column) => <DataGridHeaderCell>{column.renderHeaderCell()}</DataGridHeaderCell>}</DataGridRow></DataGridHeader><DataGridBody<AdminApiKey>>{({ item }) => <DataGridRow<AdminApiKey>>{(column) => <DataGridCell>{column.renderCell(item)}</DataGridCell>}</DataGridRow>}</DataGridBody></DataGrid>}
   <ConfirmDialog
     open={revokingKey !== null}
@@ -427,7 +449,7 @@ function message(error: unknown, fallback: string) { return error instanceof Err
 
 function formatTemplateRestriction(key: ApiKeySummary, templates: WorkspaceTemplate[], t: ReturnType<typeof useI18n>["t"]): string {
   if (key.allowed_template_ids === null) return t("allTemplates");
-  if (key.allowed_template_ids.length === 0) return t("noTemplates");
+  if (key.allowed_template_ids.length === 0) return t("apiKeyNoTemplates");
   const names = new Map(templates.map((template) => [template.id, template.name]));
   return key.allowed_template_ids.map((id) => names.get(id) ?? id.slice(-8)).join(" · ");
 }

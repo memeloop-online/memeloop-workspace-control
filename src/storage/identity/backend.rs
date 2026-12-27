@@ -17,8 +17,15 @@ pub(super) async fn create_user_with_key_sqlite(
     user_id: Uuid,
     token_hash: &str,
     command: &UserWithKeyCommand<'_>,
+    commit: Option<crate::storage::create_commit::CreateCommit<'_>>,
 ) -> Result<(), StorageError> {
     let mut transaction = pool.begin().await?;
+    if let Some(commit) = &commit {
+        commit
+            .claim
+            .reserve_sqlite(&mut transaction, installation_id)
+            .await?;
+    }
     if let Some((organization_id, _)) = command.membership {
         ensure_organization_exists_sqlite(&mut transaction, installation_id, organization_id)
             .await?;
@@ -40,6 +47,9 @@ pub(super) async fn create_user_with_key_sqlite(
     )
     .await?;
     insert_optional_membership_sqlite(&mut transaction, installation_id, user_id, command).await?;
+    if let Some(commit) = commit {
+        commit.sqlite(&mut transaction, installation_id).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -50,8 +60,15 @@ pub(super) async fn create_user_with_key_postgres(
     user_id: Uuid,
     token_hash: &str,
     command: &UserWithKeyCommand<'_>,
+    commit: Option<crate::storage::create_commit::CreateCommit<'_>>,
 ) -> Result<(), StorageError> {
     let mut transaction = pool.begin().await?;
+    if let Some(commit) = &commit {
+        commit
+            .claim
+            .reserve_postgres(&mut transaction, installation_id)
+            .await?;
+    }
     if let Some((organization_id, _)) = command.membership {
         ensure_organization_exists_postgres(&mut transaction, installation_id, organization_id)
             .await?;
@@ -74,6 +91,9 @@ pub(super) async fn create_user_with_key_postgres(
     .await?;
     insert_optional_membership_postgres(&mut transaction, installation_id, user_id, command)
         .await?;
+    if let Some(commit) = commit {
+        commit.postgres(&mut transaction, installation_id).await?;
+    }
     transaction.commit().await?;
     Ok(())
 }
@@ -260,9 +280,15 @@ pub(super) async fn insert_organization_sqlite(
     .bind(now)
     .execute(&mut *connection)
     .await?;
-    sqlx::query("INSERT INTO organization_memberships (installation_id, organization_id, user_id, role, created_at) VALUES (?1, ?2, ?3, 'organization_admin', ?4)")
+    // The organization insert already holds SQLite's write lock.
+    let inserted = sqlx::query("INSERT INTO organization_memberships (installation_id, organization_id, user_id, role, created_at) \
+        SELECT installation_id, ?2, id, 'organization_admin', ?4 FROM users \
+        WHERE installation_id = ?1 AND id = ?3 AND disabled = 0")
         .bind(installation_id).bind(organization.id.to_string()).bind(owner_user_id.to_string())
         .bind(now).execute(&mut *connection).await?;
+    if inserted.rows_affected() == 0 {
+        return Err(StorageError::UserNotFound);
+    }
     Ok(())
 }
 
@@ -282,9 +308,15 @@ pub(super) async fn insert_organization_postgres(
     .bind(now)
     .execute(&mut *connection)
     .await?;
-    sqlx::query("INSERT INTO organization_memberships (installation_id, organization_id, user_id, role, created_at) VALUES ($1, $2, $3, 'organization_admin', $4)")
+    // A concurrent disable locks this row before enumerating admin memberships.
+    let inserted = sqlx::query("INSERT INTO organization_memberships (installation_id, organization_id, user_id, role, created_at) \
+        SELECT installation_id, $2, id, 'organization_admin', $4 FROM users \
+        WHERE installation_id = $1 AND id = $3 AND disabled = 0 FOR SHARE")
         .bind(installation_id).bind(organization.id.to_string()).bind(owner_user_id.to_string())
         .bind(now).execute(&mut *connection).await?;
+    if inserted.rows_affected() == 0 {
+        return Err(StorageError::UserNotFound);
+    }
     Ok(())
 }
 

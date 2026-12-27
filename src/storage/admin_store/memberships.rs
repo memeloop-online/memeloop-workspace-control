@@ -98,6 +98,7 @@ impl Database {
                         &mut tx,
                         installation_id.as_str(),
                         organization_id,
+                        user_id,
                     )
                     .await?;
                 }
@@ -116,6 +117,15 @@ impl Database {
                 installation_id,
             } => {
                 let mut tx = pool.begin().await?;
+                // Follow the disable path's user -> organization lock order. A
+                // promotion must not appear after it enumerates admin roles.
+                sqlx::query(
+                    "SELECT id FROM users WHERE installation_id = $1 AND id = $2 FOR SHARE",
+                )
+                .bind(installation_id.as_str())
+                .bind(user_id.to_string())
+                .execute(&mut *tx)
+                .await?;
                 lock_organization_membership_writes_postgres(
                     &mut tx,
                     installation_id.as_str(),
@@ -137,6 +147,7 @@ impl Database {
                         &mut tx,
                         installation_id.as_str(),
                         organization_id,
+                        user_id,
                     )
                     .await?;
                 }
@@ -178,6 +189,7 @@ impl Database {
                         &mut tx,
                         installation_id.as_str(),
                         organization_id,
+                        user_id,
                     )
                     .await?;
                 }
@@ -213,6 +225,7 @@ impl Database {
                         &mut tx,
                         installation_id.as_str(),
                         organization_id,
+                        user_id,
                     )
                     .await?;
                 }
@@ -233,6 +246,7 @@ async fn ensure_another_organization_admin_sqlite(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     installation_id: &str,
     organization_id: Uuid,
+    user_id: Uuid,
 ) -> Result<(), StorageError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
@@ -242,14 +256,16 @@ async fn ensure_another_organization_admin_sqlite(
           AND member_user.id = membership.user_id \
          WHERE membership.installation_id = ?1 \
            AND membership.organization_id = ?2 \
+           AND membership.user_id <> ?3 \
            AND membership.role = 'organization_admin' \
            AND member_user.disabled = 0",
     )
     .bind(installation_id)
     .bind(organization_id.to_string())
+    .bind(user_id.to_string())
     .fetch_one(&mut **tx)
     .await?;
-    if count <= 1 {
+    if count == 0 {
         return Err(StorageError::LastOrganizationAdmin);
     }
     Ok(())
@@ -259,6 +275,7 @@ async fn ensure_another_organization_admin_postgres(
     tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     installation_id: &str,
     organization_id: Uuid,
+    user_id: Uuid,
 ) -> Result<(), StorageError> {
     let count: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) \
@@ -268,14 +285,16 @@ async fn ensure_another_organization_admin_postgres(
           AND member_user.id = membership.user_id \
          WHERE membership.installation_id = $1 \
            AND membership.organization_id = $2 \
+           AND membership.user_id <> $3 \
            AND membership.role = 'organization_admin' \
            AND member_user.disabled = 0",
     )
     .bind(installation_id)
     .bind(organization_id.to_string())
+    .bind(user_id.to_string())
     .fetch_one(&mut **tx)
     .await?;
-    if count <= 1 {
+    if count == 0 {
         return Err(StorageError::LastOrganizationAdmin);
     }
     Ok(())

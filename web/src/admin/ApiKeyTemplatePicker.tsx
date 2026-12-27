@@ -18,7 +18,7 @@ interface Props {
   restricted: boolean;
   disabled?: boolean;
   translate: (key: MessageKey) => string;
-  onRestrictedChange: (restricted: boolean) => void;
+  onRestrictedChange?: (restricted: boolean) => void;
   onSelectedChange: (selected: string[]) => void;
 }
 
@@ -44,13 +44,12 @@ export function ApiKeyTemplatePicker({ templates, selected, restricted, disabled
     <Checkbox
       checked={restricted}
       label={translate("apiKeyRestrictTemplates")}
-      onChange={(_, data) => {
-        onRestrictedChange(Boolean(data.checked));
-        if (!data.checked) onSelectedChange([]);
-      }}
+      disabled={!onRestrictedChange}
+      onChange={(_, data) => onRestrictedChange?.(Boolean(data.checked))}
     />
     {restricted && <Field label={translate("templates")}>
       <div className={classes.picker}>
+        {selectedOptions.length === 0 && <Text>{translate("apiKeyNoTemplates")}</Text>}
         <Combobox
           multiselect
           selectedOptions={selectedOptions}

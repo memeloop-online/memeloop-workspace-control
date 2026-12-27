@@ -3,7 +3,7 @@ use std::sync::Arc;
 use axum::{
     Json,
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     response::Response,
 };
 use serde::{Deserialize, Serialize};
@@ -12,12 +12,12 @@ use uuid::Uuid;
 
 use crate::{
     auth::{ApiKeyScope, Permission, Role},
-    storage::{InitialUserCommand, UserPage, UserSummary},
+    storage::{CreateRequest, InitialUserCommand, UserPage, UserSummary},
 };
 
 use super::{
     ApiError, AppState, ErrorEnvelope,
-    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
+    idempotency::{IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, unix_timestamp},
     require_system_admin,
 };
 
@@ -138,59 +138,22 @@ pub(in crate::api) async fn create_user(
     let command = initial_user_command(&actor, &request, now)?;
     let request_hash = hash(&request)?;
     let scope = format!("{}:admin-create-user", actor.user_id);
-    if let Some(response) = reserve(&state, &scope, key, &request_hash, now).await? {
+    let mut creation = CreateRequest::new(
+        actor.user_id,
+        &scope,
+        key,
+        &request_hash,
+        now,
+        IDEMPOTENCY_TTL_SECONDS,
+    );
+    if let Some(response) = creation.replay(&state).await? {
         return Ok(response);
     }
-    let principal = match state
+    let result = state
         .database
-        .create_user_with_initial_key_and_membership(command)
-        .await
-    {
-        Ok(principal) => principal,
-        Err(error) => {
-            state
-                .database
-                .abandon_idempotency(&scope, key, &request_hash)
-                .await?;
-            return Err(error.into());
-        }
-    };
-    let membership_role = principal
-        .memberships
-        .first()
-        .map(|membership| membership.role);
-    let summary = UserSummary {
-        id: principal.user_id,
-        display_name: principal.display_name,
-        system_admin: principal.system_admin,
-        disabled: false,
-        created_at: now,
-        membership_role: Some(membership_role),
-    };
-    state
-        .database
-        .record_audit(
-            Some(actor.user_id),
-            None,
-            None,
-            "user.create",
-            serde_json::json!({"user_id": summary.id, "system_admin": summary.system_admin}),
-            now,
-        )
-        .await?;
-    let response_json = serde_json::to_string(&summary)
-        .map_err(|_| ApiError::BadRequest("response serialization failed"))?;
-    state
-        .database
-        .finish_idempotency(
-            &scope,
-            key,
-            &request_hash,
-            StatusCode::CREATED.as_u16(),
-            &response_json,
-        )
-        .await?;
-    json_response(StatusCode::CREATED, response_json)
+        .insert_initial_user(command, Some(&mut creation))
+        .await;
+    creation.response(&state, result).await
 }
 
 fn initial_user_command<'a>(
@@ -216,9 +179,7 @@ fn initial_user_command<'a>(
     {
         return Err(ApiError::Forbidden);
     }
-    // Validate before reserving the idempotency key so malformed requests don't
-    // leave a reservation behind. The storage path validates again atomically.
-    crate::storage::validate_api_key_policy(scopes.clone(), Some(expires_at), now)?;
+    // Storage checks freshness on creation only: a replay does not issue a new key.
     Ok(InitialUserCommand {
         display_name: &request.display_name,
         token: &request.token,

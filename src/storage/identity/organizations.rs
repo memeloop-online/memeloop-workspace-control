@@ -11,6 +11,15 @@ impl Database {
         command: CreateOrganization,
         now: i64,
     ) -> Result<Organization, StorageError> {
+        self.insert_organization(command, now, None).await
+    }
+
+    pub(crate) async fn insert_organization(
+        &self,
+        command: CreateOrganization,
+        now: i64,
+        request: Option<&mut crate::storage::CreateRequest<'_>>,
+    ) -> Result<Organization, StorageError> {
         let organization = Organization {
             id: Uuid::now_v7(),
             name: command.name.trim().to_owned(),
@@ -19,12 +28,29 @@ impl Database {
         if organization.name.is_empty() {
             return Err(StorageError::OrganizationNotFound);
         }
+        let commit = request
+            .map(|request| {
+                request.prepare(
+                    &organization,
+                    Some(organization.id),
+                    None,
+                    "organization.create",
+                    serde_json::json!({"name": organization.name}),
+                )
+            })
+            .transpose()?;
         match self {
             Self::Sqlite {
                 pool,
                 installation_id,
             } => {
                 let mut transaction = pool.begin().await?;
+                if let Some(commit) = &commit {
+                    commit
+                        .claim
+                        .reserve_sqlite(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 backend::insert_organization_sqlite(
                     &mut transaction,
                     installation_id.as_str(),
@@ -33,6 +59,11 @@ impl Database {
                     now,
                 )
                 .await?;
+                if let Some(commit) = commit {
+                    commit
+                        .sqlite(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 transaction.commit().await?;
             }
             Self::Postgres {
@@ -40,6 +71,12 @@ impl Database {
                 installation_id,
             } => {
                 let mut transaction = pool.begin().await?;
+                if let Some(commit) = &commit {
+                    commit
+                        .claim
+                        .reserve_postgres(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 backend::insert_organization_postgres(
                     &mut transaction,
                     installation_id.as_str(),
@@ -48,6 +85,11 @@ impl Database {
                     now,
                 )
                 .await?;
+                if let Some(commit) = commit {
+                    commit
+                        .postgres(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 transaction.commit().await?;
             }
         }
