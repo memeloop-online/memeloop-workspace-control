@@ -37,9 +37,17 @@ See [Workspaces](./workspaces.md) for the full lifecycle and
 
 ### Run the control plane locally
 
-For a **new local installation**, choose one binary. With the Linux amd64
-release archive, verify its checksum, extract it and run
-`mwc=./bin/memeloop-workspace-control` from the extracted directory.
+For a **new local installation**, choose one binary. For Linux amd64, download
+the archive and its `.sha256` companion from the same
+[release](https://github.com/memeloop-online/memeloop-workspace-control/releases).
+In a new directory containing only those downloads, run:
+
+```bash
+archive=(memeloop-workspace-control-v*-linux-amd64.tar.gz)
+sha256sum -c "${archive[0]}.sha256" && tar -xzf "${archive[0]}"
+mwc=./bin/memeloop-workspace-control
+```
+
 Alternatively, from the repository root with Node.js 24 and Rust 1.98,
 build the console **before** the Rust binary:
 
@@ -102,7 +110,17 @@ Set the chart's `oidc.origin`, `oidc.issuer`, `oidc.clientId`, and
 `oidc.clientSecretName`. The Secret key defaults to `client-secret`; change it
 with `oidc.clientSecretKey` if needed. Register
 `<origin>/api/v1/auth/oidc/callback` on the identity provider's confidential
-client.
+client. For a standalone binary, set `MWC_OIDC_ORIGIN`, `MWC_OIDC_ISSUER`,
+`MWC_OIDC_CLIENT_ID` and `MWC_OIDC_CLIENT_SECRET` (from a secret manager)
+before `serve`. Keep the database and installation ID used at bootstrap.
+The origin is the public HTTPS origin **without** a trailing slash; terminate
+TLS at a proxy forwarding to MWC. Copy the exact HTTPS issuer from discovery,
+including its trailing slash if present.
+
+The provider must advertise RS256 and S256 PKCE, with authorization, token
+and JWKS endpoints on the issuer's origin. Linking requests `openid` with
+`prompt=login` and `max_age=0`; return a fresh `auth_time` in the signed ID
+token. Linking does not start a session: sign in again after confirming.
 
 When OIDC is enabled, the web console requests the `mwc-session` scope at sign-in.
 Configure the provider to include two signed ID token claims for that scope:
@@ -129,7 +147,8 @@ Health endpoints:
 
 - `GET /livez` — process liveness.
 - `GET /readyz` — database connectivity check.
-- `GET /api/v1/system/info` — version and installation metadata.
+- `GET /api/v1/system/info` — API version, installation ID and database mode,
+  not the application release version.
 
 The local console alone cannot provision workspaces. For Kubernetes, supply
 `MWC_ENCRYPTION_KEY` (32 random bytes encoded as Base64) and a separate

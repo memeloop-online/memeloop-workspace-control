@@ -39,8 +39,12 @@ the milestone. Close the milestone with no open items.
    publishes the original archive, checksum and manifest after readback.
    Treat the published manifest as the set boundary, not any single tag.
 
-On matrix failure, rerun failed jobs: completed parts from the same run
-remain available and the new attempt gets its own candidate. GHCR cannot
+On matrix or first-install failure, rerun failed jobs. Completed parts from
+the same run remain available. The `candidate` job assembles the new attempt's
+`release-assets`, tests that archive and the digest-pinned Helm installation
+on disposable K3s, then attests, logs in and updates aliases. Installation
+failure stops publication; there is no separate install job to rerun. Use the
+successful attempt's `candidate-<sha>-<attempt>` for Stage. GHCR cannot
 atomically update six repositories. If promotion is interrupted, rerun the
 failed tag jobs with the same pin. Matching tags are skipped, conflicting
 digests stop promotion before writes. Draft uploads resume without replacing

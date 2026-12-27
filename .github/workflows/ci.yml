@@ -141,6 +141,9 @@ jobs:
         env:
           MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
           MWC_COLD_START_FIXTURE_DIR: ${{ runner.temp }}/mwc-cold-start-fixtures
+      - name: First administrator and real OIDC callback in Chromium
+        timeout-minutes: 4
+        run: node web/e2e/first-install.mjs target/debug/memeloop-workspace-control
       - name: Verify administrator credential configuration against a real local backend
         timeout-minutes: 15
         run: |
@@ -779,6 +782,9 @@ jobs:
           merge-multiple: true
           path: parts
       - run: python3 scripts/release/artifacts.py assemble
+      - name: Verify this attempt's archive and Helm installation before registry login
+        timeout-minutes: 12
+        run: bash tests/first-install.sh
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: release-assets/manifest.json

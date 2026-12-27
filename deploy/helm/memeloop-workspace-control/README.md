@@ -40,14 +40,17 @@ secrets:
 
 workspace:
   storageClassName: longhorn
-  ttydImage: ghcr.io/example/ttyd@sha256:<verified-digest>
+  scratchStorageClassName: longhorn
+  ttydImage: ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:<verified-ttyd-digest>
   buildkitImage: moby/buildkit@sha256:<verified-digest>
 
 jumpHost:
   enabled: false
 ```
 
-The optional `workspace.buildkitImage` must use the rootless Moby BuildKit
+Use existing StorageClasses for Home and scratch (the default scratch class
+`mwc-local-scratch` is not created by this chart). Set `sqlite.storageClassName`
+if the cluster has no default class. The optional `workspace.buildkitImage` must use the rootless Moby BuildKit
 image layout, including `/usr/bin/rootlesskit`, `buildkitd`, and `buildctl`.
 
 Install or update the release:
@@ -74,6 +77,7 @@ Use the actual `installationId` and a ready control-plane Pod from that
 installation. The names below match the SQLite example above.
 
 ```bash
+kubectl -n memeloop-workspace-control rollout status statefulset/mwc-example
 read -rs -p 'Initial administrator API key: ' initial_key
 printf '\n'
 printf '%s\n' "$initial_key" | kubectl -n memeloop-workspace-control exec -i \
@@ -91,7 +95,8 @@ After the CLI confirms creation, sign in according to the installation:
 - **Without OIDC**, use the saved API key at the console. For local access,
   run `kubectl -n memeloop-workspace-control port-forward svc/mwc-example 8080:8080`
   and open `http://127.0.0.1:8080/`.
-- **With OIDC**, open `oidc.origin` and choose **Sign in with single sign-on**.
+- **With OIDC**, [configure the callback, scopes and required claims](../../../docs/quickstart.md#enable-single-sign-on),
+  open `oidc.origin` and choose **Sign in with single sign-on**.
   If the identity is not linked, choose **Link single sign-on**, confirm with
   the saved administrator key, then sign in again with SSO. The key still
   authenticates API requests, but cannot sign you into the console directly.
