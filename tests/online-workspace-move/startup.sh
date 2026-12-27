@@ -3,6 +3,11 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+database=${MWC_CI_STARTUP_DATABASE:-sqlite}
+case "$database" in
+  sqlite|postgres) ;;
+  *) echo "Unknown startup database" >&2; exit 1 ;;
+esac
 umask 077
 lab=${RUNNER_TEMP:?}/online-move
 data=$lab/startup
@@ -86,7 +91,8 @@ fi
 
 pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" --arg runner "$runner" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+  --arg database "$database" \
+  '{event:"profile",database:$database,source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 for target in "${nodes[@]}"; do
   k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
@@ -155,7 +161,25 @@ if ! k --kubeconfig "$data/controller.kubeconfig" --request-timeout=10s \
 fi
 
 export MWC_INSTALLATION_ID=$installation MWC_INSTANCE_ID=$installation
-export MWC_DATABASE_URL="sqlite://$data/ci.sqlite?mode=rwc"
+if [[ $database == postgres ]]; then
+  # Same PostgreSQL 17 fixture as CI, on a private, dynamically assigned port.
+  set +x
+  password=$(openssl rand -hex 32)
+  pg=$(POSTGRES_PASSWORD="$password" docker run --rm -d -p 127.0.0.1::5432 \
+    -e POSTGRES_DB=mwc_test -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD postgres:17-bookworm)
+  stop_postgres() { docker rm -f "$pg" >/dev/null || true; }
+  trap stop_postgres EXIT
+  if ! timeout 60 docker exec "$pg" sh -ec \
+    'until pg_isready -q -h 127.0.0.1 -U postgres -d mwc_test; do sleep 1; done'; then
+    not_started postgres_not_ready
+    exit 1
+  fi
+  pg_address=$(docker port "$pg" 5432/tcp)
+  export MWC_DATABASE_URL="postgresql://postgres:$password@$pg_address/mwc_test"
+  unset password
+else
+  export MWC_DATABASE_URL="sqlite://$data/ci.sqlite?mode=rwc"
+fi
 export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
 export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
 export MWC_STORAGE_CLASS_NAME=$home_class MWC_SCRATCH_STORAGE_CLASS_NAME=$tmp_class
@@ -189,6 +213,7 @@ finish_controller() {
     cleanup_wave "$active_wave" "$active_count" || true
   fi
   kill "$controller" 2>/dev/null || true
+  if [[ $database == postgres ]]; then stop_postgres; fi
   # Join only on privately recorded POST clocks and workspace IDs. Neither the
   # clocks, IDs, nor raw controller log go into the uploaded projection.
   for clock_file in "$data"/*/observation-clock; do
@@ -247,7 +272,35 @@ template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
     pod_requests:{cpu_millis:500,memory_mib:256},storage_policy:{temporary_storage_gib:0}}}|tojson)}')" | jq -er '.id')
 ssh-keygen -q -t ed25519 -N '' -f "$data/client"
 mkdir "$data/created"
-python3 "$reporter" observe "$data" ||
+pg_sql() { docker exec -i "$pg" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d mwc_test; }
+observe_queue() {
+  if [[ $database == sqlite ]]; then
+    python3 "$reporter" observe "$data"
+    return
+  fi
+  # Match the reporter's first pending insert and first claim, using database time.
+  pg_sql <<'SQL'
+BEGIN;
+CREATE TABLE ci_queue (workspace text PRIMARY KEY, job text, inserted timestamptz, claimed timestamptz);
+CREATE FUNCTION ci_observe() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' AND NEW.status = 'pending' THEN
+    INSERT INTO ci_queue VALUES (NEW.workspace_id, NEW.id, clock_timestamp(), NULL)
+      ON CONFLICT DO NOTHING;
+  ELSIF TG_OP = 'UPDATE' AND NEW.status = 'running' THEN
+    UPDATE ci_queue SET claimed = clock_timestamp()
+      WHERE workspace = NEW.workspace_id AND job = NEW.id AND claimed IS NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER ci_watch AFTER INSERT OR UPDATE OF status ON jobs
+  FOR EACH ROW WHEN (NEW.kind = 'reconcile_workspace' AND NEW.workspace_id IS NOT NULL)
+  EXECUTE FUNCTION ci_observe();
+COMMIT;
+SQL
+}
+observe_queue ||
   printf '%s\n' '{"event":"queue_observation_unavailable"}' >> "$evidence/profile.jsonl"
 
 sample() {
@@ -509,9 +562,37 @@ cleanup_sample() {
   return 1
 }
 
+# Private, report-only projection for startup_report.py's recover and report
+# commands. The controller and all MWC CLI calls continue to use PostgreSQL.
+project_postgres() {
+  pg_sql <<'SQL' > "$data/pg-report.jsonl" || return 1
+SELECT json_build_array(id, short_id, installation_id, organization_id, owner_id, name, template_id)
+  FROM workspaces WHERE installation_id = 'online-startup-ci';
+SELECT to_regclass('ci_queue') IS NOT NULL AS observed \gset
+\if :observed
+SELECT json_build_array(workspace, extract(epoch FROM inserted)/86400, extract(epoch FROM claimed)/86400)
+  FROM ci_queue;
+\endif
+SQL
+  python3 -c '
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE IF NOT EXISTS workspaces (id PRIMARY KEY, short_id, installation_id, organization_id, owner_id, name, template_id)")
+    db.execute("CREATE TABLE IF NOT EXISTS ci_queue (workspace PRIMARY KEY, inserted, claimed)")
+    for row in map(json.loads, sys.stdin):
+        if len(row) == 7:
+            db.execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?,?,?,?,?)", row)
+        else:
+            db.execute("INSERT OR REPLACE INTO ci_queue VALUES (?,?,?)", row)
+' "$data/ci.sqlite" < "$data/pg-report.jsonl"
+}
+
 cleanup_wave() {
   local wave=$1 count=$2 i pid failed=0
   local -a cleaners=()
+  if [[ $database == postgres ]]; then
+    project_postgres || printf '%s\n' '{"event":"postgres_projection_unavailable"}' >> "$evidence/profile.jsonl"
+  fi
   for ((i=1; i<=count; i++)); do cleanup_sample "$wave" "$i" & cleaners+=("$!"); done
   for pid in "${cleaners[@]}"; do wait "$pid" || failed=1; done
   return "$failed"
