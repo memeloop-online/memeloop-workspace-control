@@ -118,6 +118,7 @@ jobs:
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
             --network none \
             -v "$PWD/src/kubernetes/storage_shrink/preflight.sh:/runtime-preflight.sh:ro" \
+            -v "$PWD/src/kubernetes/storage_shrink/inventory.sh:/runtime-inventory.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/measure.sh:/runtime-measure.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/copy.sh:/runtime-copy.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/verify.sh:/runtime-verify.sh:ro" \
@@ -704,6 +705,7 @@ jobs:
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
             --network none \
             -v "$PWD/src/kubernetes/storage_shrink/preflight.sh:/runtime-preflight.sh:ro" \
+            -v "$PWD/src/kubernetes/storage_shrink/inventory.sh:/runtime-inventory.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/measure.sh:/runtime-measure.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/copy.sh:/runtime-copy.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/verify.sh:/runtime-verify.sh:ro" \

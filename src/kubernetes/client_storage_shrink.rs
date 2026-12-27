@@ -166,11 +166,21 @@ impl ShrinkPodStage {
         }
     }
     fn script(self) -> &'static str {
+        // Helpers receive a single bash -c argument, including on older images.
+        macro_rules! with_inventory {
+            ($stage:literal) => {
+                concat!(
+                    include_str!("storage_shrink/inventory.sh"),
+                    "\n",
+                    include_str!($stage)
+                )
+            };
+        }
         match self {
             Self::Preflight => include_str!("storage_shrink/preflight.sh"),
-            Self::Measure => include_str!("storage_shrink/measure.sh"),
-            Self::Copy => include_str!("storage_shrink/copy.sh"),
-            Self::Verify => include_str!("storage_shrink/verify.sh"),
+            Self::Measure => with_inventory!("storage_shrink/measure.sh"),
+            Self::Copy => with_inventory!("storage_shrink/copy.sh"),
+            Self::Verify => with_inventory!("storage_shrink/verify.sh"),
             Self::PrepareLayout | Self::RestoreLayout => {
                 include_str!("storage_shrink/scratch_layout.py")
             }
