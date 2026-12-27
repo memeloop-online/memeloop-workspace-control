@@ -1,0 +1,26 @@
+name: Encrypted control-plane recovery
+
+on:
+  pull_request:
+    paths:
+      - 'scripts/backup/**'
+      - '.github/workflows/backup-recovery.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  recovery:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Install the offline recovery toolchain
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y age sqlite3 postgresql postgresql-client
+          pg_config --bindir >> "$GITHUB_PATH"
+      - name: Recover both databases on disposable storage
+        run: bash scripts/backup/ci.sh
