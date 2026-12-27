@@ -18,6 +18,7 @@ use std::{sync::Arc, time::Duration};
 fn handler(db: &Database, uid: Option<&'static str>) -> WorkspaceReconcileHandler {
     let builder = ResourceBuilder {
         installation_id: "storage-shrink-test".parse().unwrap(),
+        gpu_by_node: Default::default(),
         ttyd_image: "example/ttyd:1".into(),
         buildkit_image: "moby/buildkit:test".into(),
         ttyd_mtls: None,
