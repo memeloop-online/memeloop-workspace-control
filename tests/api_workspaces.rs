@@ -660,19 +660,19 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
 }
 
 #[tokio::test]
-async fn legacy_template_put_preserves_implicit_scratch_and_checks_the_original_yaml() {
+async fn template_put_preserves_implicit_scratch_and_checks_the_original_yaml() {
     let (app, db, admin) = test_app().await;
-    let payload = creation_capacity::scope_payload(&db, admin, "legacy", 1).await;
+    let payload = creation_capacity::scope_payload(&db, admin, "implicit", 1).await;
     let id: Uuid = serde_json::from_value(payload["template_id"].clone()).unwrap();
     let template = db.get_workspace_template(id).await.unwrap();
     // Reproduce the original YAML of a pre-single-volume row in the in-memory fixture.
-    let legacy = template.yaml.replace("    temporary_storage_gib: 10\n", "");
-    assert!(!legacy.contains("temporary_storage_gib"));
+    let original = template.yaml.replace("    temporary_storage_gib: 10\n", "");
+    assert!(!original.contains("temporary_storage_gib"));
     let Database::Sqlite { pool, .. } = &db else {
         unreachable!()
     };
     sqlx::query("UPDATE workspace_templates SET template_yaml = ? WHERE id = ?")
-        .bind(&legacy)
+        .bind(&original)
         .bind(id.to_string())
         .execute(pool)
         .await
@@ -686,13 +686,13 @@ async fn legacy_template_put_preserves_implicit_scratch_and_checks_the_original_
             Some(json!({"expected_yaml": expected, "yaml": yaml})),
         ))
     };
-    let renamed = legacy.replace("Acceptance template", "Renamed");
-    let (status, bytes) = body(put("rename", &legacy, &renamed).await.unwrap()).await;
+    let renamed = original.replace("Acceptance template", "Renamed");
+    let (status, bytes) = body(put("rename", &original, &renamed).await.unwrap()).await;
     assert_eq!(status, StatusCode::OK);
     let saved: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(saved["yaml"], renamed);
     assert_eq!(saved["storage_policy"]["temporary_storage_gib"], 10);
-    let (status, bytes) = body(put("stale", &legacy, &legacy).await.unwrap()).await;
+    let (status, bytes) = body(put("stale", &original, &original).await.unwrap()).await;
     assert_eq!(status, StatusCode::CONFLICT);
     let conflict: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(conflict["error"]["code"], "template_update_conflict");

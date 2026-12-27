@@ -229,7 +229,7 @@ impl WorkspaceTemplateDocument {
         Ok(document)
     }
 
-    /// An unchanged legacy omission keeps its stored meaning. The conditional
+    /// An unchanged omission keeps its stored meaning. The conditional
     /// UPDATE still checks the exact expected YAML before accepting that baseline.
     pub(crate) fn for_catalog_write(
         yaml: String,

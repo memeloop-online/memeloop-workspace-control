@@ -75,12 +75,12 @@ spec:
 "#;
     for policy in ["", "  storage_policy: {use_longhorn: true}\n"] {
         let yaml = format!("{base}{policy}");
-        let legacy = WorkspaceTemplateDocument::parse_catalog(&yaml).unwrap();
-        assert_eq!(legacy.spec.storage_policy.temporary_storage_gib, 10);
+        let original = WorkspaceTemplateDocument::parse_catalog(&yaml).unwrap();
+        assert_eq!(original.spec.storage_policy.temporary_storage_gib, 10);
         let image_edit = yaml.replace("workspace:1", "workspace:2");
         let (edited, stored) =
             WorkspaceTemplateDocument::for_catalog_write(image_edit.clone(), Some(&yaml)).unwrap();
-        assert_eq!(edited.spec.storage_policy, legacy.spec.storage_policy);
+        assert_eq!(edited.spec.storage_policy, original.spec.storage_policy);
         assert_eq!(stored, image_edit);
         let (new, saved) = WorkspaceTemplateDocument::for_catalog_write(yaml, None).unwrap();
         assert_eq!(new.spec.resources.disk_gib, 20);

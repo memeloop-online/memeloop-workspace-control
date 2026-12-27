@@ -65,7 +65,7 @@ test("new YAML uses the entered total; persisted omissions retain the API's effe
   }
 });
 
-test("only unchanged legacy disk omissions inherit the original capacity on replacement", () => {
+test("only unchanged disk omissions inherit the original capacity on replacement", () => {
   const explicit = templateDraftToYaml({ ...emptyTemplateDraft(), name: "old", disk: "20" });
   const yaml = explicit.replace("    temporary_storage_gib: 0\n", "");
   const original = { yaml, storage_policy: { temporary_storage_gib: 10, use_longhorn: false } };
