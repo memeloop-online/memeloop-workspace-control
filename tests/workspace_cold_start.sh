@@ -253,7 +253,8 @@ EOF
   fi
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     rmdir /var/lib/mwc/build-scratch/cargo-target
-    rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
+    # Bootstrap clears both scratch targets on restart. Leave no probe inode to free.
+    rm /var/lib/mwc/codex-scratch/tmp/write-check /var/lib/mwc/codex-scratch/dot-tmp/write-check
     rmdir /var/lib/mwc/codex-scratch/dot-tmp
     mkdir /tmp/inode-fill
   '
@@ -325,18 +326,19 @@ EOF
   # Release blocks, but not the inode. An existing file is writable while a
   # new file still fails with ENOSPC. Recover through SSH as the workspace user.
   # shellcheck disable=SC2016
-  reconnect 'set -e
+  reconnect 'set -ex
     test "$(df --output=avail /tmp | tail -1)" -eq 0
     printf x > /run/lock/capacity-fill
     test "$(df --output=avail /tmp | tail -1)" -gt 0
     test "$(df --output=iavail /tmp | tail -1)" -eq 0
     if message=$(LC_ALL=C touch /tmp/tmp-capacity-recovered 2>&1); then exit 1; fi
     printf "%s\n" "$message" | grep -F "No space left on device"
+    set +x
     rm /tmp/inode-fill/[0-9]*
     rmdir /tmp/inode-fill
     rm /run/lock/capacity-fill'
   # shellcheck disable=SC2016
-  reconnect 'set -e
+  reconnect 'set -ex
     test "$(df --output=iavail /tmp | tail -1)" -gt 0
     printf "%s\n" recovered > /tmp/tmp-capacity-recovered
     test "$(cat /var/tmp/tmp-capacity-recovered)" = recovered
