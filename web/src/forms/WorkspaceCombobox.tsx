@@ -131,9 +131,11 @@ export function WorkspaceCombobox({ items, loadItems, selectedId, onChange }: Pr
           setQuery(event.currentTarget.value);
           setOpen(true);
         }}
-        onOptionSelect={(_, data) => {
+        onOptionSelect={(event, data) => {
           if (!data.optionValue) {
-            clear();
+            // Fluent also reports an empty selection while typing an unmatched
+            // search. Only the explicit clear control changes the target here.
+            if (!(event.target instanceof HTMLInputElement)) clear();
             return;
           }
           const item = sourceItems.find((candidate) => candidate.workspace.id === data.optionValue);
