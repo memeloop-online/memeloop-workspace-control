@@ -247,26 +247,15 @@ async fn fetch_kubernetes_runtime(
     let pods = Api::<Pod>::namespaced(client.clone(), WORKSPACE_NAMESPACE);
     let pvcs = Api::<PersistentVolumeClaim>::namespaced(client.clone(), WORKSPACE_NAMESPACE);
     let params = ListParams::default().labels(selector);
-    let (pod_list, pvc_list) =
-        tokio::try_join!(pods.list(&params), pvcs.list(&params)).map_err(ApiError::Kubernetes)?;
-    let bound_homes = futures::future::try_join_all(workspaces.iter().filter_map(|workspace| {
-        let client = &client;
-        let claims = &pvc_list.items;
-        workspace
-            .home_volume_binding
-            .as_ref()
-            .map(|binding| async move {
-                Ok::<_, ApiError>((
-                    workspace.id,
-                    details::bound_home_identity(client, claims, binding).await?,
-                ))
-            })
-    }))
-    .await?;
-    let mut storage_pvcs = index_storage_pvcs(&pvc_list.items, workspaces);
-    for (id, identity) in bound_homes {
-        storage_pvcs.entry(id).or_default().persistent = identity;
-    }
+    let (pod_list, pvc_list) = tokio::join!(
+        pods.list(&params),
+        details::optional_pvc_read(pvcs.list(&params))
+    );
+    let pod_list = pod_list.map_err(ApiError::Kubernetes)?;
+    let storage_pvcs = match pvc_list {
+        Some(list) => resolve_storage_pvcs(&client, &list.items, workspaces).await,
+        None => WorkspaceStoragePvcMap::new(),
+    };
     let now = unix_timestamp();
     let metrics = workspaces
         .iter()
@@ -289,6 +278,30 @@ async fn fetch_kubernetes_runtime(
         scratch_backings,
         metrics,
     })
+}
+
+async fn resolve_storage_pvcs(
+    client: &Client,
+    claims: &[PersistentVolumeClaim],
+    workspaces: &[Workspace],
+) -> WorkspaceStoragePvcMap {
+    let bound_homes = futures::future::join_all(workspaces.iter().filter_map(|workspace| {
+        workspace
+            .home_volume_binding
+            .as_ref()
+            .map(|binding| async move {
+                (
+                    workspace.id,
+                    details::bound_home_identity(client, claims, binding).await,
+                )
+            })
+    }))
+    .await;
+    let mut storage_pvcs = index_storage_pvcs(claims, workspaces);
+    for (id, identity) in bound_homes {
+        storage_pvcs.entry(id).or_default().persistent = identity;
+    }
+    storage_pvcs
 }
 
 fn ssh_pod_uid(pod: &Pod) -> Option<(Uuid, String)> {

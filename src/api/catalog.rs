@@ -12,14 +12,16 @@ use uuid::Uuid;
 
 use crate::{
     auth::Permission,
-    storage::{CreateWorkspaceTemplate, ImagePolicy, WorkspaceTemplate},
+    storage::{CreateRequest, CreateWorkspaceTemplate, ImagePolicy, WorkspaceTemplate},
     templates::WorkspaceTemplateDocument,
 };
 
 use super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
+    idempotency::{
+        IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, reserve, unix_timestamp,
+    },
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
@@ -127,42 +129,32 @@ pub(super) async fn create_template(
     if (document.spec.cluster_access || document.spec.prepull_image) && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
-    state.check_workspace_cluster_access(document.spec.cluster_access)?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&command)?;
     let scope = format!("{}:create-template", actor.user_id);
     let now = unix_timestamp()?;
-    if let Some(response) = reserve(&state, &scope, key, &request_hash, now).await? {
-        return Ok(response);
-    }
-    let template = match state
-        .database
-        .create_workspace_template(
-            command,
-            actor.may_manage_system() && state.workspace_cluster_access,
-            now,
-        )
-        .await
-    {
-        Ok(template) => template,
-        Err(error) => {
-            state
-                .database
-                .abandon_idempotency(&scope, key, &request_hash)
-                .await?;
-            return Err(error.into());
-        }
-    };
-    state.database.record_audit(Some(actor.user_id), template.organization_id, None, "template.create", serde_json::json!({"template_id": template.id, "name": template.name, "image": template.template.image}), now).await?;
-    finish(
-        &state,
+    let mut creation = CreateRequest::new(
+        actor.user_id,
         &scope,
         key,
         &request_hash,
-        StatusCode::CREATED,
-        &template,
-    )
-    .await
+        now,
+        IDEMPOTENCY_TTL_SECONDS,
+    );
+    if let Some(response) = creation.replay(&state).await? {
+        return Ok(response);
+    }
+    state.check_workspace_cluster_access(document.spec.cluster_access)?;
+    let result = state
+        .database
+        .insert_workspace_template(
+            command,
+            actor.may_manage_system() && state.workspace_cluster_access,
+            now,
+            Some(&mut creation),
+        )
+        .await;
+    creation.response(&state, result).await
 }
 
 #[utoipa::path(put, path = "/api/v1/templates/{template_id}", request_body = ReplaceTemplateRequest, params(("template_id" = Uuid, Path), ("Idempotency-Key" = String, Header)), responses((status = 200, body = WorkspaceTemplate), (status = 403, body = super::ErrorEnvelope), (status = 409, body = super::ErrorEnvelope), (status = 422, body = super::ErrorEnvelope)))]
