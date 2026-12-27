@@ -98,6 +98,32 @@ for (const rendered of [noMappings, namespaced]) {
   assert.doesNotMatch(JSON.stringify(rendered), /MWC_WORKSPACE_PORT_API|workspace-ports|\b8082\b|tokenreviews/);
 }
 
+const fallback = "workspace.scratchFallback.storageClassName=alternate,workspace.scratchFallback.capacityNamespace=topolvm-system";
+const helper = `workspace.storageShrink.helperImage=helper@sha256:${"a".repeat(64)},workspace.storageShrink.xattrPolicy=posix-user`;
+const helperWithSnat = `${helper},workspace.storageShrink.sourceNodeSnat=true`;
+const fallbackOnly = renderPublic(fallback);
+function nodeVerbs(rendered: ReturnType<typeof renderPublic>) {
+  return rendered.filter((doc) => doc.kind === "ClusterRole" && doc.metadata.name === controller)
+    .flatMap((doc) => doc.rules).filter((rule) => rule.resources.includes("nodes"))
+    .flatMap((rule) => rule.verbs).sort();
+}
+assert.deepEqual(nodeVerbs(namespaced), []);
+assert.throws(() => renderPublic(`serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,${fallback}`),
+  /workspace\.scratchFallback requires cluster RBAC/);
+assert.deepEqual(nodeVerbs(noMappings), []);
+assert.deepEqual(nodeVerbs(fallbackOnly), ["get", "list"]);
+assert.deepEqual(nodeVerbs(renderPublic(helper)), ["list"]);
+assert.deepEqual(nodeVerbs(renderPublic(helperWithSnat)), ["get", "list"]);
+assert.deepEqual(nodeVerbs(renderPublic(`${helperWithSnat},${fallback}`)), ["get", "list"]);
+const capacityRoles = fallbackOnly.filter((doc) => ["Role", "ClusterRole"].includes(doc.kind)
+  && doc.rules.some((rule) => rule.resources.includes("csistoragecapacities")));
+assert.equal(capacityRoles.length, 1);
+assert.equal(capacityRoles[0].kind, "Role");
+assert.equal(capacityRoles[0].metadata.namespace, "topolvm-system");
+assert.deepEqual(capacityRoles[0].rules, [{
+  apiGroups: ["storage.k8s.io"], resources: ["csistoragecapacities"], verbs: ["list"],
+}]);
+
 const basePolicy = noMappings.find((doc) => doc.kind === "NetworkPolicy").spec;
 for (const [rendered, baseline] of [
   [enabled, noMappings],
