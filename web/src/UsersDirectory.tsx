@@ -55,7 +55,7 @@ export interface UsersDirectoryProps {
   canEditQuota: boolean;
   refreshVersion: number;
   onError: (message: string) => void;
-  onEditQuota: (userId: string) => void;
+  onEditQuota: (user: UserSummary) => void;
 }
 
 export function UsersDirectory({ api, organizationId, principal, canListUsers, canManageUsers, canEditMembership, canEditQuota, refreshVersion, onError, onEditQuota }: UsersDirectoryProps) {
@@ -405,12 +405,12 @@ function UserApiKeysPanel({ api, organizationId, principal, userId, isCurrentUse
   </>;
 }
 
-function userColumns({ t, styles, canManageUsers, canEditMembership, canEditQuota, canManageApiKeys, canManageOtherApiKeys, principal, openUser, openApiKeys, onEditQuota }: { t: ReturnType<typeof useI18n>["t"]; styles: ReturnType<typeof useAdminStyles>; canManageUsers: boolean; canEditMembership: boolean; canEditQuota: boolean; canManageApiKeys: boolean; canManageOtherApiKeys: boolean; principal: Principal; openUser: (user: DirectoryItem) => void; openApiKeys: (user: DirectoryItem) => void; onEditQuota: (userId: string) => void }): TableColumnDefinition<DirectoryItem>[] {
+function userColumns({ t, styles, canManageUsers, canEditMembership, canEditQuota, canManageApiKeys, canManageOtherApiKeys, principal, openUser, openApiKeys, onEditQuota }: { t: ReturnType<typeof useI18n>["t"]; styles: ReturnType<typeof useAdminStyles>; canManageUsers: boolean; canEditMembership: boolean; canEditQuota: boolean; canManageApiKeys: boolean; canManageOtherApiKeys: boolean; principal: Principal; openUser: (user: DirectoryItem) => void; openApiKeys: (user: DirectoryItem) => void; onEditQuota: (user: UserSummary) => void }): TableColumnDefinition<DirectoryItem>[] {
   return [
     { columnId: "user", compare: (a, b) => a.display_name.localeCompare(b.display_name), renderHeaderCell: () => t("user"), renderCell: (item) => <div className={styles.stack}><Text weight="semibold">{item.display_name}</Text><Text size={200}>{item.id}</Text></div> },
     { columnId: "role", compare: (a, b) => String(a.membershipRole).localeCompare(String(b.membershipRole)), renderHeaderCell: () => t("role"), renderCell: (item) => item.membershipRole === "organization_admin" ? t("roleOrganizationAdmin") : item.membershipRole === "member" ? t("roleMember") : t("notEnabled") },
     { columnId: "status", compare: (a, b) => Number(a.disabled) - Number(b.disabled), renderHeaderCell: () => t("workspaceState"), renderCell: (item) => item.disabled ? t("userStatusDisabled") : t("userStatusActive") },
-    { columnId: "actions", compare: () => 0, renderHeaderCell: () => t("actions"), renderCell: (item) => <div className={styles.actions}>{(canManageUsers || canEditMembership && item.membershipRole !== null) && <Button icon={<EditRegular />} onClick={() => openUser(item)}>{t("editUser")}</Button>}{canManageApiKeys && (canManageOtherApiKeys || item.id === principal.user_id) && <Button icon={<KeyRegular />} onClick={() => openApiKeys(item)}>{t("userApiCredentials")}</Button>}{canEditQuota && <Button onClick={() => onEditQuota(item.id)}>{t("editUserQuota")}</Button>}</div> },
+    { columnId: "actions", compare: () => 0, renderHeaderCell: () => t("actions"), renderCell: (item) => <div className={styles.actions}>{(canManageUsers || canEditMembership && item.membershipRole !== null) && <Button icon={<EditRegular />} onClick={() => openUser(item)}>{t("editUser")}</Button>}{canManageApiKeys && (canManageOtherApiKeys || item.id === principal.user_id) && <Button icon={<KeyRegular />} onClick={() => openApiKeys(item)}>{t("userApiCredentials")}</Button>}{canEditQuota && <Button onClick={() => onEditQuota(item)}>{t("editUserQuota")}</Button>}</div> },
   ];
 }
 

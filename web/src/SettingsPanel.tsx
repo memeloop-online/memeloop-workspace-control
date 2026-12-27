@@ -209,7 +209,15 @@ export function SettingsPanel({
           onOrganizationChange={onOrganizationChange}
         /></section>}
       </div>
-      {adminSections.length > 0 && <AdminPanel api={api} principal={principal} organizationId={organizationId} onError={onError} onOrganizationsChanged={onOrganizationsChanged} visibleSections={adminSections} embedded />}
+      {adminSections.length > 0 && <AdminPanel
+        api={api}
+        principal={principal}
+        organizationId={organizationId}
+        currentOrganization={organizations.find((organization) => organization.id === organizationId)}
+        onError={onError}
+        onOrganizationsChanged={onOrganizationsChanged}
+        visibleSections={adminSections}
+      />}
       </div>
     </Page>;
 }

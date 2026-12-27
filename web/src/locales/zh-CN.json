@@ -366,6 +366,7 @@
   "identityQuota": "身份与额度",
   "user": "用户",
   "orgQuota": "组织额度",
+  "quotaLoadFailed": "组织额度加载失败。",
   "notEnabled": "未启用",
   "editQuota": "设置额度",
   "saveQuota": "保存额度",

@@ -366,6 +366,7 @@
   "identityQuota": "Identity and quota",
   "user": "User",
   "orgQuota": "Organization quota",
+  "quotaLoadFailed": "Could not load the organization quota.",
   "notEnabled": "Not enabled",
   "editQuota": "Edit quota",
   "saveQuota": "Save quota",

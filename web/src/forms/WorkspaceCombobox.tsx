@@ -47,10 +47,9 @@ export function WorkspaceCombobox({ items, loadItems, selectedId, onChange }: Pr
   const styles = useStyles();
   const requestIdRef = useRef(0);
   const knownSelectedRef = useRef<WorkspaceResponse | null>(null);
-  const restoreSelectionRef = useRef<WorkspaceResponse | null>(null);
-  const editingRef = useRef(false);
   const [remoteItems, setRemoteItems] = useState<WorkspaceResponse[]>([]);
-  const [query, setQuery] = useState("");
+  // Search text is not a selection. Closing an unfinished search reveals the committed label.
+  const [query, setQuery] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   const [loading, setLoading] = useState(false);
   const [loadError, setLoadError] = useState(false);
@@ -62,22 +61,15 @@ export function WorkspaceCombobox({ items, loadItems, selectedId, onChange }: Pr
     return mergeWorkspaces(items, remoteItems, selected ? [selected] : []);
   }, [items, remoteItems, selectedId]);
   const selected = sourceItems.find((item) => item.workspace.id === selectedId);
+  const selectedLabel = selected ? workspaceLabel(selected) : "";
   const matches = useMemo(
-    () => filterWorkspaces(sourceItems, editingRef.current ? query : "").slice(0, 30),
+    () => filterWorkspaces(sourceItems, query ?? "").slice(0, 30),
     [sourceItems, query],
   );
 
   useEffect(() => {
-    if (selected) {
-      knownSelectedRef.current = selected;
-      if (!editingRef.current) setQuery(workspaceLabel(selected));
-      return;
-    }
-    if (!selectedId && !editingRef.current) {
-      knownSelectedRef.current = null;
-      setQuery("");
-    }
-  }, [selected, selectedId]);
+    knownSelectedRef.current = selected ?? null;
+  }, [selected]);
 
   useEffect(() => {
     if (!open || !loadItems) return;
@@ -86,7 +78,7 @@ export function WorkspaceCombobox({ items, loadItems, selectedId, onChange }: Pr
     const timer = window.setTimeout(() => {
       setLoading(true);
       setLoadError(false);
-      loadItems(editingRef.current ? query.trim() : "")
+      loadItems(query?.trim() ?? "")
         .then((next) => {
           if (cancelled || requestIdRef.current !== requestId) return;
           setRemoteItems(next);
@@ -105,65 +97,40 @@ export function WorkspaceCombobox({ items, loadItems, selectedId, onChange }: Pr
   }, [loadItems, open, query]);
 
   function choose(item: WorkspaceResponse) {
-    editingRef.current = false;
-    restoreSelectionRef.current = null;
     knownSelectedRef.current = item;
-    setQuery(workspaceLabel(item));
+    setQuery(null);
     setOpen(false);
     onChange(item.workspace.id);
   }
 
   function clear() {
-    editingRef.current = false;
-    restoreSelectionRef.current = null;
     knownSelectedRef.current = null;
-    setQuery("");
+    setQuery(null);
     setRemoteItems([]);
     setOpen(false);
     onChange("");
   }
 
-  function restoreOrClearDraft() {
-    if (!editingRef.current) return;
-    const previous = restoreSelectionRef.current;
-    editingRef.current = false;
-    restoreSelectionRef.current = null;
-    if (shouldClearWorkspaceDraft(query)) {
-      setQuery("");
-      if (selectedId) onChange("");
-      return;
-    }
-    if (previous) {
-      setQuery(workspaceLabel(previous));
-      if (selectedId !== previous.workspace.id) onChange(previous.workspace.id);
-    } else {
-      setQuery("");
-      if (selectedId) onChange("");
-    }
-  }
-
-  function handleInputChange(value: string) {
-    if (!editingRef.current) restoreSelectionRef.current = selected ?? knownSelectedRef.current;
-    editingRef.current = true;
-    setQuery(value);
-    if (selectedId) onChange("");
-    setOpen(true);
-  }
-
   return (
-    <Field className={styles.field} label={t("workspaces")} hint={t("workspaceAutocomplete")}>
+    <Field className={styles.field} label={query !== null && selectedLabel ? `${t("workspaces")}: ${selectedLabel}` : t("workspaces")} hint={t("workspaceAutocomplete")}>
       <Combobox
         className={styles.combobox}
         freeform
         clearable
         open={open}
-        value={query}
+        value={query ?? selectedLabel}
         placeholder={t("workspaceAutocomplete")}
-        onOpenChange={(_, data) => {
+        onOpenChange={(event, data) => {
           setOpen(data.open);
-          if (!data.open) restoreOrClearDraft();
+          if (!data.open) {
+            if (event.type === "blur" && query !== null && shouldClearWorkspaceDraft(query)) clear();
+            else setQuery(null);
+          }
         }}
-        onChange={(event) => handleInputChange(event.currentTarget.value)}
+        onChange={(event) => {
+          setQuery(event.currentTarget.value);
+          setOpen(true);
+        }}
         onOptionSelect={(_, data) => {
           if (!data.optionValue) {
             clear();
@@ -186,7 +153,7 @@ export function WorkspaceCombobox({ items, loadItems, selectedId, onChange }: Pr
       </Combobox>
       {loading && <Spinner className={styles.status} size="tiny" label={t("loadingWorkspaces")} />}
       {loadError && <MessageBar className={styles.status} intent="error"><MessageBarBody>{t("workspaceSearchError")}</MessageBarBody></MessageBar>}
-      {!loading && !loadError && open && editingRef.current && matches.length === 0 && <MessageBar className={styles.status} intent="info"><MessageBarBody>{t("noMatchingWorkspaces")}</MessageBarBody></MessageBar>}
+      {!loading && !loadError && open && query !== null && matches.length === 0 && <MessageBar className={styles.status} intent="info"><MessageBarBody>{t("noMatchingWorkspaces")}</MessageBarBody></MessageBar>}
     </Field>
   );
 }
