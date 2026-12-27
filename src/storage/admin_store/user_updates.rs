@@ -61,7 +61,7 @@ pub(super) async fn update_user_sqlite(
         )
         .await?;
     }
-    let next_display_name = display_name.unwrap_or(&current.display_name).trim();
+    let next_display_name = display_name.unwrap_or(&current.display_name);
     persist_user_update_sqlite(
         &mut tx,
         installation_id,
@@ -168,7 +168,7 @@ pub(super) async fn update_user_postgres(
         )
         .await?;
     }
-    let next_display_name = display_name.unwrap_or(&current.display_name).trim();
+    let next_display_name = display_name.unwrap_or(&current.display_name);
     persist_user_update_postgres(
         &mut tx,
         installation_id,
@@ -219,10 +219,9 @@ fn updated_user_summary(
     next_admin: bool,
     next_disabled: bool,
 ) -> UserSummary {
-    current.display_name = display_name
-        .unwrap_or(&current.display_name)
-        .trim()
-        .to_owned();
+    if let Some(name) = display_name {
+        current.display_name = name.to_owned();
+    }
     current.system_admin = next_admin;
     current.disabled = next_disabled;
     current.membership_role = None;

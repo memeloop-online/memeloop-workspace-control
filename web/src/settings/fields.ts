@@ -13,7 +13,8 @@ export interface SettingsField {
 }
 
 export const settingsFields: readonly SettingsField[] = [
-  { key: "display_name", section: "profile", type: "string", label: "displayName", required: true, maxLength: 80 },
+  // HTML maxLength counts UTF-16 units; the server counts Unicode characters.
+  { key: "display_name", section: "profile", type: "string", label: "displayName", required: true },
   { key: "avatar_url", section: "profile", type: "avatar", label: "avatarUrl", description: "avatarUrlHelp" },
   { key: "theme", section: "appearance", type: "string-enum", label: "settingsTheme", options: [{ value: "light", label: "themeLight" }, { value: "dark", label: "themeDark" }] },
   { key: "locale", section: "appearance", type: "string-enum", label: "language", options: [{ value: "zh-CN", label: "languageChinese" }, { value: "en", label: "languageEnglish" }, { value: "ru", label: "languageRussian" }] },
