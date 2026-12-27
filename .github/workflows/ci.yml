@@ -221,6 +221,23 @@ jobs:
             --tmpfs /var/lib/mwc/codex-scratch:size=4m,mode=0770 \
             -v "$PWD/tests/workspace_bootstrap_enospc.sh:/test-enospc:ro" \
             mwc-workspace-enospc /test-enospc
+      - name: Restore a synthetic session by original ID and read it offline with Codex
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n $BASE_SHA ]] && git diff --quiet "$BASE_SHA" HEAD -- \
+            images/workspace-base tests/workspace_session_restore.py .github/workflows/ci.yml; then
+            exit 0
+          fi
+          name=codex-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/openai/codex/releases/download/rust-v0.180.0/$name.tar.gz" \
+            -o "$RUNNER_TEMP/$name.tar.gz"
+          echo "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
+          docker run --rm --network none --user workspace --entrypoint /usr/bin/python3 \
+            --mount "type=bind,src=$RUNNER_TEMP/$name,dst=/usr/local/bin/codex,readonly" \
+            --mount "type=bind,src=$PWD/tests/workspace_session_restore.py,dst=/restore.py,readonly" \
+            mwc-workspace-enospc -I /restore.py
       - name: Verify cold workspace serve without a layout init container
         timeout-minutes: 10
         run: |

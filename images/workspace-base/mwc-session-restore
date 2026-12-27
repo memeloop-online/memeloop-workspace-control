@@ -1,0 +1,220 @@
+#!/usr/bin/python3 -I
+"""Offline, single-user import of one authorized Codex JSONL rollout."""
+
+import argparse
+import errno
+import fcntl
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+import tempfile
+from pathlib import Path
+from uuid import UUID, uuid4
+
+
+class Problem(Exception):
+    pass
+
+
+def identifier(value):
+    return str(UUID(value))
+
+
+def directory(path, create=False):
+    if create:
+        path.mkdir(mode=0o700, exist_ok=True)
+    if not stat.S_ISDIR(path.lstat().st_mode):
+        raise Problem("unsafe_path")
+    return path
+
+
+def regular(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as error:
+        if error.errno == errno.ELOOP:
+            raise Problem("unsafe_path") from None
+        raise
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise Problem("unsafe_path")
+    return os.fdopen(fd, "rb")
+
+
+def walk_error(error):
+    raise error
+
+
+def rollout_name(uid):
+    return re.compile(rf"rollout-(\d{{4}})-(\d\d)-(\d\d)T\d\d-\d\d-\d\d-{uid}\.jsonl")
+
+
+def matches(root, uid):
+    pattern = rollout_name(uid)
+    # Never follow links into another archive, Home, or credential directory.
+    for base, _, names in os.walk(directory(root), onerror=walk_error):
+        for name in names:
+            if pattern.fullmatch(name):
+                yield Path(base) / name
+
+
+def fingerprint(path):
+    with regular(path) as stream:
+        info = os.fstat(stream.fileno())
+        digest = hashlib.file_digest(stream, "sha256").hexdigest()
+        current = path.lstat()
+        if not os.path.samestat(info, current) or info.st_ctime_ns != current.st_ctime_ns:
+            raise Problem("changed")
+        return [info.st_dev, info.st_ino, info.st_ctime_ns, digest]
+
+
+def read_rollout(source, uid):
+    digest = hashlib.sha256()
+    has_history = False
+    with regular(source) as stream:
+        for index, line in enumerate(stream):
+            try:
+                row = json.loads(line)
+                kind, payload = row["type"], row["payload"]
+                if not isinstance(kind, str) or not isinstance(payload, dict):
+                    raise Problem("invalid_record")
+                if index == 0 and kind != "session_meta":
+                    raise Problem("missing_metadata")
+                if kind == "session_meta" and identifier(payload["id"]) != uid:
+                    raise Problem("id_mismatch")
+            except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
+                raise Problem("invalid_record") from None
+            if kind in ("event_msg", "response_item"):
+                has_history = True
+            digest.update(line)
+    if not has_history:
+        raise Problem("missing_history")
+    return digest.hexdigest()
+
+
+def destination(home, name, uid, create=False):
+    match = rollout_name(uid).fullmatch(name)
+    if not match:
+        raise Problem("unsupported_filename")
+    parent = home
+    for part in ("sessions", *match.groups()):
+        parent = directory(parent / part, create)
+    return parent / name
+
+
+def publish(home, source, uid, digest):
+    target = destination(home, source.name, uid, create=True)
+    receipts = directory(home / ".mwc-restores", create=True)
+    operation = str(uuid4())
+    receipt = receipts / operation
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as staged:
+        temp = Path(staged.name)
+        try:
+            copied = hashlib.sha256()
+            with regular(source) as stream:
+                for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                    staged.write(chunk)
+                    copied.update(chunk)
+            if copied.hexdigest() != digest:
+                raise Problem("source_changed")
+            staged.flush()
+            os.fsync(staged.fileno())
+            # Publish a complete file without ever replacing an existing name.
+            os.link(temp, target)
+        finally:
+            temp.unlink()
+        info = os.fstat(staged.fileno())
+        identity = [info.st_dev, info.st_ino, info.st_ctime_ns, digest]
+        try:
+            with receipt.open("x") as stream:
+                json.dump([uid, target.name, identity], stream)
+                stream.flush()
+                os.fsync(stream.fileno())
+        except OSError:
+            if fingerprint(target) == identity:
+                target.unlink()
+            raise
+    return {"status": "imported", "operation": operation}
+
+
+def rollback(home, operation):
+    receipt = directory(home / ".mwc-restores") / operation
+    with regular(receipt) as stream:
+        uid, name, identity = json.load(stream)
+    uid = identifier(uid)
+    target = destination(home, name, uid)
+    if fingerprint(target) != identity:
+        raise Problem("changed")
+    target.unlink()
+    receipt.unlink()
+    return {"status": "rolled_back", "uuid": uid}
+
+
+def restore(home, args):
+    uid = args.uuid
+    sources = list(matches(args.archive, uid))
+    if not sources:
+        raise Problem("missing_record")
+    if len(sources) != 1:
+        raise Problem("ambiguous_source")
+    source = sources[0]
+    digest = read_rollout(source, uid)
+    existing = []
+    for folder in ("sessions", "archived_sessions"):
+        root = home / folder
+        if os.path.lexists(root):
+            existing.extend(matches(root, uid))
+    if existing:
+        if any(fingerprint(p)[-1] != digest for p in existing):
+            raise Problem("conflict")
+        return {"status": "already_present"}
+    if args.command == "inspect":
+        return {"status": "ready"}
+    return publish(home, source, uid, digest)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    for action in ("inspect", "import"):
+        cmd = commands.add_parser(action)
+        cmd.add_argument("archive", type=Path)
+        cmd.add_argument("uuid", type=identifier)
+    commands.add_parser("rollback").add_argument("operation", type=identifier)
+    args = parser.parse_args()
+    os.umask(0o077)
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        if args.command == "inspect" and not os.path.lexists(home):
+            result = restore(home, args)
+        else:
+            directory(home, create=args.command == "import")
+            # Serialize imports of the same ID even with different timestamps.
+            lock = os.open(home, os.O_DIRECTORY | os.O_NOFOLLOW)
+            try:
+                if os.fstat(lock).st_uid != os.geteuid():
+                    raise Problem("not_owned")
+                fcntl.flock(lock, fcntl.LOCK_EX)
+                if args.command == "rollback":
+                    result = rollback(home, args.operation)
+                else:
+                    result = restore(home, args)
+            finally:
+                os.close(lock)
+    except Problem as error:
+        result = {"status": str(error)}
+    except FileNotFoundError:
+        result = {"status": "not_found"}
+    except OSError as error:
+        result = {"status": "io_error", "reason": errno.errorcode.get(error.errno, "unknown")}
+    except (ValueError, TypeError, AttributeError, RecursionError):
+        result = {"status": "io_error"}
+    print(json.dumps(result))
+    return 0 if result["status"] in {"ready", "imported", "already_present", "rolled_back"} else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
