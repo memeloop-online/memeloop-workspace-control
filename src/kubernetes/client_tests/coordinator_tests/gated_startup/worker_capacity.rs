@@ -112,8 +112,15 @@ async fn foreign_namespace_rejects_create_and_a_later_standalone_mapping_job_wit
 }
 
 #[tokio::test]
-async fn rejected_storage_jobs_preserve_the_phase_and_lock_without_requeue() {
-    for phase in [StorageShrinkPhase::Queued, StorageShrinkPhase::Reclaiming] {
+async fn rejected_storage_jobs_finish_or_pause_without_automatic_rollback_or_requeue() {
+    use StorageShrinkPhase::{Completed, Copying, Failed, Queued, Reclaiming};
+
+    for (phase, has_helper, expected) in [
+        (Queued, false, Failed),
+        (Reclaiming, false, Completed),
+        (Queued, true, Queued),
+        (Copying, true, Copying),
+    ] {
         let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
             .await
             .unwrap();
@@ -154,10 +161,17 @@ async fn rejected_storage_jobs_preserve_the_phase_and_lock_without_requeue() {
             )
             .await
             .unwrap();
-        if phase == StorageShrinkPhase::Reclaiming {
-            operation.phase = phase;
+        operation.phase = phase;
+        if has_helper {
+            operation
+                .helper_pod_uids
+                .insert("helper".into(), "pinned-uid".into());
+        }
+        if phase == Reclaiming {
             operation.switched = true;
             operation.reclaimable = true;
+        }
+        if phase != Queued || has_helper {
             database
                 .save_storage_shrink(&operation, ShrinkWorkspaceUpdate::None)
                 .await
@@ -184,9 +198,56 @@ async fn rejected_storage_jobs_preserve_the_phase_and_lock_without_requeue() {
         assert_eq!((counts.failed, counts.pending), (1, 0));
         assert!(!worker.run_once(at + 120).await.unwrap());
         assert!(mock.events.lock().unwrap().is_empty());
-        assert!(database.storage_shrink_active(id).await.unwrap());
         let after = database.latest_storage_shrink(id).await.unwrap().unwrap();
-        assert_eq!(json!(after), json!(operation));
+        assert_eq!(after.id, operation.id);
+        assert_eq!(after.phase, expected);
+        assert_eq!(
+            after.error,
+            Some(crate::kubernetes::ReconcileError::WorkspaceClusterAccessDisabled.to_string())
+        );
+        assert_eq!(after.switched, operation.switched);
+        assert_eq!(after.reclaimable, operation.reclaimable);
+        assert_eq!(after.helper_pod_uids, operation.helper_pod_uids);
+        assert_eq!(after.home, operation.home);
+        assert_eq!(after.temporary, operation.temporary);
+        assert_eq!(
+            database.get_workspace(id).await.unwrap().state,
+            WorkspaceState::Stopped
+        );
+
+        let paused = matches!(expected, Queued | Copying);
+        assert_eq!(after.move_paused(), paused);
+        assert_eq!(database.storage_shrink_active(id).await.unwrap(), paused);
+        let resume = || {
+            database.recover_storage_move(
+                id,
+                operation.id,
+                workspace.owner_id,
+                crate::storage::StorageMaintenanceAccess {
+                    shrink: true,
+                    move_node: false,
+                },
+                false,
+                at + 121,
+            )
+        };
+        if paused {
+            let resumed = resume().await.unwrap();
+            assert_eq!(resumed.phase, phase);
+            assert!(!resumed.move_paused());
+            assert_eq!(resumed.helper_pod_uids, operation.helper_pod_uids);
+            assert!(database.storage_shrink_active(id).await.unwrap());
+        }
+        // Neither a terminal operation nor a second continue can queue another job.
+        assert!(matches!(
+            resume().await,
+            Err(StorageError::WorkspaceStorageShrinkConflict)
+        ));
+        let counts = database.job_counts().await.unwrap();
+        assert_eq!(
+            (counts.failed, counts.pending),
+            (1, if paused { 1 } else { 0 })
+        );
     }
 }
 

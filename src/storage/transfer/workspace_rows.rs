@@ -3,9 +3,49 @@ use uuid::Uuid;
 
 use crate::{
     config::InstallationId,
-    storage::StorageError,
-    workspace_runtime::{WorkspaceRuntimeIdentity, workspace_short_id_for},
+    kubernetes::storage_growth::GrowthVolume,
+    storage::{StorageError, workspace_storage_growth::StorageGrowth},
+    workspace_runtime::{WorkspaceRuntimeIdentity, WorkspaceRuntimeNames, workspace_short_id_for},
+    workspaces::Workspace,
 };
+
+// Home expansion charges the target before CSI applies it. The job may still
+// be leased after the template is updated or the reservation is released.
+pub(super) fn reserved_disk(
+    installation: &InstallationId,
+    workspace: &Workspace,
+    payload: Option<&str>,
+) -> Result<u64, StorageError> {
+    let current = workspace.template.resources.disk_gib;
+    let Some(payload) = payload else {
+        return Ok(current);
+    };
+    let growth: StorageGrowth = serde_json::from_str(payload)?;
+    if growth.rejection.is_some() {
+        return Ok(current);
+    }
+    let runtime =
+        WorkspaceRuntimeNames::for_workspace(installation, &workspace.runtime, &workspace.short_id)
+            .map_err(|_| StorageError::InvalidWorkspace)?;
+    let (_, name, binding) = growth.volume.target(&runtime.resources, workspace);
+    let size = growth.volume.capacity(workspace);
+    let is_home = matches!(growth.volume, GrowthVolume::Home);
+    if growth.requested_gib <= growth.previous_gib
+        || (size != growth.previous_gib && size != growth.requested_gib)
+        || name != growth.claim.name
+        || binding.is_some_and(|b| b.claim_uid != growth.claim.uid)
+        || (!is_home
+            && (crate::kubernetes::shared_home_scratch_claim(workspace)
+                || name == GrowthVolume::Home.target(&runtime.resources, workspace).1))
+    {
+        return Err(StorageError::InvalidWorkspace);
+    }
+    Ok(if is_home {
+        growth.requested_gib
+    } else {
+        current
+    })
+}
 
 // This is the complete current `workspaces` column set, matching the export query.
 // PostgreSQL's json_populate_recordset ignores unknown JSON members, so accepting a subset

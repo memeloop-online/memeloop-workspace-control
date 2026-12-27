@@ -9,6 +9,7 @@ use sqlx::{
 
 mod admin_store;
 mod audit_store;
+mod create_commit;
 mod error;
 mod event_store;
 mod idempotency;
@@ -59,6 +60,7 @@ pub use admin_store::{
     AuditRecord, MembershipPage, MembershipSummary, OrganizationPage, UserPage, UserSummary,
 };
 pub use audit_store::{AuditFilter, AuditPage};
+pub(crate) use create_commit::CreateRequest;
 pub use error::StorageError;
 pub use event_store::{EventNotifier, EventRecord};
 pub use idempotency::{IdempotencyCompletion, IdempotencyDecision, IdempotencyReplay};
@@ -88,7 +90,6 @@ pub use ssh_access::SshAccessCandidate;
 pub use ssh_identity::{WorkspaceSshIdentity, WorkspaceSshPublicIdentity};
 pub use template_store::{CreateWorkspaceTemplate, WorkspaceTemplate};
 pub use transfer::DatabaseSnapshot;
-pub(crate) use user_settings::validate_api_key_policy;
 pub use user_settings::{
     ApiKeyListStatus, ApiKeyPage, ApiKeyRevokeResult, ApiKeySummary, ApiKeyWithToken,
     CreatedApiKey, StoredUserProfile,

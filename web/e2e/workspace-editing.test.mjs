@@ -80,7 +80,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
       let body;
       let status = 200;
       if (request.method() === "GET") {
-        if (path === "/api/v1/me") body = { user_id: "fixture-user", display_name: "Fixture", system_admin: systemAdmin, memberships: [{ organization_id: organizationId, role: "organization_admin" }], api_key_scopes: ["read_workspace", "connect_workspace", "change_workspace_state", ...(systemAdmin ? ["manage_system"] : [])], api_key_expires_at: 2_100_000_000, allowed_template_ids: null };
+        if (path === "/api/v1/me") body = { user_id: "fixture-user", display_name: "Fixture", system_admin: systemAdmin, memberships: [{ organization_id: organizationId, role: "organization_admin" }], api_key_scopes: ["read_workspace", "create_workspace", "connect_workspace", "change_workspace_state", ...(systemAdmin ? ["manage_system"] : [])], api_key_expires_at: 2_100_000_000, allowed_template_ids: null };
         else if (path === "/api/v1/me/profile") body = { display_name: "Fixture", avatar_url: null };
         else if (path === "/api/v1/organizations") body = { items: [{ id: organizationId, name: "Editing", created_at: 1_700_000_000 }], next_cursor: null };
         else if (path === "/api/v1/workspaces") body = { items: workspaces, next_cursor: null };
@@ -114,7 +114,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         }];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
         else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 6, state_counts: { ready: 2, stopped: 4 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 6, eligible_workspaces: 2, template_label_coverage: "complete" } };
-        else if (path === "/api/v1/templates") body = [{ id: "fixture-template", name: "Fixture", enabled: true, placement: currentPlacement }];
+        else if (path === "/api/v1/templates") body = [{ ...item("fixture-template", "stopped").workspace, name: "Fixture", enabled: true, placement: currentPlacement }];
         else if (path === "/api/v1/node-pools") body = [
           { name: "default", display_name: "Default", selectable: true, nodes: [] },
           { name: "replacement", display_name: "Replacement", selectable: false, nodes: [{ name: "test-worker", manual_only: true }] },
@@ -529,6 +529,125 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.deepEqual(errors, []);
     const stoppedSettingsWrites = writes.filter(({ path }) => /^\/api\/v1\/workspaces\/stopped-workspace\/(settings|temporary-storage)$/.test(path));
     assert.deepEqual(stoppedSettingsWrites.map(({ input }) => input.expected_generation), [2, 3]);
+    await checkFilteredRefresh(page);
+    await checkCreatePagination(page);
+    assert.deepEqual(errors, []);
+    assert.deepEqual(unexpected, []);
     await context.close();
   } finally { await browser.close(); }
 });
+
+async function checkFilteredRefresh(page) {
+  const slowRead = Promise.withResolvers();
+  const slowStart = Promise.withResolvers();
+  const queries = [];
+  await page.route("**/api/v1/workspaces?*", async (route) => {
+    const params = new URL(route.request().url()).searchParams;
+    queries.push(Object.fromEntries(params));
+    const name = params.get("search");
+    if (name === "slow") await slowRead.promise;
+    return route.fulfill({ json: { items: [item(name || "unfiltered", "stopped")], next_cursor: null } });
+  });
+  await page.route("**/actions/start", async (route) => {
+    if (route.request().url().includes("/before/")) await slowStart.promise;
+    return route.fulfill({ json: item("started", "starting") });
+  });
+  const search = page.getByRole("searchbox", { name: messages.searchWorkspaces });
+  const card = (name) => page.getByRole("article", { name, exact: true });
+  const start = (name) => card(name).getByRole("button", { name: messages.start, exact: true }).click();
+  const slow = page.waitForResponse(/search=slow\b/);
+  await Promise.all([page.waitForRequest(/search=slow\b/), search.fill("slow")]);
+  await search.fill("before");
+  await card("before").waitFor();
+  slowRead.resolve();
+  await (await slow).finished();
+  await Promise.all([page.waitForRequest("**/before/actions/start"), start("before")]);
+  await search.fill("after");
+  await card("after").waitFor();
+  const current = queries.at(-1);
+  const count = queries.length;
+  const completed = page.waitForResponse("**/before/actions/start");
+  slowStart.resolve();
+  await (await completed).finished();
+  await Promise.all([page.waitForResponse(/search=after\b/), start("after")]);
+  assert.ok(queries.length > count);
+  for (const query of queries.slice(count)) assert.deepEqual(query, current);
+  await card("after").waitFor();
+}
+
+async function checkCreatePagination(page) {
+  let second = Promise.withResolvers();
+  let post;
+  let firstReads = 0;
+  let failFirst = false;
+  await page.route("**/row-3/actions/start", (route) => route.fulfill({ json: item("row-3", "starting") }));
+  await page.route((url) => url.pathname === "/api/v1/workspaces", async (route) => {
+    const request = route.request();
+    if (request.method() === "POST") {
+      await post.promise;
+      return route.fulfill({ status: 201, json: item(request.postDataJSON().name, "starting") });
+    }
+    const number = Number(new URL(request.url()).searchParams.get("cursor") ?? 1);
+    if (number === 1) firstReads++;
+    if (number === 2) await second.promise;
+    if (number === 1 && failFirst) {
+      return route.fulfill({ status: 500, json: { error: { code: "list_failed", message: "List failed" } } });
+    }
+    return route.fulfill({ json: { items: [item(`row-${number}`, "stopped")], next_cursor: String(number + 1) } });
+  });
+  await page.reload({ waitUntil: "domcontentloaded" });
+  const button = (name) => page.getByRole("button", { name, exact: true });
+  const row = (number) => page.getByRole("article", { name: `row-${number}`, exact: true });
+  const name = page.getByRole("textbox", { name: messages.name, exact: true });
+  async function submit(number, navigateFirst = false) {
+    await row(number).waitFor();
+    await button(messages.newWorkspace).click();
+    await name.fill(`created-${number}`);
+    await page.getByRole("combobox", { name: messages.template }).click();
+    await page.getByRole("option", { name: "Fixture", exact: true }).click();
+    post = Promise.withResolvers();
+    if (navigateFirst) {
+      await Promise.all([page.waitForRequest(/cursor=2\b/), button(messages.nextPage).click()]);
+    }
+    await Promise.all([page.waitForRequest("**/api/v1/workspaces"), button(messages.submitCreate).click()]);
+  }
+  async function finishCreate() {
+    post.resolve();
+    await name.waitFor({ state: "hidden" });
+  }
+  async function checkPage(number) {
+    await row(number).waitFor();
+    await page.getByText(`${messages.workspacePageStatus} ${number}`, { exact: true }).waitFor();
+  }
+
+  // POST finishes while Next is pending, then after the next navigation has committed.
+  await submit(1);
+  await Promise.all([page.waitForRequest(/cursor=2\b/), button(messages.nextPage).click()]);
+  await finishCreate();
+  second.resolve();
+  await checkPage(2);
+  await button(messages.previousPage).click();
+  await checkPage(1);
+  second = Promise.withResolvers();
+  await submit(1, true);
+  await finishCreate();
+  second.resolve();
+  await checkPage(2);
+  await submit(2);
+  await button(messages.nextPage).click();
+  await checkPage(3);
+  const before = firstReads;
+  await finishCreate();
+  await checkPage(3);
+
+  // A failed reset must preserve the visible page, refresh cursor and back history.
+  await submit(3);
+  assert.equal(firstReads, before, "a late POST must not request page one after navigation");
+  failFirst = true;
+  await finishCreate();
+  await page.locator(".fui-ToastTitle").waitFor();
+  await checkPage(3);
+  await Promise.all([page.waitForResponse(/cursor=3\b/), row(3).getByRole("button", { name: messages.start, exact: true }).click()]);
+  await button(messages.previousPage).click();
+  await checkPage(2);
+}

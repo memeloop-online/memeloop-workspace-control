@@ -6,7 +6,7 @@ use axum::{
 use http_body_util::BodyExt;
 use memeloop_workspace_control::{
     api::{AppState, router},
-    auth::ApiKeyScope,
+    auth::{ApiKeyScope, Role},
     config::AppConfig,
     quota::Resources,
     storage::{CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database},
@@ -386,6 +386,93 @@ async fn stopped_compute_update_is_atomic_and_idempotently_replayed() {
         workspace.scratch_volume_binding
     );
     assert_eq!(updated.node_pool, workspace.node_pool);
+}
+
+#[tokio::test]
+async fn members_can_rename_a_peers_workspace_only_with_org_and_template_access() {
+    let (app, db, seed) = app(false).await;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let peer = db.authenticate(MEMBER_TOKEN).await.unwrap().unwrap();
+    let owner = db
+        .create_user_with_initial_key(
+            "Workspace owner",
+            "workspace-peer-owner-0000000000000000000000",
+            false,
+            ApiKeyScope::initial_key_defaults(false),
+            now + 3600,
+            now,
+        )
+        .await
+        .unwrap();
+    db.upsert_membership(seed.organization_id, owner.user_id, Role::Member, now)
+        .await
+        .unwrap();
+    let workspace = db
+        .create_workspace(
+            CreateWorkspace {
+                organization_id: seed.organization_id,
+                owner_id: owner.user_id,
+                name: "Shared".to_owned(),
+                template_id: seed.template_id.unwrap(),
+                resources: None,
+                temporary_storage_gib: None,
+                use_longhorn: false,
+                organization_injection_refs: None,
+                user_injection_refs: None,
+            },
+            false,
+            owner.user_id,
+            now,
+        )
+        .await
+        .unwrap();
+    let workspace = db
+        .record_workspace_observation(
+            workspace.id,
+            workspace.generation,
+            WorkspaceObservation::Ready,
+            owner.user_id,
+            now,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let key = |ids| {
+        db.create_api_key(
+            peer.user_id,
+            "Peer access",
+            vec![ApiKeyScope::ChangeWorkspaceState],
+            Some(now + 3600),
+            Some(ids),
+            now,
+        )
+    };
+    let allowed = key(vec![workspace.template_id.unwrap()]).await.unwrap();
+    let blocked = key(vec![]).await.unwrap();
+    let input = settings(
+        &workspace,
+        "Shared renamed",
+        workspace.template.resources.cpu_millis,
+    );
+    let rename =
+        |token: &str, id: &str| app.clone().oneshot(request(token, &workspace, id, &input));
+    assert_eq!(
+        rename(&allowed.token, "outside").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    db.upsert_membership(seed.organization_id, peer.user_id, Role::Member, now)
+        .await
+        .unwrap();
+    assert_eq!(
+        rename(&blocked.token, "blocked").await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    let (status, response) = body(rename(&allowed.token, "shared").await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["workspace"]["name"], input["name"]);
 }
 
 #[tokio::test]

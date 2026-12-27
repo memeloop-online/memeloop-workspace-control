@@ -1,5 +1,5 @@
 use crate::{
-    kubernetes::storage_growth::GrowthError,
+    kubernetes::storage_growth::{GrowthError, GrowthVolume},
     storage::{ClaimedJob, StorageError, workspace_storage_growth::StorageGrowth},
     workspaces::WorkspaceState,
 };
@@ -52,15 +52,33 @@ impl WorkspaceReconcileHandler {
             Ok(false) => Err(JobHandlerError::Pending(
                 "waiting for the filesystem to grow".to_owned(),
             )),
-            Err(GrowthError::Rejected) => {
-                let reason = GrowthError::Rejected.to_string();
+            Err(error) => {
+                let reason = match error {
+                    GrowthError::Rejected => error.to_string(),
+                    // ClaimChanged also covers transient missing capacity/status.
+                    GrowthError::ClaimChanged
+                        if matches!(growth.volume, GrowthVolume::TemporaryStorage)
+                            && workspace.scratch_volume_binding.is_none()
+                            && self
+                                .coordinator
+                                .scratch_claim_gone(
+                                    &workspace,
+                                    &growth.claim.name,
+                                    &growth.claim.uid,
+                                )
+                                .await
+                                .map_err(|err| JobHandlerError::Pending(err.to_string()))? =>
+                    {
+                        "the original temporary volume no longer exists".to_owned()
+                    }
+                    _ => return Err(JobHandlerError::Pending(error.to_string())),
+                };
                 self.database
                     .reject_storage_growth(id, job.id, &mut growth, &reason)
                     .await
                     .map_err(pending)?;
                 Err(JobHandlerError::Rejected(reason))
             }
-            Err(error) => Err(JobHandlerError::Pending(error.to_string())),
         }
     }
 }
