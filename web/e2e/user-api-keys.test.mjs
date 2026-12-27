@@ -239,7 +239,7 @@ test("Settings selects only the clicked user's API keys and manages their UI", {
     await personal.getByRole("checkbox", { name: "Only allow selected templates" }).check();
     await personal.getByText("This key cannot use any templates.").waitFor();
     await personal.getByRole("combobox", { name: "Templates" }).click();
-    await page.getByRole("option", { name: "Fixture template" }).click();
+    await page.getByRole("menuitemcheckbox", { name: "Fixture template" }).click();
     await page.keyboard.press("Escape");
     await personal.getByRole("button", { name: "Remove template Fixture template" }).waitFor();
     await page.getByTestId("settings-section-appearance").getByRole("combobox", { name: "Language" }).click();
