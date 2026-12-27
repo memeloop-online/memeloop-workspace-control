@@ -8,11 +8,11 @@ unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
 umask 077
 dir=$(mktemp -d "$RUNNER_TEMP/mwc-install.XXXXXXXX")
 ns=memeloop-workspace-control
-cluster=
+unit=
 container=
 cleanup() {
+  if [[ -n $unit ]]; then sudo systemctl stop "$unit" 2>/dev/null || true; fi
   if [[ -n $container ]]; then docker rm -fv "$container" >/dev/null; fi
-  if [[ -n $cluster ]]; then docker rm -fv "$cluster" >/dev/null; fi
 }
 trap cleanup EXIT
 
@@ -53,18 +53,15 @@ curl -fsSL --retry 2 -o "$dir/k3s" https://github.com/k3s-io/k3s/releases/downlo
 printf '%s  %s\n' 65a55ec56c24eab44383086166ec620a491952b7e23941a49ddca6e8a4c4b4de "$dir/k3s" | sha256sum -c -
 chmod +x "$dir/k3s"
 export KUBECONFIG="$dir/kubeconfig"
-# Keep CNI routes and iptables out of the release runner's network namespace.
-# Only the API is published to loopback; no Docker config or runner home is mounted.
-cluster=$(docker run -d --privileged --tmpfs /run -p 127.0.0.1:6443:6443 \
-  -v "$dir/k3s:/bin/k3s:ro" -v /var/lib/rancher/k3s -v /var/lib/kubelet \
-  alpine:3.22.1@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1 \
-  /bin/k3s server --node-name=mwc-first-install --snapshotter=native \
-  --disable=traefik,servicelb,metrics-server --prefer-bundled-bin)
-# Probe the published API with the same host kubeconfig used by Helm and the browser drill.
-# A node visible inside the container does not establish host connectivity.
+# Same disposable host service and cgroup delegation as restricted_ssh_runtime.sh.
+unit=mwc-first-install
+sudo systemd-run --unit="$unit" --property=Delegate=yes "$dir/k3s" server \
+  --data-dir="$dir/data" --write-kubeconfig="$dir/root-config" --node-name="$unit" \
+  --disable=traefik,servicelb,metrics-server --prefer-bundled-bin
+# Probe with the same unprivileged kubeconfig used by Helm and the browser drill.
 probe_cluster() {
   stage=kubeconfig
-  docker cp "$cluster:/etc/rancher/k3s/k3s.yaml" "$KUBECONFIG" || return 1
+  sudo install -m 600 -o "$(id -u)" "$dir/root-config" "$KUBECONFIG" || return 1
   [[ -s $KUBECONFIG ]] || return 1
   stage=/readyz
   local reply
@@ -77,15 +74,15 @@ probe_cluster() {
     return 1
   }
   stage=node-registration
-  kubectl --request-timeout=2s get node mwc-first-install
+  kubectl --request-timeout=2s get node "$unit"
 }
 wait_for_cluster() {
-  stage=container
+  stage=service
   for _ in {1..90}; do
-    [[ $(docker inspect -f '{{.State.Running}}' "$cluster") == true ]] || break
+    systemctl is-active --quiet "$unit" || break
     if probe_cluster; then
       stage=node-Ready
-      kubectl wait --for=condition=Ready node/mwc-first-install --timeout=120s
+      kubectl wait --for=condition=Ready "node/$unit" --timeout=120s
       return
     fi
     sleep 1
@@ -94,12 +91,12 @@ wait_for_cluster() {
 }
 if ! wait_for_cluster >/dev/null 2>&1; then
   echo "K3s not ready: $stage" >&2
-  docker inspect -f 'K3s status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$cluster" >&2
+  systemctl show "$unit" -p ActiveState -p SubState -p Result -p ExecMainCode -p ExecMainStatus >&2
   exit 1
 fi
 if [[ -n $container ]]; then
-  ctr=(docker exec -i "$cluster" /bin/k3s ctr -n k8s.io images)
-  docker save "$image" | "${ctr[@]}" import --snapshotter native -
+  ctr=(sudo env K3S_DATA_DIR="$dir/data" "$dir/k3s" ctr --namespace k8s.io images)
+  docker save "$image" | "${ctr[@]}" import -
   "${ctr[@]}" ls -q | grep -Fx "$image"
 fi
 kubectl create namespace "$ns"
@@ -114,6 +111,6 @@ helm upgrade --install "$ns" "deploy/helm/$ns" --namespace "$ns" \
   --set workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path \
   --set secrets.encryptionSecretName=mwc-encryption,secrets.internalAuthSecretName=mwc-internal-auth
 k rollout status statefulset/mwc-example --timeout=4m
-# The pod and Chromium must reach the same HTTPS issuer. Bind only to this Docker bridge.
-gateway=$(docker inspect --format '{{.NetworkSettings.Networks.bridge.Gateway}}' "$cluster")
+# The pod and Chromium share the issuer on K3s's local pod bridge.
+gateway=$(ip -j -4 addr show dev cni0 | jq -er '.[0].addr_info[0].local')
 node web/e2e/first-install.mjs --helm "$gateway"
