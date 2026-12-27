@@ -17,6 +17,11 @@ on:
         description: Measured rounds per startup scenario (worker comparison uses its fixed ABBA plan)
         type: number
         default: 1
+      startup_database:
+        description: Startup only — control plane database on the disposable runner
+        type: choice
+        options: [sqlite, postgres]
+        default: sqlite
       startup_storage_controller:
         description: Startup only — use the released TopoLVM controller or reproduce the upstream baseline
         type: choice
@@ -60,6 +65,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     env:
+      MWC_CI_STARTUP_DATABASE: ${{ inputs.startup_database }}
       MWC_CI_STARTUP_K3S: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && (inputs.startup_wave == 'baseline' || inputs.startup_wave == '8') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
