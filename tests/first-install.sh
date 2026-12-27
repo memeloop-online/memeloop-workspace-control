@@ -18,12 +18,13 @@ trap cleanup EXIT
 
 if [[ $# == 1 && $1 == --pr && $GITHUB_EVENT_NAME == pull_request ]]; then
   # Exercise the same two entry points before publication, without registry credentials.
-  image=localhost/mwc-first-install:pr
+  repository=localhost/mwc-first-install
+  image=$repository:pr
   docker build -t "$image" .
   container=$(docker create "$image")
   mkdir "$dir/bin"
   docker cp "$container:/usr/local/bin/memeloop-workspace-control" "$dir/bin/"
-  images="image.repository=localhost/mwc-first-install,image.tag=pr,image.pullPolicy=Never,workspace.ttydImage=localhost/mwc-ttyd:unused"
+  images="image.repository=$repository,image.tag=pr,image.pullPolicy=Never,workspace.ttydImage=localhost/mwc-ttyd:unused"
 else
   [[ $# == 0 ]] || exit 2
   archive=$(python3 -c '
@@ -59,14 +60,47 @@ cluster=$(docker run -d --privileged --tmpfs /run -p 127.0.0.1:6443:6443 \
   alpine:3.22.1@sha256:4bcff63911fcb4448bd4fdacec207030997caf25e9bea4045fa6c8c44de311d1 \
   /bin/k3s server --node-name=mwc-first-install --snapshotter=native \
   --disable=traefik,servicelb,metrics-server --prefer-bundled-bin)
-for _ in {1..90}; do
-  if docker exec "$cluster" /bin/k3s kubectl get node mwc-first-install --request-timeout=2s >/dev/null 2>&1; then break; fi
-  sleep 1
-done
-docker cp "$cluster:/etc/rancher/k3s/k3s.yaml" "$KUBECONFIG"
-kubectl wait --for=condition=Ready node/mwc-first-install --timeout=120s
+# Probe the published API with the same host kubeconfig used by Helm and the browser drill.
+# A node visible inside the container does not establish host connectivity.
+probe_cluster() {
+  stage=kubeconfig
+  docker cp "$cluster:/etc/rancher/k3s/k3s.yaml" "$KUBECONFIG" || return 1
+  [[ -s $KUBECONFIG ]] || return 1
+  stage=/readyz
+  local reply
+  reply=$(kubectl --request-timeout=2s get --raw=/readyz 2>&1 >/dev/null) || {
+    case $reply in
+      *refused*) stage="/readyz connection refused" ;;
+      *x509*) stage="/readyz TLS validation" ;;
+      *timeout*|*"deadline exceeded"*) stage="/readyz timeout" ;;
+    esac
+    return 1
+  }
+  stage=node-registration
+  kubectl --request-timeout=2s get node mwc-first-install
+}
+wait_for_cluster() {
+  stage=container
+  for _ in {1..90}; do
+    [[ $(docker inspect -f '{{.State.Running}}' "$cluster") == true ]] || break
+    if probe_cluster; then
+      stage=node-Ready
+      kubectl wait --for=condition=Ready node/mwc-first-install --timeout=120s
+      return
+    fi
+    sleep 1
+  done
+  return 1
+}
+if ! wait_for_cluster >/dev/null 2>&1; then
+  echo "K3s not ready: $stage" >&2
+  docker inspect -f 'K3s status={{.State.Status}} exit={{.State.ExitCode}} oom={{.State.OOMKilled}}' "$cluster" >&2
+  exit 1
+fi
 if [[ -n $container ]]; then
-  docker save "$image" | docker exec -i "$cluster" /bin/k3s ctr -n k8s.io images import --snapshotter native -
+  ctr=(docker exec -i "$cluster" /bin/k3s ctr -n k8s.io images)
+  docker save "$image" | "${ctr[@]}" import --snapshotter native -
+  "${ctr[@]}" ls -q | grep -Fx "$image"
 fi
 kubectl create namespace "$ns"
 k() { kubectl -n "$ns" "$@"; }
