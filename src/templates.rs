@@ -210,6 +210,11 @@ impl WorkspaceTemplateDocument {
     }
 
     pub(crate) fn parse_catalog(yaml: &str) -> Result<Self, TemplateError> {
+        Self::catalog_fields(yaml)?;
+        Self::parse(yaml)
+    }
+
+    fn catalog_fields(yaml: &str) -> Result<serde_yaml_ng::Value, TemplateError> {
         // The catalog must not persist runtime-only fields, even if serialized as empty.
         let document: serde_yaml_ng::Value =
             serde_yaml_ng::from_str(yaml).map_err(|_| TemplateError::Yaml)?;
@@ -221,7 +226,43 @@ impl WorkspaceTemplateDocument {
                 return Err(TemplateError::Yaml);
             }
         }
-        Self::parse(yaml)
+        Ok(document)
+    }
+
+    /// An unchanged legacy omission keeps its stored meaning. The conditional
+    /// UPDATE still checks the exact expected YAML before accepting that baseline.
+    pub(crate) fn for_catalog_write(
+        yaml: String,
+        expected_yaml: Option<&str>,
+    ) -> Result<(Self, String), TemplateError> {
+        let fields = Self::catalog_fields(&yaml)?;
+        let implicit_disk = |doc: &serde_yaml_ng::Value| {
+            let spec = &doc["spec"];
+            if spec["storage_policy"]
+                .get("temporary_storage_gib")
+                .is_some()
+            {
+                return None;
+            }
+            spec["resources"]["disk_gib"].as_u64()
+        };
+        let write_zero = implicit_disk(&fields).is_some_and(|disk| {
+            expected_yaml
+                .and_then(|old| serde_yaml_ng::from_str::<serde_yaml_ng::Value>(old).ok())
+                .and_then(|old| implicit_disk(&old))
+                != Some(disk)
+        });
+        let mut document: Self = serde_yaml_ng::from_str(&yaml).map_err(|_| TemplateError::Yaml)?;
+        if write_zero {
+            document.spec.storage_policy.temporary_storage_gib = 0;
+        }
+        document.validate_authoring()?;
+        let yaml = if write_zero {
+            serde_yaml_ng::to_string(&document).map_err(|_| TemplateError::Yaml)?
+        } else {
+            yaml
+        };
+        Ok((document, yaml))
     }
 
     pub fn new(name: impl Into<String>, spec: WorkspaceTemplateSpec) -> Self {
@@ -254,7 +295,13 @@ impl WorkspaceTemplateDocument {
     }
 
     pub fn validate_authoring(&self) -> Result<(), TemplateError> {
-        self.validate()
+        self.validate()?;
+        if self.spec.resources.disk_gib
+            > MAX_VOLUME_GIB - self.spec.storage_policy.temporary_storage_gib
+        {
+            return Err(TemplateError::StoragePolicy);
+        }
+        Ok(())
     }
 }
 

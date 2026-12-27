@@ -237,7 +237,12 @@ fn quota(slots: u64) -> QuotaResources {
     }
 }
 
-async fn scope_payload(database: &Database, owner: Uuid, name: &str, slots: u64) -> Value {
+pub(super) async fn scope_payload(
+    database: &Database,
+    owner: Uuid,
+    name: &str,
+    slots: u64,
+) -> Value {
     let organization = database
         .create_organization(
             CreateOrganization {
