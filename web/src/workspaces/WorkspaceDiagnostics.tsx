@@ -6,6 +6,7 @@ import { useI18n } from "../i18n";
 import { formatBytes } from "../shared";
 import { diagnosticActionTarget, diagnosticTargetLabelKey, diagnosticFactKey, primaryDiagnostic, sshTimeoutRescue } from "../workspaceDiagnostics";
 import { useWorkspaceStyles } from "./workspaceStyles";
+import { DiagnosticHandoff } from "./DiagnosticHandoff";
 
 interface Props {
   api: ApiClient;
@@ -17,16 +18,19 @@ interface Props {
   settings?: () => void;
   /** Restarts the workspace through the card's usual confirmation flow. */
   restart?: () => void;
-  /**
-   * Lifted open state: the card keys this panel by inspect support, so a
-   * remount on support change discards stale state and in-flight sampling
-   * without closing the panel the user opened.
-   */
   open: boolean;
   setOpen: (open: boolean) => void;
 }
 
-export function WorkspaceDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart, open, setOpen }: Props) {
+export function WorkspaceDiagnostics(props: Props) {
+  // Inspection changes invalidate process samples and tokens, not the user's handoff.
+  return <>
+    <RuntimeDiagnostics key={String(props.inspect)} {...props} />
+    {props.open && <DiagnosticHandoff id={props.id} runtime={props.runtime} />}
+  </>;
+}
+
+function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart, open, setOpen }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const [busy, setBusy] = useState(false);

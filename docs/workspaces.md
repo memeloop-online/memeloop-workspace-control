@@ -50,7 +50,35 @@ workspace state and interrupts **all programs and terminals**.
 `top_processes` when available. Eligible rows may include a single-use
 `termination_token` valid for 60 seconds.
 
-**Administrators:** Routine diagnostics require no exec access.
+### Optional handoff to a workspace agent
+
+1. Open **Diagnostics → Ask a workspace agent for help → Copy for agent**.
+   Paste into an agent already authorized inside this workspace. Keep Diagnostics
+   open. The request includes workspace and proposal IDs, available SSH, alert
+   and disk facts, read-only commands and a JSON reply example. It does not
+   include the process table, command lines, credentials or event text.
+   Copying again keeps the same snapshot and proposal ID, even when runtime
+   data refreshes. **Regenerate request** takes the latest snapshot, assigns a
+   new ID and clears the reply, selection and confirmation. Old replies no
+   longer match.
+2. Paste the agent's JSON reply back into Diagnostics, with or without a Markdown
+   JSON code fence. Check each numbered target, reason,
+   estimated space and recovery advice. These are the agent's estimates, not
+   guarantees. An empty `items` array means no cleanup is recommended.
+3. Select only the targets you approve and confirm to generate a list. Review
+   the preview before choosing **Copy approval list**. Only the selected item
+   numbers and targets accompany the IDs. Return it to the same agent in the
+   same conversation, then refresh Diagnostics to check the result.
+
+MWC does not contact a model, run pasted commands or grant new permissions.
+Changing the selection or editing the reply invalidates the preview, not copies
+already shared. Closing Diagnostics or leaving the workspace list discards the
+draft. If IDs no longer match, start with a fresh request. If clipboard access
+is blocked, select and copy the displayed text manually.
+
+### Process inspection for administrators
+
+Routine diagnostics require no exec access.
 Helm defaults to `workspace.processInspectionMode: named`.
 In `named` mode, an empty `workspace.processInspectionPods` list disables inspection; each exact
 Pod name grants the controller exec access to **all containers in that Pod**.
