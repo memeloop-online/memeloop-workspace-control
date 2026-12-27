@@ -497,6 +497,42 @@ async fn new_workload_prepares_volumes_before_files_but_approval_waits_for_every
 }
 
 #[tokio::test]
+async fn provisioning_retries_keep_ttyd_until_the_next_generation() {
+    let mut workspace = workspace(workspace_id());
+    workspace.state = WorkspaceState::Provisioning;
+    let mock = Arc::new(GateMock::default());
+    let mut coordinator = coordinator(mock.clone());
+    let workload = || mock.object("/statefulsets/w-8000000000000001").unwrap();
+    coordinator.reconcile(&workspace).await.unwrap();
+    let first = workload();
+
+    coordinator.builder.ttyd_image = "example/ttyd:2".to_owned();
+    for state in [WorkspaceState::Provisioning, WorkspaceState::Ready] {
+        workspace.state = state;
+        coordinator.reconcile(&workspace).await.unwrap();
+        assert_eq!(workload()["spec"]["template"], first["spec"]["template"]);
+    }
+
+    let image = |name: &str| {
+        workload()["spec"]["template"]["spec"]["containers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == name)
+            .unwrap()["image"]
+            .clone()
+    };
+    workspace.template.image = "example/workspace:2".to_owned();
+    coordinator.reconcile(&workspace).await.unwrap();
+    assert_eq!(image("workspace"), "example/workspace:2");
+
+    workspace.generation += 1;
+    workspace.state = WorkspaceState::Restarting;
+    coordinator.reconcile(&workspace).await.unwrap();
+    assert_eq!(image("ttyd"), "example/ttyd:2");
+}
+
+#[tokio::test]
 async fn failed_files_keep_early_workload_blocked_and_retry_approves_the_same_template() {
     let mut workspace = workspace(workspace_id());
     workspace.state = WorkspaceState::Provisioning;
