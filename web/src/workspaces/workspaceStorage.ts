@@ -1,3 +1,4 @@
+import { parseGiBTarget } from "../shared/volumeSize.ts";
 import type { WorkspaceHomeVolumeBinding, WorkspaceStorageTelemetry } from "../types";
 
 /** Match the card's capacity source without using a measurement as a resize target. */
@@ -32,6 +33,38 @@ export function sameStorageClaim(
     && home.namespace === scratch.namespace
     && home.claim_name === scratch.claim_name
     && home.claim_uid === scratch.claim_uid;
+}
+
+/** A move can resize in either direction. In-place growth and a stopped
+ * workspace's editable scratch size are submitted as separate operations. */
+export function storageResizeDraft(input: {
+  home?: string;
+  temporary?: string;
+  originalHome: number;
+  originalTemporary: number;
+  sharedStorage: boolean;
+  canSetTemporary: boolean;
+}) {
+  const { originalHome, originalTemporary, sharedStorage, canSetTemporary } = input;
+  const parsedHome = parseGiBTarget(input.home ?? "");
+  const parsedTemporary = sharedStorage ? undefined : parseGiBTarget(input.temporary ?? "");
+  const nextHome = parsedHome ?? originalHome;
+  const nextTemporary = parsedTemporary ?? originalTemporary;
+  const shrinkHome = !sharedStorage && nextHome < originalHome;
+  const shrinkTemporary = !canSetTemporary && nextTemporary < originalTemporary;
+  return {
+    nextHome, nextTemporary,
+    invalidHome: parsedHome === null,
+    invalidTemporary: parsedTemporary === null,
+    changes: {
+      ...(nextHome !== originalHome ? { home_gib: nextHome } : {}),
+      ...(nextTemporary !== originalTemporary ? { temporary_storage_gib: nextTemporary } : {}),
+    },
+    shrink: shrinkHome || shrinkTemporary ? {
+      ...(shrinkHome ? { home_gib: nextHome } : {}),
+      ...(shrinkTemporary ? { temporary_storage_gib: nextTemporary } : {}),
+    } : null,
+  };
 }
 
 /** Combined capacity of the two volumes, or null while either draft is not a whole number. */

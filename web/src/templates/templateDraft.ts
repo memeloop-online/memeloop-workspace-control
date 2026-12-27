@@ -189,13 +189,15 @@ function isValidNodePoolName(value: string): boolean {
     && (/^[a-z]$/u.test(value) || /^[a-z][a-z0-9-]*[a-z0-9]$/u.test(value));
 }
 
-export function templateDraftFromYaml(yaml: string): TemplateDraft {
+type StorageBaseline = Pick<WorkspaceTemplate, "yaml" | "storage_policy">;
+
+export function templateDraftFromYaml(yaml: string, original: StorageBaseline | null = null): TemplateDraft {
   const value = knownFields(parse(yaml), TEMPLATE_FIELD_SCHEMA, "document");
   const metadata = requiredRecord(value.metadata);
   const spec = requiredRecord(value.spec);
   const resources = requiredRecord(spec.resources);
   const podRequests = requiredRecord(spec.pod_requests);
-  const storage = parseTemplateStorage(resources.disk_gib, spec.storage_policy);
+  const storage = parseTemplateStorage(resources.disk_gib, spec.storage_policy, original, yaml);
   const placement = spec.placement === undefined
     ? DEFAULT_PLACEMENT
     : parsePlacement(spec.placement);
@@ -281,9 +283,21 @@ function isDesktopPort(port: number): boolean {
     && ![22, 2222, 7681, 8080, 8081, 8443, 3389].includes(port);
 }
 
-function parseTemplateStorage(disk: unknown, value: unknown = {}): Pick<TemplateDraft, "disk" | "storagePolicy"> {
-  // Omitted fields in older YAML inherit the API's 10 GiB. New YAML always writes zero.
-  const { temporary_storage_gib: temporary = 10, use_longhorn: useLonghorn = false } = requiredRecord(value);
+function omittedScratchGiB(original: StorageBaseline | null, yaml: string, disk: unknown): number {
+  if (!original) return 0;
+  if (original.yaml === yaml) return original.storage_policy.temporary_storage_gib;
+  const previous = parse(original.yaml).spec;
+  if (previous.resources.disk_gib !== disk || previous.storage_policy?.temporary_storage_gib !== undefined) return 0;
+  return original.storage_policy.temporary_storage_gib;
+}
+
+function parseTemplateStorage(
+  disk: unknown, value: unknown = {}, original: StorageBaseline | null, yaml: string,
+): Pick<TemplateDraft, "disk" | "storagePolicy"> {
+  const {
+    temporary_storage_gib: temporary = omittedScratchGiB(original, yaml, disk),
+    use_longhorn: useLonghorn = false,
+  } = requiredRecord(value);
   if (typeof useLonghorn !== "boolean") {
     throw new Error("Invalid WorkspaceTemplate YAML: storage_policy.use_longhorn must be a boolean");
   }
@@ -322,8 +336,8 @@ function knownFields(value: unknown, schema: TemplateFieldSchema, path: string):
   return record;
 }
 
-export function templateDraftFromTemplate(template: WorkspaceTemplate): TemplateDraft {
-  return templateDraftFromYaml(template.yaml);
+export function templateDraftFromTemplate(template: StorageBaseline): TemplateDraft {
+  return templateDraftFromYaml(template.yaml, template);
 }
 
 function parseRequiredNumber(value: string, min = 1, max = Number.MAX_SAFE_INTEGER): number {

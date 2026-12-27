@@ -560,7 +560,9 @@ impl Database {
                 pool,
                 installation_id,
             } => {
-                sqlx::query_scalar(
+                let mut tx =
+                    super::workspace_observation_jobs::begin_observation_delivery(pool).await?;
+                let ids = sqlx::query_scalar(
                     "UPDATE jobs SET available_at = $1, updated_at = $1 \
                 FROM jsonb_to_recordset($3::jsonb) \
                 AS candidate(id text, payload_json text, until bigint) \
@@ -573,8 +575,10 @@ impl Database {
                 .bind(now)
                 .bind(installation_id.as_str())
                 .bind(&candidates)
-                .fetch_all(pool)
-                .await?
+                .fetch_all(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                ids
             }
         };
         ids.into_iter()

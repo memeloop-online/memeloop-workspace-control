@@ -658,6 +658,7 @@ impl KubernetesCoordinator {
                 return Err(ReconcileError::StatefulSetRecreationPending);
             }
             keep_resize_strategy(workspace.state, &mut stateful_set, existing)?;
+            preserve_ttyd_image(workspace.generation, &mut stateful_set, existing);
             preserve_claim_storage_classes(&mut stateful_set, existing);
             self.preserve_expanded_home_template(workspace, &mut stateful_set, existing)
                 .await?;
@@ -1112,6 +1113,34 @@ fn claim_labels_need_update(
                 != Some(value)
         })
     })
+}
+
+fn preserve_ttyd_image(generation: u64, desired: &mut StatefulSet, existing: &StatefulSet) {
+    let (Some(current), Some(next)) = (&existing.spec, &mut desired.spec) else {
+        return;
+    };
+    // A provisioning retry can precede the first StatefulSet status. Use the
+    // applied template generation, not readiness, to identify the same rollout.
+    let applied = current
+        .template
+        .metadata
+        .as_ref()
+        .and_then(super::workspace_generation);
+    if current.replicas != Some(1) || next.replicas != Some(1) || applied != Some(generation) {
+        return;
+    }
+    let (Some(current), Some(next)) = (&current.template.spec, &mut next.template.spec) else {
+        return;
+    };
+    if let Some(image) = current
+        .containers
+        .iter()
+        .find(|c| c.name == "ttyd")
+        .and_then(|c| c.image.as_ref())
+        && let Some(ttyd) = next.containers.iter_mut().find(|c| c.name == "ttyd")
+    {
+        ttyd.image = Some(image.clone());
+    }
 }
 
 fn preserve_claim_storage_classes(desired: &mut StatefulSet, existing: &StatefulSet) {

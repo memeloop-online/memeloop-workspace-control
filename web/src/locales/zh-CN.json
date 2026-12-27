@@ -1088,6 +1088,8 @@
   "workspaceStorageDetails": "分卷明细",
   "workspaceStorageTotalInvalid": "存储合计必须是受支持的正整数 GiB。",
   "workspaceStorageTotalTooSmall": "合计必须大于临时卷容量（{{temporary}} GiB），为持久磁盘留出空间。",
+  "workspaceVolumeAvailable": "根据近期上报，所选节点单卷最多可分配 {{size}}。",
+  "workspaceVolumeInsufficient": "根据近期上报，申请容量超出所选节点单卷可分配的 {{size}}，请更换节点或调小容量。",
   "workspaceName": "名称",
   "workspaceSettingsComputeNeedsStop": "更改 CPU、内存或 GPU 前请先停止工作区。本对话框不会自动停止或重启工作区。",
   "workspaceBuildkitSettings": "构建服务",

@@ -1088,6 +1088,8 @@
   "workspaceStorageDetails": "Состав томов",
   "workspaceStorageTotalInvalid": "Общий объём должен быть поддерживаемым положительным целым числом GiB.",
   "workspaceStorageTotalTooSmall": "Сумма должна превышать временный том ({{temporary}} GiB), чтобы оставить место постоянному диску.",
+  "workspaceVolumeAvailable": "По недавним данным, на выбранном узле для одного тома доступно до {{size}}.",
+  "workspaceVolumeInsufficient": "По последним данным, на выбранном узле для одного тома доступно {{size}}. Запрошено больше. Выберите другой узел или уменьшите объём.",
   "workspaceName": "Имя",
   "workspaceSettingsComputeNeedsStop": "Остановите рабочее пространство, чтобы изменить CPU, память или GPU. Диалог никогда не останавливает и не перезапускает его автоматически.",
   "workspaceBuildkitSettings": "Служба сборки",

@@ -1,8 +1,48 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sharedHomeScratchClaim, storageCapacityReading, storageDraftsAfterEdit, syncedHomeFromTotal, syncedStorageTotal, type StorageDrafts } from "./workspaceStorage.ts";
+import { sharedHomeScratchClaim, storageCapacityReading, storageDraftsAfterEdit, storageResizeDraft, syncedHomeFromTotal, syncedStorageTotal, type StorageDrafts } from "./workspaceStorage.ts";
 
 const binding = { namespace: "workspaces", claim_name: "claim-a", claim_uid: "uid-a", capacity_gib: 30 };
+
+const separate = { originalHome: 40, originalTemporary: 20, sharedStorage: false, canSetTemporary: false };
+
+test("a move includes every changed size but in-place shrink excludes growth", () => {
+  const draft = storageResizeDraft({ ...separate, home: "37", temporary: "2001" });
+  assert.deepEqual(draft.changes, { home_gib: 37, temporary_storage_gib: 2001 });
+  assert.deepEqual(draft.shrink, { home_gib: 37 });
+  const reverse = storageResizeDraft({ ...separate, home: "42", temporary: "11" });
+  assert.deepEqual(reverse.shrink, { temporary_storage_gib: 11 });
+});
+
+test("a directly editable temporary volume is saved separately from shrink", () => {
+  const sizes = { ...separate, home: "30", temporary: "9" };
+  const stopped = storageResizeDraft({ ...sizes, canSetTemporary: true });
+  assert.deepEqual(stopped.changes, { home_gib: 30, temporary_storage_gib: 9 });
+  assert.deepEqual(stopped.shrink, { home_gib: 30 });
+  assert.deepEqual(storageResizeDraft(sizes).shrink, stopped.changes);
+  assert.equal(storageResizeDraft({ ...separate, temporary: "9", canSetTemporary: true }).shrink, null);
+});
+
+test("a shared volume ignores hidden temporary edits and never offers shrink", () => {
+  const shared = { ...separate, sharedStorage: true, temporary: "invalid" };
+  const smaller = storageResizeDraft({ ...shared, home: "39" });
+  assert.equal(smaller.invalidTemporary, false);
+  assert.equal(smaller.nextHome, 39);
+  assert.equal(smaller.shrink, null);
+  assert.deepEqual(storageResizeDraft({ ...shared, home: "51", temporary: "9" }).changes, { home_gib: 51 });
+});
+
+test("blank and unchanged sizes are omitted; a malformed draft stays distinguishable", () => {
+  const blank = storageResizeDraft({ ...separate, home: "", temporary: "20" });
+  assert.equal(blank.invalidHome, false);
+  assert.equal(blank.nextHome, 40);
+  assert.deepEqual(blank.changes, {});
+  assert.equal(blank.shrink, null);
+  const invalid = storageResizeDraft({ ...separate, home: "1.5", temporary: "0" });
+  assert.equal(invalid.invalidHome, true);
+  assert.equal(invalid.invalidTemporary, true);
+  assert.deepEqual(invalid.changes, {});
+});
 
 test("capacity readings distinguish the card's measured size from the requested size", () => {
   const volume = { configured_bytes: 42 * 1024 ** 3, capacity_bytes: 49_376_395_264 };

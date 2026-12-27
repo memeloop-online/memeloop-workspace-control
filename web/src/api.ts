@@ -238,6 +238,11 @@ export class ApiClient {
     return this.request("/api/v1/node-pools");
   }
 
+  workspaceStorageCapacities(organizationId: string, templateId: string): Promise<Array<{ node_pool: string; node_name: string; available_bytes: number }>> {
+    const query = queryString({ organization_id: organizationId, template_id: templateId, use_longhorn: "false" });
+    return this.request(`/api/v1/workspace-storage-capacities?${query}`);
+  }
+
   /** Administrator list of every run location, including disabled ones. */
   adminNodePools(): Promise<NodePool[]> {
     return this.request("/api/v1/admin/node-pools");

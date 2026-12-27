@@ -1,10 +1,13 @@
+//! Reconcile authenticated transfer helpers. Only a final copy can commit
+//! verification to the operation; online seeds operate on disposable clones.
 use std::net::IpAddr;
 
-use k8s_openapi::api::core::v1::{Node, Secret};
+use k8s_openapi::api::core::v1::Secret;
 use kube::ResourceExt;
 use uuid::Uuid;
 
 use super::{
+    move_discovery::move_target_node,
     move_manifests::{
         MOVE_ROLE_LABEL, MovePod, Side, move_pod, move_policy, selected_volumes, side_binding,
         validate_move_policy,
@@ -13,114 +16,22 @@ use super::{
     *,
 };
 
+#[path = "move_seed.rs"]
+mod seed;
+
+#[derive(Clone, Copy)]
+enum CopyPass<'a> {
+    Seed { source_node: &'a str },
+    Final,
+}
+
 impl KubernetesCoordinator {
-    pub(crate) async fn storage_move_source_node(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-    ) -> Result<String, MoveError> {
-        // A default PVC could have appeared since discovery, including while paused.
-        if operation.phase == crate::storage::StorageShrinkPhase::Switching
-            && operation.request.missing_temporary_source()
-        {
-            self.require_absent_scratch(workspace).await?;
-        }
-        let mut source_node = None;
-        for (_, volume) in selected_volumes(operation) {
-            let binding = side_binding(Side::Export, volume)?;
-            let identity = volume
-                .source_volume
-                .as_ref()
-                .ok_or("source PV identity is missing")?;
-            let node = self
-                .move_volume_node(workspace, binding, identity, None)
-                .await?;
-            if source_node
-                .as_ref()
-                .is_some_and(|existing| existing != &node)
-            {
-                return Err(
-                    "workspace Home and temporary volumes are on different source nodes".into(),
-                );
-            }
-            source_node = Some(node);
-        }
-        let source_node = source_node.ok_or("source Home volume is missing")?;
-        if source_node == move_target_node(operation)?
-            && operation.request.local_project().is_none()
-        {
-            return Err("source and destination nodes must differ for a storage move".into());
-        }
-        Ok(source_node)
-    }
-
-    pub(crate) async fn storage_move_source_node_ip(
-        &self,
-        source: &str,
-    ) -> Result<Option<IpAddr>, String> {
-        if !self.storage_move_source_node_snat {
-            return Ok(None);
-        }
-        let node = Api::<Node>::all(self.client.clone())
-            .get(source)
-            .await
-            .map_err(|error| {
-                format!(
-                    "could not read source Node {source} for storage move: {}",
-                    safe_error(error)
-                )
-            })?;
-        let address = node
-            .status
-            .and_then(|status| status.addresses)
-            .into_iter()
-            .flatten()
-            .find(|address| address.type_ == "InternalIP")
-            .and_then(|address| address.address.parse().ok())
-            .ok_or_else(|| {
-                format!("source Node {source} has no valid InternalIP for storage move")
-            })?;
-        Ok(Some(address))
-    }
-
-    pub(super) async fn move_volume_node(
-        &self,
-        workspace: &Workspace,
-        binding: &WorkspaceHomeVolumeBinding,
-        identity: &StorageVolumeIdentity,
-        operation_id: Option<Uuid>,
-    ) -> Result<String, MoveError> {
-        if identity.csi_driver != "topolvm.io" {
-            return Err("cross-node move supports TopoLVM local volumes".into());
-        }
-        let claim = self.observe_shrink_claim(workspace, binding, true).await?;
-        if let Some(operation_id) = operation_id
-            && claim
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(OPERATION_LABEL))
-                != Some(&operation_id.to_string())
-        {
-            return Err("replacement claim belongs to another operation".into());
-        }
-        if claim.spec.and_then(|spec| spec.volume_name).as_ref() != Some(&identity.pv_name) {
-            return Err("claim no longer references the recorded PV".into());
-        }
-        let pv = Api::<PersistentVolume>::all(self.client.clone())
-            .get(&identity.pv_name)
-            .await
-            .map_err(MoveError::Observe)?;
-        validate_pv_identity(&pv, binding, identity)?;
-        topolvm_node(&pv).ok_or_else(|| "TopoLVM PV is not pinned to exactly one node".into())
-    }
-
     pub(crate) async fn prepare_move_importer(
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, String> {
-        self.prepare_full_move_importer(workspace, operation, false)
+        self.prepare_full_move_importer(workspace, operation, CopyPass::Final)
             .await
     }
 
@@ -128,8 +39,9 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
-        seeding: bool,
+        pass: CopyPass<'_>,
     ) -> Result<bool, String> {
+        let seeding = matches!(pass, CopyPass::Seed { .. });
         if operation.helper_pod_uids.is_empty() {
             self.ensure_move_credentials(workspace, operation).await?;
         }
@@ -201,94 +113,18 @@ impl KubernetesCoordinator {
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, MoveError> {
         let image = storage_shrink_image().map_err(safe_error)?;
-        self.observe_move_copy(workspace, operation, &image).await
-    }
-
-    fn seed_view(operation: &StorageShrinkOperation) -> Result<StorageShrinkOperation, MoveError> {
-        let mut seed = operation.clone();
-        if operation.request.discard_temporary() {
-            // Only the transient seed view omits scratch. Keep both original
-            // identities on the operation for fencing, rollback and reclaim.
-            seed.temporary.source = None;
-        }
-        for (role, volume) in [("home", &mut seed.home), ("temporary", &mut seed.temporary)] {
-            if volume.source.is_some() {
-                // Seed proof binds only the independent clones. The original claims
-                // and their final verification fields are never overwritten here.
-                volume.source = Some(
-                    operation
-                        .move_seeds
-                        .get(role)
-                        .cloned()
-                        .ok_or("move seed is missing")?,
-                );
-            }
-        }
-        Ok(seed)
-    }
-
-    pub(crate) async fn copy_move_seed(
-        &self,
-        workspace: &Workspace,
-        operation: &mut StorageShrinkOperation,
-    ) -> Result<bool, MoveError> {
-        let mut seed = Self::seed_view(operation)?;
-        if operation.request.local_project().is_some() {
-            // WFFC clones may still be Pending until their exporters schedule.
-            for (_, volume) in selected_volumes(&seed) {
-                self.observe_shrink_claim(workspace, side_binding(Side::Export, volume)?, false)
-                    .await?;
-            }
-            return self
-                .advance_delta_from(workspace, operation, Some(&seed))
-                .await;
-        }
-        let source = self.storage_move_source_node(workspace, operation).await?;
-        let image = storage_shrink_image().map_err(safe_error)?;
-        let ready =
-            if selected_volumes(&seed).all(|(_, volume)| volume.destination_volume.is_some()) {
-                Ok(true)
-            } else {
-                self.prepare_full_move_importer(workspace, &mut seed, true)
-                    .await
-            };
-        let result = match ready {
-            Ok(true) => {
-                operation
-                    .home
-                    .destination_volume
-                    .clone_from(&seed.home.destination_volume);
-                operation
-                    .temporary
-                    .destination_volume
-                    .clone_from(&seed.temporary.destination_volume);
-                self.observe_move_copy_at(workspace, &mut seed, &image, Some(&source))
-                    .await
-            }
-            Ok(false) => Ok(false),
-            Err(error) => Err(error.into()),
-        };
-        operation.helper_pod_uids = seed.helper_pod_uids;
-        result
-    }
-
-    async fn observe_move_copy(
-        &self,
-        workspace: &Workspace,
-        operation: &mut StorageShrinkOperation,
-        image: &str,
-    ) -> Result<bool, MoveError> {
-        self.observe_move_copy_at(workspace, operation, image, None)
+        self.reconcile_move_copy(workspace, operation, &image, CopyPass::Final)
             .await
     }
 
-    async fn observe_move_copy_at(
+    async fn reconcile_move_copy(
         &self,
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
         image: &str,
-        seed_node: Option<&str>,
+        pass: CopyPass<'_>,
     ) -> Result<bool, MoveError> {
+        let seeding = matches!(pass, CopyPass::Seed { .. });
         let target = move_target_node(operation)?.to_owned();
         let importer = self
             .ensure_move_pod(
@@ -299,7 +135,7 @@ impl KubernetesCoordinator {
                     node: &target,
                     peer_ip: None,
                     image,
-                    seed: seed_node.is_some(),
+                    seed: seeding,
                 },
                 None,
             )
@@ -309,11 +145,12 @@ impl KubernetesCoordinator {
             .move_export_peer(workspace, operation, &importer)
             .await?;
         let source_node;
-        let source = if let Some(node) = seed_node {
-            node
-        } else {
-            source_node = self.storage_move_source_node(workspace, operation).await?;
-            &source_node
+        let source = match pass {
+            CopyPass::Seed { source_node } => source_node,
+            CopyPass::Final => {
+                source_node = self.storage_move_source_node(workspace, operation).await?;
+                &source_node
+            }
         };
         let exporter = self
             .ensure_move_pod(
@@ -324,7 +161,7 @@ impl KubernetesCoordinator {
                     node: source,
                     peer_ip: Some(peer_ip),
                     image,
-                    seed: seed_node.is_some(),
+                    seed: seeding,
                 },
                 existing_exporter,
             )
@@ -333,16 +170,7 @@ impl KubernetesCoordinator {
         let (Some(import_proof), Some(export_proof)) = (import_proof, export_proof) else {
             return Ok(false);
         };
-        if seed_node.is_some() {
-            compare_move_evidence(
-                operation,
-                &import_proof,
-                &export_proof,
-                ProofKind::SeedMetadata,
-            )?;
-        } else {
-            record_move_evidence(operation, &import_proof, &export_proof)?;
-        }
+        pass.finish(operation, &import_proof, &export_proof)?;
         Ok(true)
     }
 
@@ -430,114 +258,6 @@ impl KubernetesCoordinator {
             return Err("storage move helper was scheduled on an unexpected node".into());
         }
         Ok(pod)
-    }
-
-    pub(crate) async fn observe_move_destination_bindings(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-    ) -> Result<(), MoveError> {
-        if operation.request.local_project().is_some() {
-            return self.observe_project_target(workspace, operation).await;
-        }
-        for (_, volume) in selected_volumes(operation) {
-            let destination = side_binding(Side::Import, volume)?;
-            let identity = volume
-                .destination_volume
-                .as_ref()
-                .ok_or("replacement PV identity is missing")?;
-            if self
-                .move_volume_node(workspace, destination, identity, Some(operation.id))
-                .await?
-                != move_target_node(operation)?
-            {
-                return Err("replacement volume no longer belongs to the selected node".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn clean_failed_move_destinations(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-    ) -> Result<bool, String> {
-        let claims = Api::<PersistentVolumeClaim>::namespaced(
-            self.client.clone(),
-            workspace.runtime.namespace(),
-        );
-        let mut complete = true;
-        for volume in [&operation.home, &operation.temporary] {
-            let Some(binding) = volume.destination.as_ref() else {
-                continue;
-            };
-            if [
-                &workspace.home_volume_binding,
-                &workspace.scratch_volume_binding,
-            ]
-            .into_iter()
-            .any(|current| {
-                current
-                    .as_ref()
-                    .is_some_and(|current| current.claim_name == binding.claim_name)
-            }) {
-                return Err(
-                    "workspace references the replacement claim; refusing removal".to_owned(),
-                );
-            }
-            if let Some(identity) = volume.destination_volume.as_ref() {
-                complete &= self
-                    .delete_shrink_claim(workspace, binding, identity)
-                    .await?;
-            } else if let Some(claim) = claims
-                .get_opt(&binding.claim_name)
-                .await
-                .map_err(safe_error)?
-            {
-                complete = false;
-                if claim.metadata.deletion_timestamp.is_none() {
-                    self.delete_pending_move_claim(workspace, operation, binding, claim, &claims)
-                        .await?;
-                }
-            }
-        }
-        Ok(complete)
-    }
-
-    async fn delete_pending_move_claim(
-        &self,
-        workspace: &Workspace,
-        operation: &StorageShrinkOperation,
-        binding: &WorkspaceHomeVolumeBinding,
-        claim: PersistentVolumeClaim,
-        claims: &Api<PersistentVolumeClaim>,
-    ) -> Result<(), String> {
-        self.shrink_owned(&claim.metadata, workspace)?;
-        if claim.metadata.uid.as_ref() != Some(&binding.claim_uid)
-            || claim
-                .metadata
-                .labels
-                .as_ref()
-                .and_then(|labels| labels.get(OPERATION_LABEL))
-                != Some(&operation.id.to_string())
-        {
-            return Err("replacement claim ownership changed during cleanup".to_owned());
-        }
-        // A first consumer can be deleted concurrently with PVC binding.
-        // Capture a bound PV identity durably on the next reconciliation.
-        if claim
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.volume_name.is_some())
-        {
-            return Ok(());
-        }
-        self.ensure_claim_unmounted(workspace, binding).await?;
-        claims
-            .delete(&binding.claim_name, &move_delete_params(claim.metadata))
-            .await
-            .map_err(safe_error)?;
-        Ok(())
     }
 
     pub(super) fn move_metadata(
@@ -687,15 +407,6 @@ impl KubernetesCoordinator {
     }
 }
 
-pub(super) fn move_target_node(operation: &StorageShrinkOperation) -> Result<&str, String> {
-    operation
-        .request
-        .move_to
-        .as_ref()
-        .map(|target| target.node_name.as_str())
-        .ok_or_else(|| "move destination is missing".to_owned())
-}
-
 fn select_move_peer(importer: &Pod, existing_exporter: Option<&Pod>) -> Result<IpAddr, String> {
     if let Some(exporter) = existing_exporter {
         // The socket address is immutable after creation. Terminal importer
@@ -716,33 +427,6 @@ fn select_move_peer(importer: &Pod, existing_exporter: Option<&Pod>) -> Result<I
         .and_then(|status| status.pod_ip.as_deref())
         .and_then(|value| value.parse().ok())
         .ok_or_else(|| "active destination importer has no Pod IP".to_owned())
-}
-
-pub(in crate::kubernetes::client) fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
-    let terms = &pv
-        .spec
-        .as_ref()?
-        .node_affinity
-        .as_ref()?
-        .required
-        .as_ref()?
-        .node_selector_terms;
-    let mut node = None;
-    for term in terms {
-        let topology = term
-            .match_expressions
-            .iter()
-            .flatten()
-            .find(|item| item.key == "topology.topolvm.io/node" && item.operator == "In")?;
-        let [selected] = topology.values.as_deref()? else {
-            return None;
-        };
-        if node.as_ref().is_some_and(|existing| existing != selected) {
-            return None;
-        }
-        node = Some(selected.clone());
-    }
-    node
 }
 
 pub(super) fn move_delete_params(metadata: ObjectMeta) -> DeleteParams {
@@ -787,7 +471,7 @@ enum ProofKind {
 
 #[derive(Deserialize)]
 struct MoveEvidence<'a> {
-    operation_id: uuid::Uuid,
+    operation_id: Uuid,
     role: String,
     #[serde(default)]
     proof_kind: ProofKind,
@@ -1054,22 +738,31 @@ fn compare_move_evidence(
     mismatch.map_or(Ok(()), Err)
 }
 
-fn record_move_evidence(
-    operation: &mut StorageShrinkOperation,
-    import: &MoveEvidence<'_>,
-    export: &MoveEvidence<'_>,
-) -> Result<(), String> {
-    compare_move_evidence(operation, import, export, ProofKind::Full)?;
-    for (role, proof) in &import.volumes {
-        let volume = if role == "home" {
-            &mut operation.home
-        } else {
-            &mut operation.temporary
-        };
-        volume.digest.clone_from(&proof.sha256);
-        volume.verified = true;
+impl CopyPass<'_> {
+    fn finish(
+        self,
+        operation: &mut StorageShrinkOperation,
+        import: &MoveEvidence<'_>,
+        export: &MoveEvidence<'_>,
+    ) -> Result<(), String> {
+        match self {
+            Self::Seed { .. } => {
+                return compare_move_evidence(operation, import, export, ProofKind::SeedMetadata);
+            }
+            Self::Final => compare_move_evidence(operation, import, export, ProofKind::Full)?,
+        }
+        // Commit only after both helpers agree on every selected volume.
+        for (role, proof) in &import.volumes {
+            let volume = if role == "home" {
+                &mut operation.home
+            } else {
+                &mut operation.temporary
+            };
+            volume.digest.clone_from(&proof.sha256);
+            volume.verified = true;
+        }
+        Ok(())
     }
-    Ok(())
 }
 
 #[cfg(test)]

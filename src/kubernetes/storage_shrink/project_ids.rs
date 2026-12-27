@@ -18,7 +18,7 @@ impl KubernetesCoordinator {
     ) -> Result<Option<u32>, MoveError> {
         let source = self.storage_move_source_node(workspace, op).await?;
         self.observe_project_target(workspace, op).await?;
-        let target = move_controller::move_target_node(op)?.to_owned();
+        let target = move_discovery::move_target_node(op)?.to_owned();
         let image = storage_shrink_image().map_err(safe_error)?;
         let mut labels = self.builder.labels(workspace.id);
         labels.insert(COMPONENT_LABEL.into(), "storage-shrink".into());
