@@ -191,7 +191,8 @@ async fn scoped_member_publishes_opens_and_revokes_a_named_port() {
         S::CREATED,
     )
     .await;
-    let token = Some(key["token"].as_str().unwrap());
+    let member_token = key["token"].as_str().unwrap();
+    let token = Some(member_token);
     let me = call(
         &app,
         request(M::GET, "/api/v1/me", token, None, None),
@@ -234,7 +235,7 @@ async fn scoped_member_publishes_opens_and_revokes_a_named_port() {
     check_other_template(
         &app,
         &db,
-        token.unwrap(),
+        member_token,
         json!({"organization_id": org, "owner_id": member, "name": "control", "template_id": blocked}),
     )
     .await;
