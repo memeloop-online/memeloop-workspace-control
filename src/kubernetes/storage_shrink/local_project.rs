@@ -67,7 +67,7 @@ impl KubernetesCoordinator {
             target,
             &binding.namespace,
             binding.capacity_gib * (1 << 30),
-            move_controller::move_target_node(operation)?,
+            move_discovery::move_target_node(operation)?,
         )?;
         // A staging Pod must relinquish the claim before either rsync pass.
         let pods = Api::<Pod>::namespaced(self.client.clone(), &binding.namespace)

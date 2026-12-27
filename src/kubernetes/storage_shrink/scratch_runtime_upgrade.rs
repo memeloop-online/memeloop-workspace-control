@@ -5,7 +5,7 @@ use k8s_openapi::api::{
 };
 use kube::{Api, api::ListParams};
 
-use super::{KubernetesCoordinator, move_controller::topolvm_node, safe_error};
+use super::{KubernetesCoordinator, safe_error, topolvm_node};
 use crate::{
     storage::StorageShrinkOperation,
     workspaces::{ResolvedPlacement, Workspace},

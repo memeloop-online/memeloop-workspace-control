@@ -3,7 +3,8 @@ use std::net::IpAddr;
 use kube::ResourceExt;
 
 use super::{
-    move_controller::{is_sha256, move_delete_params, move_pod_failed, move_target_node},
+    move_controller::{is_sha256, move_delete_params, move_pod_failed},
+    move_discovery::move_target_node,
     move_manifests::{
         DeltaVolume, MovePod, Side, delta_move_metadata, delta_move_pod, delta_move_policy,
         quick_delta, side_binding, validate_move_policy,

@@ -33,9 +33,13 @@ mod block_transfer;
 mod local_project;
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
+#[path = "storage_shrink/move_discovery.rs"]
+mod move_discovery;
+#[path = "storage_shrink/move_recovery.rs"]
+mod move_recovery;
 #[path = "storage_shrink/project_ids.rs"]
 mod project_ids;
-pub(super) use move_controller::topolvm_node;
+pub(super) use move_discovery::topolvm_node;
 #[path = "storage_shrink/move_delta.rs"]
 mod move_delta;
 #[path = "storage_shrink/move_manifests.rs"]
@@ -545,7 +549,7 @@ impl KubernetesCoordinator {
                 target,
                 &current.namespace,
                 applied,
-                move_controller::move_target_node(operation)?,
+                move_discovery::move_target_node(operation)?,
             );
         }
         let identity = selected
