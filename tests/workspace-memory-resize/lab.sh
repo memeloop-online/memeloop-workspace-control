@@ -130,27 +130,35 @@ cgroup=$(sudo awk -F: '$1=="0"{print $3}' "/proc/$pid/cgroup")
 test "$cgroup" != /
 test -n "$cgroup"
 cgroup=/sys/fs/cgroup$cgroup
-event_max() { sudo awk '$1=="max"{print $2}' "$cgroup/memory.events"; }
-sudo cat "$cgroup/memory.events" > "$out/memory-events-baseline.txt"
-max_before=$(awk '$1=="max"{print $2}' "$out/memory-events-baseline.txt")
+test "$(sudo cat "$cgroup/memory.max")" = 268435456
+sample_pressure() {
+  sudo cat "$cgroup/memory.events" > "$out/memory-events-$1.txt"
+  sudo cat "$cgroup/memory.stat" > "$out/memory-stat-$1.txt"
+  max_events=$(awk '$1=="max"{print $2}' "$out/memory-events-$1.txt")
+  reclaimed=$(awk '$1=="pgsteal_direct"{print $2}' "$out/memory-stat-$1.txt")
+}
+sample_pressure baseline
+max_before=$max_events
+reclaimed_before=$reclaimed
 k --request-timeout=0 exec workspace-0 -- /usr/local/bin/pressure > "$out/pressure.log" 2>&1 &
 load=$!
-# A max event alone could occur partway through allocating the working set.
+# Reclaiming clean cache can satisfy charges without a memory.events max
+# increment. Require a limit event or actual pages reclaimed by direct reclaim.
+pressure_observed=false
 for _ in {1..60}; do
   kill -0 "$load"
   kill -0 "$heartbeat"
+  sample_pressure before
   if [[ -s "$out/heartbeat.txt" ]] && grep -Fxq 'pressure ready' "$out/pressure.log" &&
-    (( $(event_max) > max_before )); then
+    (( max_events > max_before || reclaimed > reclaimed_before )); then
+    pressure_observed=true
     break
   fi
   sleep 1
 done
-grep -Fxq 'pressure ready' "$out/pressure.log"
-test -s "$out/heartbeat.txt"
-max_under_pressure=$(event_max)
-test "$max_under_pressure" -gt "$max_before"
+test "$pressure_observed" = true
 sudo cat "$cgroup/memory.pressure" > "$out/memory-pressure-before.txt"
-sudo cat "$cgroup/memory.events" > "$out/memory-events-before.txt"
+sudo cat "$cgroup/memory.peak" > "$out/memory-peak-before.txt" || true
 
 # Match the product's guarded patches. Dry-run the actual subresource before
 # persisting the replacement template; a stale request cannot touch this Pod.
@@ -223,5 +231,6 @@ jq -e --arg uid "$uid" --slurpfile before "$out/before.json" '
 ' "$out/replacement.json"
 set_host "$out/replacement.json"
 test "$(ssh_fixture 'printf replacement')" = replacement
-jq -n --argjson under "$max_under_pressure" --argjson before "$max_before" --argjson elapsed "$resize_applied_ms" \
-  '{accepted:true,memory_limit_events_before_resize:($under-$before),resize_applied_ms:$elapsed,same_pod_and_container:true,same_ssh_session_progressed:true,new_strict_ssh:true,replacement_uses_desired_limit:true,production_changes:false}' > "$out/acceptance.json"
+jq -n --argjson events "$((max_events - max_before))" --argjson pages "$((reclaimed - reclaimed_before))" \
+  --argjson elapsed "$resize_applied_ms" \
+  '{accepted:true,memory_limit_events_before_resize:$events,direct_reclaimed_pages_before_resize:$pages,resize_applied_ms:$elapsed,same_pod_and_container:true,same_ssh_session_progressed:true,new_strict_ssh:true,replacement_uses_desired_limit:true,production_changes:false}' > "$out/acceptance.json"
