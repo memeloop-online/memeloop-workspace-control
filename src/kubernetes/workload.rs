@@ -24,7 +24,7 @@ use crate::{
 };
 
 use super::{
-    ResolvedPlacement, ResourceBuilder, namespaced_metadata,
+    NodeGpu, ResolvedPlacement, ResourceBuilder, namespaced_metadata,
     resource_helpers::{mount, pod_labels},
     workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod},
 };
@@ -49,10 +49,7 @@ pub(super) fn stateful_set(
     let stable_labels = builder.labels(workspace.id);
     let mut pod = WorkspacePod::from_workspace(workspace);
     if workspace.template.resources.gpu_count > 0 {
-        pod.gpu = workspace
-            .node_name
-            .as_ref()
-            .and_then(|node| builder.gpu_by_node.get(node));
+        pod.gpu = placement_gpu(&builder.gpu_by_node, workspace, placement);
     }
     let containers = containers(builder, pod, workspace, names, &runtime.route_key);
     let mut spec = pod_spec(builder, pod, workspace, containers, names, placement);
@@ -88,6 +85,31 @@ pub(super) fn stateful_set(
         }),
         ..StatefulSet::default()
     }
+}
+
+fn placement_gpu<'a>(
+    by_node: &'a BTreeMap<String, NodeGpu>,
+    workspace: &Workspace,
+    placement: &ResolvedPlacement,
+) -> Option<&'a NodeGpu> {
+    if let Some(host) = workspace
+        .node_name
+        .as_ref()
+        .or_else(|| placement.selector.get("kubernetes.io/hostname"))
+    {
+        return by_node.get(host);
+    }
+
+    // Preferences cannot rule out other hosts. Only infer a mapping shared by
+    // every host allowed by the required list and the workspace's exclusions.
+    let mut hosts = placement
+        .required_hosts
+        .iter()
+        .filter(|host| !workspace.template.automatic_excluded_hosts.contains(host));
+    let gpu = by_node.get(hosts.next()?)?;
+    hosts
+        .all(|host| by_node.get(host) == Some(gpu))
+        .then_some(gpu)
 }
 
 fn containers(

@@ -229,7 +229,7 @@ rule has been saved, keep a controller version that understands it.
 
 ## GPU devices by hostname
 
-Use the exact `kubernetes.io/hostname` values offered for explicit placement.
+Use the exact `kubernetes.io/hostname` labels of the nodes in each pool.
 Replace the examples with extended resources advertised by the device plugin
 and, only when needed, an installed RuntimeClass:
 
@@ -248,8 +248,15 @@ For positive `gpu_count`, the main container requests and limits the same
 number of units of the selected resource. The node runtime is used only if
 the template leaves `runtime_class_name` unset. Check that an explicit
 sandbox runtime supports the device; MWC does not remove isolation.
-An empty map (the default), an unknown hostname or no explicit `node_name`
-keeps `nvidia.com/gpu` and the existing runtime selection. A zero count
+
+MWC looks up an explicit `node_name` first, otherwise the pool's exact
+`kubernetes.io/hostname` selector. Without either, it uses `required_hosts`
+minus the workspace's manual-only exclusions. At least one host must remain
+and all must have the same `resourceName` and `runtimeClassName` (including
+omission). `preferred_hosts` never narrows this set.
+
+Missing or mixed mappings and unconstrained placement keep `nvidia.com/gpu`
+and the existing runtime selection. A zero count
 requests no device and never changes the runtime. The map does not select
 a node, install a plugin, or grant additional quota.
 

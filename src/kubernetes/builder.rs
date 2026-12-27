@@ -36,7 +36,7 @@ use resource_helpers::{
     service, workspace_config,
 };
 
-#[derive(Debug, Clone, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct NodeGpu {
     pub resource_name: String,

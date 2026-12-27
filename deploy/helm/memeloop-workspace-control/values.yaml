@@ -94,7 +94,7 @@ workspace:
   internalSshNodeHosts: {}
   # Hostname labels of nodes that require explicitly choosing the node when creating a workspace.
   manualOnlyNodes: []
-  # Explicit hostname -> {resourceName, runtimeClassName?} for GPU requests.
+  # Hostname -> {resourceName, runtimeClassName?} for explicit nodes and uniform GPU pools.
   gpuByNode: {}
   # Exact node host IPs (not CIDRs) for clusters that SNAT workspace port API traffic.
   portApiSnatIPs: []
