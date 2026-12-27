@@ -7,6 +7,11 @@ const organizationId = "organization-fixture";
 
 test("ordinary member Settings cannot reveal administrator sections or request administrator APIs", { timeout: 90_000 }, async () => {
   const unexpected = [];
+  const png = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+  const uploaded = `data:image/png;base64,${png}`;
+  const generated = `data:image/svg+xml;base64,${Buffer.from('<svg xmlns="http://www.w3.org/2000/svg"/>').toString("base64")}`;
+  const profile = { display_name: "Loaded member", avatar_url: generated };
+  const patches = [];
   const browser = await chromium.launch({
     executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(),
     headless: true,
@@ -38,7 +43,14 @@ test("ordinary member Settings cannot reveal administrator sections or request a
         memberships: [{ organization_id: organizationId, role: "member" }],
         api_key_scopes: ["read_workspace"], api_key_expires_at: 2_100_000_000, allowed_template_ids: null,
       };
-      else if (method === "GET" && path === "/api/v1/me/profile") body = { display_name: "Ordinary Member", avatar_url: null };
+      else if (method === "GET" && path === "/api/v1/me/profile") body = profile;
+      else if (method === "PUT" && path === "/api/v1/me/profile") {
+        const patch = request.postDataJSON();
+        patches.push(patch);
+        Object.assign(profile, patch);
+        profile.avatar_url ??= generated;
+        body = profile;
+      }
       else if (method === "GET" && path === "/api/v1/organizations") body = { items: [{ id: organizationId, name: "Fixture Organization", created_at: 1_700_000_000 }], next_cursor: null };
       else if (method === "GET" && path === "/api/v1/workspaces") body = { items: [], next_cursor: null, summary: { total_count: 0, requested: { cpu_millis: 0, memory_mib: 0, gpu_count: 0, disk_gib: 0 }, temporary_requested_gib: 0, state_counts: {} } };
       else if (method === "GET" && path === `/api/v1/organizations/${organizationId}/quota`) body = null;
@@ -61,7 +73,53 @@ test("ordinary member Settings cannot reveal administrator sections or request a
     const page = await context.newPage();
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
     await page.getByRole("button", { name: "Settings", exact: true }).click();
-    await page.getByRole("textbox", { name: "Display name" }).waitFor();
+    const card = page.getByTestId("settings-section-profile");
+    const name = card.getByRole("textbox", { name: "Display name" });
+    const save = card.getByRole("button", { name: "Save profile" });
+    const remove = card.getByRole("button", { name: "Remove avatar" });
+    await card.locator('input[value="Loaded member"]').waitFor();
+
+    // Each edit races a change to the other field from a second session.
+    profile.avatar_url = uploaded;
+    await name.fill("Local name");
+    await save.click();
+    await remove.waitFor();
+    assert.deepEqual(patches.shift(), { display_name: "Local name" });
+    assert.equal(profile.avatar_url, uploaded);
+
+    profile.display_name = "Remote rename";
+    await remove.click();
+    await save.click();
+    await card.locator('input[value="Remote rename"]').waitFor();
+    assert.deepEqual(patches.shift(), { avatar_url: null });
+
+    profile.display_name = "Renamed again";
+    await card.locator('input[type="file"]').setInputFiles({
+      name: "avatar.png", mimeType: "image/png", buffer: Buffer.from(png, "base64"),
+    });
+    await remove.waitFor();
+    await save.click();
+    await card.locator('input[value="Renamed again"]').waitFor();
+    assert.deepEqual(patches, [{ avatar_url: uploaded }]);
+    // An initial read which returns after the save must not win.
+    const stale = Promise.withResolvers();
+    await page.route("**/api/v1/me/profile", async (route) => {
+      if (route.request().method() !== "GET") return route.fallback();
+      await stale.promise;
+      return route.fulfill({ json: { display_name: "Old profile", avatar_url: generated } });
+    });
+    const read = page.waitForResponse((r) => r.url().endsWith("/me/profile") && r.request().method() === "GET");
+    await Promise.all([
+      page.waitForRequest((r) => r.url().endsWith("/me/profile") && r.method() === "GET"),
+      page.reload({ waitUntil: "domcontentloaded" }),
+    ]);
+    await name.fill("Saved before read");
+    await save.click();
+    await card.getByText("Profile saved.", { exact: true }).waitFor();
+    stale.resolve();
+    await (await read).finished();
+    await page.waitForFunction(() => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true)))));
+    assert.equal(await name.inputValue(), "Saved before read");
     const search = page.getByTestId("settings-search");
     await search.fill("usersRoles");
     assert.equal(await page.getByText("Users and roles", { exact: true }).count(), 0);

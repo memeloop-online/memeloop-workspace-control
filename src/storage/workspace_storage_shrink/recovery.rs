@@ -4,7 +4,16 @@ impl StorageShrinkOperation {
     fn recovery_job(&mut self, rollback: bool, now: i64) -> serde_json::Value {
         let mut payload = serde_json::json!({"operation_id": self.id});
         self.updated_at = now;
-        if !rollback {
+        if self.recovery_paused {
+            self.recovery_paused = false;
+            // Cleanup and rollback need the failure that triggered them.
+            if !matches!(
+                self.phase,
+                StorageShrinkPhase::Queued | StorageShrinkPhase::RollingBack
+            ) {
+                self.error = None;
+            }
+        } else if !rollback {
             self.error = None;
             if self.reset_delta {
                 payload["reset_delta"] = true.into();
@@ -27,7 +36,7 @@ impl StorageShrinkOperation {
             return Err(StorageError::WorkspaceStorageMaintenanceForbidden);
         }
         // The destination may already contain new writes after cutover.
-        if self.error.is_none() || rollback && self.switched {
+        if !self.move_paused() || rollback && (self.switched || self.recovery_paused) {
             return Err(StorageError::WorkspaceStorageShrinkConflict);
         }
         Ok(())
@@ -43,7 +52,7 @@ impl StorageShrinkOperation {
     }
 
     pub(crate) fn move_paused(&self) -> bool {
-        self.can_pause_move() && self.error.is_some()
+        self.recovery_paused || self.can_pause_move() && self.error.is_some()
     }
 
     pub(super) fn preflight_cleanup_update(
@@ -71,21 +80,21 @@ impl StorageShrinkOperation {
 
 // Serialize with normal worker saves on the workspace, and always use its newest
 // durable operation, never a worker's potentially half-updated copy.
-macro_rules! locked_move {
-    ($begin:expr, $installation:expr, $decode:ident, $suffix:expr, $workspace_id:expr, $operation_id:expr) => {{
+macro_rules! locked_operation {
+    ($begin:expr, $installation:expr, $decode:ident, $suffix:expr, $workspace_id:expr, $operation_id:expr, $stale:expr) => {{
         let (mut transaction, workspace, yaml) =
             storage_backend!($begin, $installation, $decode, $suffix, $workspace_id);
-        let row = sqlx::query("SELECT id, active, operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
+        let Some(row) = sqlx::query("SELECT id, active, operation_json FROM workspace_storage_shrinks WHERE installation_id = $1 AND workspace_id = $2 ORDER BY created_at DESC, id DESC LIMIT 1")
             .bind($installation.as_str()).bind($workspace_id.to_string())
-            .fetch_optional(&mut *transaction).await?.ok_or(StorageError::WorkspaceStorageShrinkConflict)?;
+            .fetch_optional(&mut *transaction).await? else { return $stale };
         let operation: StorageShrinkOperation = serde_json::from_str(row.try_get("operation_json")?)?;
         if row.try_get::<i64, _>("active")? != 1
             || row.try_get::<&str, _>("id")? != $operation_id.to_string()
             || operation.id != $operation_id
             || operation.workspace_id != $workspace_id
-            || !operation.can_pause_move()
+            || !operation.phase.active()
         {
-            return Err(StorageError::WorkspaceStorageShrinkConflict);
+            return $stale;
         }
         (transaction, workspace, yaml, operation)
     }};
@@ -101,6 +110,69 @@ macro_rules! record_move {
 }
 
 impl Database {
+    pub(crate) async fn reject_storage_shrink(
+        &self,
+        workspace_id: Uuid,
+        operation_id: Uuid,
+        reason: &str,
+        reset_delta: bool,
+        now: i64,
+    ) -> Result<(), StorageError> {
+        macro_rules! reject {
+            ($begin:expr, $installation:ident, $decode:ident, $suffix:expr) => {{
+                let (mut tx, workspace, _, mut current) = locked_operation!(
+                    $begin,
+                    $installation,
+                    $decode,
+                    $suffix,
+                    workspace_id,
+                    operation_id,
+                    Ok(())
+                );
+                // Only the locked checkpoint can establish that preflight is still untouched.
+                match current.phase {
+                    StorageShrinkPhase::Queued
+                        if current.request.move_to.is_none()
+                            && current.helper_pod_uids.is_empty()
+                            && current.scratch_layout_token.is_none() =>
+                    {
+                        current.phase = StorageShrinkPhase::Failed;
+                    }
+                    StorageShrinkPhase::Reclaiming => current.phase = StorageShrinkPhase::Completed,
+                    _ => {
+                        current.recovery_paused = !current.can_pause_move();
+                        current.reset_delta = reset_delta;
+                    }
+                }
+                current.error = Some(reason.to_owned());
+                current.updated_at = now;
+                record_storage_shrink!(tx, $installation, workspace, current, false);
+                tx.commit().await?;
+                Ok(())
+            }};
+        }
+        match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => reject!(
+                pool.begin_with("BEGIN IMMEDIATE").await?,
+                installation_id,
+                decode_sqlite,
+                ""
+            ),
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => reject!(
+                pool.begin().await?,
+                installation_id,
+                decode_postgres,
+                " FOR UPDATE"
+            ),
+        }
+    }
+
     pub(crate) async fn pause_storage_move(
         &self,
         operation: &StorageShrinkOperation,
@@ -110,15 +182,19 @@ impl Database {
     ) -> Result<(), StorageError> {
         macro_rules! pause {
             ($begin:expr, $installation:expr, $decode:ident, $suffix:expr) => {{
-                let (mut transaction, _, _, mut current) = locked_move!(
+                let (mut transaction, _, _, mut current) = locked_operation!(
                     $begin,
                     $installation,
                     $decode,
                     $suffix,
                     operation.workspace_id,
-                    operation.id
+                    operation.id,
+                    Err(StorageError::WorkspaceStorageShrinkConflict)
                 );
-                if current.phase != operation.phase || current.switched != operation.switched {
+                if !current.can_pause_move()
+                    || current.phase != operation.phase
+                    || current.switched != operation.switched
+                {
                     return Err(StorageError::WorkspaceStorageShrinkConflict);
                 }
                 // A queued manual cleanup may itself fail and report a new error.
@@ -173,7 +249,7 @@ impl Database {
         macro_rules! recover {
             ($begin:expr, $installation:expr, $decode:ident, $suffix:expr, $update_workspace:ident) => {{
                 let (mut transaction, mut workspace, yaml, previous) =
-                    locked_move!($begin, $installation, $decode, $suffix, workspace_id, operation_id);
+                    locked_operation!($begin, $installation, $decode, $suffix, workspace_id, operation_id, Err(StorageError::WorkspaceStorageShrinkConflict));
                 previous.authorize_recovery(access, rollback)?;
                 let jobs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM jobs WHERE installation_id = $1 AND workspace_id = $2 AND status IN ('pending', 'running')")
                     .bind($installation.as_str()).bind(workspace_id.to_string()).fetch_one(&mut *transaction).await?;
@@ -182,7 +258,7 @@ impl Database {
                 }
                 let mut operation = previous.clone();
                 let payload = operation.recovery_job(rollback, now);
-                if operation.phase == StorageShrinkPhase::RollingBack {
+                if rollback && operation.phase == StorageShrinkPhase::RollingBack {
                     let update = if !operation.resume && workspace.state == WorkspaceState::Stopped {
                         ShrinkWorkspaceUpdate::Stopped
                     } else {

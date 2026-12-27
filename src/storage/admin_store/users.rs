@@ -19,11 +19,9 @@ impl Database {
         system_admin: Option<bool>,
         disabled: Option<bool>,
     ) -> Result<UserSummary, StorageError> {
-        if display_name
-            .is_some_and(|value| value.trim().is_empty() || value.trim().chars().count() > 120)
-        {
-            return Err(StorageError::InvalidUserProfile);
-        }
+        let display_name = display_name
+            .map(crate::storage::identity::validate_display_name)
+            .transpose()?;
         match self {
             Self::Sqlite {
                 pool,

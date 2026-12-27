@@ -195,8 +195,9 @@ case $1 in
       printf scratch-before-reboot > /source/workspace-cache/ci-scratch-reboot
       sync -f /source' false
     w get pvc "$source_scratch" -o jsonpath='{.metadata.uid}' > "$state/source-scratch-uid"
-    scratch_helper copy "$(<"$src/copy.sh")" true false
-    scratch_helper verify "$(<"$src/verify.sh")" true true
+    inventory=$(jq -er .shrink_inventory "$fixture")
+    scratch_helper copy "$inventory"$'\n'"$(<"$src/copy.sh")" true false
+    scratch_helper verify "$inventory"$'\n'"$(<"$src/verify.sh")" true true
     w create secret generic "$(jq -er .identity.metadata.name "$fixture")" \
       --from-file="ssh_host_ed25519_key=$state/host" --from-file="ssh_host_ed25519_key.pub=$state/host.pub" >&2
     jq --arg scratch "$scratch" '

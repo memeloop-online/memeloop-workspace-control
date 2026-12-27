@@ -2,6 +2,7 @@ import { StorageMeter as SharedStorageMeter } from "../shared";
 import { useI18n } from "../i18n";
 import type { Locale } from "../i18n";
 import type { WorkspaceStorageTelemetry } from "../types";
+import { storageCapacityReading } from "./workspaceStorage";
 
 export { formatBytes } from "../shared";
 
@@ -18,13 +19,15 @@ interface Props {
 /** Product adapter for the shared storage meter. */
 export function StorageMeter({ label, telemetry, configuredGiB, locale, configuredCaption }: Props) {
   const { t } = useI18n();
+  const reading = storageCapacityReading(configuredGiB, telemetry);
+  const capacityLabel = t(reading?.label ?? "usageRequested");
   return (
     <SharedStorageMeter
       label={label}
       telemetry={telemetry}
       configuredGiB={configuredGiB}
       locale={locale}
-      configuredCaption={configuredCaption}
+      configuredCaption={configuredCaption && reading ? capacityLabel : configuredCaption}
       labels={{
         telemetryStale: t("storageTelemetryStale"),
         telemetryDisabled: t("storageTelemetryDisabled"),
@@ -35,7 +38,7 @@ export function StorageMeter({ label, telemetry, configuredGiB, locale, configur
         observedAt: t("observedAt"),
         usageNotObserved: t("usageNotObserved"),
         storageUsage: t("storageUsage"),
-        usageOfLimit: t("usageOfLimit"),
+        usageOfLimit: `${t("storageUsage")} / ${capacityLabel}`,
       }}
     />
   );

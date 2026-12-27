@@ -14,7 +14,7 @@ use sqlx::{PgConnection, SqliteConnection};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{Database, StorageError};
+use super::{CreateRequest, Database, StorageError, create_commit::CreateCommit};
 use crate::{templates::is_platform_reserved_port, workspaces::Workspace};
 
 pub(crate) const PORT_MAPPING_RECONCILE_JOB: &str = "reconcile_port_mappings";
@@ -41,7 +41,26 @@ pub struct PortMapping {
     pub created_at: i64,
 }
 
+type MappingRequest<'a, 'b, R> = (
+    &'a mut CreateRequest<'b>,
+    &'a (dyn Fn(&PortMapping) -> R + Sync),
+);
+
 impl PortMapping {
+    fn prepare<'a, R: Serialize>(
+        &self,
+        request: &'a mut MappingRequest<'_, '_, R>,
+    ) -> Result<CreateCommit<'a>, StorageError> {
+        let (creation, render) = request;
+        creation.prepare(
+            &render(self),
+            Some(self.organization_id),
+            Some(self.workspace_id),
+            "workspace.port_mapping.create",
+            serde_json::json!({"mapping_id": self.id, "internal_port": self.internal_port}),
+        )
+    }
+
     pub fn hostname(&self, domain: &str) -> String {
         format!("p-{}.{}", self.subdomain, domain)
     }
@@ -77,7 +96,7 @@ impl Database {
         let Some(desktop) = workspace.template.desktop.as_ref() else {
             return Ok(None);
         };
-        self.insert_port_mapping(
+        self.insert_port_mapping::<()>(
             workspace.organization_id,
             workspace.id,
             desktop.internal_port,
@@ -86,6 +105,7 @@ impl Database {
             workspace.owner_id,
             now,
             false,
+            None,
         )
         .await
         .map(Some)
@@ -105,7 +125,7 @@ impl Database {
         created_by: Uuid,
         created_at: i64,
     ) -> Result<PortMapping, StorageError> {
-        self.insert_port_mapping(
+        self.insert_port_mapping::<()>(
             organization_id,
             workspace_id,
             internal_port,
@@ -114,12 +134,13 @@ impl Database {
             created_by,
             created_at,
             true,
+            None,
         )
         .await
     }
 
     #[allow(clippy::too_many_arguments)]
-    async fn insert_port_mapping(
+    pub(crate) async fn insert_port_mapping<R: Serialize>(
         &self,
         organization_id: Uuid,
         workspace_id: Uuid,
@@ -129,6 +150,7 @@ impl Database {
         created_by: Uuid,
         created_at: i64,
         reconcile: bool,
+        mut request: Option<MappingRequest<'_, '_, R>>,
     ) -> Result<PortMapping, StorageError> {
         validate_http_port(internal_port)?;
         let display_name = validate_display_name(display_name)?;
@@ -141,76 +163,140 @@ impl Database {
                 Some(value) => value.clone(),
                 None => random_subdomain()?,
             };
-            let inserted: Result<(), StorageError> = async {
-                match self {
-                    Self::Sqlite { pool, installation_id } => {
-                        let mut tx = pool.begin().await?;
-                        let claim: Option<String> = sqlx::query_scalar("INSERT INTO workspace_port_subdomain_claims (subdomain, installation_id, workspace_id) VALUES (?1, ?2, ?3) ON CONFLICT (subdomain) DO UPDATE SET subdomain = excluded.subdomain WHERE workspace_port_subdomain_claims.installation_id = excluded.installation_id AND workspace_port_subdomain_claims.workspace_id = excluded.workspace_id RETURNING subdomain")
-                            .bind(&subdomain).bind(installation_id.as_str()).bind(workspace_id.to_string())
-                            .fetch_optional(&mut *tx).await?;
-                        if claim.is_none() { return Err(StorageError::PortMappingSubdomainConflict); }
-                        let rows = sqlx::query("INSERT INTO workspace_port_mappings (id, installation_id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (installation_id, workspace_id, internal_port) DO NOTHING")
-                            .bind(id.to_string()).bind(installation_id.as_str()).bind(organization_id.to_string())
-                            .bind(workspace_id.to_string()).bind(i64::from(internal_port)).bind(&display_name)
-                            .bind(&subdomain).bind(created_by.to_string()).bind(created_at).execute(&mut *tx).await
-                            .map_err(subdomain_write_error)?.rows_affected();
-                        if rows == 0 {
-                            tx.rollback().await?;
-                        } else {
-                            if reconcile {
-                                enqueue_routes_sqlite(&mut tx, installation_id.as_str(), workspace_id, created_at).await?;
-                            }
-                            tx.commit().await?;
-                        }
-                    }
-                    Self::Postgres { pool, installation_id } => {
-                        let mut tx = pool.begin().await?;
-                        let claim: Option<String> = sqlx::query_scalar("INSERT INTO workspace_port_subdomain_claims (subdomain, installation_id, workspace_id) VALUES ($1, $2, $3) ON CONFLICT (subdomain) DO UPDATE SET subdomain = excluded.subdomain WHERE workspace_port_subdomain_claims.installation_id = excluded.installation_id AND workspace_port_subdomain_claims.workspace_id = excluded.workspace_id RETURNING subdomain")
-                            .bind(&subdomain).bind(installation_id.as_str()).bind(workspace_id.to_string())
-                            .fetch_optional(&mut *tx).await?;
-                        if claim.is_none() { return Err(StorageError::PortMappingSubdomainConflict); }
-                        let rows = sqlx::query("INSERT INTO workspace_port_mappings (id, installation_id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (installation_id, workspace_id, internal_port) DO NOTHING")
-                            .bind(id.to_string()).bind(installation_id.as_str()).bind(organization_id.to_string())
-                            .bind(workspace_id.to_string()).bind(i64::from(internal_port)).bind(&display_name)
-                            .bind(&subdomain).bind(created_by.to_string()).bind(created_at).execute(&mut *tx).await
-                            .map_err(subdomain_write_error)?.rows_affected();
-                        if rows == 0 {
-                            tx.rollback().await?;
-                        } else {
-                            if reconcile {
-                                enqueue_routes_postgres(&mut tx, installation_id.as_str(), workspace_id, created_at).await?;
-                            }
-                            tx.commit().await?;
-                        }
-                    }
-                }
-                Ok(())
-            }.await;
-            match inserted {
-                Ok(_) => {
-                    return self
-                        .port_mapping_by_workspace_port(workspace_id, internal_port)
-                        .await;
-                }
+            let mapping = PortMapping {
+                id,
+                organization_id,
+                workspace_id,
+                internal_port,
+                display_name: display_name.clone(),
+                subdomain,
+                created_by,
+                created_at,
+            };
+            match self
+                .persist_port_mapping(&mapping, reconcile, request.as_mut())
+                .await
+            {
+                Ok(()) => return Ok(mapping),
                 Err(StorageError::PortMappingSubdomainConflict) => {
                     // A simultaneous create for the same workspace/port still
                     // converges on the existing declaration.
                     match self
-                        .port_mapping_by_workspace_port(workspace_id, internal_port)
+                        .port_mapping_by_workspace_port(
+                            organization_id,
+                            workspace_id,
+                            internal_port,
+                            request.as_mut(),
+                        )
                         .await
                     {
                         Ok(existing) => return Ok(existing),
-                        Err(StorageError::PortMappingNotFound) => {}
+                        Err(StorageError::PortMappingNotFound) if custom_subdomain.is_none() => {}
+                        Err(StorageError::PortMappingNotFound) => {
+                            return Err(StorageError::PortMappingSubdomainConflict);
+                        }
                         Err(error) => return Err(error),
-                    }
-                    if custom_subdomain.is_some() {
-                        return Err(StorageError::PortMappingSubdomainConflict);
                     }
                 }
                 Err(error) => return Err(error),
             }
         }
         Err(StorageError::PortMappingSubdomainConflict)
+    }
+
+    async fn persist_port_mapping<R: Serialize>(
+        &self,
+        mapping: &PortMapping,
+        reconcile: bool,
+        request: Option<&mut MappingRequest<'_, '_, R>>,
+    ) -> Result<(), StorageError> {
+        let &PortMapping {
+            id,
+            organization_id,
+            workspace_id,
+            internal_port,
+            ref display_name,
+            ref subdomain,
+            created_by,
+            created_at,
+        } = mapping;
+        match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => {
+                let installation = installation_id.as_str();
+                let mut tx = pool.begin().await?;
+                if let Some((creation, _)) = &request {
+                    creation.claim.reserve_sqlite(&mut tx, installation).await?;
+                }
+                let claim: Option<String> = sqlx::query_scalar("INSERT INTO workspace_port_subdomain_claims (subdomain, installation_id, workspace_id) VALUES (?1, ?2, ?3) ON CONFLICT (subdomain) DO UPDATE SET subdomain = excluded.subdomain WHERE workspace_port_subdomain_claims.installation_id = excluded.installation_id AND workspace_port_subdomain_claims.workspace_id = excluded.workspace_id RETURNING subdomain")
+                            .bind(subdomain).bind(installation).bind(workspace_id.to_string())
+                            .fetch_optional(&mut *tx).await?;
+                if claim.is_none() {
+                    return Err(StorageError::PortMappingSubdomainConflict);
+                }
+                let rows = sqlx::query("INSERT INTO workspace_port_mappings (id, installation_id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9) ON CONFLICT (installation_id, workspace_id, internal_port) DO NOTHING")
+                            .bind(id.to_string()).bind(installation).bind(organization_id.to_string())
+                            .bind(workspace_id.to_string()).bind(i64::from(internal_port)).bind(display_name)
+                            .bind(subdomain).bind(created_by.to_string()).bind(created_at).execute(&mut *tx).await
+                            .map_err(subdomain_write_error)?.rows_affected();
+                if rows == 0 {
+                    tx.rollback().await?;
+                    return Err(StorageError::PortMappingSubdomainConflict);
+                }
+                if reconcile {
+                    enqueue_routes_sqlite(&mut tx, installation, workspace_id, created_at).await?;
+                }
+                if let Some(request) = request {
+                    mapping
+                        .prepare(request)?
+                        .sqlite(&mut tx, installation)
+                        .await?;
+                }
+                tx.commit().await?;
+            }
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => {
+                let installation = installation_id.as_str();
+                let mut tx = pool.begin().await?;
+                if let Some((creation, _)) = &request {
+                    creation
+                        .claim
+                        .reserve_postgres(&mut tx, installation)
+                        .await?;
+                }
+                let claim: Option<String> = sqlx::query_scalar("INSERT INTO workspace_port_subdomain_claims (subdomain, installation_id, workspace_id) VALUES ($1, $2, $3) ON CONFLICT (subdomain) DO UPDATE SET subdomain = excluded.subdomain WHERE workspace_port_subdomain_claims.installation_id = excluded.installation_id AND workspace_port_subdomain_claims.workspace_id = excluded.workspace_id RETURNING subdomain")
+                            .bind(subdomain).bind(installation).bind(workspace_id.to_string())
+                            .fetch_optional(&mut *tx).await?;
+                if claim.is_none() {
+                    return Err(StorageError::PortMappingSubdomainConflict);
+                }
+                let rows = sqlx::query("INSERT INTO workspace_port_mappings (id, installation_id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (installation_id, workspace_id, internal_port) DO NOTHING")
+                            .bind(id.to_string()).bind(installation).bind(organization_id.to_string())
+                            .bind(workspace_id.to_string()).bind(i64::from(internal_port)).bind(display_name)
+                            .bind(subdomain).bind(created_by.to_string()).bind(created_at).execute(&mut *tx).await
+                            .map_err(subdomain_write_error)?.rows_affected();
+                if rows == 0 {
+                    tx.rollback().await?;
+                    return Err(StorageError::PortMappingSubdomainConflict);
+                }
+                if reconcile {
+                    enqueue_routes_postgres(&mut tx, installation, workspace_id, created_at)
+                        .await?;
+                }
+                if let Some(request) = request {
+                    mapping
+                        .prepare(request)?
+                        .postgres(&mut tx, installation)
+                        .await?;
+                }
+                tx.commit().await?;
+            }
+        }
+        Ok(())
     }
 
     /// Edits retain the mapping UUID and Kubernetes resource identities. A
@@ -522,14 +608,60 @@ impl Database {
         Ok(found.is_some())
     }
 
-    async fn port_mapping_by_workspace_port(
+    async fn port_mapping_by_workspace_port<R: Serialize>(
         &self,
+        organization_id: Uuid,
         workspace_id: Uuid,
         internal_port: u16,
+        request: Option<&mut MappingRequest<'_, '_, R>>,
     ) -> Result<PortMapping, StorageError> {
         match self {
-            Self::Sqlite { pool, installation_id } => decode(sqlx::query("SELECT id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at FROM workspace_port_mappings WHERE installation_id = ?1 AND workspace_id = ?2 AND internal_port = ?3").bind(installation_id.as_str()).bind(workspace_id.to_string()).bind(i64::from(internal_port)).fetch_optional(pool).await?.ok_or(StorageError::PortMappingNotFound)?),
-            Self::Postgres { pool, installation_id } => decode(sqlx::query("SELECT id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at FROM workspace_port_mappings WHERE installation_id = $1 AND workspace_id = $2 AND internal_port = $3").bind(installation_id.as_str()).bind(workspace_id.to_string()).bind(i64::from(internal_port)).fetch_optional(pool).await?.ok_or(StorageError::PortMappingNotFound)?),
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => {
+                let mut tx = pool.begin().await?;
+                if let Some((creation, _)) = &request {
+                    creation
+                        .claim
+                        .reserve_sqlite(&mut tx, installation_id.as_str())
+                        .await?;
+                }
+                let mapping = decode(sqlx::query("SELECT id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at FROM workspace_port_mappings WHERE installation_id = ?1 AND workspace_id = ?2 AND internal_port = ?3 AND organization_id = ?4")
+                    .bind(installation_id.as_str()).bind(workspace_id.to_string()).bind(i64::from(internal_port)).bind(organization_id.to_string())
+                    .fetch_optional(&mut *tx).await?.ok_or(StorageError::PortMappingNotFound)?)?;
+                if let Some(request) = request {
+                    mapping
+                        .prepare(request)?
+                        .sqlite(&mut tx, installation_id.as_str())
+                        .await?;
+                }
+                tx.commit().await?;
+                Ok(mapping)
+            }
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => {
+                let mut tx = pool.begin().await?;
+                if let Some((creation, _)) = &request {
+                    creation
+                        .claim
+                        .reserve_postgres(&mut tx, installation_id.as_str())
+                        .await?;
+                }
+                let mapping = decode(sqlx::query("SELECT id, organization_id, workspace_id, internal_port, display_name, subdomain, created_by, created_at FROM workspace_port_mappings WHERE installation_id = $1 AND workspace_id = $2 AND internal_port = $3 AND organization_id = $4 FOR SHARE")
+                    .bind(installation_id.as_str()).bind(workspace_id.to_string()).bind(i64::from(internal_port)).bind(organization_id.to_string())
+                    .fetch_optional(&mut *tx).await?.ok_or(StorageError::PortMappingNotFound)?)?;
+                if let Some(request) = request {
+                    mapping
+                        .prepare(request)?
+                        .postgres(&mut tx, installation_id.as_str())
+                        .await?;
+                }
+                tx.commit().await?;
+                Ok(mapping)
+            }
         }
     }
 }

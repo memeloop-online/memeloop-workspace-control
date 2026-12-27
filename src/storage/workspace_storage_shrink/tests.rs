@@ -10,6 +10,9 @@ use crate::{
 
 use super::*;
 
+#[path = "job_regressions.rs"]
+mod job_regressions;
+
 const WORKSPACE_IMAGE: &str = "registry.example/workspace@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
 const SHRINK_ACCESS: StorageMaintenanceAccess = StorageMaintenanceAccess {
     shrink: true,

@@ -4,10 +4,9 @@ import type { ApiClient } from "../api";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { WorkspaceLocationPicker, type NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
 import { useI18n } from "../i18n";
-import { parseGiBTarget } from "../shared/volumeSize";
 import type {
   AvailableNodePool, StorageGrowthStatus, StorageGrowthVolume, StorageShrinkOperation,
-  StorageShrinkRequest, WorkspaceLocationChoice, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView,
+  WorkspaceLocationChoice, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView,
   WorkspaceStorageTelemetry,
 } from "../types";
 import { formatBytes } from "./StorageMeter";
@@ -17,7 +16,7 @@ import {
   storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
-import { sameStorageClaim, sharedHomeScratchClaim, storageCapacityReading } from "./workspaceStorage";
+import { sameStorageClaim, sharedHomeScratchClaim, storageCapacityReading, storageResizeDraft } from "./workspaceStorage";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
@@ -94,30 +93,20 @@ export function WorkspaceStorageSettings({
   const originalHome = workspace.resources.disk_gib;
   const originalTemporary = workspace.storage_policy.temporary_storage_gib;
   const homeLabel = t(sharedStorage ? "workspaceStorage" : "homeStorage");
-  const parsedHome = parseGiBTarget(home ?? "");
-  // A shared claim has one capacity; the temporary volume is never adjusted on its own.
-  const parsedTemporary = sharedStorage ? undefined : parseGiBTarget(temporary ?? "");
-  const nextHome = parsedHome ?? originalHome;
-  const nextTemporary = parsedTemporary ?? originalTemporary;
-  const homeChanged = nextHome !== originalHome;
-  const temporaryChanged = nextTemporary !== originalTemporary;
+  const canSetTemporary = stopped && canManage && !workspace.scratch_volume_binding;
+  const { nextHome, nextTemporary, invalidHome, invalidTemporary, changes, shrink } = storageResizeDraft({
+    home, temporary, originalHome, originalTemporary, sharedStorage, canSetTemporary,
+  });
   const liveUsage = ready ? runtime : undefined;
   const exceedsUsageFloor = (used: number | null | undefined, current: number, next: number) =>
     used != null && next < current && next * GIB <= used;
-  const homeError = parsedHome === null ? t("shrinkErrorInvalid")
+  const homeError = invalidHome ? t("shrinkErrorInvalid")
     : sharedStorage && nextHome < originalHome ? t("workspaceStorageShrinkUnavailable") : undefined;
-  const temporaryError = parsedTemporary === null ? t("shrinkErrorInvalid") : undefined;
+  const temporaryError = invalidTemporary ? t("shrinkErrorInvalid") : undefined;
   const homeFitWarning = !homeError && exceedsUsageFloor(liveUsage?.persistent_storage?.used_bytes, originalHome, nextHome);
   const temporaryFitWarning = !temporaryError && exceedsUsageFloor(liveUsage?.temporary_storage?.used_bytes, originalTemporary, nextTemporary);
   const valid = !homeError && !temporaryError;
-  const canSetTemporary = stopped && canManage && !workspace.scratch_volume_binding;
-  const shrinkHome = homeChanged && nextHome < originalHome;
-  const shrinkTemporary = temporaryChanged && nextTemporary < originalTemporary && !canSetTemporary;
-  const canShrinkInPlace = canStartShrink && !moveTo && (shrinkHome || shrinkTemporary) && eligible && !recovering;
-  const request: Pick<StorageShrinkRequest, "home_gib" | "temporary_storage_gib"> = {
-    ...(homeChanged ? { home_gib: nextHome } : {}),
-    ...(temporaryChanged ? { temporary_storage_gib: nextTemporary } : {}),
-  };
+  const canShrinkInPlace = canStartShrink && !moveTo && shrink !== null && eligible && !recovering;
 
   useEffect(() => {
     if (!canShrink && !canManage) return;
@@ -187,12 +176,11 @@ export function WorkspaceStorageSettings({
     }
   }
 
-  async function startMoveOrShrink(move: typeof moveTo) {
+  async function startMoveOrShrink() {
     setOperation(await api.startStorageShrink(workspace.id, {
       expected_generation: expectedGeneration,
-      ...(move ? { move_to: move, ...request } : {
-        ...(shrinkHome ? { home_gib: nextHome } : {}),
-        ...(shrinkTemporary ? { temporary_storage_gib: nextTemporary } : {}),
+      ...(moveTo ? { move_to: moveTo, ...changes } : {
+        ...shrink,
         ...(reclaimSource ? { reclaim_source: true } : {}),
       }),
     }));
@@ -286,8 +274,8 @@ export function WorkspaceStorageSettings({
     {!canManage && !moveTo && <Caption1>{t("workspaceStorageContactAdmin")}</Caption1>}
     {moveTo && !recovering && <Caption1>
       {source && <>{source} → </>}{moveTo.node_name}
-      {homeChanged && <> · {homeLabel} {originalHome} → {nextHome} GiB</>}
-      {temporaryChanged && <> · {t("temporaryStorage")} {originalTemporary} → {nextTemporary} GiB</>}
+      {changes.home_gib !== undefined && <> · {homeLabel} {originalHome} → {nextHome} GiB</>}
+      {changes.temporary_storage_gib !== undefined && <> · {t("temporaryStorage")} {originalTemporary} → {nextTemporary} GiB</>}
       {" · "}{t("workspaceMoveCutoverHint")}
     </Caption1>}
     {canManage && ready && locationChanged && !moveTo && <Caption1>{t("workspaceLocationChangeHelp")}</Caption1>}
@@ -300,7 +288,7 @@ export function WorkspaceStorageSettings({
     </>}
     {eligible && !recovering && <div className={styles.formActions}>
       {moveTo && <Button appearance="primary" disabled={changeDisabled || !valid}
-        onClick={() => void perform(() => startMoveOrShrink(moveTo))}>{t("workspaceMoveSubmit", { node: moveTo.node_name })}</Button>}
+        onClick={() => void perform(startMoveOrShrink)}>{t("workspaceMoveSubmit", { node: moveTo.node_name })}</Button>}
       {moveTo && !canManage && <Button appearance="subtle" disabled={busy} onClick={() => setLocation(undefined)}>
         {t("workspaceMoveClearTarget")}
       </Button>}
@@ -310,17 +298,17 @@ export function WorkspaceStorageSettings({
           onUpdated(updated);
           setLocation(undefined);
         })}>{t("saveLocation")}</Button>}
-        {canSetTemporary && temporaryChanged && <Button disabled={changeDisabled || Boolean(temporaryError)} onClick={() => void perform(async () => {
+        {canSetTemporary && changes.temporary_storage_gib !== undefined && <Button disabled={changeDisabled || Boolean(temporaryError)} onClick={() => void perform(async () => {
           const updated = await api.updateWorkspaceTemporaryStorage(workspace.id, { temporary_storage_gib: nextTemporary, expected_generation: expectedGeneration });
           onUpdated(updated);
           setTemporary(undefined);
           setNotice(t("settingsStorageSaved"));
         })}>{t("saveTemporaryStorage")}</Button>}
         {canShrinkInPlace && <Button disabled={changeDisabled || !valid}
-          onClick={() => void perform(() => startMoveOrShrink(null))}>{t("shrinkStorageSubmit")}</Button>}
-        {canManage && ready && homeChanged && nextHome > originalHome && <Button disabled={changeDisabled || Boolean(homeError)}
+          onClick={() => void perform(startMoveOrShrink)}>{t("shrinkStorageSubmit")}</Button>}
+        {canManage && ready && nextHome > originalHome && <Button disabled={changeDisabled || Boolean(homeError)}
           onClick={() => void perform(() => startGrowth("home"))}>{t(sharedStorage ? "storageGrowthAction" : "workspaceGrowHome")}</Button>}
-        {canManage && ready && temporaryChanged && nextTemporary > originalTemporary && <Button disabled={changeDisabled || Boolean(temporaryError)}
+        {canManage && ready && nextTemporary > originalTemporary && <Button disabled={changeDisabled || Boolean(temporaryError)}
           onClick={() => void perform(() => startGrowth("temporary_storage"))}>{t("workspaceGrowTemporary")}</Button>}
       </>}
     </div>}

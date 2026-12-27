@@ -195,8 +195,24 @@ async fn validate_imported_workspaces(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     installation_id: &InstallationId,
 ) -> Result<(), StorageError> {
+    let jobs: Vec<(String, String)> = sqlx::query_as(
+        "SELECT workspace_id, payload_json FROM jobs WHERE installation_id = $1 \
+         AND kind = $2 AND status IN ('pending', 'running')",
+    )
+    .bind(installation_id.as_str())
+    .bind(super::workspace_storage_growth::STORAGE_GROWTH_JOB)
+    .fetch_all(&mut **transaction)
+    .await?;
+    let mut reservations = BTreeMap::new();
+    for (id, payload) in jobs {
+        let workspace_id = uuid::Uuid::parse_str(&id)?;
+        if workspace_id.to_string() != id || reservations.insert(workspace_id, payload).is_some() {
+            return Err(StorageError::InvalidWorkspace);
+        }
+    }
     let sql = format!(
-        "SELECT {} FROM workspaces WHERE installation_id = $1",
+        "SELECT {}, cpu_millis, memory_mib, gpu_count, disk_gib \
+         FROM workspaces WHERE installation_id = $1",
         super::workspace_store::WORKSPACE_COLUMNS
     );
     let rows = sqlx::query(&sql)
@@ -204,7 +220,23 @@ async fn validate_imported_workspaces(
         .fetch_all(&mut **transaction)
         .await?;
     for row in rows {
-        super::workspace_store::decode_postgres(row, installation_id)?;
+        let billed = ["cpu_millis", "memory_mib", "gpu_count", "disk_gib"]
+            .map(|column| row.try_get::<i64, _>(column));
+        let workspace = super::workspace_store::decode_postgres(row, installation_id)?;
+        let resources = workspace.template.resources;
+        let growth = reservations.remove(&workspace.id);
+        let disk = workspace_rows::reserved_disk(installation_id, &workspace, growth.as_deref())?;
+        let expected = [
+            resources.cpu_millis,
+            resources.memory_mib,
+            u64::from(resources.gpu_count),
+            disk,
+        ];
+        for (value, expected) in billed.into_iter().zip(expected) {
+            if u64::try_from(value?).ok() != Some(expected) {
+                return Err(StorageError::InvalidWorkspace);
+            }
+        }
     }
     Ok(())
 }

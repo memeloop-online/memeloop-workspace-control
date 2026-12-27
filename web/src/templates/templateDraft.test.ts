@@ -5,6 +5,7 @@ import { MAX_VOLUME_GIB } from "../shared/volumeSize.ts";
 import {
   TemplateDraftError,
   emptyTemplateDraft,
+  templateDraftFromTemplate,
   templateDraftFromYaml,
   templateDraftToYaml,
 } from "./templateDraft.ts";
@@ -48,12 +49,34 @@ test("older YAML combines both capacities once and preserves unrelated template 
   assert.equal(templateDraftFromYaml(templateDraftToYaml({ ...combined, disk: "37" })).disk, "37");
 });
 
-test("omitted scratch capacity uses the API default while explicit zero keeps the exact total", () => {
+test("new YAML uses the entered total; persisted omissions retain the API's effective capacity", () => {
   const yaml = templateDraftToYaml({ ...emptyTemplateDraft(), name: "split", disk: "20" });
   assert.equal(templateDraftFromYaml(yaml).disk, "20");
-  assert.equal(templateDraftFromYaml(yaml.replace("    temporary_storage_gib: 0\n", "")).disk, "30");
+  const withoutScratch = yaml.replace("    temporary_storage_gib: 0\n", "");
   const withoutPolicy = yaml.replace("  storage_policy:\n    temporary_storage_gib: 0\n    use_longhorn: false\n", "");
-  assert.equal(templateDraftFromYaml(withoutPolicy).disk, "30");
+  for (const source of [withoutScratch, withoutPolicy]) {
+    assert.doesNotMatch(source, /temporary_storage_gib/u);
+    assert.equal(templateDraftFromYaml(source).disk, "20");
+    const stored = templateDraftFromTemplate({
+      yaml: source, storage_policy: { temporary_storage_gib: 10, use_longhorn: false },
+    });
+    assert.equal(stored.disk, "30");
+    assert.equal(templateDraftFromYaml(templateDraftToYaml(stored, "save")).disk, "30");
+  }
+});
+
+test("only unchanged disk omissions inherit the original capacity on replacement", () => {
+  const explicit = templateDraftToYaml({ ...emptyTemplateDraft(), name: "old", disk: "20" });
+  const yaml = explicit.replace("    temporary_storage_gib: 0\n", "");
+  const original = { yaml, storage_policy: { temporary_storage_gib: 10, use_longhorn: false } };
+  const renamed = templateDraftFromYaml(yaml.replace("name: old", "name: edited"), original);
+  assert.equal(renamed.name, "edited");
+  assert.equal(renamed.disk, "30");
+  assert.equal(templateDraftFromYaml(templateDraftToYaml(renamed, "save"), original).disk, "30");
+  assert.equal(templateDraftFromYaml(yaml.replace("disk_gib: 20", "disk_gib: 21"), original).disk, "21");
+  assert.equal(templateDraftFromYaml(explicit, original).disk, "20");
+  const split = explicit.replace("temporary_storage_gib: 0", "temporary_storage_gib: 10");
+  assert.equal(templateDraftFromYaml(yaml, { ...original, yaml: split }).disk, "20");
 });
 
 test("new templates emit backend-compatible storage defaults", () => {

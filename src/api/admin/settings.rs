@@ -29,8 +29,16 @@ pub(in crate::api) struct UserProfileResponse {
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
 pub(in crate::api) struct UpdateUserProfileRequest {
-    pub display_name: String,
-    pub avatar_url: Option<String>,
+    pub display_name: Option<String>,
+    /// Omit to preserve the avatar; null restores the generated avatar.
+    #[serde(default, deserialize_with = "deserialize_avatar")]
+    pub avatar_url: Option<Option<String>>,
+}
+
+fn deserialize_avatar<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Option<String>>, D::Error> {
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 #[derive(Debug, Clone, Deserialize, ToSchema)]
@@ -91,13 +99,20 @@ pub(in crate::api) async fn update_profile(
     Json(request): Json<UpdateUserProfileRequest>,
 ) -> Result<Json<UserProfileResponse>, ApiError> {
     let actor = principal(&state, &headers).await?;
-    let avatar_url = request
-        .avatar_url
-        .as_deref()
-        .and_then(|value| (!value.starts_with(GENERATED_AVATAR_PREFIX)).then_some(value));
+    let fields: &[&str] = match (request.display_name.is_some(), request.avatar_url.is_some()) {
+        (true, true) => &["display_name", "avatar_url"],
+        (true, false) => &["display_name"],
+        (false, true) => &["avatar_url"],
+        (false, false) => return Err(ApiError::BadRequest("provide a display name or avatar")),
+    };
+    let avatar_url = request.avatar_url.as_ref().map(|avatar| {
+        avatar
+            .as_deref()
+            .filter(|value| !value.starts_with(GENERATED_AVATAR_PREFIX))
+    });
     let profile = state
         .database
-        .update_user_profile(actor.user_id, &request.display_name, avatar_url)
+        .patch_user_profile(actor.user_id, request.display_name.as_deref(), avatar_url)
         .await?;
     state
         .database
@@ -106,7 +121,7 @@ pub(in crate::api) async fn update_profile(
             None,
             None,
             "user.profile.update",
-            serde_json::json!({"fields": ["display_name", "avatar_url"]}),
+            serde_json::json!({"fields": fields}),
             unix_timestamp()?,
         )
         .await?;

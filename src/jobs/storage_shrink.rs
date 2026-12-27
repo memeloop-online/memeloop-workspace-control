@@ -932,6 +932,24 @@ impl WorkspaceReconcileHandler {
         let Some(workspace_id) = job.workspace_id else {
             return Ok(());
         };
+        if let JobHandlerError::Rejected(reason) = error {
+            let Some(id) = job.payload["operation_id"]
+                .as_str()
+                .and_then(|id| id.parse().ok())
+            else {
+                return Ok(());
+            };
+            return self
+                .database
+                .reject_storage_shrink(
+                    workspace_id,
+                    id,
+                    reason,
+                    job.payload["reset_delta"] == true,
+                    now,
+                )
+                .await;
+        }
         let Some(mut operation) = self.database.latest_storage_shrink(workspace_id).await? else {
             return Ok(());
         };
@@ -942,8 +960,7 @@ impl WorkspaceReconcileHandler {
             return Ok(());
         }
         if operation.can_pause_move() {
-            // The job worker already retried from the durable checkpoint. Keep
-            // the operation and both bindings locked until an operator acts.
+            // Preserve the durable phase and bindings until an operator acts.
             return self
                 .database
                 .pause_storage_move(
@@ -956,9 +973,6 @@ impl WorkspaceReconcileHandler {
         }
         let retry_rollback = operation.phase == StorageShrinkPhase::RollingBack
             && operation.request.move_to.is_some();
-        if matches!(error, JobHandlerError::Rejected(_)) && !retry_rollback {
-            return Ok(());
-        }
         operation.error.get_or_insert_with(|| {
             "background migration exhausted retries; recovery is preserving all volumes".to_owned()
         });

@@ -166,8 +166,18 @@ impl Database {
         allow_cluster_access: bool,
         now: i64,
     ) -> Result<WorkspaceTemplate, StorageError> {
-        let yaml = normalize_yaml(&command.yaml)?;
-        let document = parse_catalog_document(&yaml)?;
+        self.insert_workspace_template(command, allow_cluster_access, now, None)
+            .await
+    }
+
+    pub(crate) async fn insert_workspace_template(
+        &self,
+        command: CreateWorkspaceTemplate,
+        allow_cluster_access: bool,
+        now: i64,
+        request: Option<&mut super::CreateRequest<'_>>,
+    ) -> Result<WorkspaceTemplate, StorageError> {
+        let (document, yaml) = prepare_catalog_write(&command.yaml, None)?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
         let template = WorkspaceTemplate {
@@ -180,12 +190,33 @@ impl Database {
             created_at: now,
             updated_at: now,
         };
+        let commit = request
+            .map(|request| {
+                request.prepare(
+                    &template,
+                    template.organization_id,
+                    None,
+                    "template.create",
+                    serde_json::json!({
+                        "template_id": template.id,
+                        "name": template.name,
+                        "image": template.template.image,
+                    }),
+                )
+            })
+            .transpose()?;
         match self {
             Self::Sqlite {
                 pool,
                 installation_id,
             } => {
                 let mut transaction = pool.begin().await?;
+                if let Some(commit) = &commit {
+                    commit
+                        .claim
+                        .reserve_sqlite(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 insert_template_sqlite(&mut transaction, installation_id.as_str(), &template, now)
                     .await?;
                 super::node_pool_store::sync_template_placement_sqlite(
@@ -195,6 +226,11 @@ impl Database {
                     &template.template.placement,
                 )
                 .await?;
+                if let Some(commit) = commit {
+                    commit
+                        .sqlite(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 transaction.commit().await?;
             }
             Self::Postgres {
@@ -202,6 +238,12 @@ impl Database {
                 installation_id,
             } => {
                 let mut transaction = pool.begin().await?;
+                if let Some(commit) = &commit {
+                    commit
+                        .claim
+                        .reserve_postgres(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 insert_template_postgres(
                     &mut transaction,
                     installation_id.as_str(),
@@ -216,6 +258,11 @@ impl Database {
                     &template.template.placement,
                 )
                 .await?;
+                if let Some(commit) = commit {
+                    commit
+                        .postgres(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 transaction.commit().await?;
             }
         }
@@ -230,8 +277,7 @@ impl Database {
         allow_cluster_access: bool,
         now: i64,
     ) -> Result<WorkspaceTemplate, StorageError> {
-        let yaml = normalize_yaml(yaml)?;
-        let document = parse_catalog_document(&yaml)?;
+        let (document, yaml) = prepare_catalog_write(yaml, Some(expected_yaml))?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
         match self {
@@ -421,15 +467,20 @@ fn parse_document(yaml: &str) -> Result<WorkspaceTemplateDocument, StorageError>
     WorkspaceTemplateDocument::parse(yaml).map_err(|_| StorageError::InvalidTemplate)
 }
 
-fn normalize_yaml(yaml: &str) -> Result<String, StorageError> {
+fn prepare_catalog_write(
+    yaml: &str,
+    expected_yaml: Option<&str>,
+) -> Result<(WorkspaceTemplateDocument, String), StorageError> {
     if yaml.trim().is_empty() || yaml.len() > 128 * 1024 {
         return Err(StorageError::InvalidTemplate);
     }
-    Ok(if yaml.ends_with('\n') {
+    let yaml = if yaml.ends_with('\n') {
         yaml.to_owned()
     } else {
         format!("{yaml}\n")
-    })
+    };
+    WorkspaceTemplateDocument::for_catalog_write(yaml, expected_yaml)
+        .map_err(|_| StorageError::InvalidTemplate)
 }
 
 fn ensure_cluster_access(

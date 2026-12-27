@@ -2,9 +2,16 @@ name: product-runtime-storage
 on:
   push:
     branches: [main]
-    paths: ['ops/scratch-runtime/**', 'tests/runtime_product_storage*', 'tests/runtime-product-vm/**', 'src/kubernetes/workspace_pod*', 'src/kubernetes/workspace_pod/**', '.github/workflows/runtime-product-storage.yml']
+    paths: &storage-inputs
+      - 'ops/scratch-runtime/**'
+      - 'tests/runtime_product_storage*'
+      - 'tests/runtime-product-vm/**'
+      - 'src/kubernetes/workspace_pod*'
+      - 'src/kubernetes/workspace_pod/**'
+      - 'src/kubernetes/storage_shrink/*.sh'
+      - '.github/workflows/runtime-product-storage.yml'
   pull_request:
-    paths: ['ops/scratch-runtime/**', 'tests/runtime_product_storage*', 'tests/runtime-product-vm/**', 'src/kubernetes/workspace_pod*', 'src/kubernetes/workspace_pod/**', '.github/workflows/runtime-product-storage.yml']
+    paths: *storage-inputs
   workflow_dispatch:
     inputs:
       online_bundle_proof:

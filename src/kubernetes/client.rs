@@ -53,6 +53,20 @@ pub struct KubernetesCoordinator {
 }
 
 impl KubernetesCoordinator {
+    pub(crate) fn desktop_pod_ready(
+        pod: &Pod,
+        installation_id: &InstallationId,
+        workspace_id: Uuid,
+    ) -> bool {
+        super::ownership::verify(
+            &pod.metadata,
+            installation_id.as_str(),
+            &workspace_id.to_string(),
+        )
+        .is_ok()
+            && workspace_connection_ready(pod)
+    }
+
     pub fn new(client: Client, builder: ResourceBuilder) -> Self {
         Self {
             client,
@@ -296,7 +310,7 @@ pub(super) fn workspace_connection_ready(pod: &Pod) -> bool {
     if ready.status == "True" {
         return true;
     }
-    // The SSH and terminal Services publish endpoints independently of Pod Ready.
+    // SSH, terminal and desktop Services publish endpoints independently of Pod Ready.
     // BuildKit's own probes and runtime status still report its health.
     let (Some(spec), Some(containers)) = (&pod.spec, &status.container_statuses) else {
         return false;
@@ -611,4 +625,48 @@ pub enum ReconcileError {
     ScratchFallbackBlocked(&'static str),
     #[error("could not verify the accepted Start for temporary storage fallback: {0}")]
     ScratchFallbackIntent(#[source] StorageError),
+}
+
+#[test]
+fn desktop_accepts_only_owned_connection_ready_pods() {
+    let installation: InstallationId = "test".parse().unwrap();
+    let id = Uuid::now_v7();
+    let mut pod: Pod = serde_json::from_value(serde_json::json!({
+        "metadata":{"labels":{
+            (super::OWNER_INSTALLATION_LABEL):"test", (super::WORKSPACE_ID_LABEL):id
+        }},
+        "spec":{"containers":[{"name":"workspace"},{"name":"ttyd"},{"name":"buildkitd"}]},
+        "status":{"phase":"Running","conditions":[
+            {"type":"Ready","status":"False","reason":"ContainersNotReady"},
+            {"type":"Initialized","status":"True"},
+            {"type":"PodReadyToStartContainers","status":"True"}
+        ],"containerStatuses":[
+            {"name":"workspace","ready":true,"image":"dev","imageID":"dev","restartCount":0},
+            {"name":"ttyd","ready":true,"image":"tty","imageID":"tty","restartCount":0},
+            {"name":"buildkitd","ready":false,"image":"bk","imageID":"bk","restartCount":0}
+        ]}
+    }))
+    .unwrap();
+    assert!(KubernetesCoordinator::desktop_pod_ready(
+        &pod,
+        &installation,
+        id
+    ));
+    assert!(!KubernetesCoordinator::desktop_pod_ready(
+        &pod,
+        &installation,
+        Uuid::now_v7()
+    ));
+    pod.status
+        .as_mut()
+        .unwrap()
+        .container_statuses
+        .as_mut()
+        .unwrap()[1]
+        .ready = false;
+    assert!(!KubernetesCoordinator::desktop_pod_ready(
+        &pod,
+        &installation,
+        id
+    ));
 }

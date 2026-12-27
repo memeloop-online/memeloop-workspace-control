@@ -24,8 +24,6 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
-    outputs:
-      image-inputs-changed: ${{ steps.image-inputs.outputs.changed }}
     services:
       postgres:
         image: postgres:17-bookworm
@@ -44,37 +42,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - name: Verify release tag matches package version
-        if: github.ref_type == 'tag'
+      - name: Check release metadata and candidate invariants
         run: |
-          expected="${GITHUB_REF_NAME#v}"
-          actual="$(awk -F ' = ' '/^version = / { gsub(/\"/, "", $2); print $2; exit }' Cargo.toml)"
-          test -n "${actual}"
-          test "${expected}" = "${actual}"
-      - id: image-inputs
-        name: Detect container image input changes
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          REF_TYPE: ${{ github.ref_type }}
-          BEFORE_SHA: ${{ github.event.before }}
-          CURRENT_SHA: ${{ github.sha }}
-        run: |
-          if [ "${REF_TYPE}" = "tag" ]; then
-            changed=true
-          elif [ "${EVENT_NAME}" = "workflow_dispatch" ]; then
-            changed=true
-          elif [ "${EVENT_NAME}" != "push" ]; then
-            changed=false
-          elif [ "${BEFORE_SHA}" = "0000000000000000000000000000000000000000" ]; then
-            changed=true
-          elif git diff --quiet "${BEFORE_SHA}" "${CURRENT_SHA}" -- \
-            .dockerignore Cargo.toml Cargo.lock Dockerfile src web images \
-            tests/workspace_bootstrap_enospc.sh .github/workflows/ci.yml; then
-            changed=false
-          else
-            changed=true
-          fi
-          echo "changed=${changed}" >> "${GITHUB_OUTPUT}"
+          python3 scripts/release/artifacts.py version
+          python3 -m unittest discover -s scripts/release
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
@@ -147,6 +118,7 @@ jobs:
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
             --network none \
             -v "$PWD/src/kubernetes/storage_shrink/preflight.sh:/runtime-preflight.sh:ro" \
+            -v "$PWD/src/kubernetes/storage_shrink/inventory.sh:/runtime-inventory.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/measure.sh:/runtime-measure.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/copy.sh:/runtime-copy.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/verify.sh:/runtime-verify.sh:ro" \
@@ -624,10 +596,9 @@ jobs:
   publish-images:
     needs: verify
     if: >-
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) &&
+      github.ref == 'refs/heads/main' && !github.event.deleted &&
       (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
-      !(github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime) &&
-      needs.verify.outputs.image-inputs-changed == 'true'
+      !(github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -677,11 +648,7 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ env.IMAGE_NAME }}
-          tags: |
-            type=sha,prefix=sha-
-            type=raw,value=latest,enable=${{ github.ref == 'refs/heads/main' }}
-            type=ref,event=tag
-            type=semver,pattern={{version}}
+          tags: type=raw,value=ci-${{ github.run_id }}-${{ github.run_attempt }}
           labels: |
             org.opencontainers.image.source=https://github.com/${{ github.repository }}
             org.opencontainers.image.description=${{ matrix.description }}
@@ -755,6 +722,7 @@ jobs:
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
             --network none \
             -v "$PWD/src/kubernetes/storage_shrink/preflight.sh:/runtime-preflight.sh:ro" \
+            -v "$PWD/src/kubernetes/storage_shrink/inventory.sh:/runtime-inventory.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/measure.sh:/runtime-measure.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/copy.sh:/runtime-copy.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/verify.sh:/runtime-verify.sh:ro" \
@@ -765,17 +733,31 @@ jobs:
               bash /ci-preflight.sh
             '
           bash images/storage-shrink/ci-move.sh "${IMAGE_NAME}@${PUBLISHED_DIGEST}"
-      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+      - id: provenance
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-name: ${{ env.IMAGE_NAME }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
+      - name: Verify the exact registry subject and record its provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DIGEST: ${{ steps.push.outputs.digest }}
+          BUNDLE: ${{ steps.provenance.outputs.bundle-path }}
+          URL: ${{ steps.provenance.outputs.attestation-url }}
+        run: |
+          gh attestation verify "oci://${IMAGE_NAME}@${DIGEST}" --bundle "$BUNDLE" \
+            --repo "$GITHUB_REPOSITORY" --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/ci.yml" \
+            --source-ref refs/heads/main --source-digest "$GITHUB_SHA" --deny-self-hosted-runners
+          mkdir parts
+          jq -n '{image:env.IMAGE_NAME,digest:env.DIGEST,provenance:env.URL,sha:env.GITHUB_SHA}' \
+            > "parts/${IMAGE_NAME##*/}.json"
       - name: Extract release binary from the published control-plane image
-        if: github.ref_type == 'tag' && matrix.suffix == ''
+        if: matrix.suffix == ''
         env:
           PUBLISHED_DIGEST: ${{ steps.push.outputs.digest }}
         run: |
-          archive="memeloop-workspace-control-${GITHUB_REF_NAME}-linux-amd64.tar.gz"
+          archive="memeloop-workspace-control-$(python3 scripts/release/artifacts.py version)-linux-amd64.tar.gz"
           mkdir -p release/bin
           docker pull "${IMAGE_NAME}@${PUBLISHED_DIGEST}"
           container_id="$(docker create "${IMAGE_NAME}@${PUBLISHED_DIGEST}")"
@@ -784,42 +766,120 @@ jobs:
             release/bin/memeloop-workspace-control
           chmod 0755 release/bin/memeloop-workspace-control
           cp LICENSE NOTICE release/
-          tar -C release -czf "release/${archive}" \
+          tar -C release -czf "parts/${archive}" \
             bin/memeloop-workspace-control LICENSE NOTICE
-          (cd release && sha256sum "${archive}" > "${archive}.sha256")
-      - name: Upload release binary
-        if: github.ref_type == 'tag' && matrix.suffix == ''
+      - name: Upload verified part
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: control-plane-release
-          path: |
-            release/*.tar.gz
-            release/*.sha256
+          name: part-${{ matrix.suffix || 'control-plane' }}
+          path: parts/
+          overwrite: true
+          if-no-files-found: error
+
+  candidate:
+    needs: publish-images
+    concurrency:
+      group: mwc-main-image-aliases
+      queue: max
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+      attestations: write
+      artifact-metadata: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          pattern: part-*
+          merge-multiple: true
+          path: parts
+      - run: python3 scripts/release/artifacts.py assemble
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
+        with:
+          subject-path: release-assets/manifest.json
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: python3 scripts/release/artifacts.py aliases
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: candidate-${{ github.sha }}-${{ github.run_attempt }}
+          path: release-assets
+          if-no-files-found: error
+
+  promote:
+    needs: verify
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && !github.event.deleted
+    runs-on: ubuntu-latest
+    concurrency: promote-${{ github.ref }}
+    permissions:
+      contents: read
+      actions: read
+      attestations: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: docker/login-action@dbcb813823bdd20940b903addbd779551569679f
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: python3 scripts/release/artifacts.py promote
+        env:
+          GH_TOKEN: ${{ github.token }}
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: promoted
+          path: release-assets
+          overwrite: true
           if-no-files-found: error
 
   publish-release:
-    needs: publish-images
-    if: startsWith(github.ref, 'refs/tags/v')
+    needs: promote
     runs-on: ubuntu-latest
     permissions:
       contents: write
     steps:
-      - name: Download release assets
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
         with:
-          name: control-plane-release
+          name: promoted
           path: release-assets
       - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
-            gh release upload "${GITHUB_REF_NAME}" release-assets/* \
-              --repo "${GITHUB_REPOSITORY}" --clobber
-          else
-            gh release create "${GITHUB_REF_NAME}" release-assets/* \
-              --repo "${GITHUB_REPOSITORY}" \
-              --verify-tag \
-              --generate-notes \
-              --title "Memeloop Workspace Control ${GITHUB_REF_NAME}"
+          export GH_REPO="$GITHUB_REPOSITORY"
+          if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
+            gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
+              --target "$GITHUB_SHA" --title "Memeloop Workspace Control $GITHUB_REF_NAME"
+            release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets)
+          fi
+          for asset in release-assets/*; do
+            name="${asset##*/}"
+            if jq -e --arg name "$name" 'any(.assets[]; .name == $name)' <<<"$release" >/dev/null; then
+              continue
+            else
+              jq -e '.isDraft' <<<"$release" >/dev/null
+              gh release upload "$GITHUB_REF_NAME" "$asset"
+            fi
+          done
+          gh release view "$GITHUB_REF_NAME" --json assets \
+            | jq -r '.assets[].name' | sort > uploaded.txt
+          find release-assets -type f -printf '%f\n' | sort > expected.txt
+          diff -u expected.txt uploaded.txt
+          gh release download "$GITHUB_REF_NAME" --dir existing
+          diff -qr release-assets existing
+          if jq -e '.isDraft' <<<"$release" >/dev/null; then
+            gh release edit "$GITHUB_REF_NAME" --draft=false
           fi

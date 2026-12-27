@@ -40,11 +40,11 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
   const { t } = useI18n();
   const styles = useAdminStyles();
   const manageButtonRef = useRef<HTMLButtonElement>(null);
-  const [selectedId, setSelectedId] = useState<string | null>(null);
   const [mode, setMode] = useState<"form" | "yaml">("form");
   const [draft, setDraft] = useState<TemplateDraft>(emptyTemplateDraft);
   const [yamlText, setYamlText] = useState(() => templateDraftToYaml(emptyTemplateDraft()));
-  const [baseline, setBaseline] = useState(() => ({ draft, yaml: yamlText, originalYaml: "" }));
+  const [baseline, setBaseline] = useState(() => ({ draft, yaml: yamlText, original: null as WorkspaceTemplate | null }));
+  const selectedId = baseline.original?.id;
   const [saving, setSaving] = useState(false);
   const [managingInjections, setManagingInjections] = useState(false);
   const [pendingSave, setPendingSave] = useState<{ candidate: TemplateDraft; yaml: string } | null>(null);
@@ -66,11 +66,10 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
 
   function startNew() {
     const next = emptyTemplateDraft();
-    setSelectedId(null);
     setDraft(next);
     const yaml = templateDraftToYaml(next);
     setYamlText(yaml);
-    setBaseline({ draft: next, yaml, originalYaml: "" });
+    setBaseline({ draft: next, yaml, original: null });
     setMode("form");
     setManagingInjections(false);
   }
@@ -78,11 +77,10 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
   function selectTemplate(template: WorkspaceTemplate) {
     try {
       const next = templateDraftFromTemplate(template);
-      setSelectedId(template.id);
       setDraft(next);
       const yaml = templateDraftToYaml(next);
       setYamlText(yaml);
-      setBaseline({ draft: next, yaml, originalYaml: template.yaml });
+      setBaseline({ draft: next, yaml, original: template });
       setMode("form");
       setManagingInjections(false);
     } catch (error) {
@@ -107,7 +105,7 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
 
   function switchMode(next: "form" | "yaml") {
     try {
-      if (next === "form" && mode === "yaml") setDraft(templateDraftFromYaml(yamlText));
+      if (next === "form" && mode === "yaml") setDraft(templateDraftFromYaml(yamlText, baseline.original));
       if (next === "yaml" && mode === "form") setYamlText(templateDraftToYaml(draft));
       setMode(next);
     } catch (error) {
@@ -120,7 +118,7 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
     let candidate: TemplateDraft;
     let yaml: string;
     try {
-      candidate = mode === "yaml" ? templateDraftFromYaml(yamlText) : draft;
+      candidate = mode === "yaml" ? templateDraftFromYaml(yamlText, baseline.original) : draft;
       yaml = templateDraftToYaml(candidate, "save");
     } catch (error) {
       onError(errorMessage(error, t));
@@ -136,15 +134,14 @@ export function TemplateEditor({ api, organizationId, templates, canManageSystem
   async function persist(candidate: TemplateDraft, yaml: string) {
     setSaving(true);
     try {
-      const saved = selectedId
-        ? await api.replaceTemplate(selectedId, baseline.originalYaml, yaml)
+      const saved = baseline.original
+        ? await api.replaceTemplate(baseline.original.id, baseline.original.yaml, yaml)
         : await api.createTemplate({ organization_id: organizationId, yaml });
       const savedDraft = templateDraftFromTemplate(saved);
-      setSelectedId(saved.id);
       setDraft(savedDraft);
       const savedYaml = templateDraftToYaml(savedDraft);
       setYamlText(savedYaml);
-      setBaseline({ draft: savedDraft, yaml: savedYaml, originalYaml: saved.yaml });
+      setBaseline({ draft: savedDraft, yaml: savedYaml, original: saved });
       setPendingSave(null);
       await onRefresh();
     } catch (error) {
