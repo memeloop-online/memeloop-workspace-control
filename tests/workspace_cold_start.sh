@@ -50,6 +50,7 @@ start_buildkit() {
     --entrypoint sh "$buildkit_image" -c "$setup" >/dev/null
 }
 
+# Pass single-quoted commands through unchanged for expansion by the remote shell.
 reconnect() {
   docker exec "$workspace_container" ssh -p 2222 \
     -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
@@ -301,6 +302,7 @@ EOF
   test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
   ready=false
   for _attempt in $(seq 1 30); do
+    # shellcheck disable=SC2016
     if reconnect 'test "$(id -u)" = 1000'; then
       ready=true
       break
@@ -308,6 +310,7 @@ EOF
     sleep 1
   done
   test "$ready" = true
+  # shellcheck disable=SC2016
   reconnect 'set -ex
       test -s /run/lock/capacity-fill
       test ! -d /var/lib/mwc/build-scratch/cargo-target
@@ -321,6 +324,7 @@ EOF
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
   # Release blocks, but not the inode. An existing file is writable while a
   # new file still fails with ENOSPC. Recover through SSH as the workspace user.
+  # shellcheck disable=SC2016
   reconnect 'set -e
     test "$(df --output=avail /tmp | tail -1)" -eq 0
     printf x > /run/lock/capacity-fill
@@ -331,6 +335,7 @@ EOF
     rm /tmp/inode-fill/[0-9]*
     rmdir /tmp/inode-fill
     rm /run/lock/capacity-fill'
+  # shellcheck disable=SC2016
   reconnect 'set -e
     test "$(df --output=iavail /tmp | tail -1)" -gt 0
     printf "%s\n" recovered > /tmp/tmp-capacity-recovered
@@ -348,10 +353,12 @@ EOF
       echo "$error" | grep -F "Disk quota exceeded"
     '
     (cd "$root/tenants/102" && sudo -u '#1000' sh -ec 'echo neighbor > check')
+    # shellcheck disable=SC2016
     reconnect 'set -e
         rm /workspace/quota-test/fill
         echo recovered > /workspace/quota-test/check
         test "$(cat /workspace/.codex/sessions/keep)" = keep-session'
+    # shellcheck disable=SC2016
     reconnect 'test "$(cat /workspace/quota-test/check)" = recovered'
     test "$started" = "$(docker inspect --format '{{.State.StartedAt}}' "$workspace_container")"
     echo "ext4 project quota isolated writes; SSH cleanup succeeded without container restart"

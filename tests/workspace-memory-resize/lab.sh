@@ -12,6 +12,11 @@ k() { sudo "$k3s" kubectl --kubeconfig "$dir/kubeconfig" --request-timeout=8s "$
 cri() { sudo env K3S_DATA_DIR="$dir/data" "$k3s" crictl "$@"; }
 cleanup() {
   local code=$?
+  if ((code != 0)) && [[ -n ${cgroup:-} && -n ${load:-} ]]; then
+    # A killed exec can exit before the normal pre-resize snapshot.
+    sudo cat "$cgroup/memory.events" > "$out/memory-events-failure.txt" || true
+    sudo cat "$cgroup/memory.peak" > "$out/memory-peak-failure.txt" || true
+  fi
   if [[ -n ${heartbeat:-} ]]; then kill "$heartbeat" 2>/dev/null || true; fi
   if [[ -n ${load:-} ]]; then kill "$load" 2>/dev/null || true; fi
   if ((code != 0)); then
@@ -126,15 +131,22 @@ test "$cgroup" != /
 test -n "$cgroup"
 cgroup=/sys/fs/cgroup$cgroup
 event_max() { sudo awk '$1=="max"{print $2}' "$cgroup/memory.events"; }
-max_before=$(event_max)
+sudo cat "$cgroup/memory.events" > "$out/memory-events-baseline.txt"
+max_before=$(awk '$1=="max"{print $2}' "$out/memory-events-baseline.txt")
 k --request-timeout=0 exec workspace-0 -- /usr/local/bin/pressure > "$out/pressure.log" 2>&1 &
 load=$!
-# Exec uses the workspace's cgroup. Wait for observed max events, not a sleep-based assumption.
+# A max event alone could occur partway through allocating the working set.
 for _ in {1..60}; do
   kill -0 "$load"
-  if (( $(event_max) > max_before )); then break; fi
+  kill -0 "$heartbeat"
+  if [[ -s "$out/heartbeat.txt" ]] && grep -Fxq 'pressure ready' "$out/pressure.log" &&
+    (( $(event_max) > max_before )); then
+    break
+  fi
   sleep 1
 done
+grep -Fxq 'pressure ready' "$out/pressure.log"
+test -s "$out/heartbeat.txt"
 max_under_pressure=$(event_max)
 test "$max_under_pressure" -gt "$max_before"
 sudo cat "$cgroup/memory.pressure" > "$out/memory-pressure-before.txt"
