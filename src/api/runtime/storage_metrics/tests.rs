@@ -111,9 +111,8 @@ fn inode_reading(samples: &[(&str, &str, f64, &str)]) -> Option<u64> {
 
 #[test]
 fn inode_samples_must_be_supported_fresh_and_from_this_claim() {
-    let reading = |total, free, at| {
-        inode_reading(&[(TOTAL, "node", at, total), (FREE, "node", at, free)])
-    };
+    let reading =
+        |total, free, at| inode_reading(&[(TOTAL, "node", at, total), (FREE, "node", at, free)]);
     assert_eq!(reading("512", "0", 1_010.5), Some(0));
     assert_eq!(reading("512", "1.0", 1_300.0), Some(1));
     assert_eq!(reading("0", "0", 1_010.0), None);
@@ -132,7 +131,10 @@ fn inode_observation_never_combines_sources_or_scrapes() {
     assert_eq!(inode_reading(&[total, zero]), None);
     assert_eq!(inode_reading(&[zero, free, total]), None);
     assert_eq!(inode_reading(&[total, (FREE, "b", 1_010.1, "0")]), None);
-    assert_eq!(inode_reading(&[total, free, (FREE, "a", 1_010.1, "0")]), None);
+    assert_eq!(
+        inode_reading(&[total, free, (FREE, "a", 1_010.1, "0")]),
+        None
+    );
     let invalid = (TOTAL, "a", 1_010.2, "NaN");
     assert_eq!(inode_reading(&[total, free, invalid, zero]), None);
     let new_total = (TOTAL, "a", 1_010.2, "512");

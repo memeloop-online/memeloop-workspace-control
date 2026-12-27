@@ -168,8 +168,8 @@ impl StorageMetricBatch {
                 backing,
             );
         }
-        let Some((identity, [Some(used), Some(capacity), Some(available)], inodes)) =
-            identity.and_then(|identity| {
+        let Some((identity, [Some(used), Some(capacity), Some(available)], inodes)) = identity
+            .and_then(|identity| {
                 self.volumes
                     .get(&identity.key)
                     .map(|samples| (identity, samples.bytes, samples.inodes.as_ref()))
