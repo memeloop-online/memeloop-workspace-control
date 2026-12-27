@@ -11,13 +11,11 @@ use crate::{
     api::{
         ApiError, AppState,
         auth::principal,
-        idempotency::{
-            IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, replay_response, unix_timestamp,
-        },
+        idempotency::{hash, idempotency_key, reserve, unix_timestamp},
     },
     auth::Permission,
     injections::InjectionScope,
-    storage::{IdempotencyCompletion, IdempotencyDecision, StorageError},
+    storage::{IdempotencyCompletion, StorageError},
 };
 
 use super::{authorize, parse_scope};
@@ -43,48 +41,56 @@ pub(in crate::api) async fn delete(
     headers: HeaderMap,
     Path((scope, scope_id, key)): Path<(String, Uuid, String)>,
 ) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    let scope_ref = parse_scope(&scope, scope_id)?;
-    authorize(&state, &actor, scope_ref, true, false).await?;
+    delete_keys(&state, &headers, &scope, scope_id, DeleteKeys::Single(key)).await
+}
+
+pub(super) enum DeleteKeys {
+    Single(String),
+    Batch(Vec<String>),
+}
+
+pub(super) async fn delete_keys(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &str,
+    scope_id: Uuid,
+    request: DeleteKeys,
+) -> Result<Response, ApiError> {
+    let actor = principal(state, headers).await?;
+    let scope_ref = parse_scope(scope, scope_id)?;
+    authorize(state, &actor, scope_ref, true, false).await?;
     let allow_locked = scope_ref.scope == InjectionScope::Organization
         && actor.allows(Permission::ManageLockedInjections, scope_ref.scope_id);
-    let idempotency_key = idempotency_key(&headers)?;
-    let request_hash = hash(&(scope_ref, &key))?;
-    let idempotency_scope = format!(
-        "{}:delete-injection:{}:{}:{}",
-        actor.user_id,
-        scope_ref.scope.as_str(),
-        scope_ref.scope_id,
-        key
-    );
+    let key = idempotency_key(headers)?;
+    let user_id = actor.user_id;
+    let scope = scope_ref.scope.as_str();
+    let (keys, request_hash, idempotency_scope) = match &request {
+        DeleteKeys::Single(injection_key) => (
+            std::slice::from_ref(injection_key),
+            hash(&(scope_ref, injection_key))?,
+            format!("{user_id}:delete-injection:{scope}:{scope_id}:{injection_key}"),
+        ),
+        DeleteKeys::Batch(keys) => (
+            keys.as_slice(),
+            hash(&(scope_ref, keys))?,
+            format!("{user_id}:batch-delete-injections:{scope}:{scope_id}"),
+        ),
+    };
     let now = unix_timestamp()?;
-    match state
-        .database
-        .begin_idempotency(
-            &idempotency_scope,
-            idempotency_key,
-            &request_hash,
-            now,
-            now + IDEMPOTENCY_TTL_SECONDS,
-        )
-        .await?
-    {
-        IdempotencyDecision::Replay(replay) => return replay_response(replay),
-        IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-        IdempotencyDecision::Reserved => {}
+    if let Some(response) = reserve(state, &idempotency_scope, key, &request_hash, now).await? {
+        return Ok(response);
     }
-    match state
+    if let Err(error) = state
         .database
         .delete_injections_and_enqueue_reconciles(
             scope_ref,
-            std::slice::from_ref(&key),
+            keys,
             allow_locked,
-            actor.user_id,
+            user_id,
             now,
             IdempotencyCompletion {
                 scope: &idempotency_scope,
-                key: idempotency_key,
+                key,
                 request_hash: &request_hash,
                 status_code: StatusCode::NO_CONTENT.as_u16(),
                 response_json: "",
@@ -92,17 +98,13 @@ pub(in crate::api) async fn delete(
         )
         .await
     {
-        Ok(_) => {}
-        Err(StorageError::InvalidInjectionLock) => {
-            abandon(&state, &idempotency_scope, idempotency_key, &request_hash).await?;
-            return Err(ApiError::Forbidden);
-        }
-        Err(error) => {
-            abandon(&state, &idempotency_scope, idempotency_key, &request_hash).await?;
-            return Err(error.into());
-        }
+        super::abandon(state, &idempotency_scope, key, &request_hash).await?;
+        return Err(match error {
+            StorageError::InvalidInjectionLock => ApiError::Forbidden,
+            error => error.into(),
+        });
     }
-    no_content_response()
+    super::no_content_response()
 }
 
 pub(in crate::api) async fn abandon(

@@ -388,7 +388,7 @@ const EXPORT_QUERIES: &[(&str, &str)] = &[
     ),
     (
         "jobs",
-        "SELECT json_object('id', id, 'installation_id', installation_id, 'kind', kind, 'workspace_id', workspace_id, 'payload_json', payload_json, 'status', 'pending', 'available_at', available_at, 'lease_owner', NULL, 'lease_expires_at', NULL, 'attempts', attempts, 'created_at', created_at, 'updated_at', updated_at) item FROM jobs WHERE installation_id = ?1 AND status <> 'completed' ORDER BY id",
+        "SELECT json_object('id', id, 'installation_id', installation_id, 'kind', kind, 'workspace_id', workspace_id, 'payload_json', payload_json, 'status', CASE WHEN status = 'running' THEN 'pending' ELSE status END, 'available_at', available_at, 'lease_owner', NULL, 'lease_expires_at', NULL, 'attempts', attempts, 'created_at', created_at, 'updated_at', updated_at) item FROM jobs WHERE installation_id = ?1 AND status <> 'completed' ORDER BY id",
     ),
     (
         "events",

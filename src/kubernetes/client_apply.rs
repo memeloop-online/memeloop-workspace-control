@@ -22,7 +22,7 @@ use super::super::{
 use super::{
     FIELD_MANAGER, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
     memory_resize::{keep_resize_strategy, sync_offline_memory_limit},
-    restart_generation_is_stale, verify_existing,
+    verify_existing,
 };
 
 #[path = "client_apply/envoy_filter.rs"]
@@ -703,15 +703,8 @@ impl KubernetesCoordinator {
             workspace.state,
             WorkspaceState::Starting | WorkspaceState::Restarting
         ) {
-            let pods = Api::<Pod>::namespaced(self.client.clone(), namespace_name);
-            let pod_name = names.pod_ordinal_zero();
-            if let Some(pod) = pods.get_opt(&pod_name).await? {
-                self.builder
-                    .verify_delete_ownership(&pod.metadata, workspace_id)?;
-                if restart_generation_is_stale(&pod, workspace.generation) {
-                    pods.delete(&pod_name, &DeleteParams::default()).await?;
-                }
-            }
+            self.delete_stale_restart_pod(workspace, &names.pod_ordinal_zero())
+                .await?;
         }
         Ok(())
     }

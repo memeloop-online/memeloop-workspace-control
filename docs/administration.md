@@ -22,8 +22,22 @@ MWC has three roles:
   navigation entry.
 - **Organization administrator** — manages members, quotas, locked injection
   items, and workspaces within their organization.
-- **Member** — creates and operates their own workspaces and personal
-  credentials.
+- **Member** — creates workspaces for themselves and manages their personal
+  credentials. Members cannot delete workspaces, even their own.
+
+**Workspace access is shared within an organization.** Adding a member can
+give them access to other members' existing workspaces, not just one preview.
+The following API key scopes apply even when someone else owns the workspace:
+
+- `read_workspace` — list and view workspaces.
+- `change_workspace_state` — start, stop and restart workspaces.
+- `connect_workspace` — connect to workspaces and manage user-created
+  [port mappings](./access.md).
+
+Template restrictions, workspace state and access settings still apply.
+Only the owner, an organization administrator or a system administrator with
+the required permissions can terminate a process or
+[shrink storage](./storage-shrink.md).
 
 ## Image allowlist (Image Contract v1)
 
@@ -58,6 +72,21 @@ Templates are the unit users create workspaces from (see
 
 List endpoints use cursor pagination (`limit`, `cursor`, `search`) and return
 `items` plus an optional `next_cursor`.
+
+## Database snapshots
+
+`database export` writes an **unencrypted JSON file**. Treat the entire file
+as a secret. Restrict access and use encrypted storage and secure transfer.
+
+- `user_api_keys.token` contains the **plaintext API key** if retained, even
+  for expired or revoked keys. Hash-only keys have no token to export.
+- Account data, OIDC identities, plugin settings (`plugin_configurations.value_json`)
+  and webhook URLs (`webhook_subscriptions.url`) are also readable without a key.
+- Injection values (`injection_items`), webhook signing secrets
+  (`webhook_subscriptions`) and workspace SSH private keys
+  (`workspace_ssh_identities`) stay encrypted in their `ciphertext` fields.
+  Keep the original `MWC_ENCRYPTION_KEY` separately to decrypt these fields
+  after migration. It does not encrypt the snapshot itself.
 
 ## Quotas
 

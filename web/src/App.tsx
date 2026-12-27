@@ -276,13 +276,12 @@ export default function App() {
     ]);
     if (nextPrincipal.error) throw nextPrincipal.error;
     if (organizationPage.error) throw organizationPage.error;
-    const visibleOrganizations = organizationPage.data?.items ?? [];
-    const next = preferredOrganizationId && visibleOrganizations.some((organization) => organization.id === preferredOrganizationId)
-      ? preferredOrganizationId
-      : visibleOrganizations.some((organization) => organization.id === organizationId)
-        ? organizationId
-        : visibleOrganizations[0]?.id ?? "";
-    setOrganizationId(next);
+    // The normal selection effect handles missing organizations. A late refresh
+    // must not undo a choice the user made while the requests were in flight.
+    if (preferredOrganizationId && useAppStore.getState().organizationId === organizationId
+      && organizationPage.data?.items.some((org) => org.id === preferredOrganizationId)) {
+      setOrganizationId(preferredOrganizationId);
+    }
   }, [organizationId, refetchOrganizations, refetchPrincipal, setOrganizationId]);
 
   useEffect(() => {

@@ -7,6 +7,256 @@ const organizationId = "organization-fixture";
 const ownUserId = "organization-admin";
 const otherUserId = "other-member";
 
+async function openTargetFixture(t, view, handle) {
+  const browser = await chromium.launch({
+    executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(),
+    args: ["--no-sandbox", "--disable-dev-shm-usage"],
+  });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.addInitScript((view) => {
+    sessionStorage.setItem("mwc.api-token", "fixture-admin");
+    localStorage.setItem("mwc.locale", "en");
+    localStorage.setItem("mwc.organization-id", "a");
+    localStorage.setItem("mwc.view", view);
+  }, view);
+  const organizations = ["a", "b"].map((id) => ({ id, name: `Team ${id.toUpperCase()}` }));
+  const reads = {
+    "/auth/oidc/status": { enabled: false, signed_in: false },
+    "/me": {
+      user_id: ownUserId, display_name: "Admin", system_admin: false, allowed_template_ids: null,
+      memberships: organizations.map(({ id }) => ({ organization_id: id, role: "organization_admin" })),
+      api_key_scopes: ["manage_organization", "manage_api_keys", "read_workspace", "change_workspace_state"],
+      api_key_expires_at: null,
+    },
+    "/me/profile": { display_name: "Admin", avatar_url: null },
+    "/me/api-keys": [],
+    "/organizations": { items: organizations, next_cursor: null },
+    "/node-pools": [],
+    "/templates": [],
+    "/webhooks": [],
+    "/workspaces": {
+      items: ["alpha", "beta"].map((id) => ({ workspace: {
+        id, name: id, short_id: id, workspace_user: "dev", organization_id: "a",
+      } })),
+      next_cursor: null,
+    },
+    [`/injections/user/${ownUserId}`]: [],
+    "/injections/organization/a": [],
+  };
+  await page.route("**/*", async (route) => {
+    const request = route.request();
+    const url = new URL(request.url());
+    if (url.origin !== baseUrl) return route.abort();
+    if (!url.pathname.startsWith("/api/")) return route.continue();
+    const path = url.pathname.slice("/api/v1".length);
+    if (request.method() === "GET" && Object.hasOwn(reads, path)) return route.fulfill({ json: reads[path] });
+    return handle(route, path, request);
+  });
+  await page.goto(`${baseUrl}/#${view}`);
+  return page;
+}
+
+test("organization switches isolate quota drafts and late responses without losing personal edits", { timeout: 90_000 }, async (t) => {
+  const lateA = Promise.withResolvers();
+  const writes = [];
+  let visitsA = 0;
+  const page = await openTargetFixture(t, "settings", async (route, path, request) => {
+    if (!/^\/organizations\/[ab]\/quota$/.test(path)) return route.fulfill({ status: 501 });
+    if (request.method() === "PUT") {
+      writes.push([path, request.postDataJSON()]);
+      return route.fulfill({ status: 204 });
+    }
+    if (path === "/organizations/a/quota" && ++visitsA > 1) await lateA.promise;
+    return route.fulfill({ json: {
+      cpu_millis: path === "/organizations/a/quota" ? 1001 : 2002, memory_mib: 4096, disk_gib: 30, gpu_count: 0,
+    } });
+  });
+  async function switchTo(team) {
+    await page.getByTestId("settings-section-organization").getByRole("combobox").click();
+    await page.getByRole("option", { name: team }).click();
+  }
+  const quota = page.getByTestId("settings-section-quota");
+  const cpu = quota.getByRole("spinbutton").first();
+  const edit = quota.getByRole("button", { name: "Edit quota" });
+  await quota.getByText(/1001m/).waitFor();
+  const keys = page.getByTestId("settings-section-api-keys");
+  await keys.getByRole("button", { name: "Create API key" }).click();
+  const keyName = keys.getByRole("textbox", { name: "Key name" });
+  await keyName.fill("Personal draft");
+  await edit.click();
+  await cpu.fill("1111");
+  await switchTo("Team B");
+  await quota.getByText(/2002m/).waitFor();
+  assert.equal(await cpu.count(), 0);
+  assert.equal(await keyName.inputValue(), "Personal draft");
+
+  const pending = page.waitForRequest("**/organizations/a/quota");
+  await switchTo("Team A");
+  await pending;
+  await switchTo("Team B");
+  await quota.getByText(/2002m/).waitFor();
+  await edit.click();
+  await cpu.fill("2222");
+  const response = page.waitForResponse("**/organizations/a/quota");
+  lateA.resolve();
+  await (await response).finished();
+  await quota.getByRole("button", { name: "Save quota" }).click();
+  await edit.waitFor();
+  assert.deepEqual(writes, [["/organizations/b/quota", { cpu_millis: 2222, memory_mib: 4096, disk_gib: 30, gpu_count: 0 }]]);
+});
+
+const sharedCredential = {
+  key: "SHARED", kind: "environment_variable", target: "EXAMPLE", version: 1, file_mode: null,
+  value: null, locked: false, sensitive: false, labels: {}, template_selector: null, owner: null, group: null,
+};
+
+test("workspace searches keep the committed credential and late reads and saves preserve edits", { timeout: 90_000 }, async (t) => {
+  const read = Promise.withResolvers();
+  const save = Promise.withResolvers();
+  const writes = [];
+  const lists = [];
+  const page = await openTargetFixture(t, "injections", async (route, path, request) => {
+    if (request.method() !== "GET") {
+      writes.push([request.method(), path, request.postDataJSON()?.value.value]);
+      await save.promise;
+      return route.fulfill({ json: sharedCredential });
+    }
+    if (path.endsWith("/SHARED/value")) {
+      await read.promise;
+      return route.fulfill({ json: { encoding: "utf8", value: "stored first" } });
+    }
+    if (path.endsWith("/SECOND/value")) return route.fulfill({ json: { encoding: "utf8", value: "stored second" } });
+    lists.push(path);
+    return route.fulfill({ json: [sharedCredential, { ...sharedCredential, key: "SECOND", target: "SECOND_VAR" }] });
+  });
+  const picker = page.getByPlaceholder("Type a workspace name to find it");
+  const value = page.locator("textarea");
+  const saveButton = page.getByRole("button", { name: "Save changes", exact: true });
+  await page.getByRole("tab", { name: "Workspace", exact: true }).click();
+  const reading = page.waitForRequest("**/alpha/SHARED/value");
+  await page.getByText("SHARED", { exact: true }).click();
+  await reading;
+  const initialLists = [...lists];
+  await value.fill("typed first");
+  const received = page.waitForResponse("**/alpha/SHARED/value");
+  read.resolve();
+  await (await received).finished();
+
+  await picker.fill("b");
+  await page.getByText("Workspaces: alpha · alpha", { exact: true }).waitFor();
+  assert.equal(await value.inputValue(), "typed first");
+  await picker.press("Escape");
+  assert.equal(await picker.inputValue(), "alpha · alpha");
+  await picker.fill("");
+  await picker.press("Escape");
+  assert.equal(await picker.inputValue(), "alpha · alpha");
+  await picker.fill("no match");
+  await value.focus();
+  assert.equal(await picker.inputValue(), "alpha · alpha");
+  await picker.fill("alpha");
+  await page.getByRole("option", { name: /alpha/ }).click();
+  assert.equal(await value.inputValue(), "typed first");
+  assert.deepEqual(lists, initialLists, "searching, cancelling and reselecting must not reload the editor");
+  await value.fill("stored first");
+  assert.ok(await saveButton.isDisabled(), "the late read supplies the baseline, not the edited value");
+  await value.fill("typed first");
+
+  const saving = page.waitForRequest("**/alpha/SHARED");
+  await saveButton.click();
+  await saving;
+  await page.getByText("SECOND", { exact: true }).click();
+  await page.waitForFunction(() => document.querySelector("textarea")?.value === "stored second");
+  await value.fill("typed second");
+  save.resolve();
+  await saveButton.waitFor();
+  assert.equal(await value.inputValue(), "typed second");
+  assert.ok(await saveButton.isEnabled());
+  assert.deepEqual(writes, [["PUT", "/injections/workspace/alpha/SHARED", "typed first"]]);
+});
+
+test("same-name workspace credentials never share drafts, late values, previews or completed saves", { timeout: 90_000 }, async (t) => {
+  const alphaValue = Promise.withResolvers();
+  const alphaPreview = Promise.withResolvers();
+  const betaPreview = Promise.withResolvers();
+  const betaSave = Promise.withResolvers();
+  const writes = [];
+  const page = await openTargetFixture(t, "injections", async (route, path, request) => {
+    if (path === "/injections/preview") {
+      const { workspace_id } = request.postDataJSON();
+      await (workspace_id === "alpha" ? alphaPreview : betaPreview).promise;
+      return route.fulfill({ json: [{ key: `source-${workspace_id}`, target: "EXAMPLE", source: "workspace" }] });
+    }
+    if (!path.startsWith("/injections/workspace/")) return route.fulfill({ status: 501 });
+    if (request.method() !== "GET") {
+      writes.push([request.method(), path, request.postDataJSON()?.value.value]);
+      await betaSave.promise;
+      return route.fulfill({ json: sharedCredential });
+    }
+    if (path.endsWith("/value")) {
+      if (path.includes("/alpha/")) await alphaValue.promise;
+      return route.fulfill({ json: { encoding: "utf8", value: path.includes("/alpha/") ? "old alpha" : "current beta" } });
+    }
+    return route.fulfill({ json: [sharedCredential] });
+  });
+  const picker = page.getByPlaceholder("Type a workspace name to find it");
+  async function choose(workspace) {
+    await picker.fill(workspace);
+    await page.getByRole("option", { name: new RegExp(workspace) }).click();
+  }
+  const value = page.locator("textarea");
+  const remove = page.getByRole("button", { name: "Delete credential" });
+  const row = page.getByText("SHARED", { exact: true });
+  for (const scope of ["User", "Organization"]) {
+    await page.getByRole("tab", { name: scope, exact: true }).click();
+    await value.fill(`${scope} draft`);
+    await choose(scope === "User" ? "beta" : "alpha");
+    assert.equal(await value.inputValue(), `${scope} draft`);
+  }
+
+  await page.getByRole("tab", { name: "Workspace", exact: true }).click();
+  const reading = page.waitForRequest("**/alpha/SHARED/value");
+  await row.click();
+  await reading;
+  await value.fill("alpha edit");
+  const previewing = page.waitForRequest("**/injections/preview");
+  await page.getByRole("button", { name: "View effective source" }).click();
+  await previewing;
+  await choose("beta");
+  await row.waitFor();
+  assert.equal(await remove.count(), 0);
+  assert.equal(await value.inputValue(), "");
+  await row.click();
+  await page.waitForFunction(() => document.querySelector("textarea")?.value === "current beta");
+  await value.fill("beta edit");
+  const nextPreview = page.waitForRequest("**/injections/preview");
+  await page.getByRole("button", { name: "View effective source" }).click();
+  const preview = (await nextPreview).postDataJSON();
+  assert.equal(preview.workspace_id, "beta");
+  assert.equal(preview.inline_workspace_injections[0].value.value, "beta edit");
+  const oldValue = page.waitForResponse("**/alpha/SHARED/value");
+  const oldPreview = page.waitForResponse((r) => r.url().endsWith("/injections/preview") && r.request().postDataJSON().workspace_id === "alpha");
+  alphaValue.resolve();
+  alphaPreview.resolve();
+  await Promise.all([oldValue, oldPreview].map(async (response) => (await response).finished()));
+  const saving = page.waitForRequest("**/beta/SHARED");
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await saving;
+  assert.equal(await page.getByText("source-alpha").count(), 0);
+  assert.ok(await page.getByRole("button", { name: "Resolving…" }).isDisabled());
+  betaPreview.resolve();
+  await page.getByText("source-beta").waitFor();
+  assert.deepEqual(writes, [["PUT", "/injections/workspace/beta/SHARED", "beta edit"]]);
+  await choose("alpha");
+  await value.fill("fresh alpha draft");
+  const saved = page.waitForResponse("**/beta/SHARED");
+  betaSave.resolve();
+  await (await saved).finished();
+  await picker.click();
+  assert.equal(await value.inputValue(), "fresh alpha draft");
+  assert.equal(await remove.count(), 0);
+});
+
 test("organization administrator opens only their own credential configuration", { timeout: 90_000 }, async () => {
   const unexpected = [];
   const keyRequests = [];

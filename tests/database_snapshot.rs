@@ -7,9 +7,9 @@ use memeloop_workspace_control::{
     injections::{InjectionItem, InjectionKind, InjectionScope, InjectionValue},
     quota::Resources,
     storage::{
-        ConfirmPluginInstall, CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate,
-        Database, DatabaseSnapshot, InjectionScopeRef, PluginAssetBlob, PluginConfigurationWrite,
-        StorageError, StorePluginInspection,
+        ConfirmPluginInstall, CreateOrganization, CreateWebhookSubscription, CreateWorkspace,
+        CreateWorkspaceTemplate, Database, DatabaseSnapshot, InjectionScopeRef, PluginAssetBlob,
+        PluginConfigurationWrite, StorageError, StorePluginInspection,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::AccessMode,
@@ -19,8 +19,28 @@ use uuid::Uuid;
 
 const TOKEN: &str = "snapshot-user-token-00000000000000000000000000";
 
+#[test]
+fn export_help_and_success_warn_about_plaintext_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    for args in [&["--help"][..], &["--output", "snapshot.json"]] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_memeloop-workspace-control"))
+            .env_clear()
+            .current_dir(dir.path())
+            .args(["--installation-id", "snapshot-test"])
+            .args(["--database-url", "sqlite::memory:"])
+            .args(["database", "export"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "database export {args:?} failed");
+        let message = String::from_utf8(output.stdout).unwrap();
+        assert!(message.contains("unencrypted JSON"));
+        assert!(message.contains("Retained API keys are plaintext"));
+    }
+}
+
 #[tokio::test]
-async fn sqlite_snapshot_contains_ciphertext_and_resets_only_pending_work() {
+async fn sqlite_snapshot_preserves_plaintext_keys_and_field_encryption() {
     let database = Database::connect("sqlite::memory:", "snapshot-test".parse().unwrap())
         .await
         .unwrap();
@@ -76,6 +96,26 @@ async fn sqlite_snapshot_contains_ciphertext_and_resets_only_pending_work() {
         .await
         .unwrap();
 
+    let signing_secret = "snapshot-webhook-signing-secret-00000000";
+    database
+        .create_webhook_subscription(
+            &cipher,
+            CreateWebhookSubscription {
+                organization_id: organization.id,
+                url: "https://hooks.example/events".to_owned(),
+                event_prefix: "workspace.".to_owned(),
+                signing_secret: signing_secret.to_owned(),
+            },
+            user.user_id,
+            102,
+        )
+        .await
+        .unwrap();
+    database
+        .ensure_workspace_ssh_identity(&cipher, workspace.id, 102)
+        .await
+        .unwrap();
+
     let schema_digest = "a".repeat(64);
     database
         .put_plugin_configuration(PluginConfigurationWrite {
@@ -103,7 +143,15 @@ async fn sqlite_snapshot_contains_ciphertext_and_resets_only_pending_work() {
     assert_eq!(snapshot.format_version, 2);
     assert_eq!(snapshot.schema_version, 35);
     assert_eq!(snapshot.installation_id, "snapshot-test");
-    assert_eq!(snapshot.tables["injection_items"].len(), 1);
+    for table in [
+        "injection_items",
+        "webhook_subscriptions",
+        "workspace_ssh_identities",
+    ] {
+        let rows = &snapshot.tables[table];
+        assert_eq!(rows.len(), 1);
+        assert!(!rows[0]["ciphertext"].as_str().unwrap().is_empty());
+    }
     assert!(snapshot.tables.contains_key("workspace_injection_refs"));
     assert_eq!(snapshot.tables["plugin_configurations"].len(), 1);
     assert_eq!(snapshot.tables["plugin_packages"].len(), 1);
@@ -170,10 +218,11 @@ async fn sqlite_snapshot_contains_ciphertext_and_resets_only_pending_work() {
     );
     assert!(!serialized.contains(secret_plaintext));
     assert!(!serialized.contains("line one"));
+    assert!(!serialized.contains(signing_secret));
+    assert!(!serialized.contains("BEGIN OPENSSH PRIVATE KEY"));
     assert!(!serialized.contains("snapshot-secret-token"));
     assert!(serialized.contains(TOKEN));
     assert!(!serialized.contains(std::str::from_utf8(&snapshot_asset()).unwrap()));
-    assert!(serialized.contains("ciphertext"));
 }
 
 #[tokio::test]

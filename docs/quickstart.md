@@ -11,11 +11,11 @@ Create a workspace, open a terminal, and run your coding agent in your project.
 
 ## Sign in to the console
 
-Open your team’s MWC console and enter your API key. Choose **Sign in** or
-**Sign in with API key**. If your team uses single sign-on, you can choose
-**Sign in with single sign-on**.
-The first time you connect an identity, choose **Link single sign-on** and
-confirm with a current API key that has your MWC account's full permissions.
+- **Without OIDC**, enter your API key and choose **Sign in**.
+- **With OIDC**, choose **Sign in with single sign-on**. If the console says
+  your identity is not linked, choose **Link single sign-on**. Confirm with
+  a current API key that has your MWC account's full permissions, then
+  sign in again with single sign-on.
 
 ![Console sign-in options](/img/screenshots/sign-in.png)
 
@@ -37,45 +37,64 @@ See [Workspaces](./workspaces.md) for the full lifecycle and
 
 ### Run the control plane locally
 
-MWC is a single Rust binary. Create the database directory and an initial
-system administrator before starting the server:
+For a **new local installation**, choose one binary. With the Linux amd64
+release archive, verify its checksum, extract it and run
+`mwc=./bin/memeloop-workspace-control` from the extracted directory.
+Alternatively, from the repository root with Node.js 24 and Rust 1.98,
+build the console **before** the Rust binary:
+
+```bash
+(cd web && npm ci && npm run build)
+cargo build --locked --bin memeloop-workspace-control
+mwc=./target/debug/memeloop-workspace-control
+```
+
+Generate and save an API key in your password manager (for example, 32
+random bytes encoded as hex). In the same Bash session, initialize SQLite
+and create the first administrator **once**. Paste the key at the hidden prompt:
 
 ```bash
 mkdir -p data
-export MWC_ADMIN_TOKEN="$(openssl rand -base64 32)"
-
-cargo run -- \
-  --installation-id demo \
-  --listen-address 127.0.0.1:8080 \
-  --database-url 'sqlite://data/control-plane.sqlite?mode=rwc' \
-  --instance-id local \
-  admin create-user --display-name Administrator --system-admin
+export MWC_INSTALLATION_ID=demo
+export MWC_DATABASE_URL='sqlite://data/control-plane.sqlite?mode=rwc'
+export MWC_LISTEN_ADDRESS=127.0.0.1:8080
+read -rs -p 'Initial administrator API key: ' initial_key
+printf '\n'
+MWC_ADMIN_TOKEN="$initial_key" "$mwc" admin create-user --display-name Administrator --system-admin
+unset initial_key
 ```
 
-`MWC_ADMIN_TOKEN` is the initial API key. Save it in your password manager.
-For encrypted injections and signed webhooks, set two independent random
-values before starting the server:
+After the CLI confirms creation, start the server in the same directory
+with the same environment:
 
 ```bash
-export MWC_ENCRYPTION_KEY="$(openssl rand -base64 32)"
-export MWC_INTERNAL_AUTH_TOKEN="$(openssl rand -base64 32)"
+"$mwc" serve
 ```
 
-Start the server in the same terminal with the same database and installation
-settings:
+This local example assumes OIDC is off. Open `http://127.0.0.1:8080/` and
+sign in with the saved API key. With OIDC enabled, follow the single sign-on
+steps above, using the saved key to confirm the link. Rotate the key before
+expiry (30 days by default). For subsequent starts, reuse the same
+installation ID and database; do not create the administrator again.
 
-```bash
-cargo run -- \
-  --installation-id demo \
-  --listen-address 127.0.0.1:8080 \
-  --database-url 'sqlite://data/control-plane.sqlite?mode=rwc' \
-  --instance-id local
-```
+### Kubernetes installation and upgrades
 
-The web console is served from the same listener. For production deployment on
-Kubernetes, use the Helm chart under `deploy/helm/memeloop-workspace-control`
-in the repository, and inject the encryption and internal-auth values from
-Secrets; the chart wires them into the control plane.
+Follow the [Helm guide](https://github.com/memeloop-online/memeloop-workspace-control/blob/main/deploy/helm/memeloop-workspace-control/README.md)
+for your release, including first sign-in against the deployed database.
+Before upgrading, pause writes, stop controllers and back up the database,
+matching keys and workspace volumes. Startup can migrate the database even
+if the server never becomes ready. Rolling back Helm alone does not undo
+migrations. If the old version needs the earlier state, reconcile later
+writes before restoring the matching recovery point; otherwise they may be
+lost. Verify access and data before reopening writes.
+
+If an older JSON snapshot recorded `failed` jobs as `pending`, import cannot
+recover their original status; re-export from the source database with the
+fixed build on the same schema version, then import the new snapshot.
+
+For [one workspace move](./storage-shrink.md#failures-and-recovery), manual
+rollback applies only before cutover. After cutover, recover on the destination
+and request a new move back when eligible. Neither requires a version rollback.
 
 ### Enable single sign-on
 
@@ -89,8 +108,8 @@ When OIDC is enabled, the web console requests the `mwc-session` scope at sign-i
 Configure the provider to include two signed ID token claims for that scope:
 `mwc_session_expires_at` (the provider session's expiry as integer UTC epoch
 seconds) and `mwc_session_browser_only` (a boolean that selects a cookie for the
-browser session only). Both claims are required for sign-in. Existing CLI API keys
-are still accepted by the API.
+browser session only). Both claims are required for sign-in. API keys still
+authenticate API requests, but cannot sign you into the console directly.
 
 For an authorized migration of an existing account, verify the opaque `sub`
 against the same provider configured for MWC and verify the original MWC user
@@ -112,8 +131,11 @@ Health endpoints:
 - `GET /readyz` — database connectivity check.
 - `GET /api/v1/system/info` — version and installation metadata.
 
-Workspace provisioning also requires Kubernetes access. Run the process with a
-working kubeconfig or service account and set:
+The local console alone cannot provision workspaces. For Kubernetes, supply
+`MWC_ENCRYPTION_KEY` (32 random bytes encoded as Base64) and a separate
+`MWC_INTERNAL_AUTH_TOKEN` (at least 32 bytes) from a secret manager. Reuse
+these values across restarts. With a working kubeconfig or service account,
+set the following **before** starting the server:
 
 ```bash
 export MWC_KUBERNETES_ENABLED=true
@@ -124,12 +146,18 @@ export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 
 ### Create a workspace through the API
 
-Point the examples at the running server and the saved initial key:
+On a fresh installation, go to **Settings → Organization management →
+Create organization** first. In a second Bash session, use the saved key
+to check your identity. The helper passes the header over stdin:
 
 ```bash
-export BASE='http://127.0.0.1:8080'
-export API_KEY='<saved MWC_ADMIN_TOKEN value>'
-curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
+BASE='http://127.0.0.1:8080'
+read -rs -p 'API key: ' api_key
+printf '\n'
+mwc_api() {
+  printf 'Authorization: Bearer %s\n' "$api_key" | curl -H @- "$@"
+}
+mwc_api "$BASE/api/v1/me"
 ```
 
 1. **Allow an image.** Workspace images are default-deny (Image Contract v1). A
@@ -149,11 +177,11 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
    export OWNER_ID='<user-id>'
    export TEMPLATE_ID='<template-id>'
 
-   curl -X POST "$BASE/api/v1/workspaces" \
-     -H "Authorization: Bearer $API_KEY" \
+   mwc_api -X POST "$BASE/api/v1/workspaces" \
      -H "Idempotency-Key: workspace-$(date +%s)" \
      -H 'Content-Type: application/json' \
      -d "{\"organization_id\":\"$ORG_ID\",\"owner_id\":\"$OWNER_ID\",\"name\":\"my-workspace\",\"template_id\":\"$TEMPLATE_ID\"}"
+   unset api_key
    ```
 
 5. **Connect.** Once the workspace is ready, connect over SSH, the browser

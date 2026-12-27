@@ -1,5 +1,6 @@
 import type { MessageKey } from "../i18n";
 import type { AuditRecord } from "../types";
+import { workspaceStateLabelKeys } from "../workspaceStateLabels.ts";
 
 const ACTION_LABELS: Readonly<Record<string, MessageKey>> = {
   "workspace.create": "auditActionWorkspaceCreate",
@@ -57,17 +58,7 @@ const ACTION_STATES: Readonly<Record<string, MessageKey>> = {
   "workspace.mark_failed": "stateFailed",
 };
 
-const STATE_LABELS: Readonly<Record<string, MessageKey>> = {
-  provisioning: "stateProvisioning",
-  ready: "stateReady",
-  stopping: "stateStopping",
-  stopped: "stateStopped",
-  starting: "stateStarting",
-  restarting: "stateRestarting",
-  deleting: "stateDeleting",
-  deleted: "stateDeleted",
-  failed: "stateFailed",
-};
+const STATE_LABELS: Readonly<Record<string, MessageKey>> = workspaceStateLabelKeys;
 
 export function auditActionLabel(action: string): MessageKey {
   return ACTION_LABELS[action] ?? "auditOtherAction";

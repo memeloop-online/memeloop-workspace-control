@@ -18,7 +18,17 @@ MWC 有三种角色：
 
 - **系统管理员** —— 完全控制镜像、用户、组织、节点池与平台设置；操作记录使用独立导航入口。
 - **组织管理员** —— 管理本组织的成员、配额、锁定注入项与工作区。
-- **成员** —— 创建并操作自己的工作区与个人凭据。
+- **成员** —— 为自己创建工作区，管理个人凭据。成员不能删除工作区，包括自己的工作区。
+
+**同一组织内的成员共享工作区访问权限。** 邀请成员加入组织，可能让对方访问其他成员
+已有的工作区，而不只是某个预览。以下 API 密钥权限也适用于同组织内他人拥有的工作区：
+
+- `read_workspace` —— 列出和查看工作区。
+- `change_workspace_state` —— 启动、停止和重启工作区。
+- `connect_workspace` —— 连接工作区，管理用户创建的[端口映射](./access.md)。
+
+上述操作仍受模板限制、工作区状态及访问设置约束。只有具备相应权限的工作区所有者、
+组织管理员或系统管理员才能终止进程或[缩减存储容量](./storage-shrink.md)。
 
 ## 镜像白名单（Image Contract v1）
 
@@ -50,6 +60,19 @@ MWC 有三种角色：
 
 列表端点使用游标分页（`limit`、`cursor`、`search`），返回 `items` 与可选的
 `next_cursor`。
+
+## 数据库快照
+
+`database export` 写入的是**未加密的 JSON 文件**。请将整个文件作为机密保管，
+限制访问，使用加密存储和安全的传输渠道。
+
+- 如果 MWC 保留了 API 密钥原文，`user_api_keys.token` 会以**明文**导出该密钥，
+  即使密钥已过期或已吊销。仅存哈希的密钥没有原文可导出。
+- 账户信息、OIDC 身份信息、插件配置（`plugin_configurations.value_json`）和
+  Webhook 地址（`webhook_subscriptions.url`）也无需解密即可读取。
+- 注入值（`injection_items`）、Webhook 签名密钥（`webhook_subscriptions`）和工作区 SSH 私钥
+  （`workspace_ssh_identities`）仍以密文保存在各表的 `ciphertext` 字段中。
+  请单独保管原有的 `MWC_ENCRYPTION_KEY`，以便迁移后解密这些字段。它不会加密整个快照。
 
 ## 配额
 
