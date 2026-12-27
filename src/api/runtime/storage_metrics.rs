@@ -16,10 +16,12 @@ const REFRESH_INTERVAL: Duration = Duration::from_secs(30);
 const QUERY_TIMEOUT: Duration = Duration::from_secs(3);
 const MAX_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const STALE_AFTER_SECONDS: i64 = 5 * 60;
-const METRICS: [&str; 3] = [
+const METRICS: [&str; 5] = [
     "kubelet_volume_stats_used_bytes",
     "kubelet_volume_stats_capacity_bytes",
     "kubelet_volume_stats_available_bytes",
+    "kubelet_volume_stats_inodes",
+    "kubelet_volume_stats_inodes_free",
 ];
 const WARNING_PERCENT: f64 = 80.0;
 const CRITICAL_PERCENT: f64 = 90.0;
@@ -56,6 +58,7 @@ pub(crate) struct StorageTelemetry {
     pub(super) used_bytes: Option<u64>,
     pub(super) capacity_bytes: Option<u64>,
     pub(super) available_bytes: Option<u64>,
+    pub(super) available_inodes: Option<u64>,
     pub(super) observed_at: Option<i64>,
     pub(super) used_percent: Option<f64>,
     pub(super) pressure: Option<StoragePressure>,
@@ -74,6 +77,7 @@ impl StorageTelemetry {
             used_bytes: None,
             capacity_bytes: None,
             available_bytes: None,
+            available_inodes: None,
             observed_at: None,
             used_percent: None,
             pressure: None,
@@ -164,11 +168,11 @@ impl StorageMetricBatch {
                 backing,
             );
         }
-        let Some((identity, &[Some(used), Some(capacity), Some(available)])) =
+        let Some((identity, [Some(used), Some(capacity), Some(available)], inodes)) =
             identity.and_then(|identity| {
                 self.volumes
                     .get(&identity.key)
-                    .map(|samples| (identity, samples))
+                    .map(|samples| (identity, samples.bytes, samples.inodes.as_ref()))
             })
         else {
             return StorageTelemetry::unavailable(
@@ -203,6 +207,7 @@ impl StorageMetricBatch {
             used_bytes: Some(used.value),
             capacity_bytes: Some(capacity.value),
             available_bytes: Some(available.value),
+            available_inodes: inodes.and_then(|sample| sample.available(identity, now)),
             observed_at: Some(observed_at),
             used_percent,
             pressure: used_percent.map(storage_pressure),
@@ -225,7 +230,10 @@ impl StorageMetricBatch {
                 .map(|(name, used)| {
                     (
                         (WORKSPACE_NAMESPACE.to_owned(), (*name).to_owned()),
-                        [sample(*used), sample(100), sample(100 - *used)],
+                        VolumeSamples {
+                            bytes: [sample(*used), sample(100), sample(100 - *used)],
+                            inodes: None,
+                        },
                     )
                 })
                 .collect(),
@@ -271,7 +279,74 @@ impl StorageIdentity {
     }
 }
 
-type VolumeMetrics = BTreeMap<(String, String), [Option<Sample>; 3]>;
+type VolumeMetrics = BTreeMap<(String, String), VolumeSamples>;
+
+#[derive(Default)]
+struct VolumeSamples {
+    bytes: [Option<Sample>; 3],
+    inodes: Option<InodeObservation>,
+}
+
+impl VolumeSamples {
+    fn record_inode(
+        &mut self,
+        index: usize,
+        source: &BTreeMap<String, String>,
+        timestamp: f64,
+        value: &str,
+    ) {
+        if let Some(old) = &self.inodes {
+            if timestamp < old.timestamp {
+                return;
+            }
+            if timestamp > old.timestamp {
+                self.inodes = None;
+            }
+        }
+        let scrape = self.inodes.get_or_insert_with(|| InodeObservation {
+            timestamp,
+            source: source.clone(),
+            counts: [None; 2],
+            invalid: false,
+        });
+        let slot = &mut scrape.counts[index];
+        let count = value
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.0..u64::MAX as f64).contains(v) && v.fract() == 0.0)
+            .map(|v| v as u64);
+        scrape.invalid |=
+            source != &scrape.source || count.is_none() || (slot.is_some() && *slot != count);
+        *slot = count;
+    }
+}
+
+// Keep the newest scrape as a unit, including incomplete or invalid scrapes.
+// A later free=0 must never inherit an older positive total.
+struct InodeObservation {
+    timestamp: f64,
+    source: BTreeMap<String, String>,
+    counts: [Option<u64>; 2],
+    invalid: bool,
+}
+
+impl InodeObservation {
+    fn available(&self, identity: &StorageIdentity, now: i64) -> Option<u64> {
+        let [Some(total), Some(free)] = self.counts else {
+            return None;
+        };
+        let age = now as f64 - self.timestamp;
+        // Drivers without inode accounting may report zero for both gauges.
+        (!self.invalid
+            && total > 0
+            && free <= total
+            && (0.0..=STALE_AFTER_SECONDS as f64).contains(&age)
+            && identity
+                .created_at
+                .is_none_or(|created| self.timestamp.floor() > created as f64))
+        .then_some(free)
+    }
+}
 
 #[derive(Debug, Error)]
 enum StorageMetricError {
@@ -290,7 +365,8 @@ fn query_url(mut url: Url) -> Url {
     url.set_path(&path);
     // Range vectors report actual sample timestamps, unlike instant vectors.
     let query = format!(
-        r#"{{__name__=~"kubelet_volume_stats_(used|capacity|available)_bytes",namespace="{WORKSPACE_NAMESPACE}"}}[2m]"#
+        r#"{{__name__=~"{}",namespace="{WORKSPACE_NAMESPACE}"}}[2m]"#,
+        METRICS.join("|")
     );
     url.query_pairs_mut().append_pair("query", &query);
     url
@@ -343,6 +419,9 @@ struct QueryLabels {
     name: String,
     namespace: String,
     persistentvolumeclaim: String,
+    // Compare every remaining scrape label, including job, instance and replica.
+    #[serde(flatten)]
+    source: BTreeMap<String, String>,
 }
 
 fn parse_response(body: &[u8]) -> Result<VolumeMetrics, StorageMetricError> {
@@ -360,9 +439,16 @@ fn parse_response(body: &[u8]) -> Result<VolumeMetrics, StorageMetricError> {
         if labels.namespace != WORKSPACE_NAMESPACE {
             continue;
         }
-        let observation = &mut volumes
+        let samples = volumes
             .entry((labels.namespace, labels.persistentvolumeclaim))
-            .or_default()[metric];
+            .or_default();
+        let Some(observation) = samples.bytes.get_mut(metric) else {
+            let index = metric - samples.bytes.len();
+            for (timestamp, value) in item.values.into_iter().rev() {
+                samples.record_inode(index, &labels.source, timestamp, &value);
+            }
+            continue;
+        };
         for (timestamp, value) in item.values {
             let Some(value) = value
                 .parse::<f64>()

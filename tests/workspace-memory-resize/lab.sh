@@ -191,10 +191,11 @@ for _ in {1..20}; do
   sleep 0.5
 done
 test "$(wc -l < "$out/heartbeat.txt")" -gt "$heartbeats"
-test "$(ssh_fixture 'printf new-auth')" = new-auth
-k exec workspace-0 -- touch /tmp/pressure-stop
+# Release the synthetic load over the user's connection, without a privileged exec.
+test "$(ssh_fixture 'touch /tmp/pressure-stop && printf new-auth')" = new-auth
 wait "$load"
 load=
+test "$(ssh_fixture 'test -f /tmp/pressure-stop && printf recovered')" = recovered
 kill "$heartbeat"
 heartbeat=
 

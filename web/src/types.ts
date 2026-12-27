@@ -412,7 +412,8 @@ export interface WorkspaceRuntime extends WorkspaceRuntimeStatus {
 
 export type WorkspaceRuntimeView = WorkspaceRuntimeStatus & { events?: WorkspaceRuntimeEvent[] };
 
-export type WorkspaceDiagnosticCode = "ssh_timeout" | "memory_high" | "home_full" | "temporary_full" | "container_restarting";
+export type WorkspaceDiagnosticCode = "ssh_timeout" | "memory_high" | "home_full" | "temporary_full"
+  | "home_inodes_exhausted" | "temporary_inodes_exhausted" | "container_restarting";
 
 export type WorkspaceDiagnosticAction = "inspect_processes" | "review_storage" | "view_events" | "retry";
 
@@ -515,6 +516,7 @@ export interface WorkspaceStorageTelemetry {
   used_bytes: number | null;
   capacity_bytes: number | null;
   available_bytes: number | null;
+  available_inodes?: number | null;
   observed_at: number | null;
   used_percent: number | null;
   pressure: "normal" | "warning" | "critical" | null;

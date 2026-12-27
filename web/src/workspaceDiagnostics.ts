@@ -6,6 +6,8 @@ const factKeys: Record<WorkspaceDiagnosticCode, MessageKey> = {
   memory_high: "diagnosticMemoryHigh",
   home_full: "diagnosticHomeFull",
   temporary_full: "diagnosticTemporaryFull",
+  home_inodes_exhausted: "diagnosticHomeInodesExhausted",
+  temporary_inodes_exhausted: "diagnosticTemporaryInodesExhausted",
   container_restarting: "diagnosticContainerRestarting",
 };
 

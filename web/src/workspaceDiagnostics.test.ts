@@ -19,6 +19,8 @@ test("every diagnostic code and action maps to a message key", () => {
   assert.equal(diagnosticFactKey("memory_high"), "diagnosticMemoryHigh");
   assert.equal(diagnosticFactKey("home_full"), "diagnosticHomeFull");
   assert.equal(diagnosticFactKey("temporary_full"), "diagnosticTemporaryFull");
+  assert.equal(diagnosticFactKey("home_inodes_exhausted"), "diagnosticHomeInodesExhausted");
+  assert.equal(diagnosticFactKey("temporary_inodes_exhausted"), "diagnosticTemporaryInodesExhausted");
   assert.equal(diagnosticFactKey("container_restarting"), "diagnosticContainerRestarting");
 });
 
@@ -33,8 +35,9 @@ test("only workspaces with at least one diagnostic are flagged", () => {
     a: { diagnostics: [{ code: "ssh_timeout", action: "retry" }] },
     b: { diagnostics: [] },
     c: {},
+    d: { diagnostics: [{ code: "temporary_inodes_exhausted", action: "review_storage" }] },
   } as Record<string, WorkspaceRuntimeView>;
-  assert.deepEqual(workspacesWithDiagnostics(items, runtime).map((item) => item.workspace.id), ["a"]);
+  assert.deepEqual(workspacesWithDiagnostics(items, runtime).map((item) => item.workspace.id), ["a", "d"]);
   assert.deepEqual(workspacesWithDiagnostics(items, {}), []);
 });
 
