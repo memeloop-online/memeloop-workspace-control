@@ -349,8 +349,31 @@ async fn failed_ticket_write_keeps_the_original_sample_read_only() {
         .unwrap();
     let w = workspace_fixture();
     let sample = snapshot(SAMPLE).unwrap();
-    let rows = issue_tokens(&db, &w, w.owner_id, Container("c".into()), sample.rows).await;
+    let rows = issue_tokens(Container("c".into()), sample.rows, async |selections| {
+        let result = db
+            .issue_process_tickets(&w, w.owner_id, selections, unix_timestamp())
+            .await;
+        assert!(result.is_err());
+        bounded_ticket_write(std::future::ready(result)).await
+    })
+    .await;
     assert!(sample.reason.is_none());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].pid, 42);
+    assert!(rows.iter().all(|r| r.termination_token.is_none()));
+}
+
+#[tokio::test]
+async fn stalled_ticket_write_keeps_the_sample_read_only() {
+    let mut attempted = false;
+    let sample = snapshot(SAMPLE).unwrap();
+    let rows = issue_tokens(Container("c".into()), sample.rows, async |selections| {
+        assert_eq!(selections.len(), 2);
+        attempted = true;
+        bounded_ticket_write(std::future::pending()).await
+    })
+    .await;
+    assert!(attempted);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[1].pid, 42);
     assert!(rows.iter().all(|r| r.termination_token.is_none()));
@@ -377,7 +400,16 @@ async fn exercise_replicas(url: &str) {
     let user = w.owner_id;
     let container = Container("container".into());
     let sample = snapshot(SAMPLE).unwrap();
-    let rows = issue_tokens(&first, &w, user, container.clone(), sample.rows).await;
+    // Exercise the real commit across replicas, independent of the UI latency budget.
+    let rows = issue_tokens(container.clone(), sample.rows, async |selections| {
+        let tokens = first
+            .issue_process_tickets(&w, user, selections, unix_timestamp())
+            .await
+            .unwrap();
+        assert_eq!(tokens.len(), 2);
+        bounded_ticket_write(std::future::ready(Ok(tokens))).await
+    })
+    .await;
     assert!(rows[0].termination_token.is_none());
     let token = rows[1].termination_token.as_deref().unwrap();
     let other = rows[2].termination_token.as_deref().unwrap();

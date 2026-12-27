@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     auth::Role,
-    storage::{Database, Principal},
+    storage::{Database, Principal, StorageError},
     workspace_runtime::workspace_short_id_for,
     workspaces::WorkspaceState,
 };
@@ -273,7 +273,16 @@ impl Inspector {
         .await?;
         let rows = match container {
             Some(container) if reason.is_none() => {
-                issue_tokens(database, workspace, actor, container, rows).await
+                issue_tokens(container, rows, async |selections| {
+                    let write = database.issue_process_tickets(
+                        workspace,
+                        actor,
+                        selections,
+                        unix_timestamp(),
+                    );
+                    bounded_ticket_write(write).await
+                })
+                .await
             }
             _ => rows.into_iter().map(|row| row.process).collect(),
         };
@@ -367,12 +376,17 @@ fn snapshot(body: &str) -> Option<Snapshot<Sample>> {
     })
 }
 
+// Ticket persistence is optional: a slow write must not hold up the process list.
+async fn bounded_ticket_write(
+    write: impl Future<Output = Result<Vec<String>, StorageError>>,
+) -> Option<Vec<String>> {
+    timeout(TICKET_WRITE_TIMEOUT, write).await.ok()?.ok()
+}
+
 async fn issue_tokens(
-    database: &Database,
-    workspace: &Workspace,
-    actor: Uuid,
     container: Container,
     mut rows: Vec<Sample>,
+    write: impl AsyncFnOnce(&[String]) -> Option<Vec<String>>,
 ) -> Vec<Process> {
     let mut selections = Vec::new();
     let mut eligible = Vec::new();
@@ -390,11 +404,7 @@ async fn issue_tokens(
         }
     }
     if !selections.is_empty()
-        && let Ok(Ok(tokens)) = timeout(
-            TICKET_WRITE_TIMEOUT,
-            database.issue_process_tickets(workspace, actor, &selections, unix_timestamp()),
-        )
-        .await
+        && let Some(tokens) = write(&selections).await
     {
         for (process, token) in eligible.into_iter().zip(tokens) {
             process.termination_token = Some(token);
