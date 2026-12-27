@@ -44,11 +44,8 @@ def invoke(env, expected, *args):
     return result.get("operation")
 
 
-def native_read(env, uid):
-    # No login, model turn, daemon proxy or inherited user configuration.
-    version = subprocess.run([CODEX, "--version"], cwd=env["HOME"], env=env,
-                             capture_output=True, timeout=10, check=True)
-    assert version.stdout.strip() == b"codex-cli 0.180.0"
+def native_thread(env, uid, method):
+    # Each connection starts a new server; only the disposable Home survives.
     server = subprocess.Popen([CODEX, "app-server"], cwd=env["HOME"], env=env,
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                               stderr=subprocess.DEVNULL, text=True)
@@ -69,14 +66,21 @@ def native_read(env, uid):
     try:
         request(1, "initialize", {"clientInfo": {"name": "mwc_ci", "version": "1.0.0"}})
         send({"method": "initialized", "params": {}})
-        thread = request(2, "thread/read", {"threadId": uid, "includeTurns": True})["thread"]
-        assert thread["id"] == uid and not thread["ephemeral"]
+        params = {"threadId": uid}
+        if method == "thread/read":
+            params["includeTurns"] = True
+        thread = request(2, method, params)["thread"]
+        assert thread["id"] == uid and not thread["ephemeral"], f"{method}: wrong thread"
         assert any(item["type"] == "userMessage" and
                    any(part.get("text") == MARKER for part in item["content"])
-                   for turn in thread["turns"] for item in turn["items"])
+                   for turn in thread["turns"] for item in turn["items"]), f"{method}: missing marker"
     finally:
-        server.kill()
-        server.wait()
+        # Close stdio and drain notifications before reopening the same Home.
+        try:
+            server.communicate(timeout=5)
+        except subprocess.TimeoutExpired:
+            server.kill()
+            server.communicate()
 
 
 def exercise(root):
@@ -153,7 +157,13 @@ def exercise(root):
     assert modified.exists()
 
     invoke(env, "imported", "import", archive, uid)
-    native_read(env, uid)
+    assert target.read_bytes() == saved
+    version = subprocess.run([CODEX, "--version"], cwd=env["HOME"], env=env,
+                             capture_output=True, timeout=10, check=True)
+    assert version.stdout.strip() == b"codex-cli 0.180.0"
+    native_thread(env, uid, "thread/read")
+    native_thread(env, uid, "thread/resume")
+    native_thread(env, uid, "thread/read")
     assert source.read_bytes() == saved
 
 
@@ -161,4 +171,4 @@ if __name__ == "__main__":
     signal.alarm(90)
     with tempfile.TemporaryDirectory(dir="/tmp") as temp:
         exercise(Path(temp))
-    print("Synthetic rollout: original UUID and user message verified via thread/read")
+    print("Synthetic rollout: original UUID and marker verified across read, resume and reconnect")

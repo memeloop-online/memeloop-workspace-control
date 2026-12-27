@@ -80,12 +80,25 @@ docker run --rm --network none --user workspace --entrypoint /usr/bin/python3 \
   mwc-workspace-enospc -I /restore.py
 ```
 
-The test uses a disposable Home, independent synthetic UUIDs and a unique
-message marker. It exercises file selection, failures, duplicates, conflicts
-and rollback, then starts a fresh native app-server and checks the original
-UUID and marker through `thread/read` with `includeTurns: true`. No direct
-path is supplied to the server. A successful run would prove this synthetic
-read on that version, not `thread/resume`, desktop visibility or goal recovery.
+The test exercises selection, failures, duplicates, conflicts and rollback
+using synthetic rollouts in a disposable Home. After the final import, it
+checks the restored file byte for byte and starts three native app-server
+processes in sequence, each using the same disposable `CODEX_HOME`:
+
+1. Read the imported thread with `thread/read` and `includeTurns: true`.
+2. Start a new server and call `thread/resume` with only the original `threadId`.
+3. After the resume server exits, reconnect over stdio to a fresh server and
+   repeat `thread/read` with `includeTurns: true`.
+
+Each response must identify the same non-ephemeral thread and contain the
+original synthetic user-message marker. No rollout path or history is passed
+to the server. The test never sends `turn/start` or calls a model.
+
+This verifies reopening by UUID across local app-server processes on the
+pinned CLI version. It does **not** exercise Codex Desktop, SSH reconnection,
+sidebar visibility or goal recovery. Desktop acceptance requires a separate
+test in an isolated client and workspace.
 
 Upstream references: [synthetic rollout fixture](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/tests/common/rollout.rs),
-[native read tests](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/tests/suite/v2/thread_read.rs).
+[native read tests](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server/tests/suite/v2/thread_read.rs),
+[resume parameters](https://github.com/openai/codex/blob/rust-v0.180.0/codex-rs/app-server-protocol/schema/json/v2/ThreadResumeParams.json).
