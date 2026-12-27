@@ -315,6 +315,19 @@ async fn expired_watch_relists_all_pages_and_eof_resumes_from_last_opaque_event_
 }
 
 #[tokio::test]
+async fn already_requested_shutdown_does_not_wait_for_another_change() {
+    let observer = observer().await;
+    let server = Server::start(Router::new()).await;
+    let (_sender, receiver) = watch::channel(true);
+    tokio::time::timeout(
+        Duration::from_secs(2),
+        observer.run_until_shutdown(server.finite.clone(), server.stream.clone(), receiver),
+    )
+    .await
+    .expect("initial shutdown must stop the writers without a new notification");
+}
+
+#[tokio::test]
 async fn shutdown_cancels_unresponsive_list_watch_headers_body_and_database_wake() {
     for mode in ["list", "watch-headers", "watch-body", "wake"] {
         let directory = tempfile::tempdir().unwrap();
