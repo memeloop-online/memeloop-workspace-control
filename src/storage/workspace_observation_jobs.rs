@@ -4,6 +4,18 @@ use uuid::Uuid;
 
 use super::{Database, StorageError};
 
+// SQLx queues rollback behind a blocked statement on cancellation. Stop the
+// statement inside the watch's 5s budget without changing the pooled session.
+pub(super) async fn begin_observation_delivery(
+    pool: &sqlx::PgPool,
+) -> Result<sqlx::Transaction<'static, sqlx::Postgres>, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL statement_timeout = '4s'")
+        .execute(&mut *tx)
+        .await?;
+    Ok(tx)
+}
+
 impl Database {
     /// Coalesce Pod and StatefulSet events with any reconciliation already queued.
     /// The generation is read from the same transaction as the conditional insert.
@@ -30,7 +42,7 @@ impl Database {
                 pool,
                 installation_id,
             } => {
-                let mut tx = pool.begin().await?;
+                let mut tx = begin_observation_delivery(pool).await?;
                 // Separate statements ensure a waiting producer sees the first
                 // producer's committed job after acquiring the workspace row lock.
                 sqlx::query(
