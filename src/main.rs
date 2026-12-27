@@ -7,7 +7,10 @@ use memeloop_workspace_control::{
     config::AppConfig,
     crypto::EnvelopeCipher,
     jobs::{ControlPlaneJobHandler, JobWorker, WebhookDeliveryHandler, WorkspaceReconcileHandler},
-    kubernetes::{KubernetesCoordinator, WorkspaceObservations, config as kubernetes_config},
+    kubernetes::{
+        KubernetesCoordinator, WorkspaceCapacitySource, WorkspaceObservations,
+        config as kubernetes_config,
+    },
     plugins::PluginRuntime,
     runtime_incidents::collect_until_shutdown as collect_incidents,
     storage::{Database, RuntimeSettings},
@@ -59,6 +62,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     let job_wakeup = Arc::new(Notify::new());
     let KubernetesRuntime {
         client: kubernetes_client,
+        capacity_source,
         stream_client,
         handler: workspace_handler,
         observations,
@@ -84,6 +88,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         plugins,
     )?;
     state.set_job_wakeup(job_wakeup.clone());
+    state.set_workspace_capacity_source(capacity_source);
     configure_process_inspection(&mut state, stream_client)?;
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     state.set_workspace_cluster_access(workspace_cluster_access);
@@ -161,6 +166,7 @@ async fn serve_http(
 #[derive(Default)]
 struct KubernetesRuntime {
     client: Option<kube::Client>,
+    capacity_source: Option<WorkspaceCapacitySource>,
     stream_client: Option<kube::Client>,
     handler: Option<WorkspaceReconcileHandler>,
     observations: Option<WorkspaceObservations>,
@@ -319,6 +325,7 @@ async fn kubernetes_runtime(
     let route_observations = observations.clone();
     let inspection_client = stream_client.clone();
     let bootstrap_coordinator = coordinator.clone();
+    let capacity_source = coordinator.workspace_capacity_source();
     let bootstrap_shutdown = shutdown.clone();
     let background_handle = tokio::spawn(async move {
         tokio::join!(
@@ -341,6 +348,7 @@ async fn kubernetes_runtime(
     });
     Ok(KubernetesRuntime {
         client: Some(client),
+        capacity_source,
         stream_client: Some(inspection_client),
         handler: Some(handler),
         observations: Some(route_observations),

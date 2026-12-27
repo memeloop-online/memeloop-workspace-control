@@ -485,7 +485,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
   }));
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
-    const openCreationPage = async ({ availablePools, nodePoolFailures = 0, referenceCatalog }) => {
+    const openCreationPage = async ({ availablePools, nodePoolFailures = 0, referenceCatalog, useClock = false }) => {
       const context = await browser.newContext();
       const unexpected = [];
       const errors = [];
@@ -531,6 +531,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
         await route.fulfill({ status: response === undefined ? 501 : 200, contentType: "application/json", body: JSON.stringify(response ?? null) });
       });
       const page = await context.newPage();
+      if (useClock) await page.clock.install();
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
       await page.getByRole("button", { name: messages.newWorkspace, exact: true }).click();
@@ -624,7 +625,22 @@ test("workspace creation offers automatic, pool and node placement without waiti
     // A template with one pool still supports choosing that pool or pinning
     // one of its nodes. Searching and choosing do not select unrelated hosts.
     {
-      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools });
+      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools, useClock: true });
+      const capacityUrl = "**/api/v1/workspace-storage-capacities?*";
+      let capacityFailure = false;
+      let capacityGiB = 29.6;
+      let pendingRefresh;
+      const capacityQueries = [];
+      await page.route(capacityUrl, async (route) => {
+        capacityQueries.push(Object.fromEntries(new URL(route.request().url()).searchParams));
+        await pendingRefresh;
+        if (capacityFailure) return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({ json: [
+          { node_pool: pools[1].name, node_name: "westlake-b", available_bytes: 99 * 1024 ** 3 },
+          { node_pool: pools[0].name, node_name: "westlake-a", available_bytes: 40 * 1024 ** 3 },
+          { node_pool: pools[0].name, node_name: "westlake-b", available_bytes: Math.floor(capacityGiB * 1024 ** 3) },
+        ] });
+      });
       await chooseTemplate(templates[2].name);
       const location = locationTrigger(page);
       await location.click();
@@ -652,6 +668,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
       await search.fill("unrelated");
       await page.getByText(messages.workspaceRunLocationNoMatch, { exact: true }).waitFor();
       await search.fill("westlake-b");
+      assert.deepEqual(capacityQueries, [], "automatic placement does not request a node hint");
       const manualNode = messages.workspaceRunLocationManualNode.replace("{{name}}", "westlake-b");
       await pool.getByRole("treeitem", { name: manualNode, exact: true }).waitFor();
       assert.equal(await firstNode.count(), 0);
@@ -659,12 +676,52 @@ test("workspace creation offers automatic, pool and node placement without waiti
       await page.keyboard.press("ArrowDown");
       await page.keyboard.press("Enter");
       assert.equal(await location.innerText(), "westlake-b · West Lake");
+      const available = (size) => page.getByText(messages.workspaceVolumeAvailable.replace("{{size}}", `${size} GiB`));
+      const insufficient = page.getByText(messages.workspaceVolumeInsufficient.replace("{{size}}", "29 GiB"));
+      const total = page.getByRole("spinbutton", { name: messages.workspaceStorageTotalGiB, exact: true });
+      await available(29).waitFor();
+      assert.deepEqual(capacityQueries[0], { organization_id: organizationId, template_id: templates[2].id, use_longhorn: "false" });
+      await total.fill("29");
+      await available(29).waitFor();
+      await total.fill("30");
+      await insufficient.waitFor();
+      const refresh = Promise.withResolvers();
+      pendingRefresh = refresh.promise;
+      capacityGiB = 35;
+      await Promise.all([page.waitForRequest(capacityUrl), page.clock.fastForward(10_001)]);
+      assert.equal(await insufficient.isVisible(), true, "same-node refresh keeps the last report visible");
+      refresh.resolve();
+      await available(35).waitFor();
+      await location.click();
+      await Promise.all([page.waitForRequest(capacityUrl), firstNode.click()]);
+      await available(40).waitFor();
+      assert.equal(await insufficient.count(), 0);
+      const longhorn = page.getByRole("checkbox", { name: messages.workspaceUseLonghorn, exact: true });
+      await longhorn.check();
+      await available(40).waitFor({ state: "hidden" });
+      await location.click();
+      await page.getByRole("treeitem", { name: manualNode, exact: true }).click();
+      assert.equal(await available(35).count(), 0);
+      assert.equal(await insufficient.count(), 0);
+      await longhorn.uncheck();
+      await available(35).waitFor();
+      capacityFailure = true;
+      await page.clock.fastForward(10_001);
+      await available(35).waitFor({ state: "hidden" });
+      capacityFailure = false;
+      capacityGiB = 29.6;
+      await Promise.all([
+        page.waitForRequest(capacityUrl),
+        page.evaluate(() => window.dispatchEvent(new Event("visibilitychange"))),
+      ]);
+      await insufficient.waitFor();
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Single pool with pinned node");
       const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const payload = (await post).postDataJSON();
       assert.equal(payload.node_pool, pools[0].name);
       assert.equal(payload.node_name, "westlake-b");
+      assert.equal(payload.resources.disk_gib, 30, "a recent capacity report must not cap the request");
       await page.getByRole("textbox", { name: messages.name, exact: true }).waitFor({ state: "hidden" });
       assert.equal(submissions.length, 1);
       assert.deepEqual(unexpected, [], "pinned node: unexpected requests");
