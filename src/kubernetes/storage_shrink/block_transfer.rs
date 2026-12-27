@@ -123,7 +123,7 @@ fn authorize(
         || operation.workspace_id != auth.workspace_id
         || operation.actor_user_id != auth.actor_user_id
         || operation.request.expected_generation != auth.expected_generation
-        || move_controller::move_target_node(operation)? != auth.target_node
+        || move_discovery::move_target_node(operation)? != auth.target_node
         || auth.expires_at <= now
         || operation
             .block_transfer

@@ -92,6 +92,51 @@ fn online_project_operation() -> StorageShrinkOperation {
 }
 
 #[test]
+fn seed_checkpoint_keeps_retry_pins_but_never_commits_clone_proofs() {
+    let mut op = operation(true);
+    let identity = |name: &str| StorageVolumeIdentity {
+        pv_name: name.into(),
+        pv_uid: format!("{name}-uid"),
+        csi_driver: "topolvm.io".into(),
+        csi_volume_handle: format!("{name}-lv"),
+        storage_class_name: "local".into(),
+        longhorn_volume_uid: None,
+        longhorn_namespace: None,
+    };
+    for (role, volume) in [("home", &mut op.home), ("temporary", &mut op.temporary)] {
+        let mut clone = volume.source.clone().unwrap();
+        clone.claim_name = format!("{role}-seed");
+        clone.claim_uid = format!("{role}-seed-uid");
+        op.move_seeds.insert(role.into(), clone);
+        volume.source_volume = Some(identity(role));
+    }
+    let mut expected = op.clone();
+    let mut seed = KubernetesCoordinator::seed_view(&op).unwrap();
+    seed.helper_pod_uids
+        .insert("import".into(), "pinned".into());
+    seed.home.destination_volume = Some(identity("new-home"));
+    seed.home.verified = true;
+    seed.home.digest = Some("a".repeat(64));
+    // The first claim bound but the second observation failed.
+    seed::checkpoint_seed(&mut op, seed.clone(), false);
+    assert_eq!(op.helper_pod_uids, seed.helper_pod_uids);
+    assert_eq!(op.home, expected.home);
+    assert_eq!(op.temporary, expected.temporary);
+
+    seed.temporary.destination_volume = Some(identity("new-tmp"));
+    seed.helper_pod_uids
+        .insert("export".into(), "second".into());
+    expected.home.destination_volume = Some(identity("new-home"));
+    expected.temporary.destination_volume = Some(identity("new-tmp"));
+    let pins = seed.helper_pod_uids.clone();
+    seed::checkpoint_seed(&mut op, seed, true);
+    assert_eq!(op.helper_pod_uids, pins);
+    assert_eq!(op.home, expected.home);
+    assert_eq!(op.temporary, expected.temporary);
+    assert!(!op.move_seed_complete);
+}
+
+#[test]
 fn home_only_project_seed_needs_no_temporary_clone() {
     let mut op = online_project_operation();
     op.move_seeds.remove("temporary");
@@ -524,12 +569,20 @@ fn seed_evidence_cannot_record_final_verification() {
     let different_mtime = seed_message(Side::Import, "b");
     let import = MoveEvidence::parse(&import_message).unwrap();
     let export = MoveEvidence::parse(&export_message).unwrap();
-    compare_move_evidence(&operation, &import, &export, ProofKind::SeedMetadata).unwrap();
-    assert!(record_move_evidence(&mut operation, &import, &export).is_err());
+    let seed = CopyPass::Seed {
+        source_node: "westlake",
+    };
+    seed.finish(&mut operation, &import, &export).unwrap();
+    assert!(!operation.home.verified && operation.home.digest.is_none());
+    assert!(
+        CopyPass::Final
+            .finish(&mut operation, &import, &export)
+            .is_err()
+    );
     assert!(!operation.home.verified && operation.home.digest.is_none());
     let import = MoveEvidence::parse(&different_mtime).unwrap();
     assert_eq!(
-        compare_move_evidence(&operation, &import, &export, ProofKind::SeedMetadata).unwrap_err(),
+        seed.finish(&mut operation, &import, &export).unwrap_err(),
         "home storage move seed checksums differ (file metadata: modification times)"
     );
 }
@@ -540,7 +593,9 @@ fn mismatched_tmp_proof_does_not_mark_either_volume_verified() {
     let import = evidence(&operation, Side::Import, &"b".repeat(64));
     let export = evidence(&operation, Side::Export, &"c".repeat(64));
     assert_eq!(
-        record_move_evidence(&mut operation, &import, &export).unwrap_err(),
+        CopyPass::Final
+            .finish(&mut operation, &import, &export)
+            .unwrap_err(),
         "temporary storage move metadata or content checksums differ with matching entry counts"
     );
     assert!(!operation.home.verified && !operation.temporary.verified);
@@ -548,14 +603,18 @@ fn mismatched_tmp_proof_does_not_mark_either_volume_verified() {
     let mut export = evidence(&operation, Side::Export, &"b".repeat(64));
     export.volumes.get_mut("temporary").unwrap().entries = 2;
     assert_eq!(
-        record_move_evidence(&mut operation, &import, &export).unwrap_err(),
+        CopyPass::Final
+            .finish(&mut operation, &import, &export)
+            .unwrap_err(),
         "temporary storage move entry counts differ (source 2, replacement 1)"
     );
     assert!(!operation.home.verified && !operation.temporary.verified);
     assert!(operation.home.digest.is_none() && operation.temporary.digest.is_none());
 
     export.volumes.get_mut("temporary").unwrap().entries = 1;
-    record_move_evidence(&mut operation, &import, &export).unwrap();
+    CopyPass::Final
+        .finish(&mut operation, &import, &export)
+        .unwrap();
     assert!(operation.home.verified && operation.temporary.verified);
 }
 
@@ -621,7 +680,9 @@ fn failed_move_reports_the_mismatch_category_without_verifying_either_volume() {
     for (message, expected) in cases {
         let import = MoveEvidence::parse(&message).unwrap();
         assert_eq!(
-            record_move_evidence(&mut operation, &import, &export).unwrap_err(),
+            CopyPass::Final
+                .finish(&mut operation, &import, &export)
+                .unwrap_err(),
             expected
         );
         assert!(!operation.home.verified && !operation.temporary.verified);
@@ -662,7 +723,9 @@ fn proof_categories_are_optional_and_cannot_change_the_canonical_comparison() {
     );
     let import = MoveEvidence::parse(&import_message).unwrap();
     let export = MoveEvidence::parse(&export_message).unwrap();
-    record_move_evidence(&mut operation, &import, &export).unwrap();
+    CopyPass::Final
+        .finish(&mut operation, &import, &export)
+        .unwrap();
     assert!(operation.home.verified);
 }
 
@@ -698,7 +761,9 @@ fn no_tmp_on_stopped_workspace_means_home_only() {
     let mut operation = operation(false);
     let import = evidence(&operation, Side::Import, "");
     let export = evidence(&operation, Side::Export, "");
-    record_move_evidence(&mut operation, &import, &export).unwrap();
+    CopyPass::Final
+        .finish(&mut operation, &import, &export)
+        .unwrap();
     let pod = move_pod(
         &operation,
         ObjectMeta::default(),

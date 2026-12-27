@@ -86,6 +86,7 @@ class CopyVerifyRegression(unittest.TestCase):
         return result
 
     def run_stage(self, stage, script=None, success=True, destination_layout=""):
+        self.termination.unlink(missing_ok=True)
         script = script or os.environ[f"SHRINK_{stage.upper()}_SCRIPT"]
         script = (script.replace("/tmp/", str(self.scratch) + "/")
                   .replace("/source", str(self.source))
@@ -126,11 +127,33 @@ failure_step=restore-metadata'''
         self.assertLess((self.destination / "sparse").stat().st_blocks * 512,
                         (self.destination / "sparse").stat().st_size)
 
-    def test_hardlinked_sockets_are_not_split(self):
+    def test_all_stages_count_hardlinked_files_and_sockets_once(self):
         os.link(self.socket, self.runtime / "buildkit/socket-hardlink")
+        (self.source / "directory-link").symlink_to("build-cache")
         self.original = self.snapshot()
-        self.run_stage("copy")
-        self.run_stage("verify")
+        # Source and destination share a CI filesystem. Isolate df's filesystem
+        # overhead from writes during copy, but run real du, tar and inode walks.
+        # The 8 MiB sparse file must fit in 4 MiB; df's 16 MiB is not copy size.
+        capacity = '''df() {
+    case "$*" in
+        "-B1 --output=used /source") echo 16777216 ;;
+        "-B1 --output=avail /destination") echo 4194304 ;;
+        *) command df "$@" ;;
+    esac
+}
+'''
+        # snapshot includes the root and every name; two names are extra links.
+        expected = {"used_bytes": 16777216, "used_inodes": len(self.original) - 2}
+        for stage in ("measure", "copy", "verify"):
+            script = capacity + os.environ[f"SHRINK_{stage.upper()}_SCRIPT"]
+            self.assertEqual(self.run_stage(stage, script), expected, stage)
+
+    def test_inventory_errors_stop_before_copy_or_verification(self):
+        for stage in ("copy", "verify"):
+            script = "python3() { return 42; }\n" + os.environ[f"SHRINK_{stage.upper()}_SCRIPT"]
+            self.assertEqual(self.run_stage(stage, script, success=False),
+                             {"stage": stage, "step": "inventory", "exit_code": 42})
+        self.assertEqual(list(self.destination.iterdir()), [])
 
     def test_flat_scratch_is_copied_and_verified_inside_data(self):
         source_private_name = self.source / "runtime-private"

@@ -1,36 +1,9 @@
 set -euo pipefail
-export LC_ALL=C
 failure_step=tools
 failure_details=/tmp/verification-failure
 : > "$failure_details"
 trap 'status=$?; if [ "$status" -ne 0 ]; then if [ -s "$failure_details" ]; then cat "$failure_details" > /dev/termination-log; else printf "{\"stage\":\"verify\",\"step\":\"%s\",\"exit_code\":%s}" "$failure_step" "$status" > /dev/termination-log; fi; fi' EXIT
-for tool in tar python3 du df; do command -v "$tool" >/dev/null; done
-failure_step=capacity
-used_bytes=$(du -sx --block-size=1 /source | cut -f1)
-copy_bytes=$used_bytes
-filesystem_used=$(df -B1 --output=used /source | tail -1 | tr -d '[:space:]')
-if [ "$filesystem_used" -gt "$used_bytes" ]; then used_bytes=$filesystem_used; fi
-failure_step=inventory
-used_inodes=$(python3 -I - <<'PYTHON'
-import os
-import stat
-count = 1
-seen_links = set()
-def fail_walk(error):
-    raise error
-for directory, directories, files in os.walk("/source", followlinks=False, onerror=fail_walk):
-    for name in directories + files:
-        metadata = os.lstat(os.path.join(directory, name))
-        inode = (metadata.st_dev, metadata.st_ino)
-        if metadata.st_nlink > 1 and not stat.S_ISDIR(metadata.st_mode):
-            if inode in seen_links:
-                continue
-            seen_links.add(inode)
-        count += 1
-print(count)
-PYTHON
-)
-failure_step=capacity
+inventory
 test "$TARGET_BYTES" -gt "$used_bytes"
 destination=/destination
 if [ "${MWC_STORAGE_DESTINATION_LAYOUT:-}" = scratch-data ]; then
@@ -111,4 +84,4 @@ def verify(source, destination):
 
 verify("/source", sys.argv[1])
 PYTHON
-printf '{"used_bytes":%s,"used_inodes":%s}' "$used_bytes" "$used_inodes" > /dev/termination-log
+report_usage
