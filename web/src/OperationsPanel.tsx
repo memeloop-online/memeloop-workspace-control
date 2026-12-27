@@ -215,9 +215,9 @@ function OrganizationSettings({
   async function createOrganization() {
     try {
       const organization = await api.createOrganization(newOrganizationName.trim());
-      if (!active.current) return;
-      setNewOrganizationName("");
-      await onOrganizationsChanged(organization.id);
+      // A switch during creation still needs the new option, not a forced switch back.
+      if (active.current) setNewOrganizationName("");
+      await onOrganizationsChanged(active.current ? organization.id : undefined);
     } catch (error) {
       onError(message(error, t("requestFailed")));
     }

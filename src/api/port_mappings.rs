@@ -14,16 +14,13 @@ use uuid::Uuid;
 
 use crate::{
     auth::Permission,
-    storage::{IdempotencyDecision, PortMapping, StorageError},
+    storage::{CreateRequest, PortMapping, StorageError},
 };
 
 use super::{
     ApiError, AppState,
     auth::principal,
-    idempotency::{
-        IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, replay_response,
-        unix_timestamp,
-    },
+    idempotency::{IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, unix_timestamp},
 };
 
 mod auth;
@@ -126,65 +123,46 @@ pub(super) async fn create(
     {
         return Err(ApiError::Forbidden);
     }
-    validate_create(&state, &workspace, request.internal_port)?;
     let now = unix_timestamp()?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&request)?;
     let scope = format!("{}:{workspace_id}:create-port-mapping", actor.user_id);
-    match state
-        .database
-        .begin_idempotency(
-            &scope,
-            key,
-            &request_hash,
-            now,
-            now + IDEMPOTENCY_TTL_SECONDS,
-        )
-        .await?
-    {
-        IdempotencyDecision::Replay(replay) => return replay_response(replay),
-        IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-        IdempotencyDecision::Reserved => {}
-    }
-    let response = match create_for(
-        &state,
-        &workspace,
-        request,
-        Creator::User(actor.user_id),
+    let mut creation = CreateRequest::new(
+        actor.user_id,
+        &scope,
+        key,
+        &request_hash,
         now,
-    )
-    .await
-    {
-        Ok(response) => response,
-        Err(error) => {
-            state
-                .database
-                .abandon_idempotency(&scope, key, &request_hash)
-                .await?;
-            return Err(error);
-        }
-    };
-    let response_json = serde_json::to_string(&response)
-        .map_err(|_| ApiError::BadRequest("response serialization failed"))?;
-    state
+        IDEMPOTENCY_TTL_SECONDS,
+    );
+    if let Some(response) = creation.replay(&state).await? {
+        return Ok(response);
+    }
+    let domain = validate_create(&state, &workspace, request.internal_port)?;
+    let result = state
         .database
-        .finish_idempotency(
-            &scope,
-            key,
-            &request_hash,
-            StatusCode::CREATED.as_u16(),
-            &response_json,
+        .insert_port_mapping(
+            workspace.organization_id,
+            workspace.id,
+            request.internal_port,
+            request.display_name.as_deref(),
+            request.subdomain.as_deref(),
+            actor.user_id,
+            now,
+            true,
+            Some((&mut creation, &|mapping| {
+                mapping_response(domain, mapping, "provisioning", PortMappingPurpose::User)
+            })),
         )
-        .await?;
-    json_response(StatusCode::CREATED, response_json)
+        .await;
+    creation.response(&state, result).await
 }
 
-pub(super) fn validate_create(
-    state: &AppState,
+pub(super) fn validate_create<'a>(
+    state: &'a AppState,
     workspace: &crate::workspaces::Workspace,
     port: u16,
-) -> Result<(), ApiError> {
+) -> Result<&'a str, ApiError> {
     if workspace.template.restricted_ssh {
         return Err(ApiError::BadRequest(
             "port mappings are unavailable for SSH-only workspaces",
@@ -198,12 +176,10 @@ pub(super) fn validate_create(
             "the template-owned desktop port mapping cannot be created by users",
         ));
     }
-    mapping_domain(state)?;
-    Ok(())
+    mapping_domain(state)
 }
 
 pub(super) enum Creator {
-    User(Uuid),
     Pod(String),
 }
 
@@ -214,10 +190,7 @@ pub(super) async fn create_for(
     creator: Creator,
     now: i64,
 ) -> Result<PortMappingResponse, ApiError> {
-    let (actor, pod_uid) = match creator {
-        Creator::User(id) => (Some(id), None),
-        Creator::Pod(uid) => (None, Some(uid)),
-    };
+    let Creator::Pod(pod_uid) = creator;
     let mapping = state
         .database
         .create_port_mapping(
@@ -228,19 +201,15 @@ pub(super) async fn create_for(
             request.subdomain.as_deref(),
             // The binding requires a user FK. A workload's mapping belongs
             // to its owner; the audit actor is the pod, never that user.
-            actor.unwrap_or(workspace.owner_id),
+            workspace.owner_id,
             now,
         )
         .await?;
-    let mut metadata =
-        serde_json::json!({"mapping_id": mapping.id, "internal_port": mapping.internal_port});
-    if let Some(uid) = pod_uid {
-        metadata["pod_uid"] = uid.into();
-    }
+    let metadata = serde_json::json!({"mapping_id": mapping.id, "internal_port": mapping.internal_port, "pod_uid": pod_uid});
     state
         .database
         .record_audit(
-            actor,
+            None,
             Some(workspace.organization_id),
             Some(workspace.id),
             "workspace.port_mapping.create",
@@ -441,7 +410,21 @@ pub(super) fn response(
     status: &'static str,
     purpose: PortMappingPurpose,
 ) -> Result<PortMappingResponse, ApiError> {
-    Ok(PortMappingResponse {
+    Ok(mapping_response(
+        mapping_domain(state)?,
+        mapping,
+        status,
+        purpose,
+    ))
+}
+
+fn mapping_response(
+    domain: &str,
+    mapping: &PortMapping,
+    status: &'static str,
+    purpose: PortMappingPurpose,
+) -> PortMappingResponse {
+    PortMappingResponse {
         id: mapping.id,
         internal_port: mapping.internal_port,
         display_name: mapping.display_name.clone(),
@@ -449,9 +432,9 @@ pub(super) fn response(
         status,
         managed: matches!(purpose, PortMappingPurpose::Desktop),
         purpose,
-        https_url: mapping_origin(state, mapping)?,
+        https_url: format!("https://{}", mapping.hostname(domain)),
         created_at: mapping.created_at,
-    })
+    }
 }
 
 pub(super) async fn mapping_status(
@@ -477,22 +460,24 @@ pub(super) async fn mapping_status(
     } else {
         None
     };
-    let stateful_sets = kube::Api::<k8s_openapi::api::apps::v1::StatefulSet>::namespaced(
+    let pods = kube::Api::<k8s_openapi::api::core::v1::Pod>::namespaced(
         client.clone(),
         workspace.runtime.namespace(),
     );
     let desktop_ready = async {
         match desktop_runtime {
-            Some(runtime) => {
-                stateful_sets
-                    .get_opt(&runtime.resources.stateful_set)
-                    .await
-                    .ok()
-                    .flatten()
-                    .and_then(|stateful_set| stateful_set.status)
-                    .and_then(|status| status.ready_replicas)
-                    == Some(1)
-            }
+            Some(runtime) => pods
+                .get_opt(&runtime.resources.pod_ordinal_zero())
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|pod| {
+                    crate::kubernetes::KubernetesCoordinator::desktop_pod_ready(
+                        &pod,
+                        &state.config.installation_id,
+                        workspace.id,
+                    )
+                }),
             None => true,
         }
     };

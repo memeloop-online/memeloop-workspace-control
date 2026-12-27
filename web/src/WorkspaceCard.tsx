@@ -174,13 +174,13 @@ function ResourceOverview({ item, runtime, locale }: { item: WorkspaceResponse; 
     </>}
     {sharedStorage
       ? <StorageMeter label={t("workspaceStorage")} telemetry={runtime?.persistent_storage} configuredGiB={resources.disk_gib} locale={locale}
-        configuredCaption={stopped ? t("configuredCapacity") : undefined} />
+        configuredCaption={stopped ? t("usageRequested") : undefined} />
       : <>
         <StorageMeter label={t("persistentDisk")} telemetry={runtime?.persistent_storage} configuredGiB={resources.disk_gib} locale={locale}
-          configuredCaption={stopped ? t("configuredCapacity") : undefined} />
+          configuredCaption={stopped ? t("usageRequested") : undefined} />
         <StorageMeter label={t("temporaryStorage")} telemetry={scratchReleased ? undefined : runtime?.temporary_storage}
           configuredGiB={workspace.storage_policy.temporary_storage_gib} locale={locale}
-          configuredCaption={scratchReleased ? t("temporaryStorageReleased") : stopped ? t("configuredCapacity") : undefined} />
+          configuredCaption={scratchReleased ? t("temporaryStorageReleased") : stopped ? t("usageRequested") : undefined} />
       </>}
     {resources.gpu_count > 0 && configuredResource("GPU", `${resources.gpu_count} GPU`, stopped ? configured : `${configured} · ${t("gpuTelemetryUnavailable")}`)}
   </>;

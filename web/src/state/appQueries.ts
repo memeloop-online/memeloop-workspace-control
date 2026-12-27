@@ -1,9 +1,8 @@
 import { useQuery } from "@tanstack/react-query";
 import type { ApiClient } from "../api";
-import type { OrganizationPage, Principal, WorkspacePage } from "../types";
+import type { Principal, WorkspacePage } from "../types";
 
 const PREVIEW_LIMIT = 30;
-const ORGANIZATION_LIMIT = 50;
 
 /**
  * Authentication changes clear the QueryClient before the next request. Keep
@@ -11,7 +10,7 @@ const ORGANIZATION_LIMIT = 50;
  * tooling or diagnostic snapshots.
  */
 export const principalQueryKey = () => ["app", "principal"] as const;
-export const organizationsQueryKey = () => ["app", "organizations", ORGANIZATION_LIMIT] as const;
+export const organizationsQueryKey = () => ["app", "organizations"] as const;
 export const workspacePreviewQueryKey = (organizationId: string) => [
   "app",
   "workspace-preview",
@@ -28,9 +27,9 @@ export function usePrincipalQuery(api: ApiClient, enabled: boolean) {
 }
 
 export function useOrganizationsQuery(api: ApiClient, enabled: boolean) {
-  return useQuery<OrganizationPage>({
+  return useQuery({
     queryKey: organizationsQueryKey(),
-    queryFn: () => api.organizationsPage({ limit: ORGANIZATION_LIMIT }),
+    queryFn: () => api.allOrganizations(),
     enabled: enabled && Boolean(api.token),
   });
 }

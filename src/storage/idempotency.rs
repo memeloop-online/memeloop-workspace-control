@@ -1,5 +1,5 @@
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{PgConnection, SqliteConnection};
 
 use super::{Database, StorageError};
 
@@ -26,6 +26,77 @@ pub struct IdempotencyReplay {
     pub response_json: String,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Reservation<'a> {
+    pub scope: &'a str,
+    pub key: &'a str,
+    pub request_hash: &'a str,
+    pub now: i64,
+    pub expires_at: i64,
+}
+
+// Expired entries are replaced by the same statement that claims the key.
+// A zero row count means another request owns a live reservation or response.
+const CLAIM: &str = "INSERT INTO idempotency_keys \
+    (installation_id, scope, key, request_hash, response_json, status_code, created_at, expires_at) \
+    VALUES ($1, $2, $3, $4, '', 0, $5, $6) \
+    ON CONFLICT (installation_id, scope, key) DO UPDATE SET \
+    request_hash = excluded.request_hash, response_json = '', status_code = 0, \
+    created_at = excluded.created_at, expires_at = excluded.expires_at \
+    WHERE idempotency_keys.expires_at <= excluded.created_at";
+
+impl Reservation<'_> {
+    pub(super) async fn reserve_sqlite(
+        self,
+        db: &mut SqliteConnection,
+        installation: &str,
+    ) -> Result<(), StorageError> {
+        ensure_finished(self.sqlite(db, installation).await?)
+    }
+
+    pub(super) async fn reserve_postgres(
+        self,
+        db: &mut PgConnection,
+        installation: &str,
+    ) -> Result<(), StorageError> {
+        ensure_finished(self.postgres(db, installation).await?)
+    }
+
+    async fn sqlite<'e>(
+        self,
+        db: impl sqlx::Executor<'e, Database = sqlx::Sqlite>,
+        installation: &str,
+    ) -> Result<u64, StorageError> {
+        Ok(sqlx::query(CLAIM)
+            .bind(installation)
+            .bind(self.scope)
+            .bind(self.key)
+            .bind(self.request_hash)
+            .bind(self.now)
+            .bind(self.expires_at)
+            .execute(db)
+            .await?
+            .rows_affected())
+    }
+
+    async fn postgres<'e>(
+        self,
+        db: impl sqlx::Executor<'e, Database = sqlx::Postgres>,
+        installation: &str,
+    ) -> Result<u64, StorageError> {
+        Ok(sqlx::query(CLAIM)
+            .bind(installation)
+            .bind(self.scope)
+            .bind(self.key)
+            .bind(self.request_hash)
+            .bind(self.now)
+            .bind(self.expires_at)
+            .execute(db)
+            .await?
+            .rows_affected())
+    }
+}
+
 impl Database {
     pub async fn begin_idempotency(
         &self,
@@ -36,34 +107,32 @@ impl Database {
         expires_at: i64,
     ) -> Result<IdempotencyDecision, StorageError> {
         validate(scope, key)?;
-        let inserted = match self {
-            Self::Sqlite {
-                pool,
-                installation_id,
-            } => {
-                sqlx::query("DELETE FROM idempotency_keys WHERE installation_id = ?1 AND scope = ?2 AND key = ?3 AND expires_at <= ?4")
-                    .bind(installation_id.as_str()).bind(scope).bind(key).bind(now)
-                    .execute(pool).await?;
-                sqlx::query("INSERT INTO idempotency_keys (installation_id, scope, key, request_hash, response_json, status_code, created_at, expires_at) VALUES (?1, ?2, ?3, ?4, '', 0, ?5, ?6) ON CONFLICT (installation_id, scope, key) DO NOTHING")
-                    .bind(installation_id.as_str()).bind(scope).bind(key).bind(request_hash)
-                    .bind(now).bind(expires_at).execute(pool).await?.rows_affected()
-            }
-            Self::Postgres {
-                pool,
-                installation_id,
-            } => {
-                sqlx::query("DELETE FROM idempotency_keys WHERE installation_id = $1 AND scope = $2 AND key = $3 AND expires_at <= $4")
-                    .bind(installation_id.as_str()).bind(scope).bind(key).bind(now)
-                    .execute(pool).await?;
-                sqlx::query("INSERT INTO idempotency_keys (installation_id, scope, key, request_hash, response_json, status_code, created_at, expires_at) VALUES ($1, $2, $3, $4, '', 0, $5, $6) ON CONFLICT (installation_id, scope, key) DO NOTHING")
-                    .bind(installation_id.as_str()).bind(scope).bind(key).bind(request_hash)
-                    .bind(now).bind(expires_at).execute(pool).await?.rows_affected()
-            }
+        let claim = Reservation {
+            scope,
+            key,
+            request_hash,
+            now,
+            expires_at,
         };
-        if inserted == 1 {
-            return Ok(IdempotencyDecision::Reserved);
+        loop {
+            let inserted = match self {
+                Self::Sqlite {
+                    pool,
+                    installation_id,
+                } => claim.sqlite(pool, installation_id.as_str()).await?,
+                Self::Postgres {
+                    pool,
+                    installation_id,
+                } => claim.postgres(pool, installation_id.as_str()).await?,
+            };
+            if inserted == 1 {
+                return Ok(IdempotencyDecision::Reserved);
+            }
+            // The winner may abandon between ON CONFLICT and this read.
+            if let Some(decision) = self.read_idempotency(scope, key, request_hash, now).await? {
+                return Ok(decision);
+            }
         }
-        self.read_idempotency(scope, key, request_hash).await
     }
 
     pub async fn finish_idempotency(
@@ -124,49 +193,54 @@ impl Database {
         Ok(())
     }
 
-    async fn read_idempotency(
+    pub(super) async fn read_idempotency(
         &self,
         scope: &str,
         key: &str,
         request_hash: &str,
-    ) -> Result<IdempotencyDecision, StorageError> {
-        let (stored_hash, status_code, response_json): (String, i64, String) = match self {
+        now: i64,
+    ) -> Result<Option<IdempotencyDecision>, StorageError> {
+        const READ: &str = "SELECT request_hash, status_code, response_json FROM idempotency_keys WHERE installation_id = $1 AND scope = $2 AND key = $3 AND expires_at > $4";
+        let row: Option<(String, i64, String)> = match self {
             Self::Sqlite {
                 pool,
                 installation_id,
             } => {
-                let row = sqlx::query("SELECT request_hash, status_code, response_json FROM idempotency_keys WHERE installation_id = ?1 AND scope = ?2 AND key = ?3")
-                    .bind(installation_id.as_str()).bind(scope).bind(key).fetch_one(pool).await?;
-                (
-                    row.try_get("request_hash")?,
-                    row.try_get("status_code")?,
-                    row.try_get("response_json")?,
-                )
+                sqlx::query_as(READ)
+                    .bind(installation_id.as_str())
+                    .bind(scope)
+                    .bind(key)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
             }
             Self::Postgres {
                 pool,
                 installation_id,
             } => {
-                let row = sqlx::query("SELECT request_hash, status_code, response_json FROM idempotency_keys WHERE installation_id = $1 AND scope = $2 AND key = $3")
-                    .bind(installation_id.as_str()).bind(scope).bind(key).fetch_one(pool).await?;
-                (
-                    row.try_get("request_hash")?,
-                    row.try_get("status_code")?,
-                    row.try_get("response_json")?,
-                )
+                sqlx::query_as(READ)
+                    .bind(installation_id.as_str())
+                    .bind(scope)
+                    .bind(key)
+                    .bind(now)
+                    .fetch_optional(pool)
+                    .await?
             }
         };
+        let Some((stored_hash, status_code, response_json)) = row else {
+            return Ok(None);
+        };
         if stored_hash != request_hash {
-            return Ok(IdempotencyDecision::Conflict);
+            return Ok(Some(IdempotencyDecision::Conflict));
         }
         if status_code == 0 {
-            return Ok(IdempotencyDecision::InProgress);
+            return Ok(Some(IdempotencyDecision::InProgress));
         }
-        Ok(IdempotencyDecision::Replay(IdempotencyReplay {
+        Ok(Some(IdempotencyDecision::Replay(IdempotencyReplay {
             status_code: u16::try_from(status_code)
                 .map_err(|_| StorageError::IdempotencyReservationLost)?,
             response_json,
-        }))
+        })))
     }
 }
 
@@ -223,7 +297,7 @@ pub(in crate::storage) fn ensure_finished(affected: u64) -> Result<(), StorageEr
     Ok(())
 }
 
-fn validate(scope: &str, key: &str) -> Result<(), StorageError> {
+pub(super) fn validate(scope: &str, key: &str) -> Result<(), StorageError> {
     if scope.is_empty() || key.is_empty() || scope.len() > 255 || key.len() > 255 {
         return Err(StorageError::InvalidIdempotencyKey);
     }

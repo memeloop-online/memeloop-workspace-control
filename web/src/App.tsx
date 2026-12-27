@@ -118,24 +118,27 @@ export default function App() {
     clearSession();
   }
 
+  // Changing language should not recreate the client and reset API-backed drafts.
+  const translateRef = useRef(t);
+  translateRef.current = t;
   const api = useMemo(() => new ApiClient(token, () => {
     if (!token || activeTokenRef.current !== token || unauthorizedTokenRef.current === token) return;
     unauthorizedTokenRef.current = token;
     if (browserSession) setOidcFeedback({ key: "ssoSessionExpired", error: true });
-    else setFatal(t("loginInvalidToken"));
+    else setFatal(translateRef.current("loginInvalidToken"));
     clearSession();
-  }), [browserSession, clearSession, t, token]);
+  }), [browserSession, clearSession, token]);
 
   const principalQuery = usePrincipalQuery(api, Boolean(token));
   const organizationsQuery = useOrganizationsQuery(api, Boolean(token));
   const principal = principalQuery.data ?? null;
-  const organizations = organizationsQuery.data?.items ?? [];
+  const organizations = organizationsQuery.data ?? [];
   const workspacePreviewQuery = useWorkspacePreviewQuery(
     api,
     organizationId,
     Boolean(token && organizationId && view === "injections"),
   );
-  const { data: workspacePreview, error: workspacePreviewError, refetch: refetchWorkspacePreview } = workspacePreviewQuery;
+  const { data: workspacePreview, error: workspacePreviewError } = workspacePreviewQuery;
   const { error: principalError, refetch: refetchPrincipal } = principalQuery;
   const { error: organizationsError, refetch: refetchOrganizations } = organizationsQuery;
   const loading = Boolean(token && (principalQuery.isPending || organizationsQuery.isPending));
@@ -264,22 +267,17 @@ export default function App() {
     };
   }, []);
 
-  const refresh = useCallback(async () => {
-    const result = await refetchWorkspacePreview();
-    if (result.error) reportError(message(result.error, t("requestFailed")));
-  }, [refetchWorkspacePreview, reportError, t]);
-
   const refreshOrganizations = useCallback(async (preferredOrganizationId?: string) => {
-    const [nextPrincipal, organizationPage] = await Promise.all([
+    const [nextPrincipal, nextOrganizations] = await Promise.all([
       refetchPrincipal(),
       refetchOrganizations(),
     ]);
     if (nextPrincipal.error) throw nextPrincipal.error;
-    if (organizationPage.error) throw organizationPage.error;
+    if (nextOrganizations.error) throw nextOrganizations.error;
     // The normal selection effect handles missing organizations. A late refresh
     // must not undo a choice the user made while the requests were in flight.
     if (preferredOrganizationId && useAppStore.getState().organizationId === organizationId
-      && organizationPage.data?.items.some((org) => org.id === preferredOrganizationId)) {
+      && nextOrganizations.data?.some((org) => org.id === preferredOrganizationId)) {
       setOrganizationId(preferredOrganizationId);
     }
   }, [organizationId, refetchOrganizations, refetchPrincipal, setOrganizationId]);
@@ -465,7 +463,7 @@ export default function App() {
           ) : view === "audit" ? (
             <AuditPanel api={api} organizationId={organizationId} systemAdmin={canManageGlobalState} onError={reportError} />
           ) : !organizationId ? <EmptyOrganization systemAdmin={canManageGlobalState} t={t} /> : view === "workspaces" ? (
-            <WorkspacePanel api={api} principal={principal} organizationId={organizationId} workspaces={scopedWorkspaces} busy={loading} onRefresh={refresh} onError={reportError} />
+            <WorkspacePanel api={api} principal={principal} organizationId={organizationId} busy={loading} onError={reportError} />
           ) : view === "injections" ? (
             <InjectionPanel api={api} principal={principal} organizationId={organizationId} workspaces={scopedWorkspaces} onError={reportError} />
           ) : view === "plugins" ? (
