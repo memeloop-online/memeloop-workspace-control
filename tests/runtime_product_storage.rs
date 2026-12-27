@@ -161,6 +161,7 @@ fn export_actual_rust_storage_cases() {
                 ..Pod::default()
             };
             std::fs::write(directory.join(format!("{runtime}-buildkit-{buildkit}.json")), serde_json::to_vec_pretty(&json!({
+            "shrink_inventory": include_str!("../src/kubernetes/storage_shrink/inventory.sh"),
             "namespace": resources.namespace, "statefulset": sts, "pod": pod,
             "scratch": resources.scratch_claim, "service": resources.service,
             "config": resources.workspace_config, "identity": resources.ssh_identity,

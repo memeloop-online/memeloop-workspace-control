@@ -3,6 +3,11 @@
 set -euo pipefail
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
+database=${MWC_CI_STARTUP_DATABASE:-sqlite}
+case "$database" in
+  sqlite|postgres) ;;
+  *) echo "Unknown startup database" >&2; exit 1 ;;
+esac
 umask 077
 lab=${RUNNER_TEMP:?}/online-move
 data=$lab/startup
@@ -38,6 +43,11 @@ not_started() {
 }
 wide_profile=false
 wide_wave() { [[ $1 == 16 || $1 == 16-* ]]; }
+reporter=tests/online-workspace-move/startup_report.py
+rounds=${MWC_CI_STARTUP_ROUNDS:-1}
+if [[ ! $rounds =~ ^[1-9][0-9]*$ ]]; then not_started invalid_startup_rounds; exit 1; fi
+# shellcheck source=tests/online-workspace-move/startup-node-phases.sh
+source tests/online-workspace-move/startup-node-phases.sh
 # shellcheck source=tests/online-workspace-move/startup-scheduler-phases.sh
 source tests/online-workspace-move/startup-scheduler-phases.sh
 case ${MWC_CI_STARTUP_WAVE:-baseline} in
@@ -53,8 +63,6 @@ case ${MWC_CI_STARTUP_WAVE:-baseline} in
     esac
     max_wave=8
     nodes+=(move-worker2)
-    # shellcheck source=tests/online-workspace-move/startup-node-phases.sh
-    source tests/online-workspace-move/startup-node-phases.sh
     # shellcheck source=tests/online-workspace-move/startup-ssh-phases.sh
     source tests/online-workspace-move/startup-ssh-phases.sh
     # shellcheck source=tests/online-workspace-move/startup-object-snapshot.sh
@@ -68,14 +76,23 @@ case ${MWC_CI_STARTUP_WAVE:-baseline} in
   *) not_started unknown_startup_wave; exit 1 ;;
 esac
 if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
+  if [[ $rounds != 1 ]]; then not_started use_fixed_worker_abba_plan; exit 1; fi
   run_plan=$(jq -nc '$ARGS.positional|map({arm:.,workers:(.[:1]|tonumber),waves:["warmup",8]})' --args "${worker_arms[@]}")
 else
+  # Only repeat measured waves. Keep first-round filenames and keys stable.
+  plan=("${waves[@]}")
+  for ((round=2; round<=rounds; round++)); do
+    for wave in "${plan[@]}"; do
+      if [[ $wave != warmup* ]]; then waves+=("$wave-r$round"); fi
+    done
+  done
   run_plan=$(jq -nc '$ARGS.positional | map(. as $wave | try tonumber catch $wave)' --args "${waves[@]}")
 fi
 
 pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" --arg runner "$runner" \
-  '{event:"profile",source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+  --arg database "$database" \
+  '{event:"profile",database:$database,source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 for target in "${nodes[@]}"; do
   k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
@@ -104,6 +121,9 @@ jq -se --arg home "$home_class" --argjson count "$max_wave" "$quantity"'
   not_started "insufficient_allocatable_or_advertised_capacity_for_wave_of_$max_wave"
   exit 1
 }
+if [[ ${MWC_CI_STARTUP_WAVE:-baseline} != node-workers-ab ]]; then
+  startup_node_logging || printf '%s\n' '{"event":"node_debug_unavailable"}' >> "$evidence/profile.jsonl"
+fi
 k create namespace "$ns"
 k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted \
   pod-security.kubernetes.io/enforce-version="$psa_version" \
@@ -141,7 +161,25 @@ if ! k --kubeconfig "$data/controller.kubeconfig" --request-timeout=10s \
 fi
 
 export MWC_INSTALLATION_ID=$installation MWC_INSTANCE_ID=$installation
-export MWC_DATABASE_URL="sqlite://$data/ci.sqlite?mode=rwc"
+if [[ $database == postgres ]]; then
+  # Same PostgreSQL 17 fixture as CI, on a private, dynamically assigned port.
+  set +x
+  password=$(openssl rand -hex 32)
+  pg=$(POSTGRES_PASSWORD="$password" docker run --rm -d -p 127.0.0.1::5432 \
+    -e POSTGRES_DB=mwc_test -e POSTGRES_USER=postgres -e POSTGRES_PASSWORD postgres:17-bookworm)
+  stop_postgres() { docker rm -f "$pg" >/dev/null || true; }
+  trap stop_postgres EXIT
+  if ! timeout 60 docker exec "$pg" sh -ec \
+    'until pg_isready -q -h 127.0.0.1 -U postgres -d mwc_test; do sleep 1; done'; then
+    not_started postgres_not_ready
+    exit 1
+  fi
+  pg_address=$(docker port "$pg" 5432/tcp)
+  export MWC_DATABASE_URL="postgresql://postgres:$password@$pg_address/mwc_test"
+  unset password
+else
+  export MWC_DATABASE_URL="sqlite://$data/ci.sqlite?mode=rwc"
+fi
 export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
 export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
 export MWC_STORAGE_CLASS_NAME=$home_class MWC_SCRATCH_STORAGE_CLASS_NAME=$tmp_class
@@ -153,13 +191,12 @@ printf 'Authorization: Bearer %s\n' "$token" > "$data/api.header"
 MWC_ADMIN_TOKEN="$token" "$bin" admin create-user --display-name 'Hosted startup CI' --system-admin > "$data/admin.log" 2>&1
 unset token
 : > "$data/controller.log"
-controller_log_level=info
-if "$wide_profile"; then
-  controller_log_level=info,memeloop_workspace_control::kubernetes::client::apply=debug
-fi
+controller_log_level=info,memeloop_workspace_control::kubernetes::client::apply=debug
 KUBECONFIG="$data/controller.kubeconfig" RUST_LOG="$controller_log_level" "$bin" > "$data/controller.log" 2>&1 &
 controller=$!
 startup_snapshot_pid=''
+active_wave=''
+active_pids=()
 stop_snapshot() {
   if [[ -n $startup_snapshot_pid ]]; then
     kill "$startup_snapshot_pid" 2>/dev/null || true
@@ -168,9 +205,15 @@ stop_snapshot() {
   fi
 }
 finish_controller() {
-  local clock_file
+  local clock_file pid
   stop_snapshot
+  if [[ -n $active_wave ]]; then
+    for pid in "${active_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
+    for pid in "${active_pids[@]}"; do wait "$pid" || true; done
+    cleanup_wave "$active_wave" "$active_count" || true
+  fi
   kill "$controller" 2>/dev/null || true
+  if [[ $database == postgres ]]; then stop_postgres; fi
   # Join only on privately recorded POST clocks and workspace IDs. Neither the
   # clocks, IDs, nor raw controller log go into the uploaded projection.
   for clock_file in "$data"/*/observation-clock; do
@@ -185,9 +228,14 @@ finish_controller() {
       printf '%s\n' '{"event":"controller_phase_projection_unavailable"}' >> "$evidence/profile.jsonl"
     fi
   fi
+  python3 "$reporter" report "$data" "$evidence" || {
+    printf '%s\n' '{"event":"startup_summary_failed"}' >> "$evidence/profile.jsonl"
+    return 1
+  }
 }
 trap finish_controller EXIT
-if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == poll-* ]]; then trap 'exit 143' TERM; fi
+trap 'exit 143' TERM
+trap 'exit 130' INT
 address=''
 for _ in {1..60}; do
   if ! kill -0 "$controller" 2>/dev/null; then
@@ -223,6 +271,37 @@ template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
     workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:2000,memory_mib:2048,gpu_count:0,disk_gib:2},
     pod_requests:{cpu_millis:500,memory_mib:256},storage_policy:{temporary_storage_gib:0}}}|tojson)}')" | jq -er '.id')
 ssh-keygen -q -t ed25519 -N '' -f "$data/client"
+mkdir "$data/created"
+pg_sql() { docker exec -i "$pg" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d mwc_test; }
+observe_queue() {
+  if [[ $database == sqlite ]]; then
+    python3 "$reporter" observe "$data"
+    return
+  fi
+  # Match the reporter's first pending insert and first claim, using database time.
+  pg_sql <<'SQL'
+BEGIN;
+CREATE TABLE ci_queue (workspace text PRIMARY KEY, job text, inserted timestamptz, claimed timestamptz);
+CREATE FUNCTION ci_observe() RETURNS trigger LANGUAGE plpgsql AS $$
+BEGIN
+  IF TG_OP = 'INSERT' AND NEW.status = 'pending' THEN
+    INSERT INTO ci_queue VALUES (NEW.workspace_id, NEW.id, clock_timestamp(), NULL)
+      ON CONFLICT DO NOTHING;
+  ELSIF TG_OP = 'UPDATE' AND NEW.status = 'running' THEN
+    UPDATE ci_queue SET claimed = clock_timestamp()
+      WHERE workspace = NEW.workspace_id AND job = NEW.id AND claimed IS NULL;
+  END IF;
+  RETURN NEW;
+END;
+$$;
+CREATE TRIGGER ci_watch AFTER INSERT OR UPDATE OF status ON jobs
+  FOR EACH ROW WHEN (NEW.kind = 'reconcile_workspace' AND NEW.workspace_id IS NOT NULL)
+  EXECUTE FUNCTION ci_observe();
+COMMIT;
+SQL
+}
+observe_queue ||
+  printf '%s\n' '{"event":"queue_observation_unavailable"}' >> "$evidence/profile.jsonl"
 
 sample() {
   local wave=$1 index=$2 barrier=$3 target=$4 barrier_ms post_details
@@ -264,21 +343,27 @@ sample() {
   wall_us=${EPOCHREALTIME/./}
   wall_ms=$((wall_us / 1000))
   post_details="{\"target_node\":\"$target\",\"wave_offset_ms\":$((start - barrier_ms))}"
-  if ! status=$(api workspaces -H "Idempotency-Key: $name" --data-binary "@$sample_dir/request.json" -o "$sample_dir/accepted.json" -w '%{http_code}'); then
-    mark post "$start" "$post_details"
-    mark post_transport_failure; return 1
+  # Persist the attempt even if interrupted in curl. Avoid a jq fork on the start line.
+  printf '{"phase":"post","elapsed_ms":0,"details":%s}\n' "$post_details" >> "$log"
+  if status=$(api workspaces -H "Idempotency-Key: $name" --data-binary "@$sample_dir/request.json" -o "$sample_dir/accepted.json" -w '%{http_code}'); then
+    observed=$(now_ms)
+    mark post_response "$observed" "{\"http\":$((10#$status))}"
+  else
+    local curl_exit=$?
+    mark post_transport_failure "$(now_ms)" "{\"curl_exit\":$curl_exit}"
+    return 1
   fi
-  observed=$(now_ms)
-  mark post "$start" "$post_details"
-  mark post_response "$observed" "{\"http\":$((10#$status))}"
   if [[ $status != 201 ]]; then mark post_rejected; return 1; fi
   id=$(jq -er '.workspace.id' "$sample_dir/accepted.json")
   pod=w-$(jq -er '.workspace.short_id' "$sample_dir/accepted.json")-0
+  # Reserve each returned workspace once across concurrent samples and rounds.
+  if ! mkdir "$data/created/$id" 2>/dev/null; then mark duplicate_workspace; return 1; fi
   home=workspace-data-$pod
   # Track the old name too: a second PVC is a regression, not a readiness prerequisite.
   tmp=${pod%-0}-scratch
   printf '%s\n' "$id" "$pod" "$home" "$tmp" > "$sample_dir/owned"
   printf '%s\t%s\t%s\t%s\n' "$id" "$wave" "$index" "$wall_ms" > "$sample_dir/observation-clock"
+  mark admitted_placement "$observed" "$(jq -c '.workspace|{node_pool,node_name}' "$sample_dir/accepted.json")"
   if ! jq -e '.workspace | .resources.disk_gib==2 and .storage_policy.temporary_storage_gib==0' \
     "$sample_dir/accepted.json" >/dev/null; then mark unexpected_storage; return 1; fi
 
@@ -287,7 +372,7 @@ sample() {
       k_poll_started=$(now_ms)
       k_poll_count=$((k_poll_count + 1))
     fi
-    if [[ $wave == 16-shared ]]; then
+    if [[ $wave == 16-shared* ]]; then
       if ! resources=$(startup_snapshot_read "$data/$wave.snapshot" "$pod" "$home" "$tmp"); then
         failure=snapshot_unavailable
         break
@@ -405,7 +490,7 @@ sample() {
           ssh_stage=$(startup_ssh_stage "$sample_dir/ssh.err" "$ssh_result")
           ssh_details+=",\"ssh_stage\":\"$ssh_stage\",\"k_poll_started_ms\":$((k_poll_started - start)),\"k_poll_finished_ms\":$((k_poll_finished - start)),\"k_decode_finished_ms\":$((k_decode_finished - start))"
         fi
-        if [[ $wave == 16-shared ]]; then
+        if [[ $wave == 16-shared* ]]; then
           snapshot_ms=$(jq -er .snapshot_ms <<< "$resources")
           ssh_details+=",\"k_snapshot_age_ms\":$((k_poll_finished - snapshot_ms))"
         fi
@@ -448,7 +533,14 @@ cleanup_sample() {
     jq -nc --arg status "$1" --argjson elapsed "$(( $(now_ms) - start ))" \
       '{phase:"cleanup",status:$status,duration_ms:$elapsed}' >> "$log"
   }
-  if [[ ! -s $sample_dir/owned ]]; then cleaned no_confirmed_workspace; return 1; fi
+  if [[ ! -s $sample_dir/owned ]]; then
+    # A lost response can hide a committed create. Never POST again to discover it.
+    if ! python3 "$reporter" recover "$data" "$sample_dir" > "$sample_dir/recovered"; then
+      cleaned no_confirmed_workspace; return 1
+    fi
+    mv "$sample_dir/recovered" "$sample_dir/owned"
+    printf '%s\n' '{"phase":"post_recovered"}' >> "$log"
+  fi
   mapfile -t owned < "$sample_dir/owned"
   id=${owned[0]} pod=${owned[1]} home=${owned[2]} tmp=${owned[3]}
   if ! status=$(api "workspaces/$id/actions/delete" -X POST -H "Idempotency-Key: delete-startup-$wave-$index" -o /dev/null -w '%{http_code}'); then cleaned delete_transport_failure; return 1; fi
@@ -468,6 +560,42 @@ cleanup_sample() {
   done
   cleaned deadline
   return 1
+}
+
+# Private, report-only projection for startup_report.py's recover and report
+# commands. The controller and all MWC CLI calls continue to use PostgreSQL.
+project_postgres() {
+  pg_sql <<'SQL' > "$data/pg-report.jsonl" || return 1
+SELECT json_build_array(id, short_id, installation_id, organization_id, owner_id, name, template_id)
+  FROM workspaces WHERE installation_id = 'online-startup-ci';
+SELECT to_regclass('ci_queue') IS NOT NULL AS observed \gset
+\if :observed
+SELECT json_build_array(workspace, extract(epoch FROM inserted)/86400, extract(epoch FROM claimed)/86400)
+  FROM ci_queue;
+\endif
+SQL
+  python3 -c '
+import json, sqlite3, sys
+with sqlite3.connect(sys.argv[1]) as db:
+    db.execute("CREATE TABLE IF NOT EXISTS workspaces (id PRIMARY KEY, short_id, installation_id, organization_id, owner_id, name, template_id)")
+    db.execute("CREATE TABLE IF NOT EXISTS ci_queue (workspace PRIMARY KEY, inserted, claimed)")
+    for row in map(json.loads, sys.stdin):
+        if len(row) == 7:
+            db.execute("INSERT OR REPLACE INTO workspaces VALUES (?,?,?,?,?,?,?)", row)
+        else:
+            db.execute("INSERT OR REPLACE INTO ci_queue VALUES (?,?,?)", row)
+' "$data/ci.sqlite" < "$data/pg-report.jsonl"
+}
+
+cleanup_wave() {
+  local wave=$1 count=$2 i pid failed=0
+  local -a cleaners=()
+  if [[ $database == postgres ]]; then
+    project_postgres || printf '%s\n' '{"event":"postgres_projection_unavailable"}' >> "$evidence/profile.jsonl"
+  fi
+  for ((i=1; i<=count; i++)); do cleanup_sample "$wave" "$i" & cleaners+=("$!"); done
+  for pid in "${cleaners[@]}"; do wait "$pid" || failed=1; done
+  return "$failed"
 }
 
 wave8_capacity() {
@@ -546,27 +674,40 @@ wave16_runner_capacity() {
   fi
 }
 
-warm_image_present() {
+image_cache() {
   if [[ ${MWC_CI_STARTUP_K3S:-false} == true ]]; then
-    sudo env K3S_DATA_DIR="$lab/k3s-data" "$lab/k3s" crictl inspecti "$image"
+    sudo env K3S_DATA_DIR="$lab/k3s-data" "$lab/k3s" crictl images -o json
   else
-    docker exec "$1" crictl inspecti "$image"
-  fi
+    docker exec "$1" crictl images -o json
+  fi | jq -er --arg image "$image" '.images | arrays |
+    if any(.[] | .repoDigests[]?; .==$image) then "warm" else "cold" end'
+}
+
+startup_metrics() {
+  local internal
+  internal=$(jq -Rr 'fromjson?|.fields|select(.message=="internal authorization listener started")|.actual_address' "$data/controller.log") || return 1
+  [[ $internal == 127.0.0.1:* ]] || return 1
+  curl -fsS --noproxy '*' --max-time 3 "http://$internal/metrics" |
+    jq -Rsc --arg wave "$1" --arg point "$2" '
+      [split("\n")[]|capture("^(?<key>mwc_jobs_(?:pending|oldest_pending_age_seconds|max_active_attempts)) (?<value>[0-9]+)$") |
+        .value |= tonumber] | from_entries | {event:"queue_snapshot",wave:$wave,point:$point,metrics:.}
+    ' >> "$evidence/profile.jsonl"
 }
 
 run_startup_wave() {
-  local wave=$1 count=$2 arm=${3:-} target barrier barrier_deadline i pid failed
+  local wave=$1 count=$2 arm=${3:-} target barrier barrier_deadline i pid failed cache all_warm=true
   local -a pids targets=("${4:-$node}")
   if wide_wave "$wave"; then targets=("${nodes[@]}"); fi
-  if [[ $wave != warmup* ]]; then
-    for target in "${targets[@]}"; do
-      if ! warm_image_present "$target" >/dev/null; then
-        jq -nc --arg wave "$wave" --arg node "$target" '{event:"wave_not_started",wave:$wave,node:$node,reason:"warm_image_absent"}' >> "$evidence/profile.jsonl"
-        exit 1
-      fi
-    done
+  for target in "${targets[@]}"; do
+    cache=$(image_cache "$target") || cache=unknown
+    jq -nc --arg wave "$wave" --arg node "$target" --arg cache "$cache" \
+      '{event:"image_cache",wave:$wave,node:$node,cache:$cache}' >> "$evidence/profile.jsonl"
+    if [[ $cache != warm ]]; then all_warm=false; fi
+  done
+  if "$all_warm" && [[ $wave != warmup* ]]; then
     jq -nc --arg wave "$wave" '{event:"warm_image_present",wave:$wave}' >> "$evidence/profile.jsonl"
   fi
+  startup_metrics "$wave" before || true
   barrier=$data/$wave.go
   pids=()
   for ((i=1; i<=count; i++)); do
@@ -583,8 +724,8 @@ run_startup_wave() {
       exit 1
     fi
   done
-  if [[ $wave == 16-shared ]]; then
-    startup_snapshot_loop "$data/$wave.snapshot" "$evidence/snapshot-polling.jsonl" &
+  if [[ $wave == 16-shared* ]]; then
+    startup_snapshot_loop "$data/$wave.snapshot" "$evidence/snapshot-polling.jsonl" "$wave" &
     startup_snapshot_pid=$!
     barrier_deadline=$((SECONDS + 15))
     until [[ -s $data/$wave.snapshot ]]; do
@@ -598,28 +739,30 @@ run_startup_wave() {
       sleep 0.03
     done
   fi
-  if wide_wave "$wave"; then
-    startup_node_phase_begin || printf '%s\n' '{"event":"node_phases_unavailable","point":"before_wave"}' >> "$evidence/profile.jsonl"
-  fi
+  startup_node_phase_begin || printf '%s\n' '{"event":"node_phases_unavailable","point":"before_wave"}' >> "$evidence/profile.jsonl"
+  jq -nc --arg wave "$wave" --argjson count "$count" \
+    '{event:"wave_started",wave:$wave,expected:$count}' >> "$evidence/profile.jsonl"
+  active_count=$count
+  active_pids=("${pids[@]}")
+  active_wave=$wave
   now_ms > "$barrier.pending"
   mv "$barrier.pending" "$barrier"
   failed=0
   for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
-  if wide_wave "$wave"; then startup_node_phase_end; fi
+  active_pids=()
+  startup_node_phase_end
   stop_snapshot
+  startup_metrics "$wave" after || true
   if [[ -n $arm ]]; then worker_wave_evidence "$arm" "$wave" "$count" || true; fi
+  startup_node_phase_finish "$wave" "$count" || jq -nc --arg wave "$wave" '{event:"node_phases_unavailable",wave:$wave,point:"after_wave"}' >> "$evidence/profile.jsonl"
   if wide_wave "$wave"; then
-    startup_node_phase_finish "$wave" "$count" || jq -nc --arg wave "$wave" '{event:"node_phases_unavailable",wave:$wave,point:"after_wave"}' >> "$evidence/profile.jsonl"
     runner_resources before_cleanup "$wave" || jq -nc --arg wave "$wave" '{event:"runner_resources_unavailable",wave:$wave,point:"before_cleanup"}' >> "$evidence/profile.jsonl"
   fi
-  if wide_wave "$wave" || [[ $wave == warmup* && $failed == 1 ]]; then
-    startup_scheduler_phase_finish "$wave" "$count" 2>/dev/null ||
-      printf '%s\n' 'scheduler evidence unavailable; continuing cleanup' >&2
-  fi
+  startup_scheduler_phase_finish "$wave" "$count" 2>/dev/null ||
+    printf '%s\n' 'scheduler evidence unavailable; continuing cleanup' >&2
   # Keep every sample alive until all wave probes have reached a terminal state.
-  pids=()
-  for ((i=1; i<=count; i++)); do cleanup_sample "$wave" "$i" & pids+=("$!"); done
-  for pid in "${pids[@]}"; do wait "$pid" || failed=1; done
+  active_wave=''
+  cleanup_wave "$wave" "$count" || failed=1
   jq -nc --arg wave "$wave" --argjson expected "$count" --argjson failed "$failed" \
     '{event:"wave_finished",wave:$wave,expected:$expected,passed:($failed==0)}' >> "$evidence/profile.jsonl"
   ((failed==0))
@@ -638,7 +781,7 @@ elif "$wide_profile"; then
   done
 else
   for wave in "${waves[@]}"; do
-    count=$wave; if [[ $wave == warmup ]]; then count=1; fi
+    count=${wave%%-*}; if [[ $wave == warmup ]]; then count=1; fi
     if [[ $wave == 8 ]]; then wave8_capacity warmup; fi
     run_startup_wave "$wave" "$count"
   done

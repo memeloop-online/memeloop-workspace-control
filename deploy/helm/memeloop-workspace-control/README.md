@@ -185,7 +185,10 @@ that publishes its CSI storage capacities. On explicit Start, MWC can replace
 an untouched default scratch claim of the same size if the node that already
 holds Home lacks default capacity and the alternative has room. Bound or
 user-selected storage is retained. This option is off by default and requires
-cluster RBAC.
+cluster RBAC. Enabling fallback grants the controller `get` and `list` on Nodes,
+even without the storage move helper. It lists `CSIStorageCapacity` only in
+`capacityNamespace`. Creation hints match node labels to reports for the node
+pool's default single-volume class. Missing data never blocks creation.
 
 SQLite uses the `sqlite.size` and `sqlite.storageClassName` settings. Set
 `sqlite.existingClaim` on a fresh installation to mount a pre-created claim;

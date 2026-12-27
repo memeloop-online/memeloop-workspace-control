@@ -2,11 +2,11 @@
 # Only the disposable hosted startup fixture sources these functions.
 
 startup_snapshot_loop() {
-  local snapshot=$1 output=$2 started finished bundle
+  local snapshot=$1 output=$2 label=${3:-16-shared} started finished bundle
   local reads=0 published=0 elapsed=0
   trap 'exit 0' TERM
-  trap 'jq -nc --argjson reads "$reads" --argjson published "$published" --argjson elapsed "$elapsed" \
-    "{event:\"shared_polling\",wave:\"16-shared\",list_iterations:\$reads,published_snapshots:\$published,list_elapsed_ms:\$elapsed}" >> "$output"' EXIT
+  trap 'jq -nc --arg wave "$label" --argjson reads "$reads" --argjson published "$published" --argjson elapsed "$elapsed" \
+    "{event:\"shared_polling\",wave:\$wave,list_iterations:\$reads,published_snapshots:\$published,list_elapsed_ms:\$elapsed}" >> "$output"' EXIT
   while :; do
     started=$(now_ms)
     reads=$((reads + 1))

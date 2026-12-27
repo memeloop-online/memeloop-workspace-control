@@ -1065,6 +1065,8 @@
   "workspaceStorageDetails": "Volume details",
   "workspaceStorageTotalInvalid": "Storage total must be a supported positive whole number of GiB.",
   "workspaceStorageTotalTooSmall": "The total must exceed the temporary volume ({{temporary}} GiB) to leave room for the persistent disk.",
+  "workspaceVolumeAvailable": "Based on recent reports, the selected node can allocate up to {{size}} for a single volume.",
+  "workspaceVolumeInsufficient": "The selected node recently reported {{size}} available for a single volume. Your request exceeds this amount. Choose another node or reduce the capacity.",
   "workspaceName": "Name",
   "workspaceSettingsComputeNeedsStop": "Stop the workspace to change CPU, memory, or GPU. This dialog never stops or restarts it for you.",
   "workspaceBuildkitSettings": "Build service",

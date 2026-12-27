@@ -1,0 +1,69 @@
+# Hosted workspace startup
+
+Use **Two-node online workspace move → Run workflow → mode: startup**.
+`baseline` (1, 2, 4 concurrent creates) and `8` use native K3s; `16`,
+`poll-ab` and `poll-ba` use two kind workers (8 creates per worker).
+`startup_storage_controller` still selects `released` or `upstream`.
+These are disposable GitHub-hosted fixtures, not commands for Stage.
+
+The existing `bash tests/online-workspace-move/startup.sh` invocation runs
+one round. To repeat measured waves, set `startup_rounds` on dispatch or
+`MWC_CI_STARTUP_ROUNDS` in the step's environment. For example, after the
+workflow's cluster setup:
+
+```bash
+MWC_CI_STARTUP_WAVE=8 MWC_CI_STARTUP_ROUNDS=3 bash tests/online-workspace-move/startup.sh
+```
+
+This creates one warmup and **24 independent workspaces**, in batches `8`,
+`8-r2`, `8-r3`. Each sample has a new name and idempotency key, posts once
+and keeps its workspace alive until all probes in that batch finish.
+`poll-ab` repeats per-sample then shared reads; `poll-ba` reverses that order.
+The separate `node-workers-ab` benchmark keeps its fixed ABBA plan (one round).
+Budget for the workflow's 22-minute startup timeout and 30-minute controller
+credential; the worker comparison has separate limits.
+
+Download `hosted-topolvm-startup-*` and inspect `summary.jsonl`:
+
+```bash
+jq 'select(.event=="scenario_summary")' summary.jsonl
+jq 'select(.event=="startup_sample" and (.success==false or .cleanup!="deleted_pod_claims_and_pvs"))' summary.jsonl
+```
+
+- `startup_sample` records the requested, admitted and observed placement,
+  SSH attempts, startup outcome and cleanup separately. `created` requires
+  a 201 and a new workspace ID. Lost responses are never counted as successes;
+  cleanup can recover the exact request from the private fixture DB.
+- `wave_summary` covers a single batch. `scenario_summary` pools individual
+  samples across rounds by scenario and pre-wave target-node image digest
+  presence (`warm`, `cold`, `unknown`). Warmups stay separate. No image
+  eviction is forced; `cold` does not imply all image layers were absent.
+- `ms` uses nearest-rank P50/P95/P99 with a separate `n` for each metric.
+  Only unique creates contribute, including completed stages of later failures.
+  Missing spans are null, not zero. Check `failed` and `cleanup_unconfirmed`
+  alongside the percentiles; small samples do not establish tail performance.
+- `queue` measures the first reconcile INSERT to its first running UPDATE
+  via two triggers in **only** the disposable SQLite DB. This includes time
+  before commit and adds instrumentation cost. `node_publish` measures a
+  single ordered CSI NodePublishVolume log pair joined by volume and Pod UID;
+  PVC binding (`home_bound`) is a separate milestone.
+- `scheduled`, `home_bound`, `pod_ready`, `mwc_ready`, `first_strict_ssh`
+  and `post_response` are elapsed from POST on the runner's monotonic clock.
+  Poll observations are upper bounds; `pod_to_scheduled_observed` is the
+  difference of two observations, not scheduler CPU time. SSH requires
+  pinned host verification and a real `id -u` returning 1000 via loopback
+  port-forward. `ready_committed` uses controller wall time; `cleanup` is
+  a separate duration.
+
+`profile.jsonl` includes wave outcomes, image probes and available internal
+job gauges before/after each wave. Controller, scheduler, runner PSI and
+node evidence is best effort. Only upload the evidence JSONL files, never
+the private `startup/` directory. A failed wave stops further creates after
+attempting cleanup and verifying Pod, claims and PV disappearance. Forced
+runner termination may interrupt cleanup or final reporting.
+
+Independent CI regression step (Python 3.11+, standard library, no cluster):
+
+```bash
+python3 tests/online-workspace-move/test_startup_report.py
+```

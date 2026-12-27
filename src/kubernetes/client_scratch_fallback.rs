@@ -17,6 +17,7 @@ use super::{
     home_volume_capacity_bytes,
 };
 use crate::kubernetes::{ResolvedPlacement, STORAGE_ROLE_LABEL, workload};
+use crate::kubernetes::{WorkspaceCapacitySource, WorkspaceStorageCapacity};
 use crate::{
     storage::{Database, StorageError},
     workspace_runtime::WorkspaceResourceNames,
@@ -25,6 +26,70 @@ use crate::{
 
 const NODE_TOPOLOGY: &str = "topology.topolvm.io/node";
 const REPLACES_SCRATCH: &str = "workspace.memeloop.dev/scratch-fallback-from";
+
+impl KubernetesCoordinator {
+    pub fn workspace_capacity_source(&self) -> Option<WorkspaceCapacitySource> {
+        Some(WorkspaceCapacitySource {
+            namespace: self.scratch_fallback.as_ref()?.capacity_namespace.clone(),
+            default_class: self.builder.storage_class_name.clone(),
+            by_pool: self.shared_storage_class_by_node_pool.clone(),
+        })
+    }
+}
+
+impl WorkspaceCapacitySource {
+    pub(crate) async fn available(
+        &self,
+        client: &kube::Client,
+        pools: Vec<crate::storage::AvailableNodePool>,
+    ) -> Result<Vec<WorkspaceStorageCapacity>, kube::Error> {
+        let hosts: std::collections::BTreeSet<_> = pools
+            .iter()
+            .flat_map(|pool| pool.nodes.iter().map(|node| node.name.as_str()))
+            .collect();
+        if hosts.is_empty() {
+            return Ok(Vec::new());
+        }
+        // Placement uses hostname, not necessarily the CSI driver's node ID.
+        let selector = format!(
+            "kubernetes.io/hostname in ({})",
+            hosts.into_iter().collect::<Vec<_>>().join(",")
+        );
+        let nodes = Api::<Node>::all(client.clone());
+        let capacities = Api::<CSIStorageCapacity>::namespaced(client.clone(), &self.namespace);
+        let node_params = ListParams::default().labels(&selector);
+        let params = ListParams::default();
+        let (nodes, capacities) =
+            tokio::try_join!(nodes.list_metadata(&node_params), capacities.list(&params),)?;
+        let mut result = Vec::new();
+        for pool in pools {
+            // Resolve the class before matching reports. An override without
+            // CSI data (e.g. project quotas) must not inherit the default's bytes.
+            let Some(class) = self.by_pool.get(&pool.name).or(self.default_class.as_ref()) else {
+                continue;
+            };
+            for host in pool.nodes {
+                let mut matching = nodes
+                    .items
+                    .iter()
+                    .filter(|node| node.metadata.deletion_timestamp.is_none())
+                    .filter_map(|node| node.metadata.labels.as_ref())
+                    .filter(|labels| labels.get("kubernetes.io/hostname") == Some(&host.name));
+                if let Some(labels) = matching.next()
+                    && matching.next().is_none()
+                    && let Some(available_bytes) = class_capacity(&capacities.items, class, labels)
+                {
+                    result.push(WorkspaceStorageCapacity {
+                        node_pool: pool.name.clone(),
+                        node_name: host.name,
+                        available_bytes,
+                    });
+                }
+            }
+        }
+        Ok(result)
+    }
+}
 
 #[derive(Clone)]
 pub(super) struct ScratchFallback {

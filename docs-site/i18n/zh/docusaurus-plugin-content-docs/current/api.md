@@ -150,6 +150,13 @@ MWC，JSON 请求使用 `Content-Type: application/json`。创建工作区、创
 
 ## 创建工作区时的存储容量
 
+新建或替换模板时，省略 `storage_policy` 或其中的 `temporary_storage_gib`，
+`spec.resources.disk_gib: 20` 就是总计 20 GiB。显式另填 10 GiB 则只合计一次，
+共 30 GiB，合计不能超过单卷上限。已有模板和工作区快照不会迁移。PUT 时，
+若 `expected_yaml` 和新 YAML 均未填临时盘且 `disk_gib` 未变，保留原有效总量。
+要指定新总量，请修改 `disk_gib`；若沿用相同数字但不再附加临时盘，请显式填写
+`temporary_storage_gib: 0`。旧版本冲突仍返回 `409 template_update_conflict`。
+
 调用 `POST /api/v1/workspaces` 时，如果 `resources` 和 `temporary_storage_gib`
 两项都未指定（省略或传 `null`），API 与网页一样默认创建单卷。例如，模板中的
 20 GiB Home 和 10 GiB 临时空间合并为 30 GiB，响应中的 `workspace.resources.disk_gib`

@@ -171,6 +171,15 @@ to step 7; if the child key expired, have the authorized operator finish cleanup
 
 ## Storage when creating a workspace
 
+When creating or replacing a template, `spec.resources.disk_gib: 20` means
+20 GiB total if `storage_policy` or its `temporary_storage_gib` is omitted.
+An explicit extra 10 GiB counts once, for 30 GiB total. The sum must fit one
+volume. Existing templates and workspace snapshots are not migrated. On PUT,
+if both `expected_yaml` and the replacement omit scratch and `disk_gib` is
+unchanged, the existing effective capacity is preserved. To set a new total,
+change `disk_gib` or explicitly set `temporary_storage_gib: 0` when keeping
+the same disk number. A stale baseline still returns `409 template_update_conflict`.
+
 `POST /api/v1/workspaces` defaults to the same single volume as the web form
 when both `resources` and `temporary_storage_gib` are omitted or `null`.
 For a template with 20 GiB of Home and 10 GiB of scratch, the response reports

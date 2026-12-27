@@ -11,8 +11,10 @@ for option in --sparse --xattrs --acls --numeric-owner --one-file-system; do
   grep -q -- "${option}" <<<"${tar_help}"
 done
 
-for script in /runtime-preflight.sh /runtime-measure.sh /runtime-copy.sh /runtime-verify.sh; do
-  test -f "${script}"
+# Assemble the same standalone scripts as ShrinkPodStage::script, including
+# the verifier run repeatedly by the policy checks below.
+for stage in measure copy verify; do
+  cat /runtime-inventory.sh "/runtime-$stage.sh" > "/tmp/runtime-$stage.sh"
 done
 
 mkdir -p /source/dir /destination
@@ -61,10 +63,10 @@ PYTHON
 : > /tmp/verification-result
 : > /tmp/verification-errors
 
-bash /runtime-measure.sh
+bash /tmp/runtime-measure.sh
 target_bytes="$(df -B1 --output=size /source | tail -1 | tr -d '[:space:]')"
-TARGET_BYTES="${target_bytes}" bash /runtime-copy.sh
-TARGET_BYTES="${target_bytes}" bash /runtime-verify.sh
+TARGET_BYTES="${target_bytes}" bash /tmp/runtime-copy.sh
+TARGET_BYTES="${target_bytes}" bash /tmp/runtime-verify.sh
 
 TARGET_BYTES="${target_bytes}" python3 -I - <<'PYTHON'
 import os
@@ -77,7 +79,7 @@ def verify(policy, succeeds, label):
     if policy is not None:
         environment["MOUNT_ROOT_MTIME_POLICY"] = policy
     result = subprocess.run(
-        ["bash", "/runtime-verify.sh"],
+        ["bash", "/tmp/runtime-verify.sh"],
         env=environment,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

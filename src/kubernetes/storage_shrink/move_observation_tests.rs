@@ -540,6 +540,92 @@ async fn quick_seed_rejects_source_aliases_and_replaced_claims_on_retry_and_clea
 }
 
 #[tokio::test]
+async fn failed_move_cleanup_waits_for_binding_and_only_deletes_the_pinned_replacement() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = mock_coordinator(listener.local_addr().unwrap());
+    let mut workspace = super::super::super::tests::workspace();
+    let mut op = operation(false);
+    op.workspace_id = workspace.id;
+    let destination = op.home.destination.as_ref().unwrap();
+    let mut labels = coordinator.builder.labels(workspace.id);
+    labels.insert(OPERATION_LABEL.into(), op.id.to_string());
+    let claim = Arc::new(Mutex::new(json!({
+        "apiVersion": "v1", "kind": "PersistentVolumeClaim",
+        "metadata": {"namespace": destination.namespace, "name": destination.claim_name,
+            "uid": destination.claim_uid, "resourceVersion": "42", "labels": labels},
+        "spec": {"volumeName": "just-bound"}
+    })));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let router = Router::new().fallback({
+        let claim = claim.clone();
+        let requests = requests.clone();
+        move |method: Method, uri: Uri, body: axum::body::Bytes| {
+            let path = uri.path();
+            let payload = if body.is_empty() {
+                Value::Null
+            } else {
+                serde_json::from_slice(&body).unwrap()
+            };
+            requests
+                .lock()
+                .unwrap()
+                .push((method, path.to_owned(), payload));
+            let response = if path.ends_with("/pods") {
+                json!({"apiVersion": "v1", "kind": "PodList", "metadata": {}, "items": []})
+            } else {
+                claim.lock().unwrap().clone()
+            };
+            async move { Json(response) }
+        }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+    // A failed move may already have switched. Neither active mount can be deleted.
+    for home in [true, false] {
+        workspace.home_volume_binding = home.then(|| destination.clone());
+        workspace.scratch_volume_binding = (!home).then(|| destination.clone());
+        let error = coordinator
+            .clean_failed_move_destinations(&workspace, &op)
+            .await
+            .unwrap_err();
+        assert!(error.contains("workspace references the replacement claim"));
+    }
+    assert!(requests.lock().unwrap().is_empty());
+
+    workspace.home_volume_binding = op.home.source.clone();
+    workspace.scratch_volume_binding = None;
+    let cleanup = || coordinator.clean_failed_move_destinations(&workspace, &op);
+    // Binding won the race with cleanup: wait for durable PV identity capture.
+    assert!(!cleanup().await.unwrap());
+    {
+        let mut pvc = claim.lock().unwrap();
+        pvc["spec"] = json!({});
+        pvc["metadata"]["uid"] = json!("recreated");
+    }
+    assert!(cleanup().await.unwrap_err().contains("ownership changed"));
+    claim.lock().unwrap()["metadata"]["uid"] = json!(destination.claim_uid);
+    // A successful DELETE is not yet proof that the claim has disappeared.
+    assert!(!cleanup().await.unwrap());
+    server.abort();
+    let requests = requests.lock().unwrap();
+    let core = format!("/api/v1/namespaces/{}", workspace.runtime.namespace());
+    let pvc = format!("{core}/persistentvolumeclaims/{}", destination.claim_name);
+    assert_eq!(requests.len(), 5);
+    for request in &requests[..3] {
+        assert_eq!(request.0, Method::GET);
+        assert_eq!(request.1, pvc);
+    }
+    assert_eq!(requests[3].0, Method::GET);
+    assert_eq!(requests[3].1, format!("{core}/pods"));
+    assert_eq!(requests[4].0, Method::DELETE);
+    assert_eq!(requests[4].1, pvc);
+    assert_eq!(
+        requests[4].2["preconditions"],
+        json!({"uid": destination.claim_uid, "resourceVersion": "42"})
+    );
+}
+
+#[tokio::test]
 async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs() {
     use crate::storage::StorageShrinkPhase;
 
@@ -677,7 +763,7 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
     let deadline_epoch = operation.updated_at;
     let error = tokio::time::timeout(
         Duration::from_secs(4),
-        coordinator.observe_move_copy(&workspace, &mut operation, image),
+        coordinator.reconcile_move_copy(&workspace, &mut operation, image, CopyPass::Final),
     )
     .await
     .unwrap()
@@ -688,7 +774,7 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
     assert!(!operation.home.verified);
     assert!(
         coordinator
-            .observe_move_copy(&workspace, &mut operation, image)
+            .reconcile_move_copy(&workspace, &mut operation, image, CopyPass::Final)
             .await
             .unwrap()
     );
@@ -697,11 +783,30 @@ async fn interrupted_policy_read_can_resume_copying_with_the_same_helper_proofs(
     assert_eq!(operation.temporary.digest, Some("b".repeat(64)));
     assert_eq!(calls.load(Ordering::Relaxed), 1);
 
+    operation.phase = StorageShrinkPhase::Switching;
     coordinator
         .observe_move_destination_bindings(&workspace, &operation)
         .await
         .unwrap();
     assert_eq!(destination_claim_reads.load(Ordering::Relaxed), 2);
+    // Both proofs still match. A fresh read must catch a changed scratch PV
+    // placement independently of the already verified Home volume.
+    objects
+        .lock()
+        .unwrap()
+        .get_mut("/api/v1/persistentvolumes/temporary-destination-pv")
+        .unwrap()["spec"]["nodeAffinity"]["required"]["nodeSelectorTerms"][0]["matchExpressions"]
+        [0]["values"] = json!(["westlake"]);
+    let error = coordinator
+        .observe_move_destination_bindings(&workspace, &operation)
+        .await
+        .unwrap_err();
+    assert!(!error.retryable_observation());
+    assert_eq!(
+        error.to_string(),
+        "replacement volume no longer belongs to the selected node"
+    );
+    assert_eq!(destination_claim_reads.load(Ordering::Relaxed), 4);
     objects
         .lock()
         .unwrap()

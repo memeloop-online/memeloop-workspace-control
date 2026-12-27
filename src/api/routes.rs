@@ -219,6 +219,10 @@ fn workspace_routes(router: ApiRouter) -> ApiRouter {
             get(workspaces::list).post(workspaces::create),
         )
         .route("/api/v1/node-pools", get(node_pools::list_available))
+        .route(
+            "/api/v1/workspace-storage-capacities",
+            get(node_pools::storage_capacities),
+        )
         .route("/api/v1/workspaces/{workspace_id}", get(workspaces::get))
         .route(
             "/api/v1/workspaces/{workspace_id}/settings",

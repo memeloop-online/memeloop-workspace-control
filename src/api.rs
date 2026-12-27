@@ -7,7 +7,7 @@ use tokio::sync::Notify;
 use crate::{
     config::{AppConfig, valid_ssh_host},
     crypto::EnvelopeCipher,
-    kubernetes::WorkspaceObservations,
+    kubernetes::{WorkspaceCapacitySource, WorkspaceObservations},
     observability::Observability,
     plugins::PluginRuntime,
     storage::Database,
@@ -76,6 +76,7 @@ pub struct AppState {
     workspace_cluster_access: bool,
     workspace_port_snat_ips: Vec<IpAddr>,
     kubernetes_client: Option<kube::Client>,
+    capacity_source: Option<WorkspaceCapacitySource>,
     process_inspection: Option<Arc<runtime::processes::Inspector>>,
     process_termination: bool,
     manual_only_workspace_nodes: Arc<Vec<String>>,
@@ -110,6 +111,7 @@ impl AppState {
             workspace_cluster_access: true,
             workspace_port_snat_ips: Vec::new(),
             kubernetes_client: None,
+            capacity_source: None,
             process_inspection: None,
             process_termination: false,
             manual_only_workspace_nodes: Arc::default(),
@@ -179,6 +181,10 @@ impl AppState {
 
     pub fn set_manual_only_workspace_nodes(&mut self, nodes: Arc<Vec<String>>) {
         self.manual_only_workspace_nodes = nodes;
+    }
+
+    pub fn set_workspace_capacity_source(&mut self, source: Option<WorkspaceCapacitySource>) {
+        self.capacity_source = source;
     }
 
     pub fn set_job_wakeup(&mut self, wakeup: Arc<Notify>) {

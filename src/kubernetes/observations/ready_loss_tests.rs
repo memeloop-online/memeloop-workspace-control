@@ -80,13 +80,24 @@ async fn seed(database: &Database, buildkit: bool) -> Workspace {
         )
         .await
         .unwrap();
+    seed_workspace(database, org.id, owner, template.id, "Ready loss").await
+}
+
+async fn seed_workspace(
+    database: &Database,
+    organization_id: Uuid,
+    owner: Uuid,
+    template_id: Uuid,
+    name: &str,
+) -> Workspace {
+    let now = unix_now();
     let workspace = database
         .create_workspace(
             CreateWorkspace {
-                organization_id: org.id,
+                organization_id,
                 owner_id: owner,
-                name: "Ready loss".into(),
-                template_id: template.id,
+                name: name.into(),
+                template_id,
                 resources: None,
                 temporary_storage_gib: None,
                 use_longhorn: false,
@@ -942,7 +953,263 @@ async fn runtime_watch_recovers_the_applied_generation_before_its_deadline() {
 }
 
 #[tokio::test]
+async fn queued_replacements_keep_one_wake_and_release_it_on_shutdown() {
+    let database = Database::connect("sqlite::memory:", INSTALLATION.parse().unwrap())
+        .await
+        .unwrap();
+    let workspace = seed(&database, false).await;
+    let observer = WorkspaceObservations::new(database, INSTALLATION.parse().unwrap());
+    let deliveries = Deliveries::new(&observer);
+    let now = unix_now();
+    let job = ParkedWorkspaceJob {
+        id: Uuid::now_v7(),
+        workspace_id: workspace.id,
+        payload_json: "parked".into(),
+        until: now + 60,
+        generation: workspace.generation,
+        reconciled_at: now,
+        desired_replicas: 1,
+        runtime_observation: false,
+    };
+    let cycle = Cycle::for_job(&job);
+    assert!(observer.state.lock().unwrap().register(job, now).is_empty());
+    let mut set: StatefulSet =
+        serde_json::from_value(Runtime::new(&workspace, &builder()).set).unwrap();
+    for uid in ["first", "second", "third"] {
+        set.metadata.uid = Some(uid.into());
+        observer.schedule_event(&deliveries, WatchEvent::Added(set.clone()), &mut None);
+    }
+    {
+        let work = deliveries.work.lock().unwrap();
+        assert_eq!(work.queue.len(), 1);
+        let wakes = &work.pending[&workspace.id].reservations;
+        assert_eq!(wakes.len(), 1);
+        assert_eq!(wakes[0].edge, 3);
+    }
+    assert_eq!(
+        observer.state.lock().unwrap().cycles[&cycle]
+            .in_flight
+            .len(),
+        1
+    );
+    drop(deliveries);
+    assert!(
+        observer.state.lock().unwrap().cycles[&cycle]
+            .in_flight
+            .is_empty()
+    );
+}
+
+#[tokio::test]
 async fn postgres_ready_loss_recovers_and_coalesces_concurrent_producers() {
+    with_postgres(exercise).await;
+}
+
+#[tokio::test]
+async fn postgres_locked_workspace_does_not_stall_watch_or_other_workspace() {
+    with_postgres(locked_watch).await;
+}
+
+async fn blocked_writers(pool: &sqlx::PgPool, blocker: i32) -> Vec<i32> {
+    sqlx::query_scalar("SELECT pid FROM pg_stat_activity WHERE $1 = ANY(pg_blocking_pids(pid))")
+        .bind(blocker)
+        .fetch_all(pool)
+        .await
+        .unwrap()
+}
+
+async fn wait_idle(deliveries: &Deliveries) {
+    loop {
+        {
+            let work = deliveries.work.lock().unwrap();
+            if work.active.is_empty() && work.pending.is_empty() {
+                return;
+            }
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test]
+async fn postgres_all_writers_locked_fifth_progresses_and_repair_retries() {
+    with_postgres(locked_writers).await;
+}
+
+async fn locked_writers(database: Database) {
+    let free = seed(&database, false).await;
+    let mut locked = Vec::new();
+    for n in 0..WATCH_WRITERS {
+        let workspace = seed_workspace(
+            &database,
+            free.organization_id,
+            free.owner_id,
+            free.template_id.unwrap(),
+            &format!("Locked {n}"),
+        )
+        .await;
+        locked.push(workspace.id);
+    }
+    let Database::Postgres { pool, .. } = &database else {
+        unreachable!()
+    };
+    let mut lock = pool.begin().await.unwrap();
+    let blocker: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
+        .fetch_one(&mut *lock)
+        .await
+        .unwrap();
+    for id in &locked {
+        sqlx::query("SELECT id FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(id.to_string())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+    }
+    let observer = WorkspaceObservations::new(database.clone(), INSTALLATION.parse().unwrap());
+    let deliveries = Deliveries::new(&observer);
+    let schedule = |id| {
+        let mut state = observer.state.lock().unwrap();
+        state.request_ready_check(id);
+        deliveries.schedule(id, &mut state, Vec::new());
+    };
+    for id in &locked {
+        schedule(*id);
+    }
+    let tickets = observer.state.lock().unwrap().ready_checks.clone();
+    let scenario = async {
+        let writers = loop {
+            let pids = blocked_writers(pool, blocker).await;
+            if pids.len() == WATCH_WRITERS {
+                break pids;
+            }
+            tokio::task::yield_now().await;
+        };
+        schedule(free.id);
+        wait_idle(&deliveries).await;
+        // Keep the locks while checking that the original transactions ended.
+        // The shared pool may reuse a writer for this very query.
+        while sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS (SELECT FROM pg_stat_activity WHERE pid = ANY($1) \
+             AND pid <> pg_backend_pid() AND xact_start IS NOT NULL)",
+        )
+        .bind(&writers)
+        .fetch_one(pool)
+        .await
+        .unwrap()
+        {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(observer.state.lock().unwrap().ready_checks, tickets);
+        let pending: Vec<String> =
+            sqlx::query_scalar("SELECT workspace_id FROM jobs WHERE status = 'pending'")
+                .fetch_all(pool)
+                .await
+                .unwrap();
+        assert_eq!(pending, [free.id.to_string()]);
+        lock.rollback().await.unwrap();
+        observer.schedule_repair(&deliveries).await.unwrap();
+        wait_idle(&deliveries).await;
+        assert!(observer.state.lock().unwrap().ready_checks.is_empty());
+        assert_eq!(
+            database.job_counts().await.unwrap().pending as usize,
+            locked.len() + 1
+        );
+    };
+    tokio::select! {
+        _ = observer.write_observations(&deliveries) => panic!("writers exited"),
+        result = tokio::time::timeout(DELIVERY_TIMEOUT * 3, scenario) => result.expect("blocked writers did not recover"),
+    }
+}
+
+async fn locked_watch(database: Database) {
+    let a = seed(&database, false).await;
+    let b = seed_workspace(
+        &database,
+        a.organization_id,
+        a.owner_id,
+        a.template_id.unwrap(),
+        "Other workspace",
+    )
+    .await;
+    let observer = WorkspaceObservations::new(database.clone(), INSTALLATION.parse().unwrap());
+    let pod = |workspace: &Workspace| -> Pod {
+        let runtime = Runtime::new(workspace, &builder());
+        serde_json::from_value(runtime.pod.into_inner().unwrap().unwrap()).unwrap()
+    };
+    let old = pod(&a);
+    let mut replacement = old.clone();
+    replacement.metadata.uid = Some("recreated".into());
+    let mut modified = replacement.clone();
+    modified.spec = Some(k8s_openapi::api::core::v1::PodSpec {
+        node_name: Some("latest-node".into()),
+        ..Default::default()
+    });
+    let Database::Postgres { pool, .. } = &database else {
+        unreachable!()
+    };
+    let mut lock = pool.begin().await.unwrap();
+    let blocker: i32 =
+        sqlx::query_scalar("SELECT pg_backend_pid() FROM workspaces WHERE id = $1 FOR UPDATE")
+            .bind(a.id.to_string())
+            .fetch_one(&mut *lock)
+            .await
+            .unwrap();
+    let deliveries = Deliveries::new(&observer);
+    let (tx, stream) = futures::channel::mpsc::unbounded();
+    let (_shutdown, mut shutdown) = watch::channel(false);
+    let mut rv = None;
+    let scenario = async {
+        tx.unbounded_send(Ok(WatchEvent::Added(old.clone())))
+            .unwrap();
+        // Synchronize on the actual row wait, not an assumed SQL latency.
+        while blocked_writers(pool, blocker).await.is_empty() {
+            tokio::task::yield_now().await;
+        }
+        tx.unbounded_send(Ok(WatchEvent::Deleted(old.clone())))
+            .unwrap();
+        while observer.state.lock().unwrap().pods.contains_key(&a.id) {
+            tokio::task::yield_now().await;
+        }
+        for event in [
+            WatchEvent::Added(replacement),
+            WatchEvent::Modified(modified),
+            WatchEvent::Deleted(old), // Delayed tombstone must not erase the replacement.
+            WatchEvent::Added(pod(&b)),
+        ] {
+            tx.unbounded_send(Ok(event)).unwrap();
+        }
+        loop {
+            if database.job_counts().await.unwrap().pending == 1 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        let first: String =
+            sqlx::query_scalar("SELECT workspace_id FROM jobs WHERE status = 'pending'")
+                .fetch_one(pool)
+                .await
+                .unwrap();
+        assert_eq!(first, b.id.to_string());
+        {
+            let state = observer.state.lock().unwrap();
+            assert_eq!(state.pods[&a.id].uid, "recreated");
+            assert_eq!(state.pods[&a.id].node.as_deref(), Some("latest-node"));
+            let work = deliveries.work.lock().unwrap();
+            assert!(work.active.contains(&a.id));
+            assert!(work.pending.contains_key(&a.id));
+            assert!(!work.queue.contains(&a.id));
+        }
+        lock.rollback().await.unwrap();
+        wait_idle(&deliveries).await;
+        assert_eq!(database.job_counts().await.unwrap().pending, 2);
+    };
+    tokio::select! {
+        _ = observer.consume_stream(&deliveries, stream, &mut rv, &mut shutdown) => panic!("watch exited"),
+        _ = observer.write_observations(&deliveries) => panic!("writers exited"),
+        result = tokio::time::timeout(Duration::from_secs(10), scenario) => result.expect("watch stalled behind a workspace row lock"),
+    }
+}
+
+async fn with_postgres(run: impl AsyncFnOnce(Database)) {
     let Ok(url) = std::env::var("MWC_TEST_POSTGRES_URL") else {
         return;
     };
@@ -959,7 +1226,7 @@ async fn postgres_ready_loss_recovers_and_coalesces_concurrent_producers() {
     let database = Database::connect(scoped.as_str(), INSTALLATION.parse().unwrap())
         .await
         .unwrap();
-    exercise(database.clone()).await;
+    run(database.clone()).await;
     if let Database::Postgres { pool, .. } = database {
         pool.close().await;
     }
