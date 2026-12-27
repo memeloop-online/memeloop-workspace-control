@@ -12,6 +12,7 @@ use memeloop_workspace_control::{
         PluginConfigurationWrite, StorageError, StorePluginInspection,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
+    workspace_runtime::WorkspaceRuntimeNames,
     workspaces::AccessMode,
 };
 use sha2::{Digest, Sha256};
@@ -279,7 +280,7 @@ async fn postgres_import_restores_dynamic_plugin_package_and_assets_when_configu
         .unwrap();
     let snapshot = source.export_snapshot(200).await.unwrap();
 
-    let target = Database::connect(scoped_url.as_str(), installation)
+    let target = Database::connect(scoped_url.as_str(), installation.clone())
         .await
         .unwrap();
     target.migrate().await.unwrap();
@@ -338,6 +339,22 @@ async fn postgres_import_restores_dynamic_plugin_package_and_assets_when_configu
         .unwrap();
     assert_eq!(workspace_count, 0);
     assert_eq!(organization_count, 0);
+
+    // Admission sums the columns while the controller reads the template.
+    for (column, value) in [
+        ("cpu_millis", 500),
+        ("memory_mib", 1024),
+        ("gpu_count", 1),
+        ("disk_gib", 19),
+        ("disk_gib", 30),
+    ] {
+        let mut wrong_charge = snapshot.clone();
+        wrong_charge.tables.get_mut("workspaces").unwrap()[0][column] = value.into();
+        assert!(matches!(
+            target.import_snapshot(&wrong_charge).await,
+            Err(StorageError::InvalidWorkspace)
+        ));
+    }
 
     // A v2 snapshot is a single runtime model. Supplying a removed dual-model
     // field is untrusted input and must be rejected before INSERT.
@@ -421,6 +438,100 @@ async fn postgres_import_restores_dynamic_plugin_package_and_assets_when_configu
         .await
         .unwrap();
     assert_eq!(template_count, 0);
+    // Only the live Home operation can explain charging 30 GiB for a
+    // workspace that still has a 20 GiB filesystem.
+    let mut reserved = snapshot.clone();
+    let names = WorkspaceRuntimeNames::for_workspace(
+        &installation,
+        &workspace.runtime,
+        &workspace.short_id,
+    )
+    .unwrap()
+    .resources;
+    let mut payload = serde_json::json!({
+        "volume": "home", "previous_gib": 20, "requested_gib": 30,
+        "claim": {"name": names.data_pvc_ordinal_zero(), "uid": "home-uid"}, "rejection": null
+    });
+    reserved
+        .tables
+        .get_mut("jobs")
+        .unwrap()
+        .push(serde_json::json!({
+            "id": Uuid::now_v7(), "installation_id": "snapshot-pg",
+            "kind": "workspace_storage_growth", "workspace_id": workspace.id,
+            "status": "pending", "payload_json": payload.to_string(), "available_at": 199,
+            "attempts": 0, "created_at": 199, "updated_at": 199
+        }));
+    assert!(matches!(
+        target.import_snapshot(&reserved).await,
+        Err(StorageError::InvalidWorkspace)
+    ));
+    let mut alias = reserved.clone();
+    alias.tables.get_mut("jobs").unwrap().last_mut().unwrap()["workspace_id"] =
+        workspace.id.simple().to_string().into();
+    assert!(matches!(
+        target.import_snapshot(&alias).await,
+        Err(StorageError::InvalidWorkspace)
+    ));
+    let mut misdirected = reserved.clone();
+    let mut scratch = payload.clone();
+    scratch["volume"] = "temporary_storage".into();
+    let row = &mut misdirected.tables.get_mut("workspaces").unwrap()[0];
+    let mut template =
+        WorkspaceTemplateDocument::parse(row["template_snapshot_yaml"].as_str().unwrap()).unwrap();
+    template.spec.storage_policy.temporary_storage_gib = 20;
+    row["template_snapshot_yaml"] = template.to_yaml().unwrap().into();
+    row["temporary_storage_gib"] = 20.into();
+    row["scratch_volume_binding_json"] = serde_json::json!({
+        "namespace":workspace.runtime.namespace(), "claim_name": names.data_pvc_ordinal_zero(),
+        "claim_uid":"home-uid", "capacity_gib":20
+    })
+    .to_string()
+    .into();
+    misdirected
+        .tables
+        .get_mut("jobs")
+        .unwrap()
+        .last_mut()
+        .unwrap()["payload_json"] = scratch.to_string().into();
+    assert!(matches!(
+        target.import_snapshot(&misdirected).await,
+        Err(StorageError::InvalidWorkspace)
+    ));
+    let mut separate = misdirected;
+    scratch["claim"] = serde_json::json!({"name":names.scratch_pvc(), "uid":"scratch-uid"});
+    separate.tables.get_mut("workspaces").unwrap()[0]["scratch_volume_binding_json"] =
+        serde_json::Value::Null;
+    separate.tables.get_mut("jobs").unwrap().last_mut().unwrap()["payload_json"] =
+        scratch.to_string().into();
+    assert_imported_disk(&administration, &database_url, &separate, 20).await;
+    reserved.tables.get_mut("workspaces").unwrap()[0]["disk_gib"] = 30.into();
+    for status in ["failed", "completed"] {
+        let mut finished = reserved.clone();
+        finished.tables.get_mut("jobs").unwrap().last_mut().unwrap()["status"] = status.into();
+        assert!(matches!(
+            target.import_snapshot(&finished).await,
+            Err(StorageError::InvalidWorkspace)
+        ));
+    }
+    payload["rejection"] = "claim changed".into();
+    let mut rejected = reserved.clone();
+    rejected.tables.get_mut("jobs").unwrap().last_mut().unwrap()["payload_json"] =
+        payload.to_string().into();
+    assert!(matches!(
+        target.import_snapshot(&rejected).await,
+        Err(StorageError::InvalidWorkspace)
+    ));
+    rejected.tables.get_mut("workspaces").unwrap()[0]["disk_gib"] = 20.into();
+    let mut applied = reserved.clone();
+    let row = &mut applied.tables.get_mut("workspaces").unwrap()[0];
+    let mut template =
+        WorkspaceTemplateDocument::parse(row["template_snapshot_yaml"].as_str().unwrap()).unwrap();
+    template.spec.resources.disk_gib = 30;
+    row["template_snapshot_yaml"] = template.to_yaml().unwrap().into();
+    for (case, expected) in [(reserved, 30), (rejected, 20), (applied, 30)] {
+        assert_imported_disk(&administration, &database_url, &case, expected).await;
+    }
     target.import_snapshot(&snapshot).await.unwrap();
     assert_eq!(target.cpu_overcommit_ratio().await.unwrap(), 25);
     assert_eq!(target.job_worker_concurrency().await.unwrap(), 96);
@@ -457,6 +568,41 @@ async fn postgres_import_restores_dynamic_plugin_package_and_assets_when_configu
         .await
         .unwrap();
     administration.close().await;
+}
+
+async fn assert_imported_disk(
+    admin: &sqlx::PgPool,
+    url: &str,
+    snapshot: &DatabaseSnapshot,
+    expected: i64,
+) {
+    let schema = format!("mwc_growth_{}", Uuid::now_v7().simple());
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(admin)
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(url).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-c search_path={schema}"));
+    let db = Database::connect(scoped.as_str(), snapshot.installation_id.parse().unwrap())
+        .await
+        .unwrap();
+    db.migrate().await.unwrap();
+    db.import_snapshot(snapshot).await.unwrap();
+    let Database::Postgres { pool, .. } = &db else {
+        unreachable!()
+    };
+    let charged: i64 = sqlx::query_scalar("SELECT disk_gib FROM workspaces")
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(charged, expected);
+    pool.close().await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(admin)
+        .await
+        .unwrap();
 }
 
 async fn create_snapshot_workspace(

@@ -182,6 +182,18 @@ fn ensure_state(workspace: &Workspace, update: &BindingUpdate<'_>) -> Result<(),
     {
         return Err(StorageError::WorkspaceHomePvcUpdateConflict);
     }
+    // Rebinding Home must not turn an independent scratch root into a shared layout.
+    if workspace
+        .scratch_volume_binding
+        .as_ref()
+        .is_some_and(|scratch| {
+            scratch.claim_uid == update.binding.claim_uid
+                || (scratch.namespace == update.binding.namespace
+                    && scratch.claim_name == update.binding.claim_name)
+        })
+    {
+        return Err(StorageError::WorkspaceHomePvcInUse);
+    }
     Ok(())
 }
 
