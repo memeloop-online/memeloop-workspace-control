@@ -172,6 +172,25 @@ Administrators can open **Change workspace location** on a stopped workspace or 
 retained temporary volume is tied to a node, the new placement must include
 that node. Changing placement does not move storage.
 
+## Request a GPU
+
+Choose a regular template with the software you need. Select a node pool and
+an eligible **hostname**, then enter the GPU count (for example, `1`). To
+change the count later, stop the workspace, edit its resources and start it
+again. The image stays the same; requesting a device does not install drivers
+or application libraries.
+
+For `POST /api/v1/workspaces`, send `node_pool` and `node_name`. Omit
+`resources` to inherit the template GPU count, or send the full `resources`
+object with `cpu_millis`, `memory_mib`, `disk_gib` and `gpu_count`. A
+template-scoped key must keep the template's GPU count.
+
+For a positive count, administrators can map the requested hostname to a
+device resource and optional RuntimeClass via Helm `workspace.gpuByNode`.
+An explicit template `runtime_class_name` always wins. Automatic placement,
+pool-only selection and unmapped hosts use `nvidia.com/gpu` with no runtime
+override. A count of zero skips the mapping entirely.
+
 ## Updating the image
 
 A workspace's image can be updated in place through

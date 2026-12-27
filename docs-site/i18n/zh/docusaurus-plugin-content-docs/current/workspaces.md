@@ -125,6 +125,22 @@ ext4 项目容量或 inode 配额用尽时，向该项目写入会返回 `EDQUOT
 `PUT /api/v1/workspaces/{workspace_id}/placement`。如果 Home 或保留的临时卷绑定到
 某个节点，新位置必须包含该节点。更改运行位置不会移动存储。
 
+## 申请 GPU
+
+选择包含所需软件的普通模板，选定节点池和具体的**主机名**，再填写 GPU 数量
+（例如 `1`）。已有工作区需先停机，编辑参数后再启动。申请设备不会更换镜像，
+也不会自动安装驱动或应用依赖。
+
+调用 `POST /api/v1/workspaces` 时传入 `node_pool` 和 `node_name`。省略
+`resources` 可沿用模板的 GPU 数量；自定义时提交完整的 `resources` 对象，
+包括 `cpu_millis`、`memory_mib`、`disk_gib` 和 `gpu_count`。受模板限制的
+密钥不能改变模板的 GPU 数量。
+
+GPU 数量大于零时，管理员可通过 Helm `workspace.gpuByNode` 按请求的主机名
+配置设备资源名 `resourceName` 和可选的 `runtimeClassName`。模板明确指定的
+`runtime_class_name` 优先。自动调度、只选节点池或主机名未匹配时，沿用
+`nvidia.com/gpu`，不覆盖运行时。GPU 数量为零时完全忽略映射。
+
 ## 更新镜像
 
 工作区镜像可通过 `PUT /api/v1/workspaces/{workspace_id}/image` 原地更新，

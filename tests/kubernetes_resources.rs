@@ -13,11 +13,15 @@ use memeloop_workspace_control::{
 use std::collections::BTreeMap;
 use uuid::Uuid;
 
+#[path = "kubernetes_resources/gpu.rs"]
+mod gpu;
+
 fn builder() -> ResourceBuilder {
     ResourceBuilder {
         installation_id: "public-a".parse().unwrap(),
         ttyd_image: "tsl0922/ttyd:1.7.7".to_owned(),
         buildkit_image: "moby/buildkit:test".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".to_owned(),
         higress_pod_labels: std::collections::BTreeMap::from([(

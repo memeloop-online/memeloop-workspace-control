@@ -47,7 +47,13 @@ pub(super) fn stateful_set(
 ) -> StatefulSet {
     let names = &runtime.resources;
     let stable_labels = builder.labels(workspace.id);
-    let pod = WorkspacePod::from_workspace(workspace);
+    let mut pod = WorkspacePod::from_workspace(workspace);
+    if workspace.template.resources.gpu_count > 0 {
+        pod.gpu = workspace
+            .node_name
+            .as_ref()
+            .and_then(|node| builder.gpu_by_node.get(node));
+    }
     let containers = containers(builder, pod, workspace, names, &runtime.route_key);
     let mut spec = pod_spec(builder, pod, workspace, containers, names, placement);
     let mut annotations = BTreeMap::from([(
@@ -122,7 +128,7 @@ fn pod_spec(
     let mut spec = PodSpec {
         automount_service_account_token: Some(cluster_access),
         service_account_name: cluster_access.then(|| names.service_account.clone()),
-        runtime_class_name: workspace.template.runtime_class_name.clone(),
+        runtime_class_name: pod.runtime_class_name().map(str::to_owned),
         init_containers: Some(init_containers),
         containers,
         affinity: placement_affinity(
@@ -220,8 +226,11 @@ fn workspace_resources(pod: WorkspacePod<'_>, workspace: &Workspace) -> Resource
     let mut limits = pod.resource_limits();
     if workspace.template.resources.gpu_count > 0 {
         let quantity = Quantity(workspace.template.resources.gpu_count.to_string());
-        requests.insert("nvidia.com/gpu".to_owned(), quantity.clone());
-        limits.insert("nvidia.com/gpu".to_owned(), quantity);
+        let resource = pod
+            .gpu
+            .map_or("nvidia.com/gpu", |gpu| gpu.resource_name.as_str());
+        requests.insert(resource.to_owned(), quantity.clone());
+        limits.insert(resource.to_owned(), quantity);
     }
     ResourceRequirements {
         requests: Some(requests),
