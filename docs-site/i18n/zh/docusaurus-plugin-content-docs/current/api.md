@@ -73,6 +73,81 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
 | 事件 | `GET /api/v1/events`（SSE） |
 | 系统 | `GET /api/v1/system/info`、`GET /api/v1/openapi.json`、`GET /livez`、`GET /readyz` |
 
+## 普通服务成员发布预览
+
+在测试组织 A 使用独立的非管理员 **Member** 服务身份。选择支持 HTTP 映射、
+非 SSH 专用且不要求集群访问的模板。部署需已配置发布域名和网关。每轮为工作区
+和子域名换一个唯一后缀。以下路径均以 `/api/v1` 为前缀，Bearer 凭据只发给
+MWC，JSON 请求使用 `Content-Type: application/json`。创建工作区、创建映射及
+每个工作区动作分别使用不同的 `Idempotency-Key`；请求中断时用原键和原请求重试。
+
+1. 签发子密钥前，用有 `read_workspace` 范围的服务身份父密钥调用 `GET /me`，
+   在 `memberships` 中找到 A 的 `organization_id`。调用
+   `GET /templates?organization_id=ORG_UUID`，按 `name` 在返回数组中找到
+   `enabled: true` 的模板，排除 `restricted_ssh: true` 或 `cluster_access: true`
+   的条目。复制该行的 `id` 作为 `TEMPLATE_UUID`。找不到时先核对组织和父密钥模板范围。
+   用该服务身份自己的密钥管理凭据调用 `POST /me/api-keys`。将下例中的模板 ID
+   换成真实 UUID，`0` 换成不晚于父密钥到期时间的未来 Unix 秒数。保存响应中的
+   `id` 供撤销，保密存放 `token`。后续成员操作只使用这把子密钥。
+
+   ```json
+   {
+     "name": "preview-run",
+     "scopes": ["read_workspace", "create_workspace", "connect_workspace", "change_workspace_state"],
+     "allowed_template_ids": ["TEMPLATE_UUID"],
+     "expires_at": 0
+   }
+   ```
+
+2. 调用 `GET /me` 核对 `system_admin: false`、组织成员角色、权限和模板范围。
+   从 `GET /templates?organization_id=ORG_UUID` 选择已启用模板，使用服务身份
+   自己的 `user_id` 作为 `owner_id` 调用 `POST /workspaces`：
+
+   ```json
+   {"organization_id":"ORG_UUID","owner_id":"USER_UUID","name":"preview-RUN","template_id":"TEMPLATE_UUID"}
+   ```
+
+3. 从 `201` 响应保存 `workspace.id`。下文 `W` 表示 `/workspaces/{id}`。
+   轮询 `GET W` 至 `workspace.state` 为 `ready`。若启动失败，先查看原因，
+   避免重复创建。在带 Python 3 的工作区终端执行以下命令，只发布含本轮唯一标记的
+   新临时目录，不要发布 Home。保持终端打开：
+
+   ```sh
+   preview_dir=$(mktemp -d) || exit 1
+   printf 'Preview %s\n' "${preview_dir##*/}" > "$preview_dir/index.html"
+   python3 -m http.server 3000 --bind 0.0.0.0 --directory "$preview_dir"
+   ```
+
+   在工作区另开终端运行 `curl --noproxy '*' -fsS http://127.0.0.1:3000/`，
+   确认返回本轮标记。若端口已占用，换一个空闲应用端口，同步修改服务、检查和映射。
+4. 调用 `POST W/port-mappings`，提交
+   `{"internal_port":3000,"display_name":"Preview","subdomain":"preview-RUN"}`。
+   从 `201` 响应保存 `id` 和 `https_url`。子域名用唯一 DNS 标签，不加 `p-`；
+   MWC 会自动添加，如 `https://p-preview-347.apps.example.test`。使用返回的
+   地址，不要用控制面域名自行拼接。轮询 `GET W/port-mappings`，等对应 ID 的
+   `status` 从 `provisioning` 变为 `ready`。
+5. 下文 `P` 表示 `W/port-mappings/{mapping_id}`。无请求体调用 `POST P/open`，
+   在 `expires_at` 前立即让目标浏览器导航到返回的 `bootstrap_url`。一次性票据
+   换取当前主机的会话后重定向至 `/`。不要记录、分享或截图该链接、密钥或 Cookie。
+   确认稳定地址 `https_url` 能显示本轮标记，刷新后仍可见。无权访问的干净浏览器
+   不应看到标记，可能跳转到登录页。
+6. 用只属于测试组织 B 的另一身份请求 `GET W`、`GET W/port-mappings`、
+   `POST P/open` 和 `DELETE P`，均应返回 `403`。不要把票据交给 B。
+   A 的服务密钥列举 B 的工作区也应返回 `403`。
+7. 即使中途失败，也只清理本轮记录的资源。A 成员调用 `DELETE P`（`204`），
+   确认旧会话无法再访问；此时 W 仍就绪，`POST P/open` 应返回 `404`。
+   用 Ctrl+C 停止 HTTP 服务，再调用 `POST W/actions/stop`（`202`），等到 `stopped`。普通成员删除 W 应
+   返回 `403`。由另一个有 `delete_workspace` 权限的管理员调用
+   `POST W/actions/delete`（`202`）并确认删除完成。最后用原管理凭据调用
+   `DELETE /me/api-keys/{key_id}`（`204`），确认子密钥请求 `GET /me` 返回 `401`。
+
+遇到 `403`，核对 `GET /me` 的组织角色、`api_key_scopes`、`allowed_template_ids`
+与工作区模板。遇到 `409 subdomain_conflict`，换新后缀和新幂等键。为轮询设置本轮
+截止时间；工作区失败或长期未就绪时查看工作区事件，映射未就绪时检查发布域名和网关。
+映射 `ready` 只说明路由就绪，遇到 `502` 仍需检查本地标记、监听地址和端口。
+票据过期或已用时重新调用 `POST P/open`。失败后仍按第 7 步清理；子密钥过期时请
+有权限的操作员收尾。
+
 ## 创建工作区时的存储容量
 
 调用 `POST /api/v1/workspaces` 时，如果 `resources` 和 `temporary_storage_gib`

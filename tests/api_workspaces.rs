@@ -44,6 +44,14 @@ async fn test_app() -> (Router, Database, Uuid) {
 }
 
 async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) {
+    test_state_with_domain(database, database_url, None).await
+}
+
+async fn test_state_with_domain(
+    database: Database,
+    database_url: &str,
+    port_mapping_public_domain: Option<String>,
+) -> (AppState, Uuid) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -84,7 +92,7 @@ async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) 
         ssh_public_host: None,
         internal_ssh_host: None,
         web_shell_public_origin: None,
-        port_mapping_public_domain: None,
+        port_mapping_public_domain,
         prometheus_url: None,
         plugin_dir: None,
     };
@@ -96,6 +104,9 @@ async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) 
 
 #[path = "api_workspaces/creation_capacity.rs"]
 mod creation_capacity;
+
+#[path = "api_workspaces/member_onboarding.rs"]
+mod member_onboarding;
 
 #[path = "api_workspaces/port_mapping_isolation.rs"]
 mod port_mapping_isolation;
