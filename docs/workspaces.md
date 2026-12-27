@@ -35,6 +35,12 @@ not a diagnosis.
    **Retry sampling** and check the new list. A fallback sample is read-only;
    select **View top processes** again for a fresh sample.
 
+When available, the same sample shows **I/O wait time** for the main workspace
+container. The percentages are averages over 10, 60 and 300 seconds: `some`
+means at least one task was waiting for I/O; `full` means all non-idle tasks
+were waiting. These are not node disk utilization or proof of which workload
+caused a delay. Missing pressure data does not mean zero wait.
+
 **No “View top processes” button?** Inspection requires a running workspace without
 Restricted SSH, administrator opt-in, and read and connect access. Use
 **Diagnostics → View events** or **Refresh runtime data**. A memory alert
@@ -47,7 +53,10 @@ signals, the list is read-only. **Restart** requires permission to change
 workspace state and interrupts **all programs and terminals**.
 
 `GET /api/v1/workspaces/{workspace_id}/runtime?processes=true` returns
-`top_processes` when available. Eligible rows may include a single-use
+`top_processes` and optionally `io_pressure` (`some` and `full`, each with
+`avg10`, `avg60`, `avg300` in percent) from the same exec. Guarded deployments
+must render the exact-command policy from the matching release when upgrading
+the sampling scripts. Eligible rows may include a single-use
 `termination_token` valid for 60 seconds.
 
 ### Optional handoff to a workspace agent

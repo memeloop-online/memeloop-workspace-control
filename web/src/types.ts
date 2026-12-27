@@ -401,11 +401,19 @@ export interface WorkspaceRuntimeStatus {
   diagnostics?: WorkspaceDiagnostic[];
 }
 
+export interface IoWaitPercent {
+  avg10: number;
+  avg60: number;
+  avg300: number;
+}
+
 export interface WorkspaceRuntime extends WorkspaceRuntimeStatus {
   memory_resize_failure: string | null;
   events: WorkspaceRuntimeEvent[];
   /** Highest memory processes, present only when requested with ?processes=true. */
   top_processes?: WorkspaceProcess[] | null;
+  /** Workspace container PSI percentages from this process sample, not node utilization. */
+  io_pressure?: { some: IoWaitPercent; full: IoWaitPercent } | null;
   /** Evidence from this sample only. An absent reason does not imply termination is available. */
   process_termination_unavailable_reason?: "signal_denied" | "fallback_sample" | null;
 }

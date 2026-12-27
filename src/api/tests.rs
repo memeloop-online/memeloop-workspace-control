@@ -396,11 +396,36 @@ async fn openapi_document_contains_versioned_api() {
         .iter()
         .find(|schema| schema["properties"][reason].is_object())
         .unwrap();
+    for optional in [reason, "io_pressure"] {
+        assert!(detail["properties"][optional].is_object());
+        assert!(
+            detail["required"]
+                .as_array()
+                .is_none_or(|fields| !fields.iter().any(|field| field == optional))
+        );
+    }
+    let pressure = &detail["properties"]["io_pressure"];
+    let pressure_ref = "#/components/schemas/IoPressure";
     assert!(
-        detail["required"]
-            .as_array()
-            .is_none_or(|fields| !fields.iter().any(|field| field == reason))
+        pressure["$ref"] == pressure_ref
+            || ["oneOf", "anyOf", "allOf"].iter().any(|key| {
+                pressure[*key]
+                    .as_array()
+                    .is_some_and(|parts| parts.iter().any(|part| part["$ref"] == pressure_ref))
+            })
     );
+    for kind in ["some", "full"] {
+        assert_eq!(
+            schemas["IoPressure"]["properties"][kind]["$ref"],
+            "#/components/schemas/IoWaitPercent"
+        );
+    }
+    for window in ["avg10", "avg60", "avg300"] {
+        assert_eq!(
+            schemas["IoWaitPercent"]["properties"][window]["type"],
+            "number"
+        );
+    }
     assert_eq!(
         schemas["ProcessTerminationReason"]["enum"],
         serde_json::json!(["signal_denied", "fallback_sample"])

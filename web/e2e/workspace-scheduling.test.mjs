@@ -388,7 +388,11 @@ test("process diagnostics samples a supported ready workspace and recovers from 
           return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "collector unavailable" }) });
         }
         const rows = processRequests === 5 ? freshProcessRows : processRequests >= 6 ? postTerminationRows : processRows;
-        return route.fulfill({ json: { ...processRuntime, top_processes: rows, process_termination_unavailable_reason: readOnlyReason } });
+        const io_pressure = processRequests === 2 ? {
+          some: { avg10: 17.25, avg60: 8, avg300: 2.5 },
+          full: { avg10: 9.5, avg60: 1, avg300: 0 },
+        } : undefined;
+        return route.fulfill({ json: { ...processRuntime, top_processes: rows, io_pressure, process_termination_unavailable_reason: readOnlyReason } });
       }
       if (request.method() === "POST" && url.pathname === terminatePath) {
         const payload = request.postDataJSON();
@@ -416,6 +420,9 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     const inspect = summary.getByRole("button", { name: messages.diagnosticActionInspectProcesses, exact: true });
     await inspect.waitFor();
     const retry = summary.getByRole("button", { name: messages.retryProcessSampling, exact: true });
+    const pressure = summary.getByText(messages.ioWaitTitle, { exact: true });
+    assert.equal(processRequests, 0);
+    assert.equal(await pressure.count(), 0);
     assert.equal(await retry.isVisible(), false, "retry is hidden before a sampling failure");
     const isProcessRequest = (request) => {
       const url = new URL(request.url());
@@ -436,6 +443,9 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     const caption = table.locator("caption");
     const sampledCaption = await caption.innerText();
     const sampledRows = await table.locator("tbody").innerText();
+    await pressure.waitFor();
+    await summary.getByText(messages.ioWaitSome.replace("{{values}}", "17.25% / 8% / 2.5%"), { exact: true }).waitFor();
+    await summary.getByText(messages.ioWaitFull.replace("{{values}}", "9.5% / 1% / 0%"), { exact: true }).waitFor();
     assert.match(sampledCaption, /\d{1,2}:\d{2}/, "successful sample shows its sampling time");
     assert.equal(await table.locator("tbody tr").count(), processRows.length);
     const tableText = await table.innerText();
@@ -468,6 +478,7 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     assert.equal(await table.locator("tbody").innerText(), sampledRows);
     assert.equal(await retry.isVisible(), false, "retry is hidden after recovery");
     assert.equal(processRequests, 4);
+    assert.equal(await pressure.count(), 0, "a new sample without PSI clears old percentages");
     const firstProcessRow = table.locator("tbody tr").nth(0);
     const secondProcessRow = table.locator("tbody tr").nth(1);
     const terminate = firstProcessRow.getByRole("button", { name: messages.terminateProcess, exact: true });

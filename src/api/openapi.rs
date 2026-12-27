@@ -184,6 +184,8 @@ use super::{
         runtime::ssh_endpoint_health::SshEndpointHealth,
         runtime::WorkspaceRuntimeStatus,
         runtime::WorkspaceRuntimeResponse,
+        runtime::processes::IoPressure,
+        runtime::processes::IoWaitPercent,
         runtime::processes::ProcessTerminationReason,
         runtime::WorkspaceRuntimeEntry,
         organization_usage::OrganizationUsageSummary,

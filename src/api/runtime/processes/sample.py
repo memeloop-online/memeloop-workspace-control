@@ -79,5 +79,27 @@ def sample(uid):
     return result
 
 
+def print_pressure():
+    # The process and the cgroup2 mount must share the same namespace root.
+    try:
+        if read("/proc/self/cgroup") != b"0::/\n":
+            return
+        mounted = False
+        for line in read("/proc/self/mountinfo").splitlines():
+            fields = line.split()
+            if fields[4] == b"/sys/fs/cgroup/io.pressure":
+                return
+            if fields[4] == b"/sys/fs/cgroup":
+                if mounted or fields[3] != b"/" or b" - cgroup2 " not in line:
+                    return
+                mounted = True
+        if mounted:
+            pressure = read("/sys/fs/cgroup/io.pressure").decode("ascii")
+            print("psi\t" + pressure, end="")
+    except (OSError, UnicodeError, IndexError):
+        pass
+
+
 if __name__ == "__main__":
     print(json.dumps(sample(drop_privileges())))
+    print_pressure()

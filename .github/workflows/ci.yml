@@ -227,10 +227,24 @@ jobs:
           bash tests/kali_browser_desktop_smoke.sh mwc-kali-browser-desktop-ci
       - name: Verify Helm chart
         run: |
-          /bin/sh src/api/runtime/processes.sh | awk -F '\t' '
-            NF != 3 || $1 <= 0 || $2 <= 0 || (NR > 1 && $1 > previous) { exit 1 }
-            { previous = $1 }
-            END { if (!NR || NR > 5) exit 1 }'
+          /bin/sh src/api/runtime/processes.sh | python3 -c '
+          import sys
+          processes, marker, pressure = sys.stdin.read().partition("\npsi\t")
+          rows = processes.splitlines()
+          assert 1 <= len(rows) <= 5
+          previous = float("inf")
+          for row in rows:
+              rss, pid, name = row.split("\t")
+              assert 0 < int(rss) <= previous and int(pid) > 0
+              previous = int(rss)
+          if marker:
+              lines = [line.split() for line in pressure.splitlines() if line.strip()]
+              for kind in ("some", "full"):
+                  fields = next(parts[1:] for parts in lines if parts[0] == kind)
+                  values = dict(field.split("=", 1) for field in fields if "=" in field)
+                  for key in ("avg10", "avg60", "avg300"):
+                      assert 0 <= float(values[key]) <= 100
+          '
           curl -fsSL https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz -o helm.tgz
           printf '%s  %s\n' c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3 helm.tgz | sha256sum -c -
           tar -xzf helm.tgz

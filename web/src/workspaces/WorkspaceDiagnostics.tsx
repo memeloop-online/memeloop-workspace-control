@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Button, MessageBar, MessageBarBody, Spinner, Text } from "@fluentui/react-components";
 import type { ApiClient } from "../api";
-import type { WorkspaceProcess, WorkspaceRuntime, WorkspaceRuntimeView } from "../types";
+import type { IoWaitPercent, WorkspaceProcess, WorkspaceRuntime, WorkspaceRuntimeView } from "../types";
 import { useI18n } from "../i18n";
 import { formatBytes } from "../shared";
 import { diagnosticActionTarget, diagnosticTargetLabelKey, diagnosticFactKey, primaryDiagnostic, sshTimeoutRescue } from "../workspaceDiagnostics";
@@ -30,12 +30,17 @@ export function WorkspaceDiagnostics(props: Props) {
   </>;
 }
 
+function waitPercentages({ avg10, avg60, avg300 }: IoWaitPercent) {
+  return [avg10, avg60, avg300].map(value => `${value}%`).join(" / ");
+}
+
 function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart, open, setOpen }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const [busy, setBusy] = useState(false);
   const [snapshot, setSnapshot] = useState<{
     rows: WorkspaceProcess[];
+    pressure: WorkspaceRuntime["io_pressure"];
     time: string;
     reason: WorkspaceRuntime["process_termination_unavailable_reason"];
   }>();
@@ -69,6 +74,7 @@ function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settin
       } else {
         setSnapshot({
           rows: result.top_processes,
+          pressure: result.io_pressure,
           time: new Date().toLocaleTimeString(),
           reason: result.process_termination_unavailable_reason,
         });
@@ -180,6 +186,11 @@ function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settin
           }}>{t("terminateProcess")}</Button>}</td>}
         </tr>)}</tbody>
       </table> : <Text>{t("topProcessesEmpty")}</Text>)}
+      {inspect && snapshot?.pressure && <div>
+        <Text weight="semibold">{t("ioWaitTitle")}</Text>
+        <div>{t("ioWaitSome", { values: waitPercentages(snapshot.pressure.some) })}</div>
+        <div>{t("ioWaitFull", { values: waitPercentages(snapshot.pressure.full) })}</div>
+      </div>}
       {(advice || offerRestart) && <div className={styles.toolbarGroup}>
         {advice && <Text>{t(advice)}</Text>}
         {offerRestart && <Button size="small" appearance="primary" disabled={busy} onClick={restart}>{t("restart")}</Button>}
