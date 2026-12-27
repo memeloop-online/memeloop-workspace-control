@@ -1,6 +1,7 @@
 # Freeze and promote an MWC candidate
 
-Use Python 3.11+ and authenticated `gh` in the repository. The versioned final
+Use Python 3.11+ and authenticated `gh` with access to the repository and its
+GHCR images. The versioned final
 merge must align Cargo.toml, Cargo.lock, web/package.json, both package-lock
 root versions, and Chart.yaml version/appVersion. Include the version PR in
 the milestone. Close the milestone with no open items.
@@ -13,8 +14,9 @@ the milestone. Close the milestone with no open items.
    ```
 
    Use the full merge SHA. The script reads files at that SHA via GitHub,
-   checks merged PR ancestry and validates `candidate-<sha>-<attempt>` from
-   this run. Use `--attempt N` to reselect an earlier successful attempt.
+   checks merged PR ancestry and verifies provenance for the manifest and all
+   six image digests from `candidate-<sha>-<attempt>` before printing the Stage
+   manifest. Use `--attempt N` to reselect an earlier successful attempt.
    Each `images` key is a full repository; append `@` and its `digest`.
    `provenance` links to that image's attestation. `manifest_sha256` hashes
    the exact signed `manifest.json` bytes, **not** `stage.json`.
@@ -42,7 +44,9 @@ the milestone. Close the milestone with no open items.
 On matrix or first-install failure, rerun failed jobs. Completed parts from
 the same run remain available. The `candidate` job assembles the new attempt's
 `release-assets`, tests that archive and the digest-pinned Helm installation
-on disposable K3s, then attests, logs in and updates aliases. Installation
+on disposable K3s, then attests, logs in, verifies the complete set and updates
+aliases. Both installations exercise first login, account linking and logout
+in Chromium with a test OIDC issuer. Installation
 failure stops publication; there is no separate install job to rerun. Use the
 successful attempt's `candidate-<sha>-<attempt>` for Stage. GHCR cannot
 atomically update six repositories. If promotion is interrupted, rerun the

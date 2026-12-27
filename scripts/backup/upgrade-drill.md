@@ -1,4 +1,4 @@
-# Failed upgrade rehearsal / 失败升级恢复演练
+# Upgrade and recovery rehearsal / 正常升级与失败恢复演练
 
 Run [Failed upgrade and old MWC recovery](../../.github/workflows/upgrade-recovery.yml)
 in Actions (`workflow_dispatch`, also filtered PRs). No inputs, registry login,
@@ -15,12 +15,32 @@ application logs, credentials or plaintext fixtures are uploaded.
 Kubernetes，使用私有临时目录。PostgreSQL 仅使用 Unix socket。不上传备份、数据库、
 应用日志、凭据或明文样本。
 
+Each backend restores **three independent targets from one encrypted point**.
+Only A reserves the listener to force failure. C never starts from A or B.
+
+每种数据库均从**同一个加密恢复点独立恢复三份副本**。只有 A 预占监听端口制造失败；
+C 不复用 A 或 B 的数据库。
+
 | Checkpoint / 检查点 | Required evidence / 通过条件 |
 | --- | --- |
 | Original / 原始库 | `1f47b8b6b8d58cb7ff6551a653885ac41e49f08b` creates schema 34 itself. CLI creates synthetic users; HTTP grants Member and verifies a second key works before revoking it. Seed workspace/job/settings rows and capture with [recovery.py](recovery.py). / 固定旧提交自行建库，CLI 创建合成用户，HTTP 授予成员角色并验证第二把 key 先可用再撤销。写入工作区、作业和设置样本后整包备份。 |
 | Clone A / 升级副本 | Restore to a new target. Old CLI adds `AfterPoint`. Candidate `serve` must commit schema 35 **and** fail with `AddrInUse` on a reserved port. SQL then writes concurrency/CPU ratio `257/1001`, outside schema 34 constraints. / 新目标恢复后旧版新增用户；候选必须真实迁移后因端口占用退出。再写入超过旧约束的设置，证明迁移生效。 |
 | Clone B / 恢复副本 | Restore the same package elsewhere. Compare release, chart, values, key bytes and volume inventory. Start old build with restored settings and keys, no bootstrap. Require `/readyz`, `/api/v1/me` with original member ID, non-admin and same organization/role; revoked key returns 401 and its revocation record exists. / 再次恢复到另一新目标，逐字节比对版本、chart、配置、密钥和卷清单。用恢复材料启动旧版，不重新初始化。核对就绪、成员登录、非管理员身份、组织角色及已撤销 key 的 401 和撤销记录。 |
 | Divergence / 写入差异 | B has schema 34, original workspace UUID/short ID/owner/organization, failed job ID and three attempts, settings `7/12`, no `AfterPoint`. A still has schema 35, later user and changed settings. / B 保留原工作区标识和归属、失败作业及尝试次数、旧设置，不含新增用户。A 仍保留新版及后续写入。 |
+| Clone C / 正常升级 | Start candidate `serve` on a fresh schema 34 restore without `AfterPoint`. Require schema 35, readiness and the original member checks. Issue one `read_workspace` key as that member and confirm its identity via `/api/v1/me`. / 候选正常启动，从不含 `AfterPoint` 的独立副本迁移到 35。就绪并通过原成员核验后，由成员新建一把只读工作区 key 并核对身份。 |
+| Restart C / 重启验证 | Stop and start only the candidate process on the same database. No restore or reseed. Repeat the checks, use the new key to fetch the original workspace, and confirm schema 35 without A's write. / 仅重启候选进程，不还原、不重新造数。重复核验，新 key 须能读取原工作区，仍为 35 且无 A 的写入。 |
+
+On B and both C starts, the original member must read the stopped workspace
+through HTTP. Its Home binding must match the synthetic PVC in `volumes.json`.
+The member must also recover the exact random UTF-8 value written by the old
+build to a readable, encrypted user injection (`GET .../drill/value`). Each
+start checks the revoked key's 401 **and** database record, failed job and
+original settings. No sensitive-value read permission is needed.
+
+B 和 C 的两次启动均要求原成员通过 HTTP 读取已停止的工作区，并将 Home 绑定与
+`volumes.json` 中的合成 PVC 比对。通过用户配置注入的值接口读回旧版加密存储的
+随机 UTF-8 样本并逐值比对；使用允许查看的普通配置，无需敏感值读取权限。
+每次均核对撤销凭据的 401 和数据库记录、失败作业与原设置。
 
 Evidence is the build records and the **two successful database steps** on the
 same run. Checkpoint messages alone are not a pass. This is a pinned historical
@@ -33,13 +53,13 @@ schema 和约束差异。
 
 This exercises executable startup and bearer-key login, not container entrypoint,
 browser/SSO or Helm rollout. Values and keys are minimal drill inputs, not a
-deployable installation. Key equality and successful loading do not prove
-application ciphertext decryption. SQL witnesses do not exercise workspace
-creation, job execution or volume recovery (`volumes.json` is empty). No
+deployable installation. The injection proves decryption for that item only.
+The workspace is seeded by SQL; no workspace provisioning, job execution or
+volume data recovery is tested. The inventory references no real storage. No
 cutover, WAL replay or reconciliation of later writes; see the separate
 [operator drill](README.md#restore-and-rehearse).
 
 本演练验证真实程序启动和 API key 登录，不覆盖容器入口、浏览器/SSO、Helm 发布。
-配置与密钥是最小演练输入，不能直接部署。密钥一致且能加载不证明业务密文可解。
-SQL 样本不覆盖工作区创建、作业执行或卷恢复（卷清单为空）。不做切流、WAL 重放
+配置与密钥是最小演练输入，不能直接部署。解密验证仅覆盖该配置样本。
+工作区由 SQL 写入，卷引用均为合成数据，不覆盖工作区创建、作业执行或卷数据恢复。不做切流、WAL 重放
 或恢复点后写入合并；另见[运维演练](README.zh-CN.md#恢复与演练)。

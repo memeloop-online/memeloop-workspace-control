@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
-"""Generate a staging manifest for a closed GitHub milestone."""
+"""Generate a verified staging manifest for a closed milestone (requires gh and GHCR access)."""
 
 import argparse
 import json
+from pathlib import Path
 import re
 import subprocess
 import sys
+import tempfile
 
-from artifacts import candidate, gh_api, output, require, version as source_version
+from artifacts import candidate, gh_api, output, require, verify_attestations, version as source_version
 
 
 SHA_RE = re.compile(r"[0-9a-fA-F]{40}")
@@ -77,7 +79,10 @@ def main():
         any(pr["merge_sha"] == sha for pr in pull_requests),
         "requested SHA must be the final milestone merge",
     )
-    data, digest, ci_url = candidate(name, sha, version, args.run_id, args.attempt)
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp)
+        data, digest, ci_url = candidate(name, sha, version, args.run_id, args.attempt, directory)
+        verify_attestations(name, sha, directory, data["images"])
     manifest = {
         **data,
         "pull_requests": pull_requests,

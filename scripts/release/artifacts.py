@@ -7,7 +7,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
 import tomllib
 
 
@@ -91,7 +90,7 @@ def assemble(repo, sha, tag):
     (ASSETS / "manifest.json").write_text(json.dumps(data, indent=2) + "\n")
 
 
-def candidate(repo, sha, tag, run_id, attempt=None, directory=None):
+def candidate(repo, sha, tag, run_id, attempt, directory):
     """Read only a successful push attempt, never PR artifacts or a mutable GHCR tag."""
     endpoint = f"repos/{repo}/actions/runs/{run_id}"
     if attempt:
@@ -101,20 +100,29 @@ def candidate(repo, sha, tag, run_id, attempt=None, directory=None):
             and run["head_branch"] == "main" and run["head_sha"] == sha
             and run["conclusion"] == "success", f"expected successful main push CI for {sha}")
     attempt = attempt or run["run_attempt"]
-    with tempfile.TemporaryDirectory() as tmp:
-        dest = directory or Path(tmp)
-        command = ["gh", "run", "download", str(run_id), "--repo", repo, "--dir", str(dest),
-                   "--name", f"candidate-{sha}-{attempt}"]
-        subprocess.run(command, check=True, stdout=sys.stderr)
-        manifest = dest / "manifest.json"
-        data = json.loads(manifest.read_text())
-        validate(data, repo, sha, tag, run_id, attempt)
-        archive = dest / archive_name(tag)
-        digest = data["binary_sha256"]
-        require(checksum(archive) == digest and
-                (dest / (archive.name + ".sha256")).read_text() == f"{digest}  {archive.name}\n",
-                "candidate binary checksum mismatch")
-        return data, checksum(manifest), run["html_url"]
+    command = ["gh", "run", "download", str(run_id), "--repo", repo, "--dir", str(directory),
+               "--name", f"candidate-{sha}-{attempt}"]
+    subprocess.run(command, check=True, stdout=sys.stderr)
+    manifest = directory / "manifest.json"
+    data = json.loads(manifest.read_text())
+    validate(data, repo, sha, tag, run_id, attempt)
+    archive = directory / archive_name(tag)
+    digest = data["binary_sha256"]
+    require(checksum(archive) == digest and
+            (directory / (archive.name + ".sha256")).read_text() == f"{digest}  {archive.name}\n",
+            "candidate binary checksum mismatch")
+    return data, checksum(manifest), run["html_url"]
+
+
+def verify_attestations(repo, sha, directory, images):
+    policy = ["--repo", repo, "--signer-workflow", f"{repo}/{WORKFLOW}",
+              "--source-ref", "refs/heads/main", "--source-digest", sha,
+              "--deny-self-hosted-runners"]
+    subjects = [str(directory / "manifest.json")]
+    subjects.extend(f"oci://{name}@{image['digest']}" for name, image in images.items())
+    for subject in subjects:
+        subprocess.run(["gh", "attestation", "verify", subject, *policy],
+                       check=True, stdout=sys.stderr)
 
 
 def registry_digest(ref):
@@ -158,13 +166,7 @@ def promote(repo, sha, tag):
     require(pin and int(pin[2]) > 0, "tag annotation must contain MWC-Candidate from milestone.py")
     data, digest, _ = candidate(repo, sha, tag, int(pin[1]), int(pin[2]), ASSETS)
     require(digest == pin[3], "manifest differs from Stage candidate")
-    verify = ["--repo", repo, "--signer-workflow", f"{repo}/{WORKFLOW}",
-              "--source-ref", "refs/heads/main", "--source-digest", sha,
-              "--deny-self-hosted-runners"]
-    subjects = [str(ASSETS / "manifest.json")]
-    subjects.extend(f"oci://{name}@{image['digest']}" for name, image in data["images"].items())
-    for subject in subjects:
-        subprocess.run(["gh", "attestation", "verify", subject, *verify], check=True)
+    verify_attestations(repo, sha, ASSETS, data["images"])
     retag(data["images"], [tag, tag[1:]], immutable=True)
 
 
@@ -181,6 +183,8 @@ def main():
         assemble(repo, sha, tag)
     elif action == "aliases":
         data = json.loads((ASSETS / "manifest.json").read_text())
+        validate(data, repo, sha, tag, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]))
+        verify_attestations(repo, sha, ASSETS, data["images"])
         tags = [f"sha-{sha[:7]}"]
         if gh_api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"] == sha:
             tags.append("latest")

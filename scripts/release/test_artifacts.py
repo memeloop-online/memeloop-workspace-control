@@ -1,7 +1,10 @@
+import json
+import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import call, patch
 
 import artifacts
+import milestone
 
 
 class CandidateTests(unittest.TestCase):
@@ -34,6 +37,49 @@ class CandidateTests(unittest.TestCase):
         self.data["attempt"] = 1
         with self.assertRaisesRegex(RuntimeError, "mismatch"):
             self.validate()
+
+    @patch("milestone.gh_api")
+    @patch("milestone.candidate")
+    @patch("artifacts.subprocess.run")
+    @patch("builtins.print")
+    def test_stage_verifies_downloaded_manifest_and_all_images_before_output(self, emit, run, candidate, api):
+        api.side_effect = [
+            {"state": "closed", "open_issues": 0, "title": self.tag},
+            [[{"state": "closed", "number": 1, "pull_request": {"url": "https://fixture.invalid/pulls/1"}}]],
+            {"merged": True, "merge_commit_sha": self.sha, "title": "Freeze the candidate"},
+            {"status": "identical"},
+        ]
+        candidate.return_value = self.data, "c" * 64, "url"
+        run.side_effect = [None] * 6 + [RuntimeError("verification failed")]
+        with patch("sys.argv", ["milestone.py", "1", self.sha, "42"]), \
+                patch("milestone.output", return_value=self.repo), \
+                patch("milestone.source_version", return_value=self.tag), \
+                self.assertRaisesRegex(RuntimeError, "verification failed"):
+            milestone.main()
+        emit.assert_not_called()
+        directory = candidate.call_args.args[-1]
+        subjects = [str(directory / "manifest.json")]
+        subjects.extend(f"oci://{name}@{self.digest}" for name in self.images)
+        policy = ["--repo", self.repo, "--signer-workflow", f"{self.repo}/.github/workflows/ci.yml",
+                  "--source-ref", "refs/heads/main", "--source-digest", self.sha,
+                  "--deny-self-hosted-runners"]
+        self.assertEqual(run.call_args_list, [
+            call(["gh", "attestation", "verify", subject, *policy], check=True, stdout=sys.stderr)
+            for subject in subjects
+        ])
+
+    @patch("artifacts.retag")
+    @patch("artifacts.subprocess.run")
+    def test_last_attestation_failure_prevents_aliases(self, run, retag):
+        env = {"GITHUB_REPOSITORY": self.repo, "GITHUB_SHA": self.sha,
+               "GITHUB_RUN_ID": "42", "GITHUB_RUN_ATTEMPT": "2"}
+        run.side_effect = [None] * 6 + [RuntimeError("verification failed")]
+        with patch.dict("os.environ", env, clear=True), patch("sys.argv", ["artifacts.py", "aliases"]), \
+                patch("artifacts.version", return_value=self.tag), \
+                patch("artifacts.Path.read_text", return_value=json.dumps(self.data)), \
+                self.assertRaisesRegex(RuntimeError, "verification failed"):
+            artifacts.main()
+        retag.assert_not_called()
 
     @patch("artifacts.output")
     @patch("artifacts.candidate")

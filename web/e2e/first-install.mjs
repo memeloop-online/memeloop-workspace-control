@@ -1,18 +1,22 @@
 // Standalone CI acceptance, not part of the mocked *.test.mjs suite.
 import { chromium } from "playwright-core";
-import { execFileSync, spawn } from "node:child_process";
+import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
 import { once } from "node:events";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import http from "node:http";
 import https from "node:https";
+import { isIPv4 } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
+import { promisify } from "node:util";
 
 process.umask(0o077);
 const dir = mkdtempSync(join(tmpdir(), "mwc-first-"));
-const binary = resolve(process.argv[2]);
+const helm = process.argv[2] === "--helm";
+const binary = helm ? null : resolve(process.argv[2]);
+const issuerHost = helm ? process.argv[3] : "127.0.0.2";
 const messages = JSON.parse(readFileSync(new URL("../src/locales/en.json", import.meta.url)));
 const secret = () => randomBytes(32).toString("hex");
 const key = secret();
@@ -29,7 +33,7 @@ function certificates() {
     "-addext", "basicConstraints=critical,CA:TRUE", "-keyout", "ca.key", "-out", "ca.pem");
   openssl("req", "-new", "-newkey", "rsa:2048", "-nodes", "-subj", "/CN=localhost",
     "-keyout", "tls.key", "-out", "tls.csr");
-  writeFileSync(join(dir, "ext"), "subjectAltName=IP:127.0.0.1,IP:127.0.0.2\nextendedKeyUsage=serverAuth\n");
+  writeFileSync(join(dir, "ext"), `subjectAltName=IP:127.0.0.1,IP:${issuerHost}\nextendedKeyUsage=serverAuth\n`);
   openssl("x509", "-req", "-in", "tls.csr", "-CA", "ca.pem", "-CAkey", "ca.key",
     "-CAcreateserial", "-days", "1", "-extfile", "ext", "-out", "tls.pem");
   return { cert: readFileSync(join(dir, "tls.pem")), key: readFileSync(join(dir, "tls.key")) };
@@ -76,13 +80,37 @@ async function provider(req, res) {
 }
 
 let child, browser, gateway, idp;
+const namespace = "memeloop-workspace-control";
+const kubectl = ["-n", namespace];
+const k = (args, input) => execFileSync("kubectl", [...kubectl, ...args], { input, stdio: ["pipe", "ignore", "ignore"] });
+const pod = ["exec", "-i", "mwc-example-0", "-c", "control-plane", "--"];
+
+async function enableHelmOidc() {
+  k(["create", "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "Secret",
+    metadata: { name: "mwc-drill-oidc" }, stringData: { "client-secret": clientSecret } }));
+  // Only the public drill CA crosses into the disposable SQLite volume.
+  const ca = "/var/lib/mwc/first-install-ca.pem";
+  k([...pod, "tee", ca], readFileSync(join(dir, "ca.pem")));
+  execFileSync("helm", ["upgrade", namespace, `deploy/helm/${namespace}`, "--namespace", namespace,
+    "--reuse-values", "--set-string", `oidc.origin=${origin},oidc.issuer=${issuer},oidc.clientId=drill,oidc.clientSecretName=mwc-drill-oidc`],
+    { stdio: "ignore" });
+  k(["set", "env", "statefulset/mwc-example", `SSL_CERT_FILE=${ca}`]);
+  // Keep serving discovery requests while the new pod becomes ready.
+  await promisify(execFile)("kubectl", [...kubectl, "rollout", "status", "statefulset/mwc-example", "--timeout=4m"]);
+}
+
 async function start(extra) {
-  child = spawn(binary, ["serve"], { env: { ...env, ...extra }, stdio: ["ignore", "pipe", "ignore"] });
+  const stdio = ["ignore", "pipe", "ignore"];
+  child = helm
+    ? spawn("kubectl", [...kubectl, "port-forward", "--address=127.0.0.1", "svc/mwc-example", ":8080"], { stdio })
+    : spawn(binary, ["serve"], { env: { ...env, ...extra }, stdio });
   const lines = createInterface({ input: child.stdout });
   for await (const line of lines) {
-    const { fields } = JSON.parse(line);
-    if (fields?.message === "control plane listening") {
-      backend = `http://${fields.address}`;
+    const fields = helm ? null : JSON.parse(line).fields;
+    const address = helm ? line.match(/^Forwarding from (127\.0\.0\.1:\d+) -> /)?.[1]
+      : fields?.message === "control plane listening" ? fields.address : null;
+    if (address) {
+      backend = `http://${address}`;
       check((await fetch(`${backend}/readyz`)).ok);
       return;
     }
@@ -107,18 +135,30 @@ function proxy(req, res) {
 
 let stage = "first administrator";
 try {
-  execFileSync(binary, ["admin", "create-user", "--display-name", "Administrator", "--system-admin"],
-    { env: { ...env, MWC_ADMIN_TOKEN: key }, stdio: "ignore" });
+  const create = ["admin", "create-user", "--display-name", "Administrator", "--system-admin"];
+  if (helm) {
+    check(process.env.GITHUB_ACTIONS === "true" && process.env.RUNNER_ENVIRONMENT === "github-hosted" &&
+      process.env.KUBECONFIG?.startsWith(join(process.env.RUNNER_TEMP, "mwc-install.")) && isIPv4(issuerHost));
+    k([...pod, "sh", "-ec", 'IFS= read -r MWC_ADMIN_TOKEN; export MWC_ADMIN_TOKEN; exec "$@"',
+      "drill", "memeloop-workspace-control", "--installation-id", "example", ...create], `${key}\n`);
+  } else {
+    execFileSync(binary, create, { env: { ...env, MWC_ADMIN_TOKEN: key }, stdio: "ignore" });
+  }
   await start({});
+  stage = "anonymous console and installation identity";
+  const info = await (await fetch(`${backend}/api/v1/system/info`)).json();
+  check(info.installation_id === (helm ? "example" : "demo") && info.database_mode === "sqlite");
+  check((await fetch(`${backend}/api/v1/me`)).status === 401);
   const me = await fetch(`${backend}/api/v1/me`, { headers: { Authorization: `Bearer ${key}` } });
   const admin = await me.json();
-  check(me.ok && admin.system_admin && admin.user_id);
+  check(me.ok && admin.system_admin && admin.display_name === "Administrator" && admin.user_id);
   const tls = certificates();
   const spki = new X509Certificate(tls.cert).publicKey.export({ type: "spki", format: "der" });
-  browser = await chromium.launch({ args: [`--ignore-certificate-errors-spki-list=${hash(spki).toString("base64")}`] });
+  browser = await chromium.launch({ env: { PATH: process.env.PATH, HOME: dir },
+    args: [`--ignore-certificate-errors-spki-list=${hash(spki).toString("base64")}`] });
   stage = "API key console login";
   const local = await browser.newPage({ locale: "en-US" });
-  await local.goto(backend);
+  check((await local.goto(backend)).ok() && await local.evaluate(() => document.doctype?.name === "html"));
   await local.getByLabel(messages.token, { exact: true }).fill(key);
   await local.getByRole("button", { name: messages.signIn, exact: true }).click();
   await local.getByRole("button", { name: /Administrator/ }).waitFor();
@@ -128,12 +168,17 @@ try {
   stage = "OIDC discovery and unlinked callback";
   idp = https.createServer(tls, (req, res) => provider(req, res).catch(() => res.writeHead(400).end()));
   gateway = https.createServer(tls, proxy);
-  idp.listen(0, "127.0.0.2");
+  idp.listen(0, issuerHost);
   await once(idp, "listening");
   gateway.listen(0, "127.0.0.1");
   await once(gateway, "listening");
-  issuer = `https://127.0.0.2:${idp.address().port}/`;
+  issuer = `https://${issuerHost}:${idp.address().port}/`;
   origin = `https://127.0.0.1:${gateway.address().port}`;
+  if (helm) {
+    stage = "Helm OIDC upgrade and rollout";
+    await enableHelmOidc();
+    stage = "OIDC discovery and unlinked callback";
+  }
   await start({ SSL_CERT_FILE: join(dir, "ca.pem"), MWC_OIDC_ISSUER: issuer, MWC_OIDC_ORIGIN: origin,
     MWC_OIDC_CLIENT_ID: "drill", MWC_OIDC_CLIENT_SECRET: clientSecret });
   const page = await browser.newPage({ locale: "en-US" });
@@ -144,6 +189,7 @@ try {
     return reply.ok ? (await reply.json()).user_id : reply.status;
   });
   await page.goto(origin);
+  check(await who() === 401);
   await button("ssoSignIn").click();
   await page.getByText(messages.ssoAccountNotLinked).waitFor();
   stage = "fresh authentication and key confirmation";
@@ -155,6 +201,7 @@ try {
   stage = "OIDC session and reload";
   await button("ssoSignIn").click();
   await menu.waitFor();
+  check(await who() === admin.user_id);
   await page.reload();
   await menu.waitFor();
   check(await who() === admin.user_id);
@@ -164,12 +211,13 @@ try {
   await menu.click();
   await page.getByRole("menuitem", { name: messages.logout, exact: true }).click();
   await button("ssoSignIn").waitFor();
+  check(await who() === 401);
   await page.context().addCookies([session]);
   check(await who() === 401);
-  console.log("Source: first API key, OIDC binding, same-account session and logout verified");
+  console.log(`${helm ? "Helm" : "Binary"}: anonymous entry, first key, OIDC binding, same-account reload and logout verified`);
 } catch {
   // Browser exceptions may contain bearer values or callback URLs.
-  console.error(`First install failed at: ${stage}`);
+  console.error(`${helm ? "Helm" : "Binary"} first install failed at: ${stage}`);
   process.exitCode = 1;
 } finally {
   await browser?.close();

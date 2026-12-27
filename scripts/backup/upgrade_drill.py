@@ -21,6 +21,7 @@ RECOVERY = Path(__file__).resolve().with_name("recovery.py")
 MODE, BUILD_DIR = sys.argv[1:]
 BUILD = Path(BUILD_DIR).resolve()
 OLD = BUILD / "old"
+CANDIDATE = BUILD / "candidate"
 BASE = {"PATH": os.environ["PATH"], "LC_ALL": "C"}
 SCHEMA = "SELECT max(version) FROM schema_migrations"
 SETTINGS = ("SELECT job_worker_concurrency,cpu_overcommit_ratio "
@@ -83,27 +84,27 @@ def config(root, url):
 
 
 @contextmanager
-def server(env):
+def server(env, binary=OLD):
     with socket.socket() as reservation:
         reservation.bind(("127.0.0.1", 0))
         port = reservation.getsockname()[1]
-    proc = subprocess.Popen([OLD, "serve"], env=dict(env, MWC_LISTEN_ADDRESS=f"127.0.0.1:{port}"),
+    proc = subprocess.Popen([binary, "serve"], env=dict(env, MWC_LISTEN_ADDRESS=f"127.0.0.1:{port}"),
                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     try:
         for _ in range(150):
-            check(proc.poll() is None, "Old MWC exited before readiness")
+            check(proc.poll() is None, f"{binary.name} exited before readiness")
             try:
                 with socket.create_connection(("127.0.0.1", port), timeout=1):
                     break
             except ConnectionRefusedError:
                 time.sleep(0.1)
         else:
-            sys.exit("Old MWC did not bind")
+            sys.exit(f"{binary.name} did not bind")
         request(port, "/readyz")
         info = request(port, "/api/v1/system/info")
         expected_mode = "postgres" if MODE == "postgresql" else "sqlite"
         check(info["installation_id"] == "drill" and info["database_mode"] == expected_mode,
-              "Old MWC is running with the wrong installation or backend")
+              f"{binary.name} is running with the wrong installation or backend")
         yield port
     finally:
         proc.terminate()
@@ -112,7 +113,7 @@ def server(env):
         except subprocess.TimeoutExpired:
             proc.kill()
             proc.wait()
-            sys.exit("Old MWC did not quiesce")
+            sys.exit(f"{binary.name} did not quiesce")
 
 
 def request(port, path, token=None, method="GET", body=None, status=200):
@@ -132,6 +133,12 @@ def request(port, path, token=None, method="GET", body=None, status=200):
         conn.close()
 
 
+def read_key(port, member, name):
+    return request(port, "/api/v1/me/api-keys", member, "POST",
+                   {"name": name, "scopes": ["read_workspace"],
+                    "expires_at": int(time.time()) + 3600}, 201)
+
+
 def seed_users(env):
     admin, member = secrets.token_hex(32), secrets.token_hex(32)
     for name, token, flags in (("Owner", admin, ["--system-admin"]), ("Member", member, [])):
@@ -144,14 +151,17 @@ def seed_users(env):
                       {"name": "Drill", "owner_user_id": owner}, 201)["id"]
         request(port, f"/api/v1/organizations/{org}/members/{user}", admin, "PUT",
                 {"role": "member"}, 204)
-        key = request(port, "/api/v1/me/api-keys", member, "POST",
-                      {"name": "revoke", "scopes": ["read_workspace"],
-                       "expires_at": int(time.time()) + 3600}, 201)
+        key = read_key(port, member, "revoke")
         check(request(port, "/api/v1/me", key["token"])["user_id"] == user, "Key never worked")
         request(port, f"/api/v1/me/api-keys/{key['id']}", member, "DELETE", status=204)
         witness = (user, org, member, key)
         verify_login(port, *witness)
-        return witness
+        # Readable user configuration still uses MWC's encrypted injection store.
+        value = {"encoding": "utf8", "value": secrets.token_hex(24)}
+        request(port, f"/api/v1/injections/user/{user}/drill", member, "PUT",
+                {"key": "drill", "kind": "environment_variable", "target": "DRILL_WITNESS",
+                 "value": value, "sensitive": False, "locked": False, "version": 0})
+        return witness, value
 
 
 def verify_login(port, user, org, member, revoked):
@@ -165,12 +175,30 @@ def verify_login(port, user, org, member, revoked):
 def seed_rows(root, user, org):
     # Only storage witnesses; this drill never provisions a Pod or a volume.
     workspace, job = uuid4(), uuid4()
+    home = {"namespace": "memeloop-workspace-control", "claim_name": "drill-home",
+            "claim_uid": str(uuid4()), "capacity_gib": 10}
+    (root / "volumes.json").write_text(json.dumps([{
+        "workspaceId": str(workspace), "role": "home", "pvc": home, "pv": "drill-pv",
+        "storageClass": "drill-local", "node": "drill-node", "volumeHandle": "drill-volume",
+        "backupId": "synthetic-only", "backupTime": int(time.time()),
+    }]))
+    snapshot = json.dumps({
+        "apiVersion": "workspace.memeloop.dev/v1", "kind": "WorkspaceTemplate",
+        "metadata": {"name": "witness"},
+        "spec": {"image": "example.invalid/drill:1", "access_mode": "internal",
+                 "workspace_user": "workspace", "workspace_home": "/workspace",
+                 "resources": {"cpu_millis": 1000, "memory_mib": 1024, "gpu_count": 0, "disk_gib": 10},
+                 "pod_requests": {"cpu_millis": 1000, "memory_mib": 1024},
+                 "storage_policy": {"temporary_storage_gib": 1, "use_longhorn": False}},
+    })
     sql(root, f"""
         INSERT INTO workspaces (id,installation_id,short_id,organization_id,owner_id,name,
             image,access_mode,state,cpu_millis,memory_mib,gpu_count,disk_gib,
-            temporary_storage_gib,node_pool,generation,created_at,updated_at,template_snapshot_yaml)
-        VALUES ('{workspace}','drill','a1234567','{org}','{user}','witness',
-            'example.invalid/drill:1','internal','stopped',1000,1024,0,10,1,'default',1,1,1,'{{}}');
+            temporary_storage_gib,node_pool,generation,created_at,updated_at,template_snapshot_yaml,
+            home_pvc_namespace,home_pvc_name,home_pvc_uid,home_pvc_capacity_gib)
+        VALUES ('{workspace}','drill','{workspace.hex[-16:]}','{org}','{user}','witness',
+            'example.invalid/drill:1','internal','stopped',1000,1024,0,10,1,'default',1,1,1,'{snapshot}',
+            '{home["namespace"]}','{home["claim_name"]}','{home["claim_uid"]}',10);
         INSERT INTO jobs (id,installation_id,kind,workspace_id,payload_json,status,
             available_at,attempts,created_at,updated_at)
         VALUES ('{job}','drill','reconcile_workspace','{workspace}','{{}}','failed',1,3,1,1);
@@ -186,9 +214,26 @@ def verify_rows(root, user, org, workspace, job):
     row = sql(root, f"""SELECT w.id,w.short_id,w.owner_id,w.organization_id,j.id,j.status,j.attempts
         FROM workspaces w JOIN jobs j ON j.workspace_id=w.id
         WHERE w.installation_id='drill' AND j.installation_id='drill' AND j.id='{job}'""")
-    check(row == f"{workspace}|a1234567|{user}|{org}|{job}|failed|3",
+    check(row == f"{workspace}|{workspace.hex[-16:]}|{user}|{org}|{job}|failed|3",
           "Workspace identity or failed job changed")
     check(sql(root, SETTINGS) == "7|12", "Original runtime settings lost")
+
+
+def verify_restored(root, port, login, rows, value):
+    user, org, member, revoked = login
+    workspace, _ = rows
+    verify_login(port, *login)
+    check(sql(root, f"SELECT count(*) FROM user_api_keys WHERE id='{revoked['id']}' "
+                    "AND revoked_at IS NOT NULL") == "1", "Revocation record missing")
+    check(request(port, f"/api/v1/injections/user/{user}/drill/value", member) == value,
+          "Original encrypted user configuration did not round-trip")
+    verify_rows(root, user, org, *rows)
+    volume, = json.loads((root / "volumes.json").read_bytes())
+    item = request(port, f"/api/v1/workspaces/{workspace}", member)["workspace"]
+    check(item["id"] == str(workspace) == volume["workspaceId"]
+          and item["short_id"] == workspace.hex[-16:] and item["state"] == "stopped"
+          and item["organization_id"] == org and item["owner_id"] == user
+          and item["home_volume_binding"] == volume["pvc"], "Workspace or Home reference changed")
 
 
 def fail_upgrade(root, env):
@@ -197,7 +242,7 @@ def fail_upgrade(root, env):
         blocker.bind(("127.0.0.1", 0))
         blocker.listen()
         address = f"127.0.0.1:{blocker.getsockname()[1]}"
-        result = subprocess.run([BUILD / "candidate", "serve"], capture_output=True,
+        result = subprocess.run([CANDIDATE, "serve"], capture_output=True,
                                 env=dict(env, MWC_LISTEN_ADDRESS=address), timeout=60)
     check(result.returncode != 0 and b"AddrInUse" in result.stderr,
           "Expected candidate failure at listener bind")
@@ -224,7 +269,6 @@ def write_inputs(root):
         "encryption-key": base64.b64encode(secrets.token_bytes(32)).decode(),
         "internal-auth-token": secrets.token_hex(32),
     }))
-    (root / "volumes.json").write_text("[]")
     chart, = BUILD.glob("*.tgz")
     shutil.copyfile(chart, root / "chart.tgz")
 
@@ -237,8 +281,8 @@ def drill():
     Path("recipients").write_bytes(run("age-keygen", "-y", "identity") + b"\n")
     marker = "SELECT count(*) FROM users WHERE display_name='AfterPoint'"
     with database(source, fresh=True) as (url, args):
-        login = seed_users(config(source, url))
-        user, org, _, revoked = login
+        login, value = seed_users(config(source, url))
+        user, org, member, _ = login
         rows = seed_rows(source, user, org)
         verify_rows(source, user, org, *rows)
         check(sql(source, SCHEMA) == "34", "Expected an unmodified old schema")
@@ -267,16 +311,35 @@ def drill():
         with database(recovered) as (old_url, _):
             check(sql(recovered, SCHEMA) == "34", "Unexpected recovered schema")
             with server(config(recovered, old_url)) as port:
-                verify_login(port, *login)
+                verify_restored(recovered, port, login, rows, value)
             check(sql(recovered, SCHEMA) == "34" and sql(recovered, marker) == "0",
                   "Recovered copy not at original point")
-            check(sql(recovered, f"SELECT count(*) FROM user_api_keys WHERE id='{revoked['id']}' "
-                                 "AND revoked_at IS NOT NULL") == "1", "Revocation record missing")
-            verify_rows(recovered, user, org, *rows)
         check(sql(failed, SCHEMA) == "35" and sql(failed, marker) == "1"
               and sql(failed, SETTINGS) == "257|1001", "Failed copy modified")
     print(f"{MODE}: clone B ready on old build; schema 34, member, revocation, workspace, "
           "failed job and config verified; later write absent; clone A still at 35")
+
+    upgraded = Path.cwd() / "upgraded"
+    restore(upgraded)
+    with database(upgraded) as (url, _):
+        check(sql(upgraded, SCHEMA) == "34" and sql(upgraded, marker) == "0",
+              "Clone C did not start at the original recovery point")
+        env = config(upgraded, url)
+        with server(env, CANDIDATE) as port:
+            check(sql(upgraded, SCHEMA) == "35", "Normal upgrade did not reach schema 35")
+            verify_restored(upgraded, port, login, rows, value)
+            created = read_key(port, member, "after-upgrade")
+            check(request(port, "/api/v1/me", created["token"])["user_id"] == user,
+                  "New member key did not work before restart")
+        # Restart only MWC, without restoring or reseeding the upgraded database.
+        with server(env, CANDIDATE) as port:
+            verify_restored(upgraded, port, login, rows, value)
+            item = request(port, f"/api/v1/workspaces/{rows[0]}", created["token"])["workspace"]
+            check(item["id"] == str(rows[0]), "New member key failed after restart")
+        check(sql(upgraded, SCHEMA) == "35" and sql(upgraded, marker) == "0",
+              "Clone C changed schema or inherited clone A's later write")
+    print(f"{MODE}: clone C upgraded 34 -> 35 and restarted; member, revoked key, workspace, "
+          "Home reference, encrypted configuration and new read key verified")
 
 
 if __name__ == "__main__":

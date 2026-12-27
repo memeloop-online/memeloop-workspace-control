@@ -2,18 +2,31 @@
 # A fresh hosted runner, never a caller-provided Kubernetes context.
 set -euo pipefail
 [[ ${GITHUB_ACTIONS:-} == true && ${RUNNER_ENVIRONMENT:-} == github-hosted ]]
+# Neither the server nor browser acceptance needs the candidate job's attestation identity.
+unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
+(cd web && npm ci --ignore-scripts && npx --no-install playwright-core install --with-deps chromium)
 umask 077
 dir=$(mktemp -d "$RUNNER_TEMP/mwc-install.XXXXXXXX")
 ns=memeloop-workspace-control
 cluster=
-pid=
+container=
 cleanup() {
-  if [[ -n $pid ]]; then kill "$pid" 2>/dev/null || true; fi
+  if [[ -n $container ]]; then docker rm -fv "$container" >/dev/null; fi
   if [[ -n $cluster ]]; then docker rm -fv "$cluster" >/dev/null; fi
 }
 trap cleanup EXIT
 
-archive=$(python3 -c '
+if [[ $# == 1 && $1 == --pr && $GITHUB_EVENT_NAME == pull_request ]]; then
+  # Exercise the same two entry points before publication, without registry credentials.
+  image=localhost/mwc-first-install:pr
+  docker build -t "$image" .
+  container=$(docker create "$image")
+  mkdir "$dir/bin"
+  docker cp "$container:/usr/local/bin/memeloop-workspace-control" "$dir/bin/"
+  images="image.repository=localhost/mwc-first-install,image.tag=pr,image.pullPolicy=Never,workspace.ttydImage=localhost/mwc-ttyd:unused"
+else
+  [[ $# == 0 ]] || exit 2
+  archive=$(python3 -c '
 import json, os
 from scripts.release import artifacts as a
 env = os.environ
@@ -24,41 +37,15 @@ a.validate(manifest, env["GITHUB_REPOSITORY"], env["GITHUB_SHA"], tag,
 name = a.archive_name(tag)
 a.require(a.checksum(a.ASSETS / name) == manifest["binary_sha256"], "binary mismatch")
 print(name)')
-repo="ghcr.io/${GITHUB_REPOSITORY,,}"
-digest=$(jq -er --arg r "$repo" '.images[$r].digest' release-assets/manifest.json)
-ttyd=$(jq -er --arg r "$repo-ttyd" '.images[$r].digest' release-assets/manifest.json)
-echo "Installing $GITHUB_SHA from CI $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT: $repo@$digest"
-(cd release-assets && sha256sum -c "$archive.sha256")
-tar xzf "release-assets/$archive" -C "$dir"
-
-verify() {
-  local base=http://127.0.0.1:18080
-  curl -fsS --retry 25 --retry-connrefused --retry-delay 1 "$base/readyz" >/dev/null
-  curl -fsS "$base/" | grep -i '<!doctype html' >/dev/null
-  curl -fsS "$base/api/v1/system/info" | jq -e --arg id "$1" \
-    '.installation_id == $id and .database_mode == "sqlite"' >/dev/null
-  [[ $(curl -sS -o /dev/null -w '%{http_code}' "$base/api/v1/me") == 401 ]]
-  printf 'Authorization: Bearer %s\n' "$initial_key" |
-    curl -fsS -H @- "$base/api/v1/me" |
-    jq -e '.system_admin == true and .display_name == "Administrator" and .user_id != null' >/dev/null
-  echo "$1: console, readiness and first administrator API login verified"
-}
-
-(
-  cd "$dir"
-  # The candidate job can attest later; the binary under test must not inherit that capability.
-  unset ACTIONS_ID_TOKEN_REQUEST_URL ACTIONS_ID_TOKEN_REQUEST_TOKEN
-  mkdir data
-  export MWC_INSTALLATION_ID=demo MWC_LISTEN_ADDRESS=127.0.0.1:18080
-  export MWC_DATABASE_URL='sqlite://data/control-plane.sqlite?mode=rwc'
-  initial_key=$(openssl rand -hex 32)
-  mwc=./bin/memeloop-workspace-control
-  MWC_ADMIN_TOKEN="$initial_key" "$mwc" admin create-user --display-name Administrator --system-admin
-  "$mwc" serve >/dev/null 2>&1 &
-  pid=$!
-  trap 'kill "$pid" 2>/dev/null || true; wait "$pid" || true' EXIT
-  verify demo
-)
+  repo="ghcr.io/${GITHUB_REPOSITORY,,}"
+  digest=$(jq -er --arg r "$repo" '.images[$r].digest' release-assets/manifest.json)
+  ttyd=$(jq -er --arg r "$repo-ttyd" '.images[$r].digest' release-assets/manifest.json)
+  echo "Installing $GITHUB_SHA from CI $GITHUB_RUN_ID/$GITHUB_RUN_ATTEMPT: $repo@$digest"
+  (cd release-assets && sha256sum -c "$archive.sha256")
+  tar xzf "release-assets/$archive" -C "$dir"
+  images="image.repository=$repo,image.digest=$digest,workspace.ttydImage=$repo-ttyd@$ttyd"
+fi
+node web/e2e/first-install.mjs "$dir/bin/memeloop-workspace-control"
 
 # Same pinned K3s release as restricted_ssh_runtime.sh.
 curl -fsSL --retry 2 -o "$dir/k3s" https://github.com/k3s-io/k3s/releases/download/v1.36.2%2Bk3s1/k3s
@@ -78,6 +65,9 @@ for _ in {1..90}; do
 done
 docker cp "$cluster:/etc/rancher/k3s/k3s.yaml" "$KUBECONFIG"
 kubectl wait --for=condition=Ready node/mwc-first-install --timeout=120s
+if [[ -n $container ]]; then
+  docker save "$image" | docker exec -i "$cluster" /bin/k3s ctr -n k8s.io images import --snapshotter native -
+fi
 kubectl create namespace "$ns"
 k() { kubectl -n "$ns" "$@"; }
 openssl rand -base64 32 | tr -d '\n' |
@@ -86,17 +76,10 @@ openssl rand -hex 32 | tr -d '\n' |
   k create secret generic mwc-internal-auth --from-file=internal-auth-token=/dev/stdin
 helm upgrade --install "$ns" "deploy/helm/$ns" --namespace "$ns" \
   --set installationId=example,mode=sqlite,jumpHost.enabled=false \
-  --set "image.repository=$repo,image.digest=$digest,workspace.ttydImage=$repo-ttyd@$ttyd" \
+  --set "$images" \
   --set workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path \
   --set secrets.encryptionSecretName=mwc-encryption,secrets.internalAuthSecretName=mwc-internal-auth
 k rollout status statefulset/mwc-example --timeout=4m
-initial_key=$(openssl rand -hex 32)
-printf '%s\n' "$initial_key" | k exec -i mwc-example-0 -c control-plane -- sh -ec '
-  IFS= read -r MWC_ADMIN_TOKEN
-  export MWC_ADMIN_TOKEN
-  exec memeloop-workspace-control --installation-id example \
-    admin create-user --display-name Administrator --system-admin
-'
-k port-forward svc/mwc-example 18080:8080 >/dev/null &
-pid=$!
-verify example
+# The pod and Chromium must reach the same HTTPS issuer. Bind only to this Docker bridge.
+gateway=$(docker inspect --format '{{.NetworkSettings.Networks.bridge.Gateway}}' "$cluster")
+node web/e2e/first-install.mjs --helm "$gateway"
