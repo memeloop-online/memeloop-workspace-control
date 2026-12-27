@@ -166,6 +166,17 @@ impl Database {
         allow_cluster_access: bool,
         now: i64,
     ) -> Result<WorkspaceTemplate, StorageError> {
+        self.insert_workspace_template(command, allow_cluster_access, now, None)
+            .await
+    }
+
+    pub(crate) async fn insert_workspace_template(
+        &self,
+        command: CreateWorkspaceTemplate,
+        allow_cluster_access: bool,
+        now: i64,
+        request: Option<&mut super::CreateRequest<'_>>,
+    ) -> Result<WorkspaceTemplate, StorageError> {
         let yaml = normalize_yaml(&command.yaml)?;
         let document = parse_catalog_document(&yaml)?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
@@ -180,12 +191,33 @@ impl Database {
             created_at: now,
             updated_at: now,
         };
+        let commit = request
+            .map(|request| {
+                request.prepare(
+                    &template,
+                    template.organization_id,
+                    None,
+                    "template.create",
+                    serde_json::json!({
+                        "template_id": template.id,
+                        "name": template.name,
+                        "image": template.template.image,
+                    }),
+                )
+            })
+            .transpose()?;
         match self {
             Self::Sqlite {
                 pool,
                 installation_id,
             } => {
                 let mut transaction = pool.begin().await?;
+                if let Some(commit) = &commit {
+                    commit
+                        .claim
+                        .reserve_sqlite(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 insert_template_sqlite(&mut transaction, installation_id.as_str(), &template, now)
                     .await?;
                 super::node_pool_store::sync_template_placement_sqlite(
@@ -195,6 +227,11 @@ impl Database {
                     &template.template.placement,
                 )
                 .await?;
+                if let Some(commit) = commit {
+                    commit
+                        .sqlite(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 transaction.commit().await?;
             }
             Self::Postgres {
@@ -202,6 +239,12 @@ impl Database {
                 installation_id,
             } => {
                 let mut transaction = pool.begin().await?;
+                if let Some(commit) = &commit {
+                    commit
+                        .claim
+                        .reserve_postgres(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 insert_template_postgres(
                     &mut transaction,
                     installation_id.as_str(),
@@ -216,6 +259,11 @@ impl Database {
                     &template.template.placement,
                 )
                 .await?;
+                if let Some(commit) = commit {
+                    commit
+                        .postgres(&mut transaction, installation_id.as_str())
+                        .await?;
+                }
                 transaction.commit().await?;
             }
         }

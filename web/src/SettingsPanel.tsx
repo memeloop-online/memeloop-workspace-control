@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { FormEvent } from "react";
 import {
   Body1,
@@ -116,11 +116,22 @@ export function SettingsPanel({
 }: Props) {
   const { t, locale, setLocale } = useI18n();
   const classes = useStyles();
-  const [profile, setProfile] = useState<UserProfile>({
+  const [savedProfile, setSavedProfile] = useState<UserProfile>({
     display_name: principal.display_name,
     avatar_url: principal.avatar_url ?? null,
   });
-  const [avatarDraft, setAvatarDraft] = useState(customAvatarUrl(principal.avatar_url));
+  const [draft, setDraft] = useState<Partial<UserProfile>>({});
+  const profileRevision = useRef(0);
+  const profile = { ...savedProfile, ...draft };
+  const avatarDraft = customAvatarUrl(profile.avatar_url);
+  const changes: Partial<UserProfile> = {};
+  if (profile.display_name.trim() !== savedProfile.display_name.trim()) {
+    changes.display_name = profile.display_name.trim();
+  }
+  if (avatarDraft !== customAvatarUrl(savedProfile.avatar_url)) {
+    changes.avatar_url = avatarDraft || null;
+  }
+  const canSave = Object.keys(changes).length > 0 && changes.display_name !== "";
   const [saving, setSaving] = useState(false);
   const [profileSaved, setProfileSaved] = useState(false);
   const [category, setCategory] = useState<SettingsCategory | "all">("all");
@@ -134,18 +145,17 @@ export function SettingsPanel({
   };
 
   useEffect(() => {
-    let active = true;
+    const revision = ++profileRevision.current;
     void api.profile()
       .then((nextProfile) => {
-        if (!active) return;
-        setProfile(nextProfile);
-        setAvatarDraft(customAvatarUrl(nextProfile.avatar_url));
+        if (revision !== profileRevision.current) return;
+        setSavedProfile(nextProfile);
         onProfileChanged(nextProfile);
       })
       .catch((error) => {
-        if (active) onError(message(error, t("requestFailed")));
+        if (revision === profileRevision.current) onError(message(error, t("requestFailed")));
       });
-    return () => { active = false; };
+    return () => { ++profileRevision.current; };
     // Profile loading is scoped to this API client. The shell callback is
     // intentionally excluded so parent renders do not repeat the request.
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -153,15 +163,22 @@ export function SettingsPanel({
 
   async function saveProfile(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (!canSave) return;
     setSaving(true);
     setProfileSaved(false);
+    const revision = profileRevision.current;
     try {
-      const saved = await api.updateProfile({
-        display_name: profile.display_name.trim(),
-        avatar_url: avatarDraft || null,
+      const saved = await api.updateProfile(changes);
+      if (revision !== profileRevision.current) return;
+      ++profileRevision.current;
+      setSavedProfile(saved);
+      // Keep edits made while the request was in flight, not the submitted snapshot.
+      setDraft((current) => {
+        const next = { ...current };
+        if (current.display_name === draft.display_name) delete next.display_name;
+        if (current.avatar_url === draft.avatar_url) delete next.avatar_url;
+        return next;
       });
-      setProfile(saved);
-      setAvatarDraft(customAvatarUrl(saved.avatar_url));
       onProfileChanged(saved);
       setProfileSaved(true);
     } catch (error) {
@@ -186,16 +203,16 @@ export function SettingsPanel({
           principal={principal}
           profile={profile}
           profileSaved={profileSaved}
+          canSave={canSave}
           fields={fieldsFor("profile")}
           saving={saving}
           onAvatarChange={(value) => {
             setProfileSaved(false);
-            setAvatarDraft(value ?? "");
-            setProfile((current) => ({ ...current, avatar_url: value }));
+            setDraft((current) => ({ ...current, avatar_url: value || null }));
           }}
           onDisplayNameChange={(displayName) => {
             setProfileSaved(false);
-            setProfile((current) => ({ ...current, display_name: displayName }));
+            setDraft((current) => ({ ...current, display_name: displayName }));
           }}
           onSave={(event) => void saveProfile(event)}
         /></section>}
@@ -241,6 +258,7 @@ interface ProfileCardProps {
   principal: Principal;
   profile: UserProfile;
   profileSaved: boolean;
+  canSave: boolean;
   fields: readonly SettingsField[];
   saving: boolean;
   onAvatarChange: (value: string | null) => void;
@@ -255,6 +273,7 @@ function ProfileCard({
   principal,
   profile,
   profileSaved,
+  canSave,
   fields,
   saving,
   onAvatarChange,
@@ -272,10 +291,10 @@ function ProfileCard({
     <form className={classes.form} onSubmit={onSave}>
       {fields.map((field) => <SchemaField key={field.key} definition={field} value={field.key === "avatar_url" ? avatarDraft : profile.display_name} onChange={field.key === "avatar_url" ? onAvatarChange : onDisplayNameChange} avatar={{ principal, displayName: profile.display_name, disabled: saving }} />)}
       <div className={classes.actions}>
-        <Button appearance="primary" type="submit" disabled={saving || !profile.display_name.trim()}>
+        <Button appearance="primary" type="submit" disabled={saving || !canSave}>
           {saving ? t("saving") : t("saveProfile")}
         </Button>
-        {profileSaved && <MessageBar className={classes.status} intent="success">
+        {profileSaved && !canSave && <MessageBar className={classes.status} intent="success">
           <MessageBarBody>{t("profileSaved")}</MessageBarBody>
         </MessageBar>}
       </div>

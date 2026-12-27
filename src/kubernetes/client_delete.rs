@@ -19,6 +19,27 @@ use crate::{workspace_runtime::WorkspaceResourceNames, workspaces::Workspace};
 use super::{DeleteProgress, KubernetesCoordinator, ReconcileError, ResourceBuilder};
 
 impl KubernetesCoordinator {
+    pub(crate) async fn scratch_claim_gone(
+        &self,
+        workspace: &Workspace,
+        name: &str,
+        uid: &str,
+    ) -> Result<bool, kube::Error> {
+        let claims = Api::<PersistentVolumeClaim>::namespaced(
+            self.client.clone(),
+            workspace.runtime.namespace(),
+        );
+        // A replacement is not the disk selected by the growth job.
+        Ok(match claims.get_opt(name).await? {
+            None => true,
+            Some(claim) => claim
+                .metadata
+                .uid
+                .as_deref()
+                .is_some_and(|current| current != uid),
+        })
+    }
+
     /// Starts deletion or confirms that Kubernetes has removed every owned workspace resource.
     /// The caller must only mark the database row deleted after receiving `Gone`.
     pub async fn delete_or_confirm(

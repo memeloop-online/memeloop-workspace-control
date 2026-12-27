@@ -74,6 +74,10 @@ test("Settings selects only the clicked user's API keys and manages their UI", {
         response = { body: { items: [{ id: organizationId, name: "Fixture Organization", created_at: 1_700_000_000 }], next_cursor: null } };
       } else if (method === "GET" && path === "/api/v1/me/profile") {
         response = { body: { display_name: "Fixture Admin", avatar_url: null } };
+      } else if (method === "POST" && path === "/api/v1/me/api-keys") {
+        const input = request.postDataJSON();
+        writes.push({ method, input });
+        response = { body: { ...apiKey("self-created", input.name, "fixture-self-token"), ...input } };
       } else if (method === "GET" && path === "/api/v1/me/api-keys") {
         response = { body: [] };
       } else if (method === "GET" && path === "/api/v1/organizations/organization-fixture/quota") {
@@ -229,8 +233,33 @@ test("Settings selects only the clicked user's API keys and manages their UI", {
     assert.equal(keyReadbacks.at(-1).userId, bobId);
     assert.deepEqual(keyReadbacks.at(-1).items.map((item) => item.id), ["bob-existing"]);
     await bobEditor.getByRole("button", { name: "Close" }).click();
+    const personal = page.getByTestId("settings-section-api-keys");
+    await personal.getByRole("button", { name: "Create API key" }).click();
+    await personal.getByRole("textbox", { name: "Key name" }).fill("Language test");
+    await personal.getByRole("checkbox", { name: "Only allow selected templates" }).check();
+    await personal.getByText("This key cannot use any templates.").waitFor();
+    await personal.getByRole("combobox", { name: "Templates" }).click();
+    await page.getByRole("menuitemcheckbox", { name: "Fixture template" }).click();
+    await page.keyboard.press("Escape");
+    await personal.getByRole("button", { name: "Remove template Fixture template" }).waitFor();
     await page.getByTestId("settings-section-appearance").getByRole("combobox", { name: "Language" }).click();
     await page.getByRole("option", { name: "简体中文" }).click();
+    await personal.getByRole("button", { name: "移除模板 Fixture template" }).waitFor();
+    await personal.getByRole("button", { name: "创建 API 密钥" }).last().click();
+    await personal.getByText("Language test", { exact: true }).waitFor();
+    assert.deepEqual(writes.at(-1).input.allowed_template_ids, [templateId]);
+    for (const [name, expected] of [["No grants", []], ["Unrestricted", null]]) {
+      const create = personal.getByRole("button", { name: "创建 API 密钥" });
+      await create.first().click();
+      await personal.getByRole("textbox", { name: "密钥名称" }).fill(name);
+      if (expected !== null) {
+        await personal.getByRole("checkbox", { name: "仅允许选定模板" }).check();
+        await personal.getByText("此密钥不允许使用任何模板。").waitFor();
+      }
+      await create.last().click();
+      await personal.getByText(name, { exact: true }).waitFor();
+      assert.deepEqual(writes.at(-1).input.allowed_template_ids, expected);
+    }
     const chineseSearch = page.getByTestId("settings-search");
     await chineseSearch.fill("头像");
     await page.getByTestId("settings-section-profile").waitFor();

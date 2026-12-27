@@ -8,7 +8,7 @@ use axum::{
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-use crate::storage::IdempotencyDecision;
+use crate::storage::{CreateRequest, IdempotencyDecision, StorageError};
 
 use super::{ApiError, AppState};
 
@@ -21,15 +21,45 @@ pub(super) async fn reserve(
     request_hash: &str,
     now: i64,
 ) -> Result<Option<Response>, ApiError> {
-    match state
-        .database
-        .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
-        .await?
-    {
+    decision_response(
+        state
+            .database
+            .begin_idempotency(scope, key, request_hash, now, now + IDEMPOTENCY_TTL_SECONDS)
+            .await?,
+    )
+}
+
+fn decision_response(decision: IdempotencyDecision) -> Result<Option<Response>, ApiError> {
+    match decision {
         IdempotencyDecision::Reserved => Ok(None),
         IdempotencyDecision::Replay(replay) => replay_response(replay).map(Some),
         IdempotencyDecision::Conflict => Err(ApiError::IdempotencyConflict),
         IdempotencyDecision::InProgress => Err(ApiError::IdempotencyInProgress),
+    }
+}
+
+impl CreateRequest<'_> {
+    pub(super) async fn replay(&self, state: &AppState) -> Result<Option<Response>, ApiError> {
+        match self.lookup(&state.database).await? {
+            Some(decision) => decision_response(decision),
+            None => Ok(None),
+        }
+    }
+
+    pub(super) async fn response<T>(
+        self,
+        state: &AppState,
+        result: Result<T, StorageError>,
+    ) -> Result<Response, ApiError> {
+        match result {
+            Ok(_) => json_response(StatusCode::CREATED, self.body),
+            // A concurrent writer committed between lookup and the transaction's claim.
+            Err(StorageError::IdempotencyReservationLost) => self
+                .replay(state)
+                .await?
+                .ok_or_else(|| StorageError::IdempotencyReservationLost.into()),
+            Err(error) => Err(error.into()),
+        }
     }
 }
 

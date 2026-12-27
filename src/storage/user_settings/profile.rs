@@ -2,7 +2,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sqlx::Row;
 use uuid::Uuid;
 
-use super::super::{Database, StorageError};
+use super::super::{Database, StorageError, identity::validate_display_name};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredUserProfile {
@@ -54,47 +54,57 @@ impl Database {
         display_name: &str,
         avatar_url: Option<&str>,
     ) -> Result<StoredUserProfile, StorageError> {
-        let (display_name, avatar_url) = validate_profile(display_name, avatar_url)?;
-        let rows = match self {
+        self.patch_user_profile(user_id, Some(display_name), Some(avatar_url))
+            .await
+    }
+
+    pub(crate) async fn patch_user_profile(
+        &self,
+        user_id: Uuid,
+        display_name: Option<&str>,
+        avatar_url: Option<Option<&str>>,
+    ) -> Result<StoredUserProfile, StorageError> {
+        let display_name = display_name.map(validate_display_name).transpose()?;
+        let change_avatar = avatar_url.is_some();
+        let avatar_url = avatar_url
+            .flatten()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(validate_avatar_data_url)
+            .transpose()?;
+        // Omitted fields retain their current value, including during concurrent edits.
+        const UPDATE: &str = "UPDATE users SET display_name = COALESCE($1, display_name), \
+            avatar_url = CASE WHEN $2 THEN $3 ELSE avatar_url END \
+            WHERE installation_id = $4 AND id = $5 AND disabled = 0 \
+            RETURNING display_name, avatar_url";
+        match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => {
-                sqlx::query(
-                    "UPDATE users SET display_name = ?1, avatar_url = ?2 WHERE installation_id = ?3 AND id = ?4 AND disabled = 0",
-                )
-                .bind(&display_name)
+            } => sqlx::query(UPDATE)
+                .bind(display_name)
+                .bind(change_avatar)
                 .bind(&avatar_url)
                 .bind(installation_id.as_str())
                 .bind(user_id.to_string())
-                .execute(pool)
+                .fetch_optional(pool)
                 .await?
-                .rows_affected()
-            }
+                .map(|row| decode_profile(&row, user_id)),
             Self::Postgres {
                 pool,
                 installation_id,
-            } => {
-                sqlx::query(
-                    "UPDATE users SET display_name = $1, avatar_url = $2 WHERE installation_id = $3 AND id = $4 AND disabled = 0",
-                )
-                .bind(&display_name)
+            } => sqlx::query(UPDATE)
+                .bind(display_name)
+                .bind(change_avatar)
                 .bind(&avatar_url)
                 .bind(installation_id.as_str())
                 .bind(user_id.to_string())
-                .execute(pool)
+                .fetch_optional(pool)
                 .await?
-                .rows_affected()
-            }
-        };
-        if rows != 1 {
-            return Err(StorageError::UserNotFound);
+                .map(|row| decode_profile(&row, user_id)),
         }
-        Ok(StoredUserProfile {
-            user_id,
-            display_name,
-            avatar_url,
-        })
+        .transpose()?
+        .ok_or(StorageError::UserNotFound)
     }
 }
 
@@ -108,25 +118,6 @@ where
         display_name: row.try_get("display_name")?,
         avatar_url: row.try_get("avatar_url")?,
     })
-}
-
-fn validate_profile(
-    display_name: &str,
-    avatar_url: Option<&str>,
-) -> Result<(String, Option<String>), StorageError> {
-    let display_name = display_name.trim();
-    if display_name.is_empty()
-        || display_name.chars().count() > 80
-        || display_name.chars().any(char::is_control)
-    {
-        return Err(StorageError::InvalidUserProfile);
-    }
-    let avatar_url = avatar_url
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(validate_avatar_data_url)
-        .transpose()?;
-    Ok((display_name.to_owned(), avatar_url))
 }
 
 const MAX_AVATAR_BYTES: usize = 512 * 1024;

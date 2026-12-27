@@ -92,7 +92,7 @@ export class ApiClient {
     return this.request("/api/v1/me/profile");
   }
 
-  updateProfile(profile: UserProfile): Promise<UserProfile> {
+  updateProfile(profile: Partial<UserProfile>): Promise<UserProfile> {
     return this.request("/api/v1/me/profile", {
       method: "PUT", body: JSON.stringify(profile),
     });
@@ -126,6 +126,17 @@ export class ApiClient {
 
   organizationsPage(options: PageOptions = {}): Promise<OrganizationPage> {
     return this.request(`/api/v1/organizations?${queryString(options)}`);
+  }
+
+  async allOrganizations(): Promise<Organization[]> {
+    const items: Organization[] = [];
+    let cursor: string | undefined;
+    do {
+      const page = await this.organizationsPage({ limit: 200, cursor });
+      items.push(...page.items);
+      cursor = page.next_cursor ?? undefined;
+    } while (cursor);
+    return items;
   }
 
   createOrganization(name: string): Promise<Organization> {

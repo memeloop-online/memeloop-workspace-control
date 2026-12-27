@@ -58,6 +58,42 @@ async function openSettings(t, reads) {
   return { page, quota: page.getByTestId("settings-section-quota"), writes };
 }
 
+test("organization selection and creation follow every server cursor", async (t) => {
+  const teams = Array.from({ length: 201 }, (_, i) => ({
+    id: i === 0 ? "team" : `team-${i + 1}`, name: `Team ${i + 1}`,
+  }));
+  const { page } = await openSettings(t, {
+    "/organizations/team-51/quota": resources,
+    "/organizations/team-201/quota": resources,
+    "/organizations/new/quota": resources,
+    "/organizations": (route) => {
+      const request = route.request();
+      if (request.method() === "POST") {
+        const created = { id: "new", name: request.postDataJSON().name };
+        teams.push(created);
+        return route.fulfill({ json: created });
+      }
+      const cursor = new URL(request.url()).searchParams.get("cursor");
+      const offset = cursor === null ? 0 : Number(cursor.split(":")[1]);
+      const items = teams.slice(offset, offset + 50);
+      const next = offset + items.length;
+      return route.fulfill({ json: { items, next_cursor: next < teams.length ? `after:${next}` : null } });
+    },
+  });
+  const picker = page.getByTestId("settings-section-organization").getByRole("combobox");
+  const management = page.getByTestId("settings-section-organization-management");
+  for (const name of ["Team 51", "Team 201"]) {
+    await picker.click();
+    await page.getByRole("option", { name, exact: true }).click();
+    await management.getByText(name, { exact: true }).waitFor();
+  }
+  await management.getByLabel("New organization name").fill("New team");
+  await management.getByRole("button", { name: "Create organization" }).click();
+  await management.getByText("New team", { exact: true }).waitFor();
+  await picker.click();
+  await page.getByRole("option", { name: "New team", selected: true }).waitFor();
+});
+
 test("a failed webhook read leaves quota editable and a settings refresh preserves the draft", async (t) => {
   let refreshed = false;
   const hook = "https://example.com/refreshed";

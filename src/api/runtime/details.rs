@@ -20,6 +20,19 @@ pub(super) struct WorkspaceRuntimeDetails {
     pub(super) scheduling_events: Vec<PodEvent>,
 }
 
+// Match the other runtime metric samplers' three-second budget per read.
+pub(super) async fn optional_pvc_read<T>(
+    read: impl std::future::Future<Output = Result<T, kube::Error>>,
+) -> Option<T> {
+    match tokio::time::timeout(std::time::Duration::from_secs(3), read).await {
+        Ok(Ok(value)) => Some(value),
+        _ => {
+            tracing::debug!("runtime PVC telemetry read failed or timed out");
+            None
+        }
+    }
+}
+
 pub(super) async fn fetch_workspace_runtime_details(
     client: &Client,
     namespace: &str,
@@ -32,24 +45,18 @@ pub(super) async fn fetch_workspace_runtime_details(
     let pods_api = Api::<Pod>::namespaced(client.clone(), namespace);
     let params = ListParams::default().labels(selector);
     let storage = async {
-        let claims = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace)
-            .list(&params)
-            .await
-            .map_err(ApiError::Kubernetes)?
-            .items;
-        let bound_home = match workspace.home_volume_binding.as_ref() {
-            Some(binding) => Some(bound_home_identity(client, &claims, binding).await?),
-            None => None,
+        let pvcs = Api::<PersistentVolumeClaim>::namespaced(client.clone(), namespace);
+        let Some(list) = optional_pvc_read(pvcs.list(&params)).await else {
+            return WorkspaceStoragePvcIdentities::default();
         };
-        let mut identities = listed_storage_pvc_identities(&claims, workspace, installation_id);
-        if let Some(identity) = bound_home {
-            identities.persistent = identity;
+        let mut identities = listed_storage_pvc_identities(&list.items, workspace, installation_id);
+        if let Some(binding) = &workspace.home_volume_binding {
+            identities.persistent = bound_home_identity(client, &list.items, binding).await;
         }
-        Ok::<_, ApiError>(identities)
+        identities
     };
     let (pod_list, storage_pvcs) = tokio::join!(pods_api.list(&params), storage);
     let pod_list = pod_list.map_err(ApiError::Kubernetes)?;
-    let storage_pvcs = storage_pvcs?;
     let pods = if show_runtime {
         pod_list
             .items
@@ -101,23 +108,16 @@ pub(super) async fn bound_home_identity(
     client: &Client,
     claims: &[PersistentVolumeClaim],
     binding: &crate::workspaces::WorkspaceHomeVolumeBinding,
-) -> Result<Option<StorageIdentity>, ApiError> {
+) -> Option<StorageIdentity> {
     if let Some(claim) = claims.iter().find(|claim| {
         claim.metadata.namespace.as_deref() == Some(binding.namespace.as_str())
             && claim.metadata.name.as_deref() == Some(binding.claim_name.as_str())
     }) {
-        return Ok(listed_bound_claim_identity(
-            std::slice::from_ref(claim),
-            binding,
-        ));
+        return listed_bound_claim_identity(std::slice::from_ref(claim), binding);
     }
-    let claim = Api::<PersistentVolumeClaim>::namespaced(client.clone(), &binding.namespace)
-        .get_opt(&binding.claim_name)
-        .await
-        .map_err(ApiError::Kubernetes)?;
-    Ok(claim
-        .as_ref()
-        .and_then(|claim| listed_bound_claim_identity(std::slice::from_ref(claim), binding)))
+    let pvcs = Api::<PersistentVolumeClaim>::namespaced(client.clone(), &binding.namespace);
+    let claim = optional_pvc_read(pvcs.get_opt(&binding.claim_name)).await??;
+    listed_bound_claim_identity(std::slice::from_ref(&claim), binding)
 }
 
 pub(super) fn listed_bound_claim_identity(
@@ -199,10 +199,9 @@ mod tests {
     use super::*;
     use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
 
-    #[tokio::test]
-    async fn runtime_details_read_independently_and_resolve_an_adopted_home() {
+    fn adopted_workspace() -> Workspace {
         let id = Uuid::now_v7();
-        let workspace = Workspace {
+        Workspace {
             id,
             short_id: crate::workspace_runtime::workspace_short_id_for(id),
             organization_id: Uuid::now_v7(),
@@ -233,7 +232,124 @@ mod tests {
             generation: 1,
             created_at: 1,
             updated_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn pvc_failures_preserve_process_target_and_unrelated_storage() {
+        let mut workspace = adopted_workspace();
+        workspace.template.storage_policy.temporary_storage_gib = 10;
+        let mut other = adopted_workspace();
+        other.home_volume_binding = None;
+        let pods = serde_json::json!({
+            "apiVersion":"v1", "kind":"PodList", "metadata":{}, "items":[{
+                "metadata":{"name":format!("w-{}-0", workspace.short_id), "uid":"pod-uid",
+                    "labels":{(WORKSPACE_ID_LABEL):workspace.id}},
+                "spec":{"containers":[{"name":"workspace"}]},
+                "status":{"phase":"Running","containerStatuses":[{
+                    "name":"workspace","ready":true,"containerID":"containerd://live",
+                    "image":"dev","imageID":"dev","restartCount":0
+                }]}
+            }]
+        });
+        let claim = |id: Uuid, name: &str, role: &str| {
+            serde_json::json!({"metadata":{
+                "namespace":"workspaces","name":name,"labels":{
+                    (WORKSPACE_ID_LABEL):id,(STORAGE_ROLE_LABEL):role,
+                    (OWNER_INSTALLATION_LABEL):"test"
+                }
+            }})
         };
+        let claims = serde_json::json!({
+            "apiVersion":"v1", "kind":"PersistentVolumeClaimList", "metadata":{}, "items":[
+                claim(workspace.id,"retained-home",STORAGE_ROLE_HOME),
+                claim(workspace.id,"scratch",STORAGE_ROLE_TEMPORARY),
+                claim(other.id,"other-home",STORAGE_ROLE_HOME)
+            ]
+        });
+        for list_failed in [true, false] {
+            let rows = pods.clone();
+            let volumes = claims.clone();
+            let service = tower::service_fn(
+                move |request: axum::http::Request<kube::client::Body>| {
+                    let path = request.uri().path();
+                    let (status, body) = if path.ends_with("/pods") {
+                        (200_u16, rows.clone())
+                    } else if path.ends_with("/persistentvolumeclaims") && !list_failed {
+                        (200, volumes.clone())
+                    } else {
+                        assert!(path.ends_with(if list_failed {
+                            "/persistentvolumeclaims"
+                        } else {
+                            "/adopted-home"
+                        }));
+                        (
+                            403,
+                            serde_json::json!({"kind":"Status","status":"Failure","code":403,"reason":"Forbidden","message":"denied"}),
+                        )
+                    };
+                    async move {
+                        axum::http::Response::builder()
+                            .status(status)
+                            .body(axum::body::Body::from(body.to_string()))
+                    }
+                },
+            );
+            let client = Client::new(service, "default");
+            let details = fetch_workspace_runtime_details(
+                &client,
+                "workspaces",
+                "test",
+                &workspace,
+                true,
+                "test",
+                &[],
+            )
+            .await
+            .unwrap();
+            assert_eq!(details.running_pod_uid.as_deref(), Some("pod-uid"));
+            assert!(details.process_container.is_some());
+            assert!(details.storage_pvcs.persistent.is_none());
+            assert_eq!(details.storage_pvcs.temporary.is_some(), !list_failed);
+            let batch = fetch_kubernetes_runtime(
+                &crate::observability::Observability::default(),
+                client,
+                "test",
+                &[workspace.clone(), other.clone()],
+                None,
+            )
+            .await
+            .unwrap();
+            if !list_failed {
+                assert!(batch.storage_pvcs[&workspace.id].persistent.is_none());
+                assert!(batch.storage_pvcs[&workspace.id].temporary.is_some());
+                assert!(batch.storage_pvcs[&other.id].persistent.is_some());
+            }
+            let cache = storage_metrics::StorageMetricsCache::new(true);
+            let entries = build_runtime_entries(
+                vec![workspace.clone(), other.clone()],
+                batch,
+                &cache.snapshot(),
+                unix_timestamp(),
+                BTreeMap::new(),
+                None,
+            );
+            assert_eq!(entries.len(), 2);
+            assert_eq!(entries[0].runtime.pods.len(), 1);
+            let storage = &entries[0].runtime.persistent_storage;
+            assert!(matches!(
+                storage.coverage,
+                StorageTelemetryCoverage::Unavailable
+            ));
+            assert!(storage.used_bytes.is_none() && storage.used_percent.is_none());
+            assert!(storage.capacity_bytes.is_none() && storage.available_bytes.is_none());
+            assert!(storage.configured_bytes > 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn runtime_details_read_independently_and_resolve_an_adopted_home() {
+        let workspace = adopted_workspace();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         let paths = Arc::new(std::sync::Mutex::new(Vec::new()));
         let service = tower::service_fn({
@@ -399,24 +515,17 @@ mod tests {
         });
         let client = Client::new(service, "default");
         let expected = StorageIdentity::from_claim(&claim);
-        assert_eq!(
-            bound_home_identity(&client, &[], &binding).await.unwrap(),
-            expected
-        );
+        assert_eq!(bound_home_identity(&client, &[], &binding).await, expected);
         assert_eq!(requests.lock().unwrap().len(), 1);
         assert_eq!(
-            bound_home_identity(&client, std::slice::from_ref(&claim), &binding)
-                .await
-                .unwrap(),
+            bound_home_identity(&client, std::slice::from_ref(&claim), &binding).await,
             expected
         );
         assert_eq!(requests.lock().unwrap().len(), 1);
         let mut replaced = claim;
         replaced.metadata.uid = Some("replacement-uid".into());
         assert_eq!(
-            bound_home_identity(&client, &[replaced], &binding)
-                .await
-                .unwrap(),
+            bound_home_identity(&client, &[replaced], &binding).await,
             None
         );
         assert_eq!(requests.lock().unwrap().len(), 1);

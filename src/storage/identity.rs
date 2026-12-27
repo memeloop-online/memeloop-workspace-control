@@ -149,6 +149,14 @@ impl Database {
         &self,
         command: InitialUserCommand<'_>,
     ) -> Result<Principal, StorageError> {
+        self.insert_initial_user(command, None).await
+    }
+
+    pub(crate) async fn insert_initial_user(
+        &self,
+        command: InitialUserCommand<'_>,
+        request: Option<&mut super::CreateRequest<'_>>,
+    ) -> Result<Principal, StorageError> {
         if command
             .membership
             .is_some_and(|(_, role)| role == Role::SystemAdmin)
@@ -157,8 +165,8 @@ impl Database {
         }
         let scopes =
             validate_api_key_policy(command.scopes, Some(command.expires_at), command.now)?;
-        self.create_user_with_key(UserWithKeyCommand {
-            display_name: command.display_name,
+        let command = UserWithKeyCommand {
+            display_name: validate_display_name(command.display_name)?,
             token: command.token,
             system_admin: command.system_admin,
             initial_key: ApiKeySummary {
@@ -174,17 +182,29 @@ impl Database {
             },
             membership: command.membership,
             now: command.now,
-        })
-        .await
-    }
-
-    async fn create_user_with_key(
-        &self,
-        command: UserWithKeyCommand<'_>,
-    ) -> Result<Principal, StorageError> {
+        };
         validate_token(command.token)?;
         let user_id = Uuid::now_v7();
         let token_hash = hash_token(command.token);
+        let commit = request
+            .map(|request| {
+                let summary = super::UserSummary {
+                    id: user_id,
+                    display_name: command.display_name.to_owned(),
+                    system_admin: command.system_admin,
+                    disabled: false,
+                    created_at: command.now,
+                    membership_role: Some(command.membership.map(|(_, role)| role)),
+                };
+                request.prepare(
+                    &summary,
+                    None,
+                    None,
+                    "user.create",
+                    serde_json::json!({"user_id": user_id, "system_admin": command.system_admin}),
+                )
+            })
+            .transpose()?;
         match self {
             Self::Sqlite {
                 pool,
@@ -196,6 +216,7 @@ impl Database {
                     user_id,
                     &token_hash,
                     &command,
+                    commit,
                 )
                 .await?
             }
@@ -209,6 +230,7 @@ impl Database {
                     user_id,
                     &token_hash,
                     &command,
+                    commit,
                 )
                 .await?
             }
@@ -339,6 +361,14 @@ fn decode_allowed_template_ids(value: Option<String>) -> Result<Option<Vec<Uuid>
 
 pub(super) fn hash_token(token: &str) -> String {
     format!("{:x}", Sha256::digest(token.as_bytes()))
+}
+
+pub(super) fn validate_display_name(value: &str) -> Result<&str, StorageError> {
+    let name = value.trim();
+    if name.is_empty() || name.chars().count() > 120 || name.chars().any(char::is_control) {
+        return Err(StorageError::InvalidUserProfile);
+    }
+    Ok(name)
 }
 
 fn validate_token(token: &str) -> Result<(), StorageError> {

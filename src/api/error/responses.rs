@@ -442,7 +442,7 @@ fn identity_storage_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::InvalidUserProfile => response(
             StatusCode::BAD_REQUEST,
             "invalid_user_profile",
-            "display name must be 1-80 characters and custom avatars must be uploaded PNG, JPEG, or WebP images",
+            "display name must be 1-120 characters without control characters and custom avatars must be uploaded PNG, JPEG, or WebP images",
         ),
         StorageError::InvalidApiKey => response(
             StatusCode::BAD_REQUEST,
