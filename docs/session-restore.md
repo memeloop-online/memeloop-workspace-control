@@ -8,7 +8,7 @@ Keep Codex and other writers idle during import and rollback. The tool locks
 out other imports, not the desktop or unrelated filesystem writers.
 
 The updated base workspace image includes this tool. Existing images pinned to
-an older base can use [the same standalone script](../images/workspace-base/mwc-session-restore)
+an older base can use [the same standalone script](https://github.com/memeloop-online/memeloop-workspace-control/blob/main/images/workspace-base/mwc-session-restore)
 with Python 3.11 or later. Opening a recovered thread requires a separate
 Codex CLI installation. Only canonical rollout filenames are considered;
 backup suffixes such as `.jsonl.bak` are ignored.
