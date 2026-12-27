@@ -123,6 +123,32 @@ prepare_recovery_fixture
 test ! -L /workspace/recovery-file
 test "$(stat -c %a /workspace/recovery-file)" = 640
 
+# A real directory is not a file target. Repeated sync must leave no temporary
+# copies in the directory or its parent, and must keep SSH working.
+rm /workspace/recovery-file
+mkdir /workspace/recovery-file
+printf '%s\n' keep > /workspace/recovery-file/marker
+for _ in 1 2; do
+    prepare_recovery_fixture
+    test -e /run/mwc-ssh/injection-failed
+    grep -q '文件注入未能完全更新' /run/mwc-ssh/storage-banner
+    test "$(cat /workspace/recovery-file/marker)" = keep
+    test -z "$(find /workspace -maxdepth 2 -name '.mwc-injection.*' -print -quit)"
+    cmp /tmp/expected-authorized-keys /run/mwc-ssh/authorized_keys
+done
+
+# A final symlink to a directory is replaced just like a symlink to a file.
+# The referenced directory and its contents are not injection destinations.
+mv /workspace/recovery-file /workspace/recovery-directory
+ln -s /workspace/recovery-directory /workspace/recovery-file
+prepare_recovery_fixture
+test ! -e /run/mwc-ssh/injection-failed
+test ! -L /workspace/recovery-file
+test -f /workspace/recovery-file
+cmp "$injection_config/recovery-file" /workspace/recovery-file
+test "$(cat /workspace/recovery-directory/marker)" = keep
+test -z "$(find /workspace/recovery-directory -mindepth 1 ! -name marker -print -quit)"
+
 # A regular file in place of a parent directory forces a persistent injection failure.
 printf '%s\n' keep > /workspace/blocked-parent
 printf '%s\n' new > "$injection_config/recovery-file"

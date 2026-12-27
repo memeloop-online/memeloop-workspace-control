@@ -11,6 +11,7 @@ struct DeleteMock {
     requests: Mutex<Vec<(Method, String, Value)>>,
     replace_before_delete: Mutex<Option<String>>,
     update_before_delete: Mutex<Option<String>>,
+    remove_before_delete: Mutex<Option<String>>,
 }
 
 impl DeleteMock {
@@ -85,6 +86,9 @@ impl DeleteMock {
             if self.update_before_delete.lock().unwrap().take().as_ref() == Some(&path) {
                 objects.get_mut(&path).unwrap()["metadata"]["resourceVersion"] =
                     json!("new-version");
+            }
+            if self.remove_before_delete.lock().unwrap().take().as_ref() == Some(&path) {
+                objects.remove(&path);
             }
             let Some(existing) = objects.get(&path) else {
                 return not_found();
@@ -445,6 +449,67 @@ async fn terminating_inputs_still_block_home_and_foreign_inputs_are_never_delete
         }
         assert!(mock.exists(&first));
         assert!(mock.exists(&home));
+    }
+}
+
+#[tokio::test]
+async fn restart_deletes_only_the_observed_stale_pod_without_waiting_for_rollout() {
+    for scenario in [
+        "stale",
+        "replaced",
+        "updated",
+        "gone",
+        "current",
+        "newer",
+        "terminating",
+        "missing-uid",
+        "missing-version",
+    ] {
+        let (_, _, mock, coordinator) = setup();
+        let (mut workspace, _, mut pod) = ready_pod_fixture();
+        workspace.state = WorkspaceState::Restarting;
+        let name = pod["metadata"]["name"].as_str().unwrap().to_owned();
+        let path = format!("{}/{}", core("pods"), name);
+        pod["metadata"]["resourceVersion"] = json!("pod-rv");
+        if scenario != "current" {
+            workspace.generation += 1;
+        }
+        match scenario {
+            "newer" => {
+                pod["metadata"]["annotations"]["workspace.memeloop.dev/generation"] =
+                    json!((workspace.generation + 1).to_string());
+            }
+            "replaced" => *mock.replace_before_delete.lock().unwrap() = Some(path.clone()),
+            "updated" => *mock.update_before_delete.lock().unwrap() = Some(path.clone()),
+            "gone" => *mock.remove_before_delete.lock().unwrap() = Some(path.clone()),
+            "terminating" => pod["metadata"]["deletionTimestamp"] = json!("2026-10-21T00:00:00Z"),
+            "missing-uid" => pod["metadata"]["uid"] = Value::Null,
+            "missing-version" => pod["metadata"]["resourceVersion"] = Value::Null,
+            _ => {}
+        }
+        mock.objects.lock().unwrap().insert(path.clone(), pod);
+        coordinator
+            .delete_stale_restart_pod(&workspace, &name)
+            .await
+            .unwrap();
+
+        let retained = !matches!(scenario, "stale" | "gone");
+        assert_eq!(mock.exists(&path), retained, "{scenario}");
+        let requests = mock.requests.lock().unwrap();
+        assert_eq!(requests[0].0, Method::GET);
+        if matches!(scenario, "stale" | "replaced" | "updated" | "gone") {
+            assert_eq!(requests.len(), 2, "{scenario}");
+            let (method, target, options) = &requests[1];
+            assert_eq!(method, Method::DELETE);
+            assert_eq!(target, &path);
+            assert_eq!(
+                options["preconditions"],
+                json!({"uid":"current-pod-uid","resourceVersion":"pod-rv"})
+            );
+            assert!(options.get("gracePeriodSeconds").is_none());
+        } else {
+            assert_eq!(requests.len(), 1, "{scenario}");
+        }
     }
 }
 

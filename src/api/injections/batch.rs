@@ -3,7 +3,7 @@ use std::{collections::BTreeSet, sync::Arc};
 use axum::{
     Json,
     extract::{Path, State},
-    http::{HeaderMap, StatusCode},
+    http::HeaderMap,
     response::Response,
 };
 use serde::{Deserialize, Serialize};
@@ -11,19 +11,11 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use crate::{
-    api::{
-        ApiError, AppState,
-        auth::principal,
-        idempotency::{
-            IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, replay_response, unix_timestamp,
-        },
-    },
-    auth::Permission,
-    injections::{InjectionScope, validate_injection_key},
-    storage::{IdempotencyCompletion, IdempotencyDecision, StorageError},
+    api::{ApiError, AppState},
+    injections::validate_injection_key,
 };
 
-use super::{abandon, authorize, no_content_response, parse_scope};
+use super::deletion::{DeleteKeys, delete_keys};
 
 const MAX_BATCH_KEYS: usize = 100;
 
@@ -56,65 +48,7 @@ pub(in crate::api) async fn batch_delete(
     Json(request): Json<BatchDeleteRequest>,
 ) -> Result<Response, ApiError> {
     let keys = normalized_keys(request.keys)?;
-    let actor = principal(&state, &headers).await?;
-    let scope_ref = parse_scope(&scope, scope_id)?;
-    authorize(&state, &actor, scope_ref, true, false).await?;
-    let allow_locked = scope_ref.scope == InjectionScope::Organization
-        && actor.allows(Permission::ManageLockedInjections, scope_ref.scope_id);
-    let idempotency_key = idempotency_key(&headers)?;
-    let request_hash = hash(&(scope_ref, &keys))?;
-    let idempotency_scope = format!(
-        "{}:batch-delete-injections:{}:{}",
-        actor.user_id,
-        scope_ref.scope.as_str(),
-        scope_ref.scope_id
-    );
-    let now = unix_timestamp()?;
-    match state
-        .database
-        .begin_idempotency(
-            &idempotency_scope,
-            idempotency_key,
-            &request_hash,
-            now,
-            now + IDEMPOTENCY_TTL_SECONDS,
-        )
-        .await?
-    {
-        IdempotencyDecision::Replay(replay) => return replay_response(replay),
-        IdempotencyDecision::Conflict => return Err(ApiError::IdempotencyConflict),
-        IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
-        IdempotencyDecision::Reserved => {}
-    }
-    match state
-        .database
-        .delete_injections_and_enqueue_reconciles(
-            scope_ref,
-            &keys,
-            allow_locked,
-            actor.user_id,
-            now,
-            IdempotencyCompletion {
-                scope: &idempotency_scope,
-                key: idempotency_key,
-                request_hash: &request_hash,
-                status_code: StatusCode::NO_CONTENT.as_u16(),
-                response_json: "",
-            },
-        )
-        .await
-    {
-        Ok(_) => {}
-        Err(StorageError::InvalidInjectionLock) => {
-            abandon(&state, &idempotency_scope, idempotency_key, &request_hash).await?;
-            return Err(ApiError::Forbidden);
-        }
-        Err(error) => {
-            abandon(&state, &idempotency_scope, idempotency_key, &request_hash).await?;
-            return Err(error.into());
-        }
-    }
-    no_content_response()
+    delete_keys(&state, &headers, &scope, scope_id, DeleteKeys::Batch(keys)).await
 }
 
 fn normalized_keys(keys: Vec<String>) -> Result<Vec<String>, ApiError> {

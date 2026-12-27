@@ -138,6 +138,39 @@ impl KubernetesCoordinator {
         self.apply_desired(workspace, &desired, scratch_start).await
     }
 
+    pub(super) async fn delete_stale_restart_pod(
+        &self,
+        workspace: &Workspace,
+        name: &str,
+    ) -> Result<(), ReconcileError> {
+        use kube::api::{DeleteParams, Preconditions};
+
+        let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        let Some(pod) = pods.get_opt(name).await? else {
+            return Ok(());
+        };
+        self.builder
+            .verify_delete_ownership(&pod.metadata, workspace.id)?;
+        if pod.metadata.deletion_timestamp.is_some()
+            || !restart_generation_is_stale(&pod, workspace.generation)
+        {
+            return Ok(());
+        }
+        let (Some(uid), Some(version)) = (pod.metadata.uid, pod.metadata.resource_version) else {
+            return Ok(());
+        };
+        let params = DeleteParams::default().preconditions(Preconditions {
+            uid: Some(uid),
+            resource_version: Some(version),
+        });
+        match pods.delete(name, &params).await {
+            Ok(_) => Ok(()),
+            // The StatefulSet may already have replaced this ordinal. Let readiness observe it.
+            Err(kube::Error::Api(error)) if matches!(error.code, 404 | 409) => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub async fn has_observed_replicas(
         &self,
         workspace: &Workspace,
@@ -306,9 +339,11 @@ fn observed_workspace_generation(
     {
         return None;
     }
-    spec.template
-        .metadata
-        .as_ref()?
+    workspace_generation(spec.template.metadata.as_ref()?)
+}
+
+fn workspace_generation(metadata: &kube::api::ObjectMeta) -> Option<u64> {
+    metadata
         .annotations
         .as_ref()?
         .get("workspace.memeloop.dev/generation")?
@@ -333,7 +368,7 @@ fn current_workspace_pod(
     };
     pod.metadata.uid.is_some()
         && pod.metadata.deletion_timestamp.is_none()
-        && !restart_generation_is_stale(pod, generation)
+        && workspace_generation(&pod.metadata) == Some(generation)
         && pod
             .metadata
             .owner_references
@@ -488,11 +523,7 @@ pub(super) fn node_port_from_service(service: &Service) -> Option<u16> {
 }
 
 pub(super) fn restart_generation_is_stale(pod: &Pod, expected: u64) -> bool {
-    pod.metadata
-        .annotations
-        .as_ref()
-        .and_then(|annotations| annotations.get("workspace.memeloop.dev/generation"))
-        .is_none_or(|generation| generation != &expected.to_string())
+    workspace_generation(&pod.metadata).is_none_or(|generation| generation < expected)
 }
 
 async fn verify_existing<K>(

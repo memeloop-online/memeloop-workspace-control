@@ -49,21 +49,16 @@ web console, scoped API keys, and sandboxed WebAssembly plugins all build on.
 ## Quick start
 
 [Sign in, create a workspace, and run your agent](docs/quickstart.md).
+With OIDC enabled, use single sign-on for the console. API keys still
+authenticate API requests and can confirm account linking, but cannot
+sign you into the console directly.
 
-### Run locally
-
-```bash
-cargo run -- \
-  --installation-id demo \
-  --listen-address 127.0.0.1:8080 \
-  --database-url 'sqlite://data/control-plane.sqlite?mode=rwc' \
-  --instance-id local
-```
-
-For Kubernetes deployments, use the Helm chart in
-`deploy/helm/memeloop-workspace-control`. Encrypted injection and webhooks
-require `MWC_ENCRYPTION_KEY` and `MWC_INTERNAL_AUTH_TOKEN`, supplied from a
-Secret. See the [quick-start guide](docs/quickstart.md) for details.
+- **Local console:** [Use a release binary or build from source, initialize
+  SQLite and sign in as the first administrator](docs/quickstart.md#run-the-control-plane-locally).
+  Provisioning workspaces also requires Kubernetes.
+- **Kubernetes:** [Install the Helm chart and create the first administrator](deploy/helm/memeloop-workspace-control/README.md#install).
+  For an existing installation, [prepare a recovery point before upgrading](deploy/helm/memeloop-workspace-control/README.md#upgrade-and-recovery).
+  Rolling back the chart does not undo database migrations.
 
 ## Documentation
 

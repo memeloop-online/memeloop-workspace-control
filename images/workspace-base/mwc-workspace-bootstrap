@@ -219,8 +219,9 @@ sync_injected_file() {
     target_dir=$(dirname "$target")
     install -d -m 0750 -o "$owner" -g "$group" "$target_dir" || return 1
     temporary=$(mktemp "$target_dir/.mwc-injection.XXXXXX") || return 1
+    # Replace the final path entry (including a symlink), never move into a directory.
     if ! install -m "$numeric_mode" -o "$owner" -g "$group" "$source" "$temporary" \
-        || ! mv -f "$temporary" "$target"; then
+        || ! mv -fT -- "$temporary" "$target"; then
         rm -f "$temporary"
         return 1
     fi

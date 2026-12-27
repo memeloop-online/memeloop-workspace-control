@@ -661,6 +661,7 @@ mod coordinator_tests {
         assert!(restart_generation_is_stale(&pod(None), 2));
         assert!(restart_generation_is_stale(&pod(Some("1")), 2));
         assert!(!restart_generation_is_stale(&pod(Some("2")), 2));
+        assert!(!restart_generation_is_stale(&pod(Some("3")), 2));
     }
 
     #[tokio::test]

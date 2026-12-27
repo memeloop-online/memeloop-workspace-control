@@ -69,7 +69,10 @@ pub enum AdminCommand {
 pub enum DatabaseCommand {
     /// Apply all built-in schema migrations and verify the installation identity.
     Migrate,
-    /// Export an encrypted, installation-bound SQLite snapshot to a new file.
+    /// Export an installation-bound SQLite snapshot as unencrypted JSON. Retained API keys are plaintext.
+    ///
+    /// Protect the entire file. Injection values, webhook signing secrets and workspace SSH
+    /// private keys remain encrypted, but MWC_ENCRYPTION_KEY does not encrypt the snapshot.
     Export {
         #[arg(long)]
         output: PathBuf,
@@ -101,7 +104,10 @@ pub async fn execute_database(
         DatabaseCommand::Export { output } => {
             let snapshot = database.export_snapshot(unix_timestamp()?).await?;
             write_snapshot(&output, &snapshot)?;
-            println!("exported encrypted snapshot to {}", output.display());
+            println!(
+                "Exported unencrypted JSON snapshot to {}. Retained API keys are plaintext. Protect this file.",
+                output.display()
+            );
         }
         DatabaseCommand::Import { input } => {
             let snapshot = read_snapshot(&input)?;

@@ -20,8 +20,11 @@ The chart supports two database modes:
 
 ## Install
 
-Create the namespace and required Secrets through your preferred secret
-management workflow, then prepare a values file:
+For an existing installation, read [Upgrade and recovery](#upgrade-and-recovery)
+**before** running Helm. For a new installation, create the namespace and
+required Secrets through your secret manager. The default Secret entries are
+`encryption-key` (32 random bytes encoded as Base64) and `internal-auth-token`
+(a separate random token of at least 32 bytes). Prepare a values file:
 
 ```yaml
 installationId: example
@@ -59,6 +62,85 @@ helm upgrade --install memeloop-workspace-control \
 
 Use image digests in production. A configured digest takes precedence over its
 tag.
+
+### First administrator
+
+On a fresh database, create the administrator once. The chart starts the
+server, not `admin create-user`. Generate and save a high-entropy API key
+(for example, 32 random bytes encoded as hex) in your password manager.
+This Bash example passes it over stdin to the running control-plane container,
+which already has the database URL and, for SQLite, the mounted data volume.
+Use the actual `installationId` and a ready control-plane Pod from that
+installation. The names below match the SQLite example above.
+
+```bash
+read -rs -p 'Initial administrator API key: ' initial_key
+printf '\n'
+printf '%s\n' "$initial_key" | kubectl -n memeloop-workspace-control exec -i \
+  mwc-example-0 -c control-plane -- sh -ec '
+    IFS= read -r MWC_ADMIN_TOKEN
+    export MWC_ADMIN_TOKEN
+    exec memeloop-workspace-control --installation-id example \
+      admin create-user --display-name Administrator --system-admin
+  '
+unset initial_key
+```
+
+After the CLI confirms creation, sign in according to the installation:
+
+- **Without OIDC**, use the saved API key at the console. For local access,
+  run `kubectl -n memeloop-workspace-control port-forward svc/mwc-example 8080:8080`
+  and open `http://127.0.0.1:8080/`.
+- **With OIDC**, open `oidc.origin` and choose **Sign in with single sign-on**.
+  If the identity is not linked, choose **Link single sign-on**, confirm with
+  the saved administrator key, then sign in again with SSO. The key still
+  authenticates API requests, but cannot sign you into the console directly.
+
+Rotate the initial key before it expires (30 days by default). Create an
+organization before provisioning workspaces. Do not repeat bootstrap on upgrades.
+
+## Upgrade and recovery
+
+The control plane runs migrations **before** serving requests or executing
+admin and database commands. Even a failed startup can leave a newer schema.
+This revision accepts existing schemas 31–35 on SQLite and PostgreSQL and
+migrates 31–34 to 35. For SQLite 30 only, the
+[offline converter](../../../scripts/upgrade-runtime-events-v30-v31.ts)
+creates a separate v31 database with all controllers stopped. Verify the
+copy before switching; keep the original. It is not a PostgreSQL converter.
+
+1. **Before upgrading**, record the installation ID, chart, values and image
+   digests. Finish in-flight storage operations, pause writes and stop all
+   control-plane replicas, including background workers. Coordinate workspace
+   writes separately: stopping the controller does not freeze volume contents.
+2. **Establish a recovery point.** Take a consistent, restorable native database
+   backup (account for SQLite WAL), store the matching Secrets including
+   the original encryption key separately, and back up workspace volumes
+   and their bindings. A database backup does not contain workspace files.
+   [MWC snapshots](../../../docs/administration.md#database-snapshots) are
+   sensitive migration files, not a general downgrade mechanism. If an older
+   JSON export recorded `failed` jobs as `pending`, import cannot recover
+   their original status; re-export from the source database with the fixed
+   build on the same schema version, then import the new snapshot.
+   Rehearse restoration in isolation before using the new binary on the live database.
+3. **Upgrade** with the same installation ID and database using the Helm
+   command above. Check `/readyz`, administrator sign-in and representative
+   workspace bindings and files before reopening writes.
+4. **If reverting**, pause writes again, stop all controllers and preserve the
+   current state. Helm rollback does not downgrade the schema. Account for
+   writes since the backup first: restoring it can lose data or undo key
+   revocations. If the old release cannot read the current state, restore the
+   pre-upgrade database with its matching keys and reconcile the actual volumes
+   and bindings **before** starting the old controller. Restore the previous
+   chart, values and image digests,
+   repeat the checks above, then reopen writes.
+
+Moving **one workspace** back is a separate storage operation. For a
+[recoverable move](../../../docs/storage-shrink.md#failures-and-recovery),
+manual rollback is available only before cutover. After cutover, continue
+recovery on the destination to preserve new writes. To return to the original
+node, request a new move when eligible; do not reattach stale source volumes
+or restore the installation database for that purpose.
 
 ## Initial execution settings
 

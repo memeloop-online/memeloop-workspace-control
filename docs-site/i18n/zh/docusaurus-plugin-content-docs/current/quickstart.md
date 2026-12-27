@@ -11,9 +11,9 @@ sidebar_position: 2
 
 ## 登录控制台
 
-打开团队的 MWC 控制台，填入 API 密钥，点击 **登录** 或 **使用 API 密钥登录**。
-团队启用了统一登录时，也可以选择 **统一登录**。首次关联身份时，选择 **绑定统一登录**，用具有当前
-MWC 账号完整权限的有效 API 密钥确认。
+- **未启用 OIDC**：输入 API 密钥，点击 **登录**。
+- **已启用 OIDC**：点击 **统一登录**。如果提示身份尚未绑定，选择 **绑定统一登录**，
+  用具有该 MWC 账号完整权限的有效 API 密钥确认，再点击 **统一登录**。
 
 ![控制台登录方式](/img/screenshots/sign-in.png)
 
@@ -34,48 +34,66 @@ MWC 账号完整权限的有效 API 密钥确认。
 
 ### 本地运行控制面
 
-MWC 是单个 Rust 可执行文件。先创建数据库目录和首位系统管理员：
+**全新本地安装**任选一种方式获取可执行文件。使用 Linux amd64 发布包时，
+先核对校验和，再解压，在解压目录执行 `mwc=./bin/memeloop-workspace-control`。
+如果从源码构建，请准备 Node.js 24 和 Rust 1.98，在仓库根目录先构建控制台，再构建 Rust 程序：
+
+```bash
+(cd web && npm ci && npm run build)
+cargo build --locked --bin memeloop-workspace-control
+mwc=./target/debug/memeloop-workspace-control
+```
+
+用密码管理器生成并保存 API 密钥（例如将 32 个随机字节编码为十六进制）。
+在同一 Bash 会话中初始化 SQLite 并创建首位管理员，**只执行一次**。
+按提示粘贴密钥，输入不会回显：
 
 ```bash
 mkdir -p data
-export MWC_ADMIN_TOKEN="$(openssl rand -base64 32)"
-
-cargo run -- \
-  --installation-id demo \
-  --listen-address 127.0.0.1:8080 \
-  --database-url 'sqlite://data/control-plane.sqlite?mode=rwc' \
-  --instance-id local \
-  admin create-user --display-name Administrator --system-admin
+export MWC_INSTALLATION_ID=demo
+export MWC_DATABASE_URL='sqlite://data/control-plane.sqlite?mode=rwc'
+export MWC_LISTEN_ADDRESS=127.0.0.1:8080
+read -rs -p '初始管理员 API 密钥：' initial_key
+printf '\n'
+MWC_ADMIN_TOKEN="$initial_key" "$mwc" admin create-user --display-name Administrator --system-admin
+unset initial_key
 ```
 
-`MWC_ADMIN_TOKEN` 是首个 API 密钥。请将它保存到密码管理器。启用加密注入
-与签名 Webhook 时，先设置两个独立的随机值：
+命令行确认创建成功后，在同一目录、同一终端启动服务：
 
 ```bash
-export MWC_ENCRYPTION_KEY="$(openssl rand -base64 32)"
-export MWC_INTERNAL_AUTH_TOKEN="$(openssl rand -base64 32)"
+"$mwc" serve
 ```
 
-在同一终端使用相同的数据库和安装参数启动服务：
+本地示例未启用 OIDC，打开 `http://127.0.0.1:8080/`，用保存的 API 密钥登录。
+如果已启用 OIDC，请按上文的统一登录步骤操作，用保存的密钥确认绑定。
+密钥默认有效期为 30 天，请在到期前轮换。后续启动请沿用同一安装 ID 和数据库，不要重复创建管理员。
 
-```bash
-cargo run -- \
-  --installation-id demo \
-  --listen-address 127.0.0.1:8080 \
-  --database-url 'sqlite://data/control-plane.sqlite?mode=rwc' \
-  --instance-id local
-```
+### Kubernetes 安装与升级
 
-Web 控制台由同一监听器提供。在 Kubernetes 上的生产部署请使用仓库中的
-Helm Chart `deploy/helm/memeloop-workspace-control`，并从 Secret 注入加密
-密钥与内部鉴权令牌；Chart 会将这些值传入控制面。
+按所用版本的 [Helm 指南](https://github.com/memeloop-online/memeloop-workspace-control/blob/main/deploy/helm/memeloop-workspace-control/README.md)
+安装，并在部署所用的数据库中初始化首位管理员。升级前先停写、停控制面，配套备份
+数据库、密钥和工作区卷。即使服务未就绪，启动过程也可能已迁移数据库，单独回退
+Helm 版本不会撤销迁移。若旧版需要恢复到升级前的状态，先核对并处理恢复点之后的
+写入，避免丢失，再恢复配套备份。验证登录和数据后再开放写入。
+
+若旧版导出的 JSON 快照已将 `failed` 任务写成 `pending`，导入端无法还原原状态；
+请在数据库 schema 版本相同的前提下，用修复版从源库重新导出，再导入新快照。
+
+[单个工作区迁移](./storage-shrink.md)只有在切换前才能手动回滚。切换后应在目标卷
+继续恢复，满足迁移条件后再发起回迁。两者都不需要回退控制面版本。
 
 ### 启用统一登录
 
 在 Helm Chart 中设置 `oidc.origin`、`oidc.issuer`、`oidc.clientId` 和 `oidc.clientSecretName`。
 Secret 中的键默认为 `client-secret`，可用 `oidc.clientSecretKey` 修改。再在身份
 提供方的机密客户端中登记回调地址
-`<origin>/api/v1/auth/oidc/callback`，即可启用统一登录。
+`<origin>/api/v1/auth/oidc/callback`。
+
+登录时控制台会请求 `mwc-session` 作用域。身份提供方需在签名的 ID 令牌中返回
+`mwc_session_expires_at`（会话过期时间，UTC Unix 秒整数）和
+`mwc_session_browser_only`（是否仅在浏览器会话内保留 Cookie，布尔值）。
+启用统一登录后，API 请求仍可用 API 密钥鉴权，但不能用密钥直接登录控制台。
 
 ### 健康检查与 Kubernetes 访问
 
@@ -85,8 +103,10 @@ Secret 中的键默认为 `client-secret`，可用 `oidc.clientSecretKey` 修改
 - `GET /readyz` —— 数据库连通性检查。
 - `GET /api/v1/system/info` —— 版本与安装元数据。
 
-工作区调度还需要 Kubernetes 访问。通过有效的 kubeconfig 或服务账户运行
-进程，并设置：
+仅启动本地控制台不能调度工作区。启用 Kubernetes 时，通过密钥管理系统提供
+`MWC_ENCRYPTION_KEY`（32 个随机字节的 Base64 编码）和独立的
+`MWC_INTERNAL_AUTH_TOKEN`（至少 32 字节），重启时沿用原值。准备可用的
+kubeconfig 或服务账户，并在**启动服务前**设置：
 
 ```bash
 export MWC_KUBERNETES_ENABLED=true
@@ -97,12 +117,17 @@ export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 
 ### 通过 API 创建工作区
 
-将示例指向运行中的服务和已保存的首个 API 密钥：
+全新安装请先到 **设置 → 组织管理 → 创建组织**。另开一个 Bash 终端，用保存的
+密钥核对当前身份。下面的函数通过标准输入传递鉴权头：
 
 ```bash
-export BASE='http://127.0.0.1:8080'
-export API_KEY='<保存的 MWC_ADMIN_TOKEN 值>'
-curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
+BASE='http://127.0.0.1:8080'
+read -rs -p 'API 密钥：' api_key
+printf '\n'
+mwc_api() {
+  printf 'Authorization: Bearer %s\n' "$api_key" | curl -H @- "$@"
+}
+mwc_api "$BASE/api/v1/me"
 ```
 
 1. **放行镜像。** 工作区镜像默认拒绝（Image Contract v1）。系统管理员必须
@@ -119,11 +144,11 @@ curl "$BASE/api/v1/me" -H "Authorization: Bearer $API_KEY"
    export OWNER_ID='<user-id>'
    export TEMPLATE_ID='<template-id>'
 
-   curl -X POST "$BASE/api/v1/workspaces" \
-     -H "Authorization: Bearer $API_KEY" \
+   mwc_api -X POST "$BASE/api/v1/workspaces" \
      -H "Idempotency-Key: workspace-$(date +%s)" \
      -H 'Content-Type: application/json' \
      -d "{\"organization_id\":\"$ORG_ID\",\"owner_id\":\"$OWNER_ID\",\"name\":\"my-workspace\",\"template_id\":\"$TEMPLATE_ID\"}"
+   unset api_key
    ```
 
 5. **连接。** 工作区就绪后，通过 SSH、浏览器终端连接，或发布应用端口。
