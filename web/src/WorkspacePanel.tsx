@@ -47,7 +47,8 @@ export function WorkspacePanel(props: Props) {
   const [nodePoolsRetry, setNodePoolsRetry] = useState(0);
   const [location, setLocation] = useState<WorkspaceLocationChoice>({});
   const [resourceDraft, setResourceDraft] = useState<Record<keyof Resources, string> | null>(null);
-  const [storageTotalGiB, setStorageTotalGiB] = useState("");
+  // Creation uses one shared disk. Keep the displayed total and submitted value in the same draft.
+  const storageTotalGiB = resourceDraft?.disk_gib ?? "";
   const [useLonghorn, setUseLonghorn] = useState(false);
   const [organizationInjections, setOrganizationInjections] = useState<StoredInjection[]>([]);
   const [userInjections, setUserInjections] = useState<StoredInjection[]>([]);
@@ -60,13 +61,16 @@ export function WorkspacePanel(props: Props) {
   const [debouncedSearch, setDebouncedSearch] = useState("");
   const [sort, setSort] = useState<WorkspaceSort>("newest");
   const [items, setItems] = useState<WorkspaceResponse[]>([]);
-  const [quota, setQuota] = useState<QuotaResources | null>(null);
-  const [usageSummary, setUsageSummary] = useState<OrganizationUsageSummary | null>(null);
-  const [usageSummaryOrganization, setUsageSummaryOrganization] = useState<string | null>(null);
-  const [usageSummaryStale, setUsageSummaryStale] = useState(false);
+  const [stats, setStats] = useState<{
+    organizationId: string;
+    quota: QuotaResources | null;
+    summary: OrganizationUsageSummary | null;
+    stale: boolean;
+  } | null>(null);
+  const currentStats = stats?.organizationId === props.organizationId ? stats : null;
   const [nextCursor, setNextCursor] = useState<string | null>(null);
   const [history, setHistory] = useState<(string | null)[]>([null]);
-  const [page, setPage] = useState(1);
+  const page = history.length;
   const [loading, setLoading] = useState(false);
   const [loadedScope, setLoadedScope] = useState<string | null>(null);
   const [runtimeError, setRuntimeError] = useState<string | null>(null);
@@ -87,8 +91,6 @@ export function WorkspacePanel(props: Props) {
   const runtimeGeneration = useRef(0);
   const runtimeRequestActive = useRef(false);
   const runtimeRefreshRef = useRef<(() => Promise<void>) | null>(null);
-  const usageGeneration = useRef(0);
-  const usageRequestActive = useRef(false);
   const actionBusyRef = useRef(false);
   const createIdempotencyRef = useRef<{ fingerprint: string; key: string } | null>(null);
   const searchTerm = debouncedSearch.trim();
@@ -126,37 +128,44 @@ export function WorkspacePanel(props: Props) {
 
   useEffect(() => {
     cursorRef.current = null; nextCursorRef.current = null;
-    setItems([]); setNextCursor(null); setHistory([null]); setPage(1); setLoadedScope(null); setRuntimeError(null);
+    setItems([]); setNextCursor(null); setHistory([null]); setLoadedScope(null); setRuntimeError(null);
     void loadPage(null, "initial");
     return () => { ++generation.current; };
   }, [props.api, props.organizationId, searchTerm, searchState, sort]);
 
   useEffect(() => {
+    const { api, organizationId } = props;
     let active = true;
-    void props.api.quota(props.organizationId).then((value) => active && setQuota(value)).catch(() => active && setQuota(null));
-    return () => { active = false; };
-  }, [props.api, props.organizationId]);
-
-  useEffect(() => {
-    const requestGeneration = ++usageGeneration.current;
-    usageRequestActive.current = false;
-    setUsageSummary(null); setUsageSummaryOrganization(null); setUsageSummaryStale(false);
+    let reading = false;
+    // Quota is optional and fetched once; neither read waits for the other.
+    let quota: QuotaResources | null = null;
+    let summary: OrganizationUsageSummary | null = null;
+    let stale = false;
+    function publish() {
+      if (active) setStats({ organizationId, quota, summary, stale });
+    }
+    publish();
+    void api.quota(organizationId).catch(() => null).then((value) => {
+      quota = value;
+      publish();
+    });
     const refresh = async () => {
-      if (usageRequestActive.current || document.visibilityState !== "visible") return;
-      usageRequestActive.current = true;
+      if (reading || document.visibilityState !== "visible") return;
+      reading = true;
       try {
-        const value = await props.api.usageSummary(props.organizationId);
-        if (usageGeneration.current === requestGeneration) { setUsageSummary(value); setUsageSummaryOrganization(props.organizationId); setUsageSummaryStale(false); }
+        summary = await api.usageSummary(organizationId);
+        stale = false;
       } catch {
         // Keep the last organization observation visible; an absent metric remains unknown, never zero.
-        if (usageGeneration.current === requestGeneration) setUsageSummaryStale(true);
+        stale = true;
       } finally {
-        if (usageGeneration.current === requestGeneration) usageRequestActive.current = false;
+        reading = false;
+        publish();
       }
     };
     void refresh();
     const timer = window.setInterval(() => void refresh(), 30_000);
-    return () => { ++usageGeneration.current; window.clearInterval(timer); };
+    return () => { active = false; window.clearInterval(timer); };
   }, [props.api, props.organizationId]);
 
   useEffect(() => {
@@ -273,7 +282,6 @@ export function WorkspacePanel(props: Props) {
       || resources.disk_gib < 1
       || resources.gpu_count < 0
     )) return props.onError(t("workspaceResourcesInvalid"));
-    if (resources && (storageTotalGiB.trim() === "" || !Number.isSafeInteger(Number(storageTotalGiB)))) return props.onError(t("workspaceStorageTotalInvalid"));
     const command: CreateWorkspace = {
       organization_id: props.organizationId, owner_id: props.principal.user_id, name: trimmedName, template_id: templateId,
       ...location,
@@ -299,7 +307,7 @@ export function WorkspacePanel(props: Props) {
       // The user may have switched organization while the POST was in flight;
       // the form and list then belong to the new organization, so leave them alone.
       if (organizationRef.current !== command.organization_id) return;
-      setName(""); setTemplateId(""); setLocation({}); setResourceDraft(null); setStorageTotalGiB(""); setUseLonghorn(false); setShowCreate(false); setPendingCreate(null);
+      setName(""); setTemplateId(""); setLocation({}); setResourceDraft(null); setUseLonghorn(false); setShowCreate(false); setPendingCreate(null);
       // The confirmed POST already settles the submission; the page-one reload
       // runs detached so a slow list fetch never holds submitting open.
       if (navigationVersion.current === submittedAt) void showCreated(created);
@@ -322,7 +330,7 @@ export function WorkspacePanel(props: Props) {
     // A scope changed during the flight is left untouched: its own loading flow
     // already reflects whatever the user is looking at now.
     if (scopeRef.current !== scope) return;
-    if (sort === "newest" && debouncedSearch.trim() === "" && page === 1 && scopeIsCurrent && cursorRef.current === null) {
+    if (sort === "newest" && !searchTerm && page === 1 && scopeIsCurrent && cursorRef.current === null) {
       // Supersede any in-flight page poll so it cannot overwrite the insertion.
       ++generation.current; requestActive.current = null; setLoading(false);
       setItems((current) => [created, ...current.filter((item) => item.workspace.id !== created.workspace.id)]);
@@ -349,7 +357,6 @@ export function WorkspacePanel(props: Props) {
       disk_gib: String(resources.disk_gib + (template?.storage_policy.temporary_storage_gib ?? 0)),
       gpu_count: String(resources.gpu_count),
     } : null);
-    setStorageTotalGiB(template ? String(template.resources.disk_gib + template.storage_policy.temporary_storage_gib) : "");
   }
 
   function updateResource(key: keyof Resources, value: string) {
@@ -357,8 +364,7 @@ export function WorkspacePanel(props: Props) {
   }
 
   function updateStorageTotal(value: string) {
-    setStorageTotalGiB(value);
-    setResourceDraft((current) => current ? { ...current, disk_gib: value } : current);
+    updateResource("disk_gib", value);
   }
 
   // A settings save returns the authoritative workspace; swap it into the page
@@ -423,19 +429,19 @@ export function WorkspacePanel(props: Props) {
   }
 
   async function resetPage() {
-    if (await loadPage(null, "navigate")) { setHistory([null]); setPage(1); }
+    if (await loadPage(null, "navigate")) setHistory([null]);
   }
 
   async function nextPage() {
     const cursor = nextCursorRef.current;
     if (!cursor || loading || requestActive.current || !scopeIsCurrent) return;
-    if (await loadPage(cursor, "navigate")) { setHistory((current) => [...current, cursor]); setPage((current) => current + 1); }
+    if (await loadPage(cursor, "navigate")) setHistory((current) => [...current, cursor]);
   }
 
   async function previousPage() {
     if (page <= 1 || loading || requestActive.current || !scopeIsCurrent) return;
     const cursor = previousWorkspaceCursor(history, page);
-    if (await loadPage(cursor, "navigate")) { setHistory((current) => current.slice(0, -1)); setPage((current) => current - 1); }
+    if (await loadPage(cursor, "navigate")) setHistory((current) => current.slice(0, -1));
   }
 
   const affected = workspacesWithDiagnostics(workspaces, runtime);
@@ -451,7 +457,7 @@ export function WorkspacePanel(props: Props) {
         : "";
   const styles = useWorkspaceStyles();
   return <Page title={t("workspaces")} wide actions={canCreate ? <Button appearance="primary" icon={<AddRegular />} aria-expanded={showCreate} onClick={() => setShowCreate((current) => !current)}>{t("newWorkspace")}</Button> : undefined}>
-    <WorkspaceStats summary={usageSummaryOrganization === props.organizationId ? usageSummary : null} quota={quota} stale={usageSummaryStale} />
+    <WorkspaceStats summary={currentStats?.summary ?? null} quota={currentStats?.quota ?? null} stale={currentStats?.stale} />
     {canCreate && showCreate && <WorkspaceCreationForm name={name} templateId={templateId} templates={templates} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus} location={location} resourceDraft={resourceDraft} storageTotalGiB={storageTotalGiB} useLonghorn={useLonghorn} explicitInjectionRefs={explicitInjectionRefs} organizationInjections={creationReferences.organization} userInjections={creationReferences.user} organizationRefs={organizationRefs} userRefs={userRefs} submitting={submitting} onNameChange={setName} onTemplateChange={chooseTemplate} onLocationChange={setLocation} onNodePoolsRetry={retryNodePools} onResourceChange={updateResource} onStorageTotalChange={updateStorageTotal} onUseLonghornChange={setUseLonghorn} onReferenceModeChange={setReferenceMode} onOrganizationRefsChange={setOrganizationRefs} onUserRefsChange={setUserRefs} onSubmit={create} />}
     <div className={styles.filters}><Field className={styles.searchField} label={t("searchWorkspaces")}><Input type="search" contentBefore={<SearchRegular aria-hidden="true" />} contentAfter={search ? <Button appearance="transparent" size="small" icon={<DismissRegular aria-hidden="true" />} aria-label={t("clearSearch")} onClick={() => setSearch("")} /> : undefined} value={search} onChange={(_, data) => setSearch(data.value)} placeholder={t("searchWorkspacesHint")} /></Field><Field className={styles.sortField} label={t("sortWorkspaces")}><Dropdown value={sort === "newest" ? t("sortNewestFirst") : t("sortOldestFirst")} selectedOptions={[sort]} onOptionSelect={(_, data) => { if (data.optionValue === "newest" || data.optionValue === "oldest") setSort(data.optionValue); }}><Option value="newest" text={t("sortNewestFirst")}>{t("sortNewestFirst")}</Option><Option value="oldest" text={t("sortOldestFirst")}>{t("sortOldestFirst")}</Option></Dropdown></Field><div className={styles.pagination} role="group" aria-label={t("workspacePagination")}><Button icon={<ChevronLeftRegular />} aria-label={t("previousPage")} disabled={page <= 1 || loading} onClick={() => void previousPage()}>{t("previousPage")}</Button><Text className={styles.paginationStatus} role="status">{t("workspacePageStatus")} {page}</Text><Button icon={<ChevronRightRegular />} iconPosition="after" aria-label={t("nextPage")} disabled={!nextCursor || loading} onClick={() => void nextPage()}>{t("nextPage")}</Button></div></div>
     {runtimeError && workspaces.length > 0 && <MessageBar intent="warning"><MessageBarBody>{runtimeHasData ? t("runtimeDataStale", { message: runtimeError }) : t("runtimeDataUnavailable", { message: runtimeError })}</MessageBarBody><Button appearance="subtle" onClick={() => setRuntimeRetry((value) => value + 1)}>{t("retryRuntime")}</Button></MessageBar>}
@@ -463,7 +469,7 @@ export function WorkspacePanel(props: Props) {
     </MessageBar>}
     <div ref={listAnchorRef} className={styles.list} aria-busy={props.busy || loading}>
       {workspaces.length === 0 && loading && <div className={styles.empty} role="status"><Spinner label={t("loadingWorkspaces")} /></div>}
-      {workspaces.length === 0 && !loading && scopeIsCurrent && <div className={styles.empty}>{debouncedSearch.trim() ? t("noMatchingWorkspaces") : t("noWorkspaces")}</div>}
+      {workspaces.length === 0 && !loading && scopeIsCurrent && <div className={styles.empty}>{searchTerm ? t("noMatchingWorkspaces") : t("noWorkspaces")}</div>}
       {visibleItems.map((item) => <WorkspaceCard key={item.workspace.id} api={props.api} item={item} runtime={runtime[item.workspace.id]} nodePools={nodePools} busyAction={activeAction?.workspaceId === item.workspace.id ? activeAction.action : null} onAction={requestAction} onOpenShell={openShell} onRequestRuntime={refreshRuntime} onError={props.onError} canConnect={canConnect} canChangeState={canChangeState} canDelete={canDelete} canEditWorkspace={canChangeState || canManagePlacementAndTemporaryStorage || canShrinkWorkspaceStorage(props.principal, item.workspace)} onEditSettings={(target) => setSettingsTargetId(target.workspace.id)} templateName={templates.find((template) => template.id === item.workspace.template_id)?.name} />)}
     </div>
     <WorkspaceSettingsDialog
