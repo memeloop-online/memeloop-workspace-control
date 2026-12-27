@@ -331,6 +331,23 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         .unwrap()
     };
 
+    // This editor can change the template below, but not opt its nodes into pre-pulling.
+    let mut warmed = template_spec.clone();
+    warmed.prepull_image = true;
+    let warmed_yaml = WorkspaceTemplateDocument::new("Standard", warmed)
+        .to_yaml()
+        .unwrap();
+    let forbidden_prepull = app
+        .clone()
+        .oneshot(update_request(
+            "organization-admin-prepull",
+            CREATED_TOKEN,
+            &warmed_yaml,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(forbidden_prepull.status(), StatusCode::FORBIDDEN);
+
     let organization_admin_update = app
         .clone()
         .oneshot(update_request(

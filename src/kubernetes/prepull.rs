@@ -217,6 +217,41 @@ mod tests {
         assert!(build(&[template], &pools).is_empty());
     }
 
+    #[tokio::test]
+    async fn prepull_tracks_image_approval_without_rewriting_the_template() {
+        use crate::{storage::CreateWorkspaceTemplate, templates::WorkspaceTemplateDocument};
+
+        let db = Database::connect("sqlite::memory:", "prepull-policy".parse().unwrap())
+            .await
+            .unwrap();
+        db.migrate().await.unwrap();
+        let (mut spec, pool) = fixture();
+        spec.prepull_image = true;
+        spec.buildkit = true;
+        let document = WorkspaceTemplateDocument::new("Warm", spec);
+        db.create_workspace_template(
+            CreateWorkspaceTemplate {
+                organization_id: None,
+                yaml: document.to_yaml().unwrap(),
+            },
+            false,
+            1,
+        )
+        .await
+        .unwrap();
+        assert!(db.prepull_templates().await.unwrap().is_empty());
+        for (now, enabled) in [(2, true), (3, false)] {
+            db.upsert_image_policy(&document.spec.image, enabled, now)
+                .await
+                .unwrap();
+            let templates = db.prepull_templates().await.unwrap();
+            let images = plan(&templates, std::slice::from_ref(&pool), "tty", "kit", &[]);
+            for image in [document.spec.image.as_str(), "tty", "kit"] {
+                assert_eq!(images.contains_key(image), enabled, "{image}");
+            }
+        }
+    }
+
     #[test]
     fn every_pool_term_excludes_manual_nodes_for_all_images() {
         let (mut template, pool) = fixture();
