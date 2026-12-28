@@ -4,7 +4,13 @@ set -eu
 : "${MWC_CONTROL_PLANE_URL:?}"
 : "${MWC_INTERNAL_AUTH_TOKEN_FILE:?}"
 
-test -s /etc/ssh/host-keys/ssh_host_ed25519_key
+# fsGroup makes the Secret group-readable. Keep both copies under a root-only directory.
+test -s /etc/ssh/host-keys/source/ssh_host_ed25519_key
+install -m 0600 /etc/ssh/host-keys/source/ssh_host_ed25519_key /etc/ssh/host-keys/ssh_host_ed25519_key
+
+# AuthorizedKeysCommand runs with a clean environment. Share only the URL and token path.
+printf '%s\n' "$MWC_CONTROL_PLANE_URL" > /run/mwc/control-plane-url
+ln -sfn "$MWC_INTERNAL_AUTH_TOKEN_FILE" /run/mwc/token
 cp /etc/passwd /run/mwc/passwd.base
 cp /etc/group /run/mwc/group
 printf 'mwc-workspaces:x:20000:\n' >> /run/mwc/group

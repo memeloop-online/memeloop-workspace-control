@@ -31,7 +31,7 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
-              add: ["CHOWN", "DAC_OVERRIDE", "SETGID", "SETUID"]
+              add: ["SETGID", "SETUID", "SYS_CHROOT"]
           ports:
             - name: ssh
               containerPort: 2222
@@ -45,7 +45,7 @@ spec:
               mountPath: /var/run/mwc-auth
               readOnly: true
             - name: host-key
-              mountPath: /etc/ssh/host-keys
+              mountPath: /etc/ssh/host-keys/source
               readOnly: true
           readinessProbe:
             tcpSocket:
