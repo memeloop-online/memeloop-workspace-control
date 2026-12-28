@@ -105,6 +105,33 @@ class CandidateTests(unittest.TestCase):
         run.assert_called_once()
         self.assertIn(f"ghcr.io/owner/control-storage-shrink@{self.digest}", run.call_args.args[0])
 
+    @patch("artifacts.time.sleep")
+    @patch("artifacts.subprocess.run")
+    @patch("artifacts.registry_digest")
+    def test_post_push_retries_only_missing_reads(self, lookup, run, sleep):
+        name = "ghcr.io/owner/control"
+        images = {name: self.images[name]}
+        other = "sha256:" + "d" * 64
+        for reads, delays, error in [
+            ([None, self.digest], [1], None),
+            ([None] * 4, [1, 2, 4], f"{name}:{self.tag} still missing.*{self.digest}"),
+            ([other], [], f"conflicting digest for {name}:{self.tag}.*{self.digest}.*{other}"),
+            ([RuntimeError("denied")], [], "denied"),
+        ]:
+            with self.subTest(reads=reads):
+                lookup.reset_mock()
+                run.reset_mock()
+                sleep.reset_mock()
+                lookup.side_effect = [None, *reads]  # Immutable preflight, then post-push reads.
+                if error:
+                    with self.assertRaisesRegex(RuntimeError, error):
+                        artifacts.retag(images, [self.tag], immutable=True)
+                else:
+                    artifacts.retag(images, [self.tag], immutable=True)
+                run.assert_called_once()
+                self.assertEqual(lookup.call_args_list, [call(f"{name}:{self.tag}")] * (1 + len(reads)))
+                self.assertEqual(sleep.call_args_list, [call(delay) for delay in delays])
+
     def test_target_metadata_including_nested_web_lock_and_chart(self):
         files = {
             "Cargo.toml": '[package]\nname="mwc"\nversion="0.4.0"',

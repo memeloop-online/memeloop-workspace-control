@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import tomllib
 
 
@@ -137,6 +138,19 @@ def registry_digest(ref):
     return match[1]
 
 
+def verify_published_digest(ref, expected):
+    # A newly pushed tag may not be visible to inspect immediately.
+    actual = registry_digest(ref)
+    for delay in (1, 2, 4):
+        if actual is not None:
+            break
+        print(f"{ref} missing after push; retrying inspect in {delay}s", file=sys.stderr)
+        time.sleep(delay)
+        actual = registry_digest(ref)
+    require(actual is not None, f"{ref} still missing after post-push retries; expected {expected}")
+    require(actual == expected, f"conflicting digest for {ref}: expected {expected}, got {actual}")
+
+
 def retag(images, tags, *, immutable=False):
     pending = {}
     for name, image in images.items():
@@ -144,7 +158,8 @@ def retag(images, tags, *, immutable=False):
             ref = f"{name}:{tag}"
             if immutable:
                 existing = registry_digest(ref)
-                require(existing in (None, image["digest"]), f"refusing to replace {ref}")
+                require(existing in (None, image["digest"]),
+                        f"refusing to replace {ref}: expected {image['digest']}, got {existing}")
                 if existing:
                     continue
             pending.setdefault(name, []).append(ref)
@@ -155,7 +170,7 @@ def retag(images, tags, *, immutable=False):
             command.extend(["--tag", ref])
         subprocess.run([*command, f"{name}@{digest}"], check=True)
         for ref in refs:
-            require(registry_digest(ref) == digest, f"digest changed for {ref}")
+            verify_published_digest(ref, digest)
 
 
 def promote(repo, sha, tag):
