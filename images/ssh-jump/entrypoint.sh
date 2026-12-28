@@ -25,7 +25,7 @@ sync_users() {
   fi
   cp /run/mwc/passwd.base /run/mwc/passwd.next
   uid=20000
-  grep -E '^access\+[a-z0-9]{8}$' /run/mwc/logins.next | while IFS= read -r login; do
+  grep -E '^access\+[a-z0-9]+$' /run/mwc/logins.next | while IFS= read -r login; do
     printf '%s::%s:20000:Workspace SSH proxy:/nonexistent:/usr/sbin/nologin\n' \
       "$login" "$uid"
     uid=$((uid + 1))
