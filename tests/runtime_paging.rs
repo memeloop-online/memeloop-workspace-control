@@ -338,14 +338,15 @@ async fn runtime_routes_do_not_wait_for_stalled_disk_telemetry() {
             async move {
                 assert!(params["query"].contains(&format!(r#"namespace="{WORKSPACE_NAMESPACE}""#)));
                 assert!(params["query"].ends_with("[2m]"));
+                assert!(params["query"].contains("kubelet_volume_stats_inodes_free"));
                 started.notify_one();
                 unblock.notified().await;
                 let now = unix_timestamp();
-                let result = ["used", "capacity", "available"]
+                let result = ["used_bytes", "capacity_bytes", "available_bytes", "inodes", "inodes_free"]
                     .into_iter()
-                    .zip(["9", "10", "1"])
+                    .zip(["9", "100", "91", "512", "0"])
                     .map(|(kind, value)| json!({
-                        "metric": {"__name__": format!("kubelet_volume_stats_{kind}_bytes"), "namespace": WORKSPACE_NAMESPACE, "persistentvolumeclaim":"test-home"},
+                        "metric": {"__name__": format!("kubelet_volume_stats_{kind}"), "namespace": WORKSPACE_NAMESPACE, "persistentvolumeclaim":"test-home"},
                         "values": [[now, value]],
                     }))
                     .collect::<Vec<_>>();
@@ -485,22 +486,25 @@ async fn runtime_routes_do_not_wait_for_stalled_disk_telemetry() {
     );
     assert_eq!(batch_before["pods"][0]["phase"], "Pending");
     unblock.notify_one();
-    timeout(Duration::from_secs(2), async {
+    let detail_after = timeout(Duration::from_secs(2), async {
         loop {
             let runtime = fetch_runtime(detail.clone(), false).await;
             if runtime["persistent_storage"]["coverage"] == "exact" {
-                assert_eq!(runtime["persistent_storage"]["used_bytes"], 9);
-                break;
+                break runtime;
             }
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .expect("storage metrics should appear after the collector receives a sample");
-    assert_eq!(
-        fetch_runtime(batch, true).await["persistent_storage"]["used_bytes"],
-        9
-    );
+    for runtime in [detail_after, fetch_runtime(batch, true).await] {
+        assert_eq!(runtime["persistent_storage"]["used_bytes"], 9);
+        assert_eq!(runtime["persistent_storage"]["available_inodes"], 0);
+        assert_eq!(
+            runtime["diagnostics"],
+            json!([{"code":"home_inodes_exhausted","action":"review_storage"}])
+        );
+    }
     stop.send(true).unwrap();
     collector.await.unwrap();
     server.abort();

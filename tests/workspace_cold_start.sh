@@ -50,6 +50,14 @@ start_buildkit() {
     --entrypoint sh "$buildkit_image" -c "$setup" >/dev/null
 }
 
+# Pass single-quoted commands through unchanged for expansion by the remote shell.
+reconnect() {
+  docker exec "$workspace_container" ssh -p 2222 \
+    -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
+    -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
+    -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 "$@"
+}
+
 for enabled in false true; do
   fixture="$fixtures/buildkit-$enabled.json"
   root="$fixture_root/$enabled"
@@ -245,7 +253,8 @@ EOF
   fi
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
     rmdir /var/lib/mwc/build-scratch/cargo-target
-    rm /var/lib/mwc/codex-scratch/dot-tmp/write-check
+    # Bootstrap clears both scratch targets on restart. Leave no probe inode to free.
+    rm /var/lib/mwc/codex-scratch/tmp/write-check /var/lib/mwc/codex-scratch/dot-tmp/write-check
     rmdir /var/lib/mwc/codex-scratch/dot-tmp
     mkdir /tmp/inode-fill
   '
@@ -261,7 +270,10 @@ EOF
     -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
     -o UserKnownHostsFile=/run/mwc-ssh/known_hosts \
     -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 \
-    'printf "%s\n" home-still-writable > "$HOME/tmp-capacity-home"'
+    'set -e
+      test "$(df --output=avail /tmp | tail -1)" -eq 0
+      test "$(df --output=iavail /tmp | tail -1)" -gt 0
+      printf "%s\n" home-still-writable > "$HOME/tmp-capacity-home"'
   # Replace the container holding the same Home and still-full TMP, with the original host pin.
   # Exhaust inodes too so an absent cache directory cannot be recreated before SSH.
   docker exec --user 1000:1000 "$workspace_container" sh -ec '
@@ -291,20 +303,16 @@ EOF
   test "$(docker inspect --format '{{.Id}}' "$workspace_container")" != "$original_id"
   ready=false
   for _attempt in $(seq 1 30); do
-    if docker exec "$workspace_container" ssh -p 2222 \
-      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
-      -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
-      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 'test "$(id -u)" = 1000'; then
+    # shellcheck disable=SC2016
+    if reconnect 'test "$(id -u)" = 1000'; then
       ready=true
       break
     fi
     sleep 1
   done
   test "$ready" = true
-  docker exec "$workspace_container" ssh -p 2222 \
-    -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=1 -o StrictHostKeyChecking=yes \
-    -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
-    -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 'set -ex
+  # shellcheck disable=SC2016
+  reconnect 'set -ex
       test -s /run/lock/capacity-fill
       test ! -d /var/lib/mwc/build-scratch/cargo-target
       test "$(readlink "$HOME/.codex/.tmp")" = /var/lib/mwc/codex-scratch/dot-tmp
@@ -315,13 +323,23 @@ EOF
       test "$(stat -c %d "$socket_dir")" != "$(stat -c %d /tmp)"
       touch "$socket_dir/mwc-ci-write"'
   docker exec "$workspace_container" test ! -e /run/mwc-ssh/home-degraded
-  docker exec --user 1000:1000 "$workspace_container" sh -ec '
-    if printf x > /var/lib/mwc/build-scratch/cache/tmp-capacity-full; then
-      echo "temporary storage is no longer full after container replacement" >&2
-      exit 1
-    fi
-    rm -rf /tmp/inode-fill
-    rm /run/lock/capacity-fill
+  # Release blocks, but not the inode. An existing file is writable while a
+  # new file still fails with ENOSPC. Recover through SSH as the workspace user.
+  # shellcheck disable=SC2016
+  reconnect 'set -ex
+    test "$(df --output=avail /tmp | tail -1)" -eq 0
+    printf x > /run/lock/capacity-fill
+    test "$(df --output=avail /tmp | tail -1)" -gt 0
+    test "$(df --output=iavail /tmp | tail -1)" -eq 0
+    if message=$(LC_ALL=C touch /tmp/tmp-capacity-recovered 2>&1); then exit 1; fi
+    printf "%s\n" "$message" | grep -F "No space left on device"
+    set +x
+    rm /tmp/inode-fill/[0-9]*
+    rmdir /tmp/inode-fill
+    rm /run/lock/capacity-fill'
+  # shellcheck disable=SC2016
+  reconnect 'set -ex
+    test "$(df --output=iavail /tmp | tail -1)" -gt 0
     printf "%s\n" recovered > /tmp/tmp-capacity-recovered
     test "$(cat /var/tmp/tmp-capacity-recovered)" = recovered
     test "$(cat /workspace/tmp-capacity-home)" = home-still-writable
@@ -337,13 +355,13 @@ EOF
       echo "$error" | grep -F "Disk quota exceeded"
     '
     (cd "$root/tenants/102" && sudo -u '#1000' sh -ec 'echo neighbor > check')
-    docker exec "$workspace_container" ssh -p 2222 \
-      -o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=5 -o StrictHostKeyChecking=yes \
-      -o UserKnownHostsFile=/etc/workspace-platform/known_hosts.before \
-      -i /run/mwc-ssh/ttyd_client_key workspace@127.0.0.1 'set -e
+    # shellcheck disable=SC2016
+    reconnect 'set -e
         rm /workspace/quota-test/fill
         echo recovered > /workspace/quota-test/check
         test "$(cat /workspace/.codex/sessions/keep)" = keep-session'
+    # shellcheck disable=SC2016
+    reconnect 'test "$(cat /workspace/quota-test/check)" = recovered'
     test "$started" = "$(docker inspect --format '{{.State.StartedAt}}' "$workspace_container")"
     echo "ext4 project quota isolated writes; SSH cleanup succeeded without container restart"
   fi
