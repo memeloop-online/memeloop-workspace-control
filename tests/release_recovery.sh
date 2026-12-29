@@ -30,6 +30,9 @@ k() { kubectl -n "$ns" "$@"; }
 trap cleanup EXIT
 bash tests/hosted-k3s.sh "$lab" "$unit"
 kubectl create namespace "$ns"
+# Namespace-scoped controllers can read the installation identity, not patch it.
+kubectl label namespace "$ns" workspace.memeloop.dev/owner-installation=recovery \
+  app.kubernetes.io/managed-by=memeloop-workspace-control
 
 claim() {
   k create -f - <<EOF
@@ -116,7 +119,12 @@ witness() {
   [[ -n $origin ]]
   curl -fsS --max-time 10 "$origin/readyz" >/dev/null
   MWC_TEST_ORIGIN="$origin" MWC_TEST_NAMESPACE="$ns" MWC_TEST_API_KEY="$admin" \
-    MWC_TEST_IMAGE="$workspace" python3 scripts/backup/workspace_witness.py "$phase" "$lab"
+    MWC_TEST_IMAGE="$workspace" python3 scripts/backup/workspace_witness.py "$phase" "$lab" || {
+      echo "Recovery witness failed during $phase" >&2
+      k get pods,statefulsets,pvc
+      k get events -o custom-columns=KIND:.involvedObject.kind,REASON:.reason,COUNT:.count
+      return 1
+    }
   stop_forward
 }
 
