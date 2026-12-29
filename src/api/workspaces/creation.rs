@@ -113,36 +113,49 @@ pub(super) async fn create_admitted_workspace(
     Ok(workspace)
 }
 
-pub(super) async fn authorize_creation(
+pub(in crate::api) async fn creation_template(
     state: &AppState,
     actor: &crate::storage::Principal,
-    command: &CreateWorkspace,
+    organization_id: uuid::Uuid,
+    template_id: uuid::Uuid,
+    owner_id: uuid::Uuid,
 ) -> Result<WorkspaceTemplate, ApiError> {
-    if !actor.allows(Permission::CreateWorkspace, command.organization_id) {
+    if !actor.allows(Permission::CreateWorkspace, organization_id) {
         return Err(ApiError::Forbidden);
     }
-    if !actor.may_use_template(command.template_id) {
+    if !actor.may_use_template(template_id) {
         return Err(ApiError::Forbidden);
     }
-    if command.owner_id != actor.user_id
-        && !actor.allows(Permission::ManageMembers, command.organization_id)
-    {
+    if owner_id != actor.user_id && !actor.allows(Permission::ManageMembers, organization_id) {
         return Err(ApiError::Forbidden);
     }
-    let template = state
-        .database
-        .get_workspace_template(command.template_id)
-        .await?;
+    let template = state.database.get_workspace_template(template_id).await?;
     if !template.enabled
         || template
             .organization_id
-            .is_some_and(|id| id != command.organization_id)
+            .is_some_and(|id| id != organization_id)
     {
         return Err(crate::storage::StorageError::TemplateNotFound.into());
     }
     if template.template.cluster_access && !actor.may_manage_system() {
         return Err(ApiError::Forbidden);
     }
+    Ok(template)
+}
+
+pub(super) async fn authorize_creation(
+    state: &AppState,
+    actor: &crate::storage::Principal,
+    command: &CreateWorkspace,
+) -> Result<WorkspaceTemplate, ApiError> {
+    let template = creation_template(
+        state,
+        actor,
+        command.organization_id,
+        command.template_id,
+        command.owner_id,
+    )
+    .await?;
     if actor.has_template_restriction()
         && (command.resources.is_some() || command.temporary_storage_gib.is_some())
     {
@@ -463,6 +476,7 @@ mod tests {
                 replica_count: 1,
                 instance_id: "test".to_owned(),
                 ssh_public_host: None,
+                internal_ssh_via_jump: false,
                 internal_ssh_host: None,
                 web_shell_public_origin: None,
                 port_mapping_public_domain: None,

@@ -83,7 +83,102 @@ with the exact `yaml` returned by the catalog before editing. If someone has
 changed the document, the API returns `409 template_update_conflict`. Read the
 latest document and review the changes before saving again.
 
+## Publish a preview as a scoped service member
+
+Use a dedicated non-admin **Member** of test organization A and a template
+that allows HTTP mappings (not SSH-only, no cluster access). The installation
+needs a configured publishing domain and gateway. Use a fresh run suffix for
+each workspace and subdomain. All paths below are relative to `/api/v1`.
+Send Bearer credentials only to MWC, and `Content-Type: application/json`
+for JSON bodies. Give workspace creation, mapping creation and each action
+**different** `Idempotency-Key` values. Retry an interrupted operation with
+the same key and identical request, not a new name or key.
+
+1. Before issuing the child key, use the service's parent key with
+   `read_workspace` to call `GET /me`. Find A's `organization_id` under
+   `memberships`, then call `GET /templates?organization_id=ORG_UUID`.
+   In the returned array match `name`, require `enabled: true` and exclude
+   `restricted_ssh: true` or `cluster_access: true`. Copy that row's `id`
+   as `TEMPLATE_UUID`. If missing, check the organization and parent allowlist.
+   Using the service's own key-management credential, `POST /me/api-keys`
+   with the following body. Substitute the template UUID and a future Unix
+   timestamp no later than the parent expiry. Keep the returned `id` for
+   revocation and store `token` privately. Use only that child key below.
+
+   ```json
+   {
+     "name": "preview-run",
+     "scopes": ["read_workspace", "create_workspace", "connect_workspace", "change_workspace_state"],
+     "allowed_template_ids": ["TEMPLATE_UUID"],
+     "expires_at": 0
+   }
+   ```
+
+2. Check `GET /me` for `system_admin: false`, membership, scopes and template
+   IDs. Choose an enabled ID from `GET /templates?organization_id=ORG_UUID`.
+   `POST /workspaces` with the service's own `user_id` as `owner_id`:
+
+   ```json
+   {"organization_id":"ORG_UUID","owner_id":"USER_UUID","name":"preview-RUN","template_id":"TEMPLATE_UUID"}
+   ```
+
+3. Save `workspace.id` from `201`. Let `W` mean `/workspaces/{id}`. Poll
+   `GET W` for `workspace.state` = `ready`; investigate a failed start
+   instead of creating another workspace. In a workspace with Python 3,
+   serve only a fresh directory with a unique marker. Leave the terminal open:
+
+   ```sh
+   preview_dir=$(mktemp -d) || exit 1
+   printf 'Preview %s\n' "${preview_dir##*/}" > "$preview_dir/index.html"
+   python3 -m http.server 3000 --bind 0.0.0.0 --directory "$preview_dir"
+   ```
+
+   From another workspace terminal, `curl --noproxy '*' -fsS http://127.0.0.1:3000/`
+   should return the marker. If busy, choose a free application port for
+   the server, check and mapping. Do not serve your Home.
+4. `POST W/port-mappings` with
+   `{"internal_port":3000,"display_name":"Preview","subdomain":"preview-RUN"}`.
+   Save `id` and `https_url` from `201`. Use a unique DNS label without the
+   `p-` prefix. MWC adds it, e.g. `https://p-preview-347.apps.example.test`.
+   Use the returned URL, not the control-plane host. Poll `GET W/port-mappings`
+   for this ID's `status` = `ready`; `provisioning` is not delivery.
+5. Let `P` mean `W/port-mappings/{mapping_id}`. `POST P/open` without a body.
+   Immediately navigate the intended browser to the returned `bootstrap_url`
+   before `expires_at`. This one-use secret exchanges for a host session and
+   redirects to `/`. Never log, share or screenshot the URL, token or cookie.
+   Verify the marker at the stable `https_url`, then reload. A clean browser
+   without access must not see the marker; it may be redirected to sign in.
+6. With a separate test identity belonging only to B, expect `403` on
+   `GET W`, `GET W/port-mappings`, `POST P/open` and `DELETE P`. Never give
+   B the ticket. A's service key must also get `403` listing B's workspaces.
+7. Even after a partial run, clean up only recorded test IDs. As A's member,
+   `DELETE P` (`204`); the old session must lose access and `POST P/open`
+   must return `404` while W is ready. Stop the server with Ctrl+C.
+   `POST W/actions/stop` (`202`) and
+   wait for `stopped`. A Member cannot delete W (`403`). Have a separate
+   authorized administrator with `delete_workspace` send `POST W/actions/delete`
+   (`202`) and verify removal. Revoke the child with the original credential
+   via `DELETE /me/api-keys/{key_id}` (`204`); its `GET /me` now returns `401`.
+
+On `403`, compare `/me` membership, `api_key_scopes`, `allowed_template_ids`
+and the workspace template. On `409 subdomain_conflict`, use a new suffix
+and a new idempotency key. Bound polling to your run's deadline. For a
+failed or stalled workspace check its events; for a stalled mapping check
+the publishing domain and gateway. A `ready` route with `502` still needs
+a reachable server: verify the local marker, bind address and port. If the
+ticket expired or was already used, call `POST P/open` again. Always return
+to step 7; if the child key expired, have the authorized operator finish cleanup.
+
 ## Storage when creating a workspace
+
+When creating or replacing a template, `spec.resources.disk_gib: 20` means
+20 GiB total if `storage_policy` or its `temporary_storage_gib` is omitted.
+An explicit extra 10 GiB counts once, for 30 GiB total. The sum must fit one
+volume. Existing templates and workspace snapshots are not migrated. On PUT,
+if both `expected_yaml` and the replacement omit scratch and `disk_gib` is
+unchanged, the existing effective capacity is preserved. To set a new total,
+change `disk_gib` or explicitly set `temporary_storage_gib: 0` when keeping
+the same disk number. A stale baseline still returns `409 template_update_conflict`.
 
 `POST /api/v1/workspaces` defaults to the same single volume as the web form
 when both `resources` and `temporary_storage_gib` are omitted or `null`.

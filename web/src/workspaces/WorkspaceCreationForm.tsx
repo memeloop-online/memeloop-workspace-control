@@ -1,13 +1,18 @@
 import { useState, type FormEvent } from "react";
+import { useQuery } from "@tanstack/react-query";
 import { Button, Card, Caption1, Checkbox, Dropdown, Field, InfoLabel, Input, Option, Text } from "@fluentui/react-components";
 import { AddRegular } from "@fluentui/react-icons";
+import type { ApiClient } from "../api";
 import { CredentialReferencePicker } from "../forms/CredentialReferencePicker";
 import { WorkspaceLocationPicker, type NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
 import { useI18n } from "../i18n";
+import { workspacePolling } from "../state/appQueries";
 import type { AvailableNodePool, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceTemplate } from "../types";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
+  api: ApiClient;
+  organizationId: string;
   name: string;
   templateId: string;
   templates: WorkspaceTemplate[];
@@ -42,6 +47,18 @@ export function WorkspaceCreationForm(props: Props) {
   const selectedTemplate = props.templates.find((template) => template.id === props.templateId);
   const [attempted, setAttempted] = useState(false);
   const nameError = attempted && !props.name.trim() ? t("workspaceNameRequired") : undefined;
+  const { node_pool, node_name } = props.location;
+  const showCapacity = Boolean(selectedTemplate && !props.useLonghorn && node_pool && node_name);
+  const capacities = useQuery({
+    queryKey: ["workspaceStorageCapacities", props.organizationId, props.templateId, node_pool, showCapacity ? node_name : null],
+    queryFn: () => props.api.workspaceStorageCapacities(props.organizationId, props.templateId),
+    ...workspacePolling,
+    enabled: showCapacity, retry: false, staleTime: 0, gcTime: 0, refetchOnWindowFocus: true,
+  });
+  // Keep this selection's last reading during a refresh, never a previous selection's cache.
+  const availableBytes = showCapacity && capacities.isSuccess && capacities.isFetchedAfterMount
+    ? capacities.data.find((entry) => entry.node_pool === node_pool && entry.node_name === node_name)?.available_bytes
+    : undefined;
   return <Card className={styles.createCard} appearance="filled-alternative">
     <form className={styles.formGrid} onSubmit={(event) => { setAttempted(true); props.onSubmit(event); }}>
     <Field label={t("name")} required validationState={nameError ? "error" : undefined} validationMessage={nameError}><Input value={props.name} onChange={(_, data) => props.onNameChange(data.value)} /></Field>
@@ -55,7 +72,7 @@ export function WorkspaceCreationForm(props: Props) {
       <WorkspaceLocationPicker key={selectedTemplate.id} pools={props.nodePools} status={props.nodePoolsStatus} placement={selectedTemplate.placement} value={props.location} onChange={props.onLocationChange} onRetry={props.onNodePoolsRetry} />
     </div>}
     {selectedTemplate && props.resourceDraft && <ResourceEditor template={selectedTemplate} resources={props.resourceDraft} onChange={props.onResourceChange} />}
-    {selectedTemplate && props.resourceDraft && <StorageEditor total={props.storageTotalGiB} onTotalChange={props.onStorageTotalChange} />}
+    {selectedTemplate && props.resourceDraft && <StorageEditor total={props.storageTotalGiB} availableBytes={availableBytes} onTotalChange={props.onStorageTotalChange} />}
     <Field className={styles.formWide} label={<InfoLabel info={t("workspaceUseLonghornHelp")}>{t("workspaceUseLonghorn")}</InfoLabel>}>
       <Checkbox aria-label={t("workspaceUseLonghorn")} checked={props.useLonghorn} onChange={(_, data) => props.onUseLonghornChange(data.checked === true)} />
     </Field>
@@ -104,17 +121,21 @@ function ResourceEditor({ template, resources, onChange }: { template: Workspace
   </div></Field></div>;
 }
 
-function StorageEditor({ total, onTotalChange }: {
+function StorageEditor({ total, availableBytes, onTotalChange }: {
   total: string;
+  availableBytes?: number;
   onTotalChange: (value: string) => void;
 }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const totalInvalid = total !== "" && !Number.isSafeInteger(Number(total));
+  const availableGiB = availableBytes === undefined ? undefined : Math.floor(availableBytes / 1024 ** 3);
+  const insufficient = availableGiB !== undefined && !totalInvalid && Number(total) > availableGiB;
   return <div className={styles.formWide}>
     <Field label={t("workspaceStorageTotalGiB")} hint={t("workspaceStorageTotalHelp")}
       validationState={totalInvalid ? "error" : undefined} validationMessage={totalInvalid ? t("workspaceStorageTotalInvalid") : undefined}>
       <Input type="number" required value={total} contentAfter="GiB" onChange={(_, data) => onTotalChange(data.value)} />
     </Field>
+    {availableGiB !== undefined && <Caption1>{t(insufficient ? "workspaceVolumeInsufficient" : "workspaceVolumeAvailable", { size: `${availableGiB} GiB` })}</Caption1>}
   </div>;
 }

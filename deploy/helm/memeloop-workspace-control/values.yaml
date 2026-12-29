@@ -90,10 +90,15 @@ workspace:
     clientCaSecretName: ""
   # Stable Tailnet node DNS name or IP. Enables per-workspace, auto-assigned SSH NodePorts.
   internalSshHost: ""
+  # Prefer the shared SSH jump host for Internal workspaces. Keep internalSshHost
+  # during migration; clear it and internalSshNodeHosts to retire direct SSH.
+  internalSshViaJump: false
   # Optional direct Tailnet host per Kubernetes node name. Other nodes use internalSshHost.
   internalSshNodeHosts: {}
   # Hostname labels of nodes that require explicitly choosing the node when creating a workspace.
   manualOnlyNodes: []
+  # Hostname -> {resourceName, runtimeClassName?} for explicit nodes and uniform GPU pools.
+  gpuByNode: {}
   # Exact node host IPs (not CIDRs) for clusters that SNAT workspace port API traffic.
   portApiSnatIPs: []
   egress:
@@ -147,6 +152,7 @@ higress:
     clientSecretName: ""
   httpSectionName: http
   httpsSectionName: https
+  # Set to 0 when an independent TCP service routes to the jump host.
   sshListenerPort: 22
   extAuthPluginUrl: ""
 

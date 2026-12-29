@@ -145,6 +145,7 @@ async fn app() -> (
         replica_count: 1,
         instance_id: "test".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
         port_mapping_public_domain: None,
@@ -468,6 +469,7 @@ fn builder() -> ResourceBuilder {
         installation_id: "cpu-overcommit-api".parse().unwrap(),
         ttyd_image: "tsl0922/ttyd:1.7.7".to_owned(),
         buildkit_image: "moby/buildkit:test".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".to_owned(),
         higress_pod_labels: std::collections::BTreeMap::from([(
@@ -495,6 +497,7 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress-gateway".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 

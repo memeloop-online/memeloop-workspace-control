@@ -6,7 +6,7 @@ line. The returned line combines `restrict`, `port-forwarding`, and one exact
 `permitopen="workspace.<namespace>.svc.cluster.local:2222"` destination.
 
 OpenSSH resolves users before invoking `AuthorizedKeysCommand`. The entrypoint
-therefore derives the currently valid `access+<workspace-short-id>` account list
+therefore preloads the `access+<workspace-short-id>` account list during startup
 from the internal API and exposes it through the packaged `libnss-wrapper`.
 This list contains no credentials; the per-connection API lookup remains the
 authority and immediately rejects stopped, deleted, revoked, or cross-workspace

@@ -33,9 +33,13 @@ mod block_transfer;
 mod local_project;
 #[path = "storage_shrink/move_controller.rs"]
 mod move_controller;
+#[path = "storage_shrink/move_discovery.rs"]
+mod move_discovery;
+#[path = "storage_shrink/move_recovery.rs"]
+mod move_recovery;
 #[path = "storage_shrink/project_ids.rs"]
 mod project_ids;
-pub(super) use move_controller::topolvm_node;
+pub(super) use move_discovery::topolvm_node;
 #[path = "storage_shrink/move_delta.rs"]
 mod move_delta;
 #[path = "storage_shrink/move_manifests.rs"]
@@ -162,11 +166,21 @@ impl ShrinkPodStage {
         }
     }
     fn script(self) -> &'static str {
+        // Helpers receive a single bash -c argument, including on older images.
+        macro_rules! with_inventory {
+            ($stage:literal) => {
+                concat!(
+                    include_str!("storage_shrink/inventory.sh"),
+                    "\n",
+                    include_str!($stage)
+                )
+            };
+        }
         match self {
             Self::Preflight => include_str!("storage_shrink/preflight.sh"),
-            Self::Measure => include_str!("storage_shrink/measure.sh"),
-            Self::Copy => include_str!("storage_shrink/copy.sh"),
-            Self::Verify => include_str!("storage_shrink/verify.sh"),
+            Self::Measure => with_inventory!("storage_shrink/measure.sh"),
+            Self::Copy => with_inventory!("storage_shrink/copy.sh"),
+            Self::Verify => with_inventory!("storage_shrink/verify.sh"),
             Self::PrepareLayout | Self::RestoreLayout => {
                 include_str!("storage_shrink/scratch_layout.py")
             }
@@ -545,7 +559,7 @@ impl KubernetesCoordinator {
                 target,
                 &current.namespace,
                 applied,
-                move_controller::move_target_node(operation)?,
+                move_discovery::move_target_node(operation)?,
             );
         }
         let identity = selected

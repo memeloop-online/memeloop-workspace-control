@@ -35,6 +35,12 @@ not a diagnosis.
    **Retry sampling** and check the new list. A fallback sample is read-only;
    select **View top processes** again for a fresh sample.
 
+When available, the same sample shows **I/O wait time** for the main workspace
+container. The percentages are averages over 10, 60 and 300 seconds: `some`
+means at least one task was waiting for I/O; `full` means all non-idle tasks
+were waiting. These are not node disk utilization or proof of which workload
+caused a delay. Missing pressure data does not mean zero wait.
+
 **No “View top processes” button?** Inspection requires a running workspace without
 Restricted SSH, administrator opt-in, and read and connect access. Use
 **Diagnostics → View events** or **Refresh runtime data**. A memory alert
@@ -47,10 +53,41 @@ signals, the list is read-only. **Restart** requires permission to change
 workspace state and interrupts **all programs and terminals**.
 
 `GET /api/v1/workspaces/{workspace_id}/runtime?processes=true` returns
-`top_processes` when available. Eligible rows may include a single-use
+`top_processes` and optionally `io_pressure` (`some` and `full`, each with
+`avg10`, `avg60`, `avg300` in percent) from the same exec. Guarded deployments
+must render the exact-command policy from the matching release when upgrading
+the sampling scripts. Eligible rows may include a single-use
 `termination_token` valid for 60 seconds.
 
-**Administrators:** Routine diagnostics require no exec access.
+### Optional handoff to a workspace agent
+
+1. Open **Diagnostics → Ask a workspace agent for help → Copy for agent**.
+   Paste into an agent already authorized inside this workspace. Keep Diagnostics
+   open. The request includes workspace and proposal IDs, available SSH, alert
+   and disk facts, read-only commands and a JSON reply example. It does not
+   include the process table, command lines, credentials or event text.
+   Copying again keeps the same snapshot and proposal ID, even when runtime
+   data refreshes. **Regenerate request** takes the latest snapshot, assigns a
+   new ID and clears the reply, selection and confirmation. Old replies no
+   longer match.
+2. Paste the agent's JSON reply back into Diagnostics, with or without a Markdown
+   JSON code fence. Check each numbered target, reason,
+   estimated space and recovery advice. These are the agent's estimates, not
+   guarantees. An empty `items` array means no cleanup is recommended.
+3. Select only the targets you approve and confirm to generate a list. Review
+   the preview before choosing **Copy approval list**. Only the selected item
+   numbers and targets accompany the IDs. Return it to the same agent in the
+   same conversation, then refresh Diagnostics to check the result.
+
+MWC does not contact a model, run pasted commands or grant new permissions.
+Changing the selection or editing the reply invalidates the preview, not copies
+already shared. Closing Diagnostics or leaving the workspace list discards the
+draft. If IDs no longer match, start with a fresh request. If clipboard access
+is blocked, select and copy the displayed text manually.
+
+### Process inspection for administrators
+
+Routine diagnostics require no exec access.
 Helm defaults to `workspace.processInspectionMode: named`.
 In `named` mode, an empty `workspace.processInspectionPods` list disables inspection; each exact
 Pod name grants the controller exec access to **all containers in that Pod**.
@@ -171,6 +208,29 @@ Administrators can open **Change workspace location** on a stopped workspace or 
 `PUT /api/v1/workspaces/{workspace_id}/placement`. If its persistent Home or
 retained temporary volume is tied to a node, the new placement must include
 that node. Changing placement does not move storage.
+
+## Request a GPU
+
+Choose a regular template with the software you need. Select a node pool
+and enter the GPU count (for example, `1`). Select a **hostname** if you
+need a particular device in a mixed pool. To
+change the count later, stop the workspace, edit its resources and start it
+again. The image stays the same; requesting a device does not install drivers
+or application libraries.
+
+For `POST /api/v1/workspaces`, send `node_pool` and optionally `node_name`. Omit
+`resources` to inherit the template GPU count, or send the full `resources`
+object with `cpu_millis`, `memory_mib`, `disk_gib` and `gpu_count`. A
+template-scoped key must keep the template's GPU count.
+
+For a positive count, MWC looks up the selected hostname or, if omitted,
+the pool's exact hostname selector in Helm `workspace.gpuByNode`. Otherwise,
+MWC can use a pool's required host list if at least one host remains after
+excluding manual-only nodes and all remaining hosts map to the same device
+resource and optional RuntimeClass. A preference alone is not a requirement.
+Mixed or unknown mappings fall back to `nvidia.com/gpu` without a runtime
+override. An explicit template `runtime_class_name` takes precedence. A count
+of zero skips the mapping entirely.
 
 ## Updating the image
 

@@ -24,7 +24,7 @@ mod ttyd_mtls;
 mod workload;
 mod workspace_pod;
 
-pub use builder::{BuildError, DesiredResources, ResourceBuilder};
+pub use builder::{BuildError, DesiredResources, NodeGpu, ResourceBuilder};
 pub(crate) use client::MemoryResize;
 pub(crate) use client::storage_shrink_image;
 pub use client::{
@@ -49,6 +49,20 @@ pub(crate) use workload::shared_home_scratch_claim;
 pub(crate) use resource_helpers::namespaced_metadata;
 
 pub use crate::workspaces::ResolvedPlacement;
+
+#[derive(Clone)]
+pub struct WorkspaceCapacitySource {
+    pub namespace: String,
+    pub default_class: Option<String>,
+    pub by_pool: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(serde::Serialize, utoipa::ToSchema)]
+pub(crate) struct WorkspaceStorageCapacity {
+    pub node_pool: String,
+    pub node_name: String,
+    pub available_bytes: u64,
+}
 
 pub const OWNER_INSTALLATION_LABEL: &str = "workspace.memeloop.dev/owner-installation";
 pub const WORKSPACE_ID_LABEL: &str = "workspace.memeloop.dev/workspace-id";

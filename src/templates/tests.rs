@@ -61,6 +61,54 @@ spec:
 }
 
 #[test]
+fn only_catalog_writes_default_missing_scratch_to_zero_and_check_the_total() {
+    let base = r#"apiVersion: workspace.memeloop.dev/v1
+kind: WorkspaceTemplate
+metadata: {name: capacity}
+spec:
+  image: registry.example/workspace:1
+  access_mode: internal
+  resources: {cpu_millis: 500, memory_mib: 512, gpu_count: 0, disk_gib: 20}
+  pod_requests: {cpu_millis: 500, memory_mib: 512}
+  workspace_user: workspace
+  workspace_home: /workspace
+"#;
+    for policy in ["", "  storage_policy: {use_longhorn: true}\n"] {
+        let yaml = format!("{base}{policy}");
+        let original = WorkspaceTemplateDocument::parse_catalog(&yaml).unwrap();
+        assert_eq!(original.spec.storage_policy.temporary_storage_gib, 10);
+        let image_edit = yaml.replace("workspace:1", "workspace:2");
+        let (edited, stored) =
+            WorkspaceTemplateDocument::for_catalog_write(image_edit.clone(), Some(&yaml)).unwrap();
+        assert_eq!(edited.spec.storage_policy, original.spec.storage_policy);
+        assert_eq!(stored, image_edit);
+        let (new, saved) = WorkspaceTemplateDocument::for_catalog_write(yaml, None).unwrap();
+        assert_eq!(new.spec.resources.disk_gib, 20);
+        assert_eq!(new.spec.storage_policy.temporary_storage_gib, 0);
+        assert_eq!(new.spec.storage_policy.use_longhorn, !policy.is_empty());
+        assert_eq!(WorkspaceTemplateDocument::parse(&saved).unwrap(), new);
+    }
+    let split = format!("{base}  storage_policy: {{temporary_storage_gib: 10}}\n");
+    let zero = split.replace("temporary_storage_gib: 10", "temporary_storage_gib: 0");
+    for (before, after) in [(base, zero), (split.as_str(), base.to_owned())] {
+        let (edited, _) =
+            WorkspaceTemplateDocument::for_catalog_write(after, Some(before)).unwrap();
+        assert_eq!(edited.spec.storage_policy.temporary_storage_gib, 0);
+    }
+    let at_limit = split.replace(
+        "disk_gib: 20",
+        &format!("disk_gib: {}", MAX_VOLUME_GIB - 10),
+    );
+    WorkspaceTemplateDocument::for_catalog_write(at_limit, None).unwrap();
+    let over = split.replace("disk_gib: 20", &format!("disk_gib: {MAX_VOLUME_GIB}"));
+    WorkspaceTemplateDocument::parse(&over).unwrap();
+    assert_eq!(
+        WorkspaceTemplateDocument::for_catalog_write(over, None),
+        Err(TemplateError::StoragePolicy)
+    );
+}
+
+#[test]
 fn next_start_buildkit_round_trips_only_in_workspace_snapshots() {
     let mut document = WorkspaceTemplateDocument::new(
         "development",

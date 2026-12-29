@@ -102,6 +102,98 @@ function fixture(path, nativeSshHealth = "unavailable") {
   return undefined;
 }
 
+async function checkDiagnosticHandoff(page, summary, messages, setHealth) {
+  await page.evaluate(() => {
+    window.copies = [];
+    let denied = true;
+    Object.defineProperty(navigator, "clipboard", { configurable: true, value: { writeText: async text => {
+      if (denied) {
+        denied = false;
+        throw new DOMException("Denied", "NotAllowedError");
+      }
+      window.copies.push(text);
+    } } });
+  });
+  const copies = () => page.evaluate(() => window.copies);
+  const button = name => summary.getByRole("button", { name, exact: true });
+  await summary.getByText(messages.cleanupTitle, { exact: true }).click();
+  const copyRequest = button(messages.portMappingCopyForAgent);
+  await copyRequest.click();
+  await summary.getByText(messages.cleanupManualCopy).waitFor();
+  const manual = await summary.locator("pre").filter({ hasText: messages.cleanupPrompt }).evaluate(element => {
+    const selection = window.getSelection();
+    selection.selectAllChildren(element);
+    return selection.toString();
+  });
+  assert.deepEqual(await copies(), []);
+  await copyRequest.click();
+  const [request] = await copies();
+  assert.equal(manual, request);
+  assert.match(request, /ssh_timeout/);
+  assert.match(request, /df -h/);
+  assert.doesNotMatch(request, /fixture|termination_token|FailedScheduling/);
+  const { workspace_id, proposal_id } = JSON.parse(request.split("\n").at(-1));
+  assert.equal(workspace_id, "scheduling-3");
+  assert.ok(proposal_id);
+  const input = summary.getByRole("textbox", { name: messages.cleanupPaste });
+  const items = ["cache A", "cache B"].map(target => ({
+    target, reason: "unused", estimated_bytes: 2048, recovery: "rebuild", command: "never forward",
+  }));
+  const proposal = { workspace_id, proposal_id, items };
+  await input.fill("{");
+  await summary.getByText(messages.cleanupInvalid).waitFor();
+  for (const mismatch of [{ workspace_id: "another" }, { proposal_id: "another" }]) {
+    await input.fill(JSON.stringify({ ...proposal, ...mismatch }));
+    await summary.getByText(messages.cleanupMismatch).waitFor();
+  }
+  await input.fill(["```json", JSON.stringify(proposal), "```"].join("\n"));
+  const choice = summary.getByRole("checkbox", { name: "2. cache B", exact: true });
+  assert.equal(await choice.isChecked(), false);
+  await choice.click();
+  assert.equal(await button(messages.cleanupCopy).count(), 0);
+  await button(messages.cleanupConfirm.replace("{{count}}", "1")).click();
+  assert.equal((await copies()).length, 1);
+  await button(messages.cleanupCopy).click();
+  const [, approval] = await copies();
+  assert.deepEqual(JSON.parse(approval.split("\n").at(-1)), {
+    workspace_id, proposal_id, approved: [{ item: 2, target: "cache B" }],
+  });
+  await input.fill(JSON.stringify({ ...proposal, items: [...items].reverse() }));
+  const reordered = summary.getByRole("checkbox", { name: "1. cache B", exact: true });
+  assert.equal(await reordered.isChecked(), false);
+  assert.equal(await button(messages.cleanupCopy).count(), 0);
+  await reordered.click();
+  await button(messages.cleanupConfirm.replace("{{count}}", "1")).click();
+  setHealth("available");
+  await button(messages.retryRuntime).click();
+  await summary.getByText(messages.sshProbeAvailable, { exact: true }).waitFor();
+  await copyRequest.click();
+  assert.equal((await copies()).at(-1), request);
+  assert.equal(await reordered.isChecked(), true);
+  assert.equal(await button(messages.cleanupCopy).count(), 1);
+  await button(messages.cleanupRegenerate).click();
+  assert.equal(await input.inputValue(), "");
+  assert.equal(await button(messages.cleanupCopy).count(), 0);
+  await copyRequest.click();
+  const regenerated = (await copies()).at(-1).split("\n");
+  assert.equal(JSON.parse(regenerated[1]).ssh, "available");
+  const nextId = JSON.parse(regenerated.at(-1)).proposal_id;
+  assert.ok(nextId && nextId !== proposal_id);
+  await input.fill(JSON.stringify(proposal));
+  await summary.getByText(messages.cleanupMismatch).waitFor();
+  await input.fill(JSON.stringify({ ...proposal, proposal_id: nextId }));
+  assert.equal(await choice.isChecked(), false);
+  assert.equal(await button(messages.cleanupCopy).count(), 0);
+  setHealth("unavailable");
+  await button(messages.diagnostics).click();
+  await button(messages.diagnostics).click();
+  await summary.getByText(messages.cleanupTitle, { exact: true }).click();
+  assert.equal(await input.inputValue(), "");
+  await input.fill(JSON.stringify({ ...proposal, proposal_id: nextId }));
+  await summary.getByText(messages.cleanupMismatch).waitFor();
+  await page.evaluate(() => { delete navigator.clipboard; });
+}
+
 test("workspace event log preserves native identity and distinguishes local limits from node pressure in each language", { timeout: 90_000 }, async () => {
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
@@ -173,8 +265,9 @@ test("workspace event log preserves native identity and distinguishes local limi
       await page.getByRole("article", { name: names[0], exact: true }).waitFor({ state: "hidden" });
       await nativeSummary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
       assert.equal(await nativeSummary.getByText(messages.diagnosticActionInspectProcesses).count(), 0);
-      await nativeSummary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
       await page.getByRole("button", { name: messages.workspaceAnomaliesShowAll, exact: true }).click();
+      await checkDiagnosticHandoff(page, nativeSummary, messages, health => { nativeSshHealth = health; });
+      await nativeSummary.getByRole("button", { name: messages.diagnostics, exact: true }).click();
       await nativeCard.getByRole("button", { name: messages.openSshConnection, exact: true }).click();
       const sshDialog = page.getByRole("dialog", { name: messages.sshConnectionTitle, exact: true });
       await sshDialog.getByText(nativeSshConnection.config, { exact: true }).waitFor();
@@ -295,7 +388,11 @@ test("process diagnostics samples a supported ready workspace and recovers from 
           return route.fulfill({ status: 500, contentType: "application/json", body: JSON.stringify({ error: "collector unavailable" }) });
         }
         const rows = processRequests === 5 ? freshProcessRows : processRequests >= 6 ? postTerminationRows : processRows;
-        return route.fulfill({ json: { ...processRuntime, top_processes: rows, process_termination_unavailable_reason: readOnlyReason } });
+        const io_pressure = processRequests === 2 ? {
+          some: { avg10: 17.25, avg60: 8, avg300: 2.5 },
+          full: { avg10: 9.5, avg60: 1, avg300: 0 },
+        } : undefined;
+        return route.fulfill({ json: { ...processRuntime, top_processes: rows, io_pressure, process_termination_unavailable_reason: readOnlyReason } });
       }
       if (request.method() === "POST" && url.pathname === terminatePath) {
         const payload = request.postDataJSON();
@@ -323,6 +420,9 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     const inspect = summary.getByRole("button", { name: messages.diagnosticActionInspectProcesses, exact: true });
     await inspect.waitFor();
     const retry = summary.getByRole("button", { name: messages.retryProcessSampling, exact: true });
+    const pressure = summary.getByText(messages.ioWaitTitle, { exact: true });
+    assert.equal(processRequests, 0);
+    assert.equal(await pressure.count(), 0);
     assert.equal(await retry.isVisible(), false, "retry is hidden before a sampling failure");
     const isProcessRequest = (request) => {
       const url = new URL(request.url());
@@ -343,6 +443,9 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     const caption = table.locator("caption");
     const sampledCaption = await caption.innerText();
     const sampledRows = await table.locator("tbody").innerText();
+    await pressure.waitFor();
+    await summary.getByText(messages.ioWaitSome.replace("{{values}}", "17.25% / 8% / 2.5%"), { exact: true }).waitFor();
+    await summary.getByText(messages.ioWaitFull.replace("{{values}}", "9.5% / 1% / 0%"), { exact: true }).waitFor();
     assert.match(sampledCaption, /\d{1,2}:\d{2}/, "successful sample shows its sampling time");
     assert.equal(await table.locator("tbody tr").count(), processRows.length);
     const tableText = await table.innerText();
@@ -375,6 +478,7 @@ test("process diagnostics samples a supported ready workspace and recovers from 
     assert.equal(await table.locator("tbody").innerText(), sampledRows);
     assert.equal(await retry.isVisible(), false, "retry is hidden after recovery");
     assert.equal(processRequests, 4);
+    assert.equal(await pressure.count(), 0, "a new sample without PSI clears old percentages");
     const firstProcessRow = table.locator("tbody tr").nth(0);
     const secondProcessRow = table.locator("tbody tr").nth(1);
     const terminate = firstProcessRow.getByRole("button", { name: messages.terminateProcess, exact: true });
@@ -485,7 +589,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
   }));
   const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_BIN || chromium.executablePath(), headless: true, args: ["--no-sandbox", "--disable-dev-shm-usage"] });
   try {
-    const openCreationPage = async ({ availablePools, nodePoolFailures = 0, referenceCatalog }) => {
+    const openCreationPage = async ({ availablePools, nodePoolFailures = 0, referenceCatalog, useClock = false }) => {
       const context = await browser.newContext();
       const unexpected = [];
       const errors = [];
@@ -531,6 +635,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
         await route.fulfill({ status: response === undefined ? 501 : 200, contentType: "application/json", body: JSON.stringify(response ?? null) });
       });
       const page = await context.newPage();
+      if (useClock) await page.clock.install();
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
       await page.getByRole("button", { name: messages.newWorkspace, exact: true }).click();
@@ -624,7 +729,22 @@ test("workspace creation offers automatic, pool and node placement without waiti
     // A template with one pool still supports choosing that pool or pinning
     // one of its nodes. Searching and choosing do not select unrelated hosts.
     {
-      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools });
+      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: pools, useClock: true });
+      const capacityUrl = "**/api/v1/workspace-storage-capacities?*";
+      let capacityFailure = false;
+      let capacityGiB = 29.6;
+      let pendingRefresh;
+      const capacityQueries = [];
+      await page.route(capacityUrl, async (route) => {
+        capacityQueries.push(Object.fromEntries(new URL(route.request().url()).searchParams));
+        await pendingRefresh;
+        if (capacityFailure) return route.fulfill({ status: 503, json: {} });
+        return route.fulfill({ json: [
+          { node_pool: pools[1].name, node_name: "westlake-b", available_bytes: 99 * 1024 ** 3 },
+          { node_pool: pools[0].name, node_name: "westlake-a", available_bytes: 40 * 1024 ** 3 },
+          { node_pool: pools[0].name, node_name: "westlake-b", available_bytes: Math.floor(capacityGiB * 1024 ** 3) },
+        ] });
+      });
       await chooseTemplate(templates[2].name);
       const location = locationTrigger(page);
       await location.click();
@@ -652,6 +772,7 @@ test("workspace creation offers automatic, pool and node placement without waiti
       await search.fill("unrelated");
       await page.getByText(messages.workspaceRunLocationNoMatch, { exact: true }).waitFor();
       await search.fill("westlake-b");
+      assert.deepEqual(capacityQueries, [], "automatic placement does not request a node hint");
       const manualNode = messages.workspaceRunLocationManualNode.replace("{{name}}", "westlake-b");
       await pool.getByRole("treeitem", { name: manualNode, exact: true }).waitFor();
       assert.equal(await firstNode.count(), 0);
@@ -659,12 +780,52 @@ test("workspace creation offers automatic, pool and node placement without waiti
       await page.keyboard.press("ArrowDown");
       await page.keyboard.press("Enter");
       assert.equal(await location.innerText(), "westlake-b · West Lake");
+      const available = (size) => page.getByText(messages.workspaceVolumeAvailable.replace("{{size}}", `${size} GiB`));
+      const insufficient = page.getByText(messages.workspaceVolumeInsufficient.replace("{{size}}", "29 GiB"));
+      const total = page.getByRole("spinbutton", { name: messages.workspaceStorageTotalGiB, exact: true });
+      await available(29).waitFor();
+      assert.deepEqual(capacityQueries[0], { organization_id: organizationId, template_id: templates[2].id, use_longhorn: "false" });
+      await total.fill("29");
+      await available(29).waitFor();
+      await total.fill("30");
+      await insufficient.waitFor();
+      const refresh = Promise.withResolvers();
+      pendingRefresh = refresh.promise;
+      capacityGiB = 35;
+      await Promise.all([page.waitForRequest(capacityUrl), page.clock.fastForward(10_001)]);
+      assert.equal(await insufficient.isVisible(), true, "same-node refresh keeps the last report visible");
+      refresh.resolve();
+      await available(35).waitFor();
+      await location.click();
+      await Promise.all([page.waitForRequest(capacityUrl), firstNode.click()]);
+      await available(40).waitFor();
+      assert.equal(await insufficient.count(), 0);
+      const longhorn = page.getByRole("checkbox", { name: messages.workspaceUseLonghorn, exact: true });
+      await longhorn.check();
+      await available(40).waitFor({ state: "hidden" });
+      await location.click();
+      await page.getByRole("treeitem", { name: manualNode, exact: true }).click();
+      assert.equal(await available(35).count(), 0);
+      assert.equal(await insufficient.count(), 0);
+      await longhorn.uncheck();
+      await available(35).waitFor();
+      capacityFailure = true;
+      await page.clock.fastForward(10_001);
+      await available(35).waitFor({ state: "hidden" });
+      capacityFailure = false;
+      capacityGiB = 29.6;
+      await Promise.all([
+        page.waitForRequest(capacityUrl),
+        page.evaluate(() => window.dispatchEvent(new Event("visibilitychange"))),
+      ]);
+      await insufficient.waitFor();
       await page.getByRole("textbox", { name: messages.name, exact: true }).fill("Single pool with pinned node");
       const post = page.waitForRequest((request) => request.method() === "POST" && new URL(request.url()).pathname === "/api/v1/workspaces");
       await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
       const payload = (await post).postDataJSON();
       assert.equal(payload.node_pool, pools[0].name);
       assert.equal(payload.node_name, "westlake-b");
+      assert.equal(payload.resources.disk_gib, 30, "a recent capacity report must not cap the request");
       await page.getByRole("textbox", { name: messages.name, exact: true }).waitFor({ state: "hidden" });
       assert.equal(submissions.length, 1);
       assert.deepEqual(unexpected, [], "pinned node: unexpected requests");

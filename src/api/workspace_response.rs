@@ -5,7 +5,8 @@ use crate::{
         InjectionSelection, ResolvedInjectionSummary, filter_injection_refs, resolve_injections,
         select_injections,
     },
-    workspaces::{AccessMode, Workspace, WorkspaceState},
+    workspace_runtime::WorkspaceRuntimeNames,
+    workspaces::{Workspace, WorkspaceState},
 };
 
 use super::{
@@ -41,19 +42,19 @@ pub(super) async fn workspace_response(
     workspace: Workspace,
     expose_connection: bool,
 ) -> Result<WorkspaceResponse, ApiError> {
-    let namespace = workspace.runtime.namespace().to_owned();
-    let runtime_names = crate::workspace_runtime::WorkspaceRuntimeNames::for_workspace(
+    let runtime_names = WorkspaceRuntimeNames::for_workspace(
         &state.config.installation_id,
         &workspace.runtime,
         &workspace.short_id,
     )
     .map_err(|_| ApiError::BadRequest("workspace runtime identity is invalid"))?;
     let connectable = expose_connection && workspace.state == WorkspaceState::Ready;
-    let (internal_endpoint, desktop) = tokio::join!(
-        ssh_endpoint(state, &workspace, &namespace, connectable),
+    let via_jump = state.config.ssh_via_jump(workspace.template.access_mode);
+    let (endpoint, desktop) = tokio::join!(
+        ssh_endpoint(state, &workspace, &runtime_names, connectable, via_jump),
         desktop_connection(state, &workspace, connectable),
     );
-    let internal_endpoint = internal_endpoint?;
+    let endpoint = endpoint?;
     let web_shell_url = (connectable && !workspace.template.restricted_ssh)
         .then(|| {
             state
@@ -77,7 +78,8 @@ pub(super) async fn workspace_response(
         }
         let connection = build_ssh_connection(
             &workspace,
-            internal_endpoint.as_ref(),
+            endpoint.as_ref(),
+            via_jump,
             state.config.ssh_public_host.as_deref(),
             alias,
             key.as_ref(),
@@ -92,21 +94,17 @@ pub(super) async fn workspace_response(
     let ssh_config = ssh_connection
         .as_ref()
         .map(|connection| connection.config.clone());
-    let jump_host_key = (connectable && workspace.template.access_mode == AccessMode::Public)
+    let jump_host_key = (connectable && via_jump)
         .then(|| state.jump_host_public_key.clone())
         .flatten();
     let desktop = desktop?;
     Ok(WorkspaceResponse {
         workspace,
-        namespace,
+        namespace: runtime_names.namespace,
         live_memory_resize_supported: state.workspace_live_memory_resize_supported(),
         ssh_connection,
-        ssh_host: connectable
-            .then(|| internal_endpoint.as_ref().map(|(host, _)| host.clone()))
-            .flatten(),
-        ssh_port: connectable
-            .then(|| internal_endpoint.as_ref().map(|(_, port)| *port))
-            .flatten(),
+        ssh_host: endpoint.as_ref().map(|(host, _)| host.clone()),
+        ssh_port: endpoint.map(|(_, port)| port),
         ssh_command,
         ssh_config,
         web_shell_url,
@@ -164,33 +162,16 @@ fn workspace_desktop_is_connectable(state: WorkspaceState) -> bool {
 async fn ssh_endpoint(
     state: &AppState,
     workspace: &Workspace,
-    namespace: &str,
+    runtime_names: &WorkspaceRuntimeNames,
     connectable: bool,
+    via_jump: bool,
 ) -> Result<Option<(String, u16)>, ApiError> {
-    let runtime_names = crate::workspace_runtime::WorkspaceRuntimeNames::for_workspace(
-        &state.config.installation_id,
-        &workspace.runtime,
-        &workspace.short_id,
-    )
-    .map_err(|_| ApiError::BadRequest("workspace runtime identity is invalid"))?;
-    let cluster = || {
-        (
-            format!(
-                "{}.{}.svc.cluster.local",
-                runtime_names.resources.service, namespace
-            ),
-            2222,
-        )
-    };
-    if workspace.template.access_mode == AccessMode::Public {
-        return Ok(Some(cluster()));
-    }
-    let Some(host) = state.config.internal_ssh_host.as_ref() else {
-        return Ok(Some(cluster()));
-    };
     if !connectable {
         return Ok(None);
     }
+    let (false, Some(host)) = (via_jump, state.config.internal_ssh_host.as_ref()) else {
+        return Ok(Some(super::ssh::cluster_ssh_endpoint(runtime_names)));
+    };
     let client = state
         .kubernetes_client
         .clone()
@@ -229,30 +210,30 @@ fn internal_ssh_entry_host<'a>(
 fn build_ssh_connection(
     workspace: &Workspace,
     endpoint: Option<&(String, u16)>,
-    public_host: Option<&str>,
+    via_jump: bool,
+    jump_address: Option<&str>,
     alias: String,
     host_key: Option<&crate::storage::WorkspaceSshPublicIdentity>,
 ) -> Option<WorkspaceSshConnection> {
     let (host, port) = endpoint?;
     let user = workspace.template.workspace_user.as_str();
-    let (command, config) = match (workspace.template.access_mode, public_host) {
-        (AccessMode::Public, Some(jump_host)) => {
-            let short = workspace.short_id.as_str();
-            let jump_login = format!("access+{short}@{jump_host}");
-            (
-                format!("ssh -o HostKeyAlias={alias} -J {jump_login} -p {port} {user}@{host}"),
-                format!(
-                    "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  ProxyJump {jump_login}\n  HostKeyAlias {alias}\n"
-                ),
-            )
-        }
-        (AccessMode::Internal, _) => (
+    let (command, config) = if via_jump {
+        let address = jump_address?;
+        let short = workspace.short_id.as_str();
+        let jump_login = format!("access+{short}@{address}");
+        (
+            format!("ssh -o HostKeyAlias={alias} -J {jump_login} -p {port} {user}@{host}"),
+            format!(
+                "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  ProxyJump {jump_login}\n  HostKeyAlias {alias}\n"
+            ),
+        )
+    } else {
+        (
             format!("ssh -o HostKeyAlias={alias} -p {port} {user}@{host}"),
             format!(
                 "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  HostKeyAlias {alias}\n"
             ),
-        ),
-        (AccessMode::Public, None) => return None,
+        )
     };
     Some(WorkspaceSshConnection {
         display_name: workspace.name.clone(),
@@ -322,16 +303,16 @@ async fn injection_sources(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::workspaces::AccessMode;
 
-    #[test]
-    fn internal_ssh_connection_survives_moves_from_default_and_direct_nodes() {
+    fn ssh_workspace(access_mode: AccessMode) -> Workspace {
         use crate::{
             quota::Resources, templates::WorkspaceTemplateSpec,
             workspace_runtime::WorkspaceRuntimeIdentity,
         };
         use uuid::Uuid;
 
-        let ws = Workspace {
+        Workspace {
             id: Uuid::now_v7(),
             short_id: "8000000000000001".into(),
             organization_id: Uuid::now_v7(),
@@ -345,7 +326,7 @@ mod tests {
             runtime: WorkspaceRuntimeIdentity,
             template: WorkspaceTemplateSpec::standard(
                 "example/workspace:1",
-                AccessMode::Internal,
+                access_mode,
                 Resources {
                     cpu_millis: 1000,
                     memory_mib: 1024,
@@ -357,7 +338,118 @@ mod tests {
             generation: 1,
             created_at: 1,
             updated_at: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn public_ssh_uses_the_jump_port_only_in_jump_arguments() {
+        let ws = ssh_workspace(AccessMode::Public);
+        let endpoint = ("dev.svc.cluster.local".to_owned(), 2222);
+        let connection =
+            |jump| build_ssh_connection(&ws, Some(&endpoint), true, jump, "dev".into(), None);
+        assert!(connection(None).is_none());
+        for address in ["ssh.example.com", "10.50.0.1:2201"] {
+            let ssh = connection(Some(address)).unwrap();
+            let login = format!("access+8000000000000001@{address}");
+            assert_eq!(ssh.hostname, endpoint.0);
+            assert_eq!(ssh.port, endpoint.1);
+            assert_eq!(
+                ssh.command,
+                format!(
+                    "ssh -o HostKeyAlias=dev -J {login} -p 2222 workspace@dev.svc.cluster.local"
+                )
+            );
+            assert_eq!(
+                ssh.config,
+                format!(
+                    "Host dev\n  HostName dev.svc.cluster.local\n  Port 2222\n  User workspace\n  ProxyJump {login}\n  HostKeyAlias dev\n"
+                )
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_jump_preserves_host_identity_and_skips_nodeport_lookup() {
+        let mut state = crate::api::tests::test_state().await;
+        let ws = ssh_workspace(AccessMode::Internal);
+        let cipher = crate::crypto::EnvelopeCipher::from_base64(
+            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
+        )
+        .unwrap();
+        let identity = state
+            .database
+            .ensure_workspace_ssh_identity(&cipher, ws.id, 1)
+            .await
+            .unwrap();
+        let jump_key =
+            ssh_key::PrivateKey::random(&mut rand_core::OsRng, ssh_key::Algorithm::Ed25519)
+                .unwrap()
+                .public_key()
+                .to_openssh()
+                .unwrap();
+        state.set_jump_host_public_key(&jump_key).unwrap();
+        state.config.ssh_public_host = Some("jump.example.com:2201".into());
+        let direct = workspace_response(&state, ws.clone(), true).await.unwrap();
+        let original = direct.ssh_connection.unwrap();
+        assert!(!original.config.contains("ProxyJump"));
+        assert!(direct.jump_host_key.is_none());
+
+        // A direct entry would require a Kubernetes client, which this state lacks.
+        state.config.internal_ssh_host = Some("100.64.0.3".into());
+        state.config.internal_ssh_via_jump = true;
+        let response = workspace_response(&state, ws.clone(), true).await.unwrap();
+        let ssh = response.ssh_connection.unwrap();
+        let names = WorkspaceRuntimeNames::for_workspace(
+            &state.config.installation_id,
+            &ws.runtime,
+            &ws.short_id,
+        )
+        .unwrap();
+        let host = format!(
+            "{}.{}.svc.cluster.local",
+            names.resources.service, names.namespace
+        );
+        let login = format!("access+{}@jump.example.com:2201", ws.short_id);
+        assert_eq!(
+            response.workspace.template.access_mode,
+            AccessMode::Internal
+        );
+        assert_eq!(response.ssh_host.as_deref(), Some(host.as_str()));
+        assert_eq!(response.ssh_port, Some(2222));
+        assert_eq!(ssh.hostname, host);
+        assert_eq!(ssh.port, 2222);
+        assert_eq!(ssh.alias, original.alias);
+        assert_eq!(ssh.host_key_alias, original.alias);
+        assert_eq!(ssh.app.hostname, original.alias);
+        assert_eq!(ssh.known_hosts_entry, original.known_hosts_entry);
+        let key = response.workspace_host_key.unwrap();
+        assert_eq!(key.fingerprint, identity.public.fingerprint);
+        assert_eq!(
+            ssh.known_hosts_entry,
+            Some(format!("{} {}", original.alias, key.public_key))
+        );
+        assert_eq!(
+            key.public_key,
+            direct.workspace_host_key.unwrap().public_key
+        );
+        assert_eq!(response.jump_host_key.unwrap().public_key, jump_key);
+        assert!(ssh.config.contains(&format!("  ProxyJump {login}\n")));
+        assert!(
+            ssh.command
+                .contains(&format!(" -J {login} -p 2222 workspace@{host}"))
+        );
+        assert_eq!(response.ssh_config, Some(ssh.config));
+        assert_eq!(response.ssh_command, Some(ssh.command));
+
+        let hidden = workspace_response(&state, ws, false).await.unwrap();
+        assert!(hidden.ssh_connection.is_none());
+        assert!(hidden.ssh_host.is_none() && hidden.ssh_port.is_none());
+        assert!(hidden.workspace_host_key.is_none() && hidden.jump_host_key.is_none());
+    }
+
+    #[test]
+    fn internal_ssh_connection_survives_moves_from_default_and_direct_nodes() {
+        let ws = ssh_workspace(AccessMode::Internal);
         let key = crate::storage::WorkspaceSshPublicIdentity {
             algorithm: "ssh-ed25519",
             public_key: "ssh-ed25519 test".into(),
@@ -376,6 +468,7 @@ mod tests {
             let ssh = build_ssh_connection(
                 &ws,
                 Some(&(host.to_owned(), 31422)),
+                false,
                 None,
                 alias,
                 Some(&key),

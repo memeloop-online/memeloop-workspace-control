@@ -73,7 +73,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
     shortId={workspace.short_id}
     state={workspace.state}
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
-    alert={<WorkspaceDiagnostics key={`${workspace.id}:${inspect}`} api={api} runtime={runtime} id={workspace.id}
+    alert={<WorkspaceDiagnostics key={workspace.id} api={api} runtime={runtime} id={workspace.id}
       inspect={inspect}
       open={diagnosticsOpen}
       setOpen={setDiagnosticsOpen}

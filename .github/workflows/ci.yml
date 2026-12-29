@@ -118,6 +118,7 @@ jobs:
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
             --network none \
             -v "$PWD/src/kubernetes/storage_shrink/preflight.sh:/runtime-preflight.sh:ro" \
+            -v "$PWD/src/kubernetes/storage_shrink/inventory.sh:/runtime-inventory.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/measure.sh:/runtime-measure.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/copy.sh:/runtime-copy.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/verify.sh:/runtime-verify.sh:ro" \
@@ -195,6 +196,23 @@ jobs:
             --tmpfs /var/lib/mwc/codex-scratch:size=4m,mode=0770 \
             -v "$PWD/tests/workspace_bootstrap_enospc.sh:/test-enospc:ro" \
             mwc-workspace-enospc /test-enospc
+      - name: Restore a synthetic session by original ID and read it offline with Codex
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if [[ -n $BASE_SHA ]] && git diff --quiet "$BASE_SHA" HEAD -- \
+            images/workspace-base tests/workspace_session_restore.py .github/workflows/ci.yml; then
+            exit 0
+          fi
+          name=codex-x86_64-unknown-linux-musl
+          curl -fsSL --retry 3 "https://github.com/openai/codex/releases/download/rust-v0.180.0/$name.tar.gz" \
+            -o "$RUNNER_TEMP/$name.tar.gz"
+          echo "5e71d014a798f154f0bf569f7b3b580b6506ddc3981fadbe8c7947c9bb8ea008  $RUNNER_TEMP/$name.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$name.tar.gz" -C "$RUNNER_TEMP" "$name"
+          docker run --rm --network none --user workspace --entrypoint /usr/bin/python3 \
+            --mount "type=bind,src=$RUNNER_TEMP/$name,dst=/usr/local/bin/codex,readonly" \
+            --mount "type=bind,src=$PWD/tests/workspace_session_restore.py,dst=/restore.py,readonly" \
+            mwc-workspace-enospc -I /restore.py
       - name: Verify cold workspace serve without a layout init container
         timeout-minutes: 10
         run: |
@@ -230,10 +248,24 @@ jobs:
           bash tests/kali_browser_desktop_smoke.sh mwc-kali-browser-desktop-ci
       - name: Verify Helm chart
         run: |
-          /bin/sh src/api/runtime/processes.sh | awk -F '\t' '
-            NF != 3 || $1 <= 0 || $2 <= 0 || (NR > 1 && $1 > previous) { exit 1 }
-            { previous = $1 }
-            END { if (!NR || NR > 5) exit 1 }'
+          /bin/sh src/api/runtime/processes.sh | python3 -c '
+          import sys
+          processes, marker, pressure = sys.stdin.read().partition("\npsi\t")
+          rows = processes.splitlines()
+          assert 1 <= len(rows) <= 5
+          previous = float("inf")
+          for row in rows:
+              rss, pid, name = row.split("\t")
+              assert 0 < int(rss) <= previous and int(pid) > 0
+              previous = int(rss)
+          if marker:
+              lines = [line.split() for line in pressure.splitlines() if line.strip()]
+              for kind in ("some", "full"):
+                  fields = next(parts[1:] for parts in lines if parts[0] == kind)
+                  values = dict(field.split("=", 1) for field in fields if "=" in field)
+                  for key in ("avg10", "avg60", "avg300"):
+                      assert 0 <= float(values[key]) <= 100
+          '
           curl -fsSL https://get.helm.sh/helm-v4.2.4-linux-amd64.tar.gz -o helm.tgz
           printf '%s  %s\n' c306b46f719b0a4da32d0f78ee21bf90ce8d602f15b22ab753f0674d1670a7f3 helm.tgz | sha256sum -c -
           tar -xzf helm.tgz
@@ -256,6 +288,16 @@ jobs:
             --namespace memeloop-workspace-control \
             -f deploy/helm/memeloop-workspace-control/values.example.yaml)
           grep -q 'phase: AUTHN' <<<"${rendered_public}"
+          if grep -q 'MWC_INTERNAL_SSH_VIA_JUMP' <<<"${rendered_public}"; then exit 1; fi
+          rendered_jump=$(linux-amd64/helm template jump deploy/helm/memeloop-workspace-control \
+            --namespace memeloop-workspace-control \
+            -f deploy/helm/memeloop-workspace-control/values.example.yaml \
+            --set public.sshHost=10.50.0.1:2222 --set higress.sshListenerPort=0 \
+            --set workspace.internalSshViaJump=true --set workspace.internalSshHost=10.50.0.1)
+          grep -A1 'name: MWC_INTERNAL_SSH_VIA_JUMP' <<<"${rendered_jump}" | grep -q 'value: "true"'
+          grep -A1 'name: MWC_SSH_PUBLIC_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1:2222"'
+          grep -A1 'name: MWC_INTERNAL_SSH_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1"'
+          if grep -q '^kind: TCPRoute' <<<"${rendered_jump}"; then exit 1; fi
           if grep -q 'pods/exec' <<<"${rendered_public}"; then exit 1; fi
           inspection=$(linux-amd64/helm template public deploy/helm/memeloop-workspace-control \
             --namespace memeloop-workspace-control \
@@ -707,6 +749,7 @@ jobs:
             --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID \
             --network none \
             -v "$PWD/src/kubernetes/storage_shrink/preflight.sh:/runtime-preflight.sh:ro" \
+            -v "$PWD/src/kubernetes/storage_shrink/inventory.sh:/runtime-inventory.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/measure.sh:/runtime-measure.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/copy.sh:/runtime-copy.sh:ro" \
             -v "$PWD/src/kubernetes/storage_shrink/verify.sh:/runtime-verify.sh:ro" \

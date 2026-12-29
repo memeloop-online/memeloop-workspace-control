@@ -7,7 +7,10 @@ use memeloop_workspace_control::{
     config::AppConfig,
     crypto::EnvelopeCipher,
     jobs::{ControlPlaneJobHandler, JobWorker, WebhookDeliveryHandler, WorkspaceReconcileHandler},
-    kubernetes::{KubernetesCoordinator, WorkspaceObservations, config as kubernetes_config},
+    kubernetes::{
+        KubernetesCoordinator, WorkspaceCapacitySource, WorkspaceObservations,
+        config as kubernetes_config,
+    },
     plugins::PluginRuntime,
     runtime_incidents::collect_until_shutdown as collect_incidents,
     storage::{Database, RuntimeSettings},
@@ -59,9 +62,11 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     let job_wakeup = Arc::new(Notify::new());
     let KubernetesRuntime {
         client: kubernetes_client,
+        capacity_source,
         stream_client,
         handler: workspace_handler,
         observations,
+        coordinator,
         background: kubernetes_background_handle,
     } = kubernetes_runtime(
         kubernetes_enabled.then_some(&config),
@@ -84,6 +89,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         plugins,
     )?;
     state.set_job_wakeup(job_wakeup.clone());
+    state.set_workspace_capacity_source(capacity_source);
     configure_process_inspection(&mut state, stream_client)?;
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     state.set_workspace_cluster_access(workspace_cluster_access);
@@ -93,13 +99,8 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     configure_ssh_node_hosts(&mut state, observations)?;
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
-    let incident_handle = incident_client.map(|client| {
-        tokio::spawn(collect_incidents(
-            client,
-            database.clone(),
-            shutdown_tx.subscribe(),
-        ))
-    });
+    let incident_handle =
+        start_incident_collection(incident_client, &database, shutdown_tx.subscribe());
     let worker = job_worker(
         &config,
         &database,
@@ -108,6 +109,9 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         state.observability(),
         job_wakeup,
     )?;
+    let ssh_routes =
+        start_network_reconciliation(coordinator, &config, &database, shutdown_tx.subscribe())
+            .await?;
     let worker_handle = worker.map(|worker| {
         let shutdown = shutdown_tx.subscribe();
         tokio::spawn(async move { worker.run_pool_until_shutdown(shutdown).await })
@@ -125,25 +129,30 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     info!(%address, %installation_id, kubernetes_enabled, "control plane listening");
     let server_result = serve_http(listener, app, shutdown_tx.clone()).await;
     let _ = shutdown_tx.send(true);
-    await_background_tasks(worker_handle, listeners, kubernetes_background_handle).await?;
-    for handle in [
+    let background = [
+        kubernetes_background_handle,
+        ssh_routes,
         incident_handle,
         storage_metrics_handle,
         pod_metrics_handle,
         ssh_endpoint_health_handle,
-    ]
-    .into_iter()
-    .flatten()
-    {
-        handle.await?;
-    }
+    ];
+    await_background_tasks(worker_handle, listeners, background).await?;
     server_result.map_err(Into::into)
 }
 
 type InternalServerHandle = tokio::task::JoinHandle<Result<(), io::Error>>;
 type WorkerHandle =
     tokio::task::JoinHandle<Result<(), memeloop_workspace_control::jobs::JobWorkerError>>;
-type KubernetesBackgroundHandle = tokio::task::JoinHandle<()>;
+type BackgroundHandle = tokio::task::JoinHandle<()>;
+
+fn start_incident_collection(
+    client: Option<kube::Client>,
+    database: &Database,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Option<BackgroundHandle> {
+    client.map(|client| tokio::spawn(collect_incidents(client, database.clone(), shutdown)))
+}
 
 async fn serve_http(
     listener: TcpListener,
@@ -161,10 +170,49 @@ async fn serve_http(
 #[derive(Default)]
 struct KubernetesRuntime {
     client: Option<kube::Client>,
+    coordinator: Option<KubernetesCoordinator>,
+    capacity_source: Option<WorkspaceCapacitySource>,
     stream_client: Option<kube::Client>,
     handler: Option<WorkspaceReconcileHandler>,
     observations: Option<WorkspaceObservations>,
-    background: Option<KubernetesBackgroundHandle>,
+    background: Option<BackgroundHandle>,
+}
+
+async fn start_network_reconciliation(
+    coordinator: Option<KubernetesCoordinator>,
+    config: &AppConfig,
+    database: &Database,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<Option<BackgroundHandle>, Box<dyn std::error::Error>> {
+    let Some(coordinator) = coordinator else {
+        return Ok(None);
+    };
+    // Validate the installation (including its node overrides) before changing ingress.
+    let refreshed = coordinator.refresh_network_policies(database).await?;
+    info!(refreshed, "existing workspace network policies refreshed");
+    if !config.internal_ssh_via_jump && config.internal_ssh_host.is_none() {
+        return Ok(None);
+    }
+    let database = database.clone();
+    Ok(Some(tokio::spawn(async move {
+        let reconcile = async {
+            // A previous controller replica may finish writing the old routes during a
+            // rolling upgrade. Recheck after startup even if no workspaces change state.
+            loop {
+                if let Err(error) = coordinator.reconcile_ssh_services(&database).await {
+                    tracing::warn!(%error, "will retry workspace SSH service reconciliation");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(300)).await;
+                if let Err(error) = coordinator.refresh_network_policies(&database).await {
+                    tracing::warn!(%error, "will retry workspace network policy refresh");
+                }
+            }
+        };
+        tokio::select! {
+            () = wait_for_shutdown(shutdown) => {}
+            () = reconcile => {}
+        }
+    })))
 }
 
 async fn start_listeners(
@@ -220,7 +268,7 @@ async fn start_internal_listener(
 async fn await_background_tasks(
     worker: Option<WorkerHandle>,
     internal: [Option<InternalServerHandle>; 2],
-    kubernetes_background: Option<KubernetesBackgroundHandle>,
+    background: [Option<BackgroundHandle>; 6],
 ) -> Result<(), Box<dyn std::error::Error>> {
     if let Some(handle) = worker {
         handle.await??;
@@ -228,7 +276,7 @@ async fn await_background_tasks(
     for handle in internal.into_iter().flatten() {
         handle.await??;
     }
-    if let Some(handle) = kubernetes_background {
+    for handle in background.into_iter().flatten() {
         handle.await?;
     }
     Ok(())
@@ -294,8 +342,6 @@ async fn kubernetes_runtime(
             "dynamic workspace egress blocks initialized"
         );
     }
-    let refreshed = coordinator.refresh_network_policies(database).await?;
-    info!(refreshed, "existing workspace network policies refreshed");
     let observations = WorkspaceObservations::new(database.clone(), config.installation_id.clone())
         .with_job_wakeup(job_wakeup);
     let prepull = memeloop_workspace_control::kubernetes::prepull::run(
@@ -319,6 +365,8 @@ async fn kubernetes_runtime(
     let route_observations = observations.clone();
     let inspection_client = stream_client.clone();
     let bootstrap_coordinator = coordinator.clone();
+    let network_coordinator = coordinator.clone();
+    let capacity_source = coordinator.workspace_capacity_source();
     let bootstrap_shutdown = shutdown.clone();
     let background_handle = tokio::spawn(async move {
         tokio::join!(
@@ -341,6 +389,8 @@ async fn kubernetes_runtime(
     });
     Ok(KubernetesRuntime {
         client: Some(client),
+        coordinator: Some(network_coordinator),
+        capacity_source,
         stream_client: Some(inspection_client),
         handler: Some(handler),
         observations: Some(route_observations),

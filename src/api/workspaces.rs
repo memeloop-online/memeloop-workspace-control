@@ -33,6 +33,7 @@ use super::{
     workspace_response::{complete_workspace_response, workspace_response},
 };
 
+pub(super) use creation::creation_template;
 use creation::{authorize_creation, create_admitted_workspace};
 
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]

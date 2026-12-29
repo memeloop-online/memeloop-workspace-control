@@ -156,6 +156,7 @@ async fn transient_stop_and_switch_reads_keep_the_original_cutover_window() {
         installation_id: "move-test".parse().unwrap(),
         ttyd_image: "example/ttyd:1".into(),
         buildkit_image: "moby/buildkit:test".into(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".into(),
         higress_pod_labels: Default::default(),
@@ -170,6 +171,7 @@ async fn transient_stop_and_switch_reads_keep_the_original_cutover_window() {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let fault = Arc::new(Mutex::new((String::new(), None::<u16>)));
     let injected = fault.clone();

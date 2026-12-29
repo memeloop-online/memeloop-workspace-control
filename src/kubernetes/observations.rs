@@ -2,7 +2,7 @@
 //! generation fence remain authoritative. Watches wake parked jobs and request
 //! runtime checks when a Ready workspace loses its current Pod.
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Debug,
     sync::{Arc, Mutex},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -33,6 +33,75 @@ use crate::{
 
 const GENERATION: &str = "workspace.memeloop.dev/generation";
 const REPAIR_SECONDS: u64 = 30;
+const WATCH_WRITERS: usize = 4;
+const DELIVERY_TIMEOUT: Duration = Duration::from_secs(5);
+
+// Scoped to run_until_shutdown, across both resource streams and reconnects.
+// Only workspace IDs are scheduled; ready_checks owns the latest hint ticket.
+struct Deliveries {
+    state: Arc<Mutex<State>>,
+    work: Mutex<Work>,
+    available: Notify,
+}
+
+#[derive(Default)]
+struct Work {
+    queue: VecDeque<Uuid>,
+    active: HashSet<Uuid>,
+    pending: HashMap<Uuid, WakeBatch>,
+}
+
+impl Deliveries {
+    fn new(observer: &WorkspaceObservations) -> Self {
+        Self {
+            state: observer.state.clone(),
+            work: Mutex::default(),
+            available: Notify::new(),
+        }
+    }
+
+    fn schedule(&self, id: Uuid, state: &mut State, wakes: Vec<Reservation>) {
+        let mut work = self.work.lock().unwrap();
+        if !work.active.contains(&id) && !work.pending.contains_key(&id) {
+            work.queue.push_back(id);
+            self.available.notify_one();
+        }
+        let batch = work.pending.entry(id).or_insert_with(|| WakeBatch {
+            state: self.state.clone(),
+            reservations: Vec::new(),
+        });
+        // The SQL CAS reports success by job ID. Never send two epochs or
+        // nonces for one job in the same batch, even during rapid replacements.
+        for wake in wakes {
+            if let Some(old) = batch
+                .reservations
+                .iter_mut()
+                .find(|r| r.job.id == wake.job.id)
+            {
+                state.release_cancelled(old, unix_now());
+                *old = wake;
+            } else {
+                batch.reservations.push(wake);
+            }
+        }
+    }
+
+    fn take(&self) -> Option<(Uuid, WakeBatch)> {
+        let mut work = self.work.lock().unwrap();
+        let id = work.queue.pop_front()?;
+        work.active.insert(id);
+        Some((id, work.pending.remove(&id).unwrap()))
+    }
+
+    fn finish(&self, id: Uuid) {
+        let mut work = self.work.lock().unwrap();
+        work.active.remove(&id);
+        if work.pending.contains_key(&id) {
+            work.queue.push_back(id);
+            self.available.notify_one();
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct WorkspaceObservations {
@@ -204,6 +273,8 @@ impl WorkspaceObservations {
 
     /// Called after the atomic park and workspace-lease release. Fetch the exact
     /// persisted nonce, then inspect the current cache under the registration lock.
+    /// The checkpoint hook awaits this immediate wake even without a running
+    /// watch. It can overlap a writer; reserve and the nonce CAS fence both paths.
     pub async fn register(&self, job_id: Uuid, now: i64) -> Result<(), StorageError> {
         let ticket = self
             .state
@@ -230,20 +301,27 @@ impl WorkspaceObservations {
         stream_client: kube::Client,
         mut shutdown: watch::Receiver<bool>,
     ) {
+        if *shutdown.borrow() {
+            return;
+        }
         let observe_shutdown = shutdown.clone();
+        let deliveries = Deliveries::new(&self);
         let observe = async {
             tokio::join!(
                 self.watch_resource::<Pod>(
+                    &deliveries,
                     finite_client.clone(),
                     stream_client.clone(),
                     observe_shutdown.clone()
                 ),
                 self.watch_resource::<StatefulSet>(
+                    &deliveries,
                     finite_client,
                     stream_client,
                     observe_shutdown.clone()
                 ),
-                self.repair_loop(observe_shutdown.clone()),
+                self.repair_loop(&deliveries, observe_shutdown.clone()),
+                self.write_observations(&deliveries),
             );
         };
         tokio::select! {
@@ -252,7 +330,30 @@ impl WorkspaceObservations {
         }
     }
 
-    async fn repair_loop(&self, mut shutdown: watch::Receiver<bool>) {
+    async fn write_observations(&self, deliveries: &Deliveries) {
+        futures::future::join_all((0..WATCH_WRITERS).map(|_| async {
+            loop {
+                while let Some((id, batch)) = deliveries.take() {
+                    self.write_workspace(id, batch).await;
+                    deliveries.finish(id);
+                }
+                deliveries.available.notified().await;
+            }
+        }))
+        .await;
+    }
+
+    async fn write_workspace(&self, id: Uuid, mut batch: WakeBatch) {
+        let ticket = self.state.lock().unwrap().ready_checks.get(&id).copied();
+        if !batch.reservations.is_empty() {
+            self.deliver(std::mem::take(&mut batch.reservations)).await;
+        }
+        if let Some(ticket) = ticket {
+            self.deliver_ready_check(id, ticket).await;
+        }
+    }
+
+    async fn repair_loop(&self, deliveries: &Deliveries, mut shutdown: watch::Receiver<bool>) {
         let mut interval = tokio::time::interval(Duration::from_secs(REPAIR_SECONDS));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
@@ -261,7 +362,7 @@ impl WorkspaceObservations {
                 _ = shutdown.changed() => break,
                 _ = interval.tick() => {
                     if *shutdown.borrow() { break; }
-                    let repair = self.repair();
+                    let repair = self.schedule_repair(deliveries);
                     tokio::pin!(repair);
                     tokio::select! {
                         _ = shutdown.changed() => break,
@@ -274,9 +375,14 @@ impl WorkspaceObservations {
         }
     }
 
-    async fn repair(&self) -> Result<(), StorageError> {
-        self.scan_ready_after_relist().await?;
-        self.deliver_ready_checks().await;
+    async fn schedule_repair(&self, deliveries: &Deliveries) -> Result<(), StorageError> {
+        self.schedule_ready_scan(deliveries).await?;
+        {
+            let mut state = self.state.lock().unwrap();
+            for id in state.ready_checks.keys().copied().collect::<Vec<_>>() {
+                deliveries.schedule(id, &mut state, Vec::new());
+            }
+        }
         let now = unix_now();
         let mut after = None;
         loop {
@@ -289,18 +395,19 @@ impl WorkspaceObservations {
                 .database
                 .list_parked_workspace_jobs(after, 256, now)
                 .await?;
-            let reservations = {
+            {
                 let mut state = self
                     .state
                     .lock()
                     .expect("workspace observations lock poisoned");
-                let mut reservations = Vec::new();
                 for job in page.jobs {
-                    reservations.extend(state.register_at(job, now, ticket));
+                    let id = job.workspace_id;
+                    let wakes = state.register_at(job, now, ticket);
+                    if !wakes.is_empty() {
+                        deliveries.schedule(id, &mut state, wakes);
+                    }
                 }
-                reservations
-            };
-            self.deliver(reservations).await;
+            }
             match page.next {
                 Some(cursor) => after = Some(cursor),
                 None => break,
@@ -317,7 +424,7 @@ impl WorkspaceObservations {
         Ok(())
     }
 
-    async fn scan_ready_after_relist(&self) -> Result<(), StorageError> {
+    async fn schedule_ready_scan(&self, deliveries: &Deliveries) -> Result<(), StorageError> {
         {
             let mut state = self
                 .state
@@ -341,22 +448,17 @@ impl WorkspaceObservations {
             };
             after = page.last().copied();
             let more = page.len() == 256;
-            let checks = {
+            {
                 let mut state = self
                     .state
                     .lock()
                     .expect("workspace observations lock poisoned");
-                let mut checks = Vec::new();
                 for id in page {
                     if !state.runtime_ready(id) {
                         state.request_ready_check(id);
-                        checks.push((id, state.ready_checks[&id]));
+                        deliveries.schedule(id, &mut state, Vec::new());
                     }
                 }
-                checks
-            };
-            for (id, ticket) in checks {
-                self.deliver_ready_check(id, ticket).await;
             }
             if !more {
                 break;
@@ -365,21 +467,17 @@ impl WorkspaceObservations {
         Ok(())
     }
 
-    async fn deliver_ready_checks(&self) {
-        let checks: Vec<_> = self
-            .state
-            .lock()
-            .expect("workspace observations lock poisoned")
-            .ready_checks
-            .iter()
-            .map(|(id, ticket)| (*id, *ticket))
-            .collect();
-        for (id, ticket) in checks {
-            self.deliver_ready_check(id, ticket).await;
+    async fn deliver_ready_check(&self, id: Uuid, ticket: u64) {
+        if tokio::time::timeout(DELIVERY_TIMEOUT, self.try_ready_check(id, ticket))
+            .await
+            .is_err()
+        {
+            // Only successful completion removes a ticket. Repair retries it.
+            tracing::warn!(workspace_id = %id, "workspace readiness check timed out");
         }
     }
 
-    async fn deliver_ready_check(&self, id: Uuid, ticket: u64) {
+    async fn try_ready_check(&self, id: Uuid, ticket: u64) {
         let result = self
             .database
             .enqueue_ready_workspace_observation(id, unix_now())
@@ -428,7 +526,7 @@ impl WorkspaceObservations {
     }
 
     async fn deliver(&self, reservations: Vec<Reservation>) {
-        if tokio::time::timeout(Duration::from_secs(5), self.deliver_batch(reservations))
+        if tokio::time::timeout(DELIVERY_TIMEOUT, self.deliver_batch(reservations))
             .await
             .is_err()
         {
@@ -491,6 +589,7 @@ impl WorkspaceObservations {
 
     async fn watch_resource<K: ObservedResource>(
         &self,
+        deliveries: &Deliveries,
         finite_client: kube::Client,
         stream_client: kube::Client,
         mut shutdown: watch::Receiver<bool>,
@@ -511,7 +610,7 @@ impl WorkspaceObservations {
             if resource_version.is_none() {
                 let result = tokio::select! {
                     _ = shutdown.changed() => return,
-                    result = self.publish_snapshot(&finite_api, &list_params) => result,
+                    result = self.publish_snapshot(deliveries, &finite_api, &list_params) => result,
                 };
                 match result {
                     Ok(version) => resource_version = version,
@@ -531,7 +630,13 @@ impl WorkspaceObservations {
                 continue;
             }
             match self
-                .watch_once(&stream_api, &params, &mut resource_version, &mut shutdown)
+                .watch_once(
+                    deliveries,
+                    &stream_api,
+                    &params,
+                    &mut resource_version,
+                    &mut shutdown,
+                )
                 .await
             {
                 WatchOutcome::Shutdown => return,
@@ -548,21 +653,23 @@ impl WorkspaceObservations {
 
     async fn publish_snapshot<K: ObservedResource>(
         &self,
+        deliveries: &Deliveries,
         api: &Api<K>,
         params: &ListParams,
     ) -> Result<Option<String>, kube::Error> {
         let (snapshot, version) = list_snapshot(api, params, self.installation_id.as_str()).await?;
-        let reservations = {
+        {
             let mut state = self
                 .state
                 .lock()
                 .expect("workspace observations lock poisoned");
             K::replace(&mut state, snapshot);
             state.ready_scan_pending = state.pods_listed && state.sets_listed;
-            state.refresh_all(unix_now())
-        };
-        self.deliver(reservations).await;
-        if let Err(error) = self.scan_ready_after_relist().await {
+            for wake in state.refresh_all(unix_now()) {
+                deliveries.schedule(wake.job.workspace_id, &mut state, vec![wake]);
+            }
+        }
+        if let Err(error) = self.schedule_ready_scan(deliveries).await {
             tracing::warn!(%error, "workspace readiness relist repair failed");
         }
         Ok(version)
@@ -570,6 +677,7 @@ impl WorkspaceObservations {
 
     async fn watch_once<K: ObservedResource>(
         &self,
+        deliveries: &Deliveries,
         api: &Api<K>,
         params: &WatchParams,
         resource_version: &mut Option<String>,
@@ -581,7 +689,7 @@ impl WorkspaceObservations {
         };
         match connected {
             Ok(Ok(stream)) => {
-                self.consume_stream(stream, resource_version, shutdown)
+                self.consume_stream(deliveries, stream, resource_version, shutdown)
                     .await
             }
             Ok(Err(kube::Error::Api(error))) if error.code == 410 => WatchOutcome::Relist,
@@ -598,6 +706,7 @@ impl WorkspaceObservations {
 
     async fn consume_stream<K: ObservedResource>(
         &self,
+        deliveries: &Deliveries,
         stream: impl Stream<Item = Result<WatchEvent<K>, kube::Error>>,
         resource_version: &mut Option<String>,
         shutdown: &mut watch::Receiver<bool>,
@@ -611,7 +720,8 @@ impl WorkspaceObservations {
             };
             match event {
                 Ok(Ok(Some(event))) => {
-                    if let Some(outcome) = self.apply_event(event, resource_version).await {
+                    if let Some(outcome) = self.schedule_event(deliveries, event, resource_version)
+                    {
                         return outcome;
                     }
                 }
@@ -640,8 +750,9 @@ impl WorkspaceObservations {
         }
     }
 
-    async fn apply_event<K: ObservedResource>(
+    fn schedule_event<K: ObservedResource>(
         &self,
+        deliveries: &Deliveries,
         event: WatchEvent<K>,
         resource_version: &mut Option<String>,
     ) -> Option<WatchOutcome> {
@@ -662,7 +773,7 @@ impl WorkspaceObservations {
             }
         };
         *resource_version = object.resource_version();
-        let (reservations, check) = {
+        {
             let mut state = self
                 .state
                 .lock()
@@ -670,23 +781,53 @@ impl WorkspaceObservations {
             let workspace =
                 owned_workspace(object.meta(), self.installation_id.as_str(), K::IS_POD);
             K::update(&mut state, object, self.installation_id.as_str(), deleted);
-            if let Some(id) = workspace
-                && !state.runtime_ready(id)
-            {
-                state.request_ready_check(id);
+            if let Some(id) = workspace {
+                if !state.runtime_ready(id) {
+                    state.request_ready_check(id);
+                }
+                let wakes = state.refresh_workspace(id, unix_now());
+                if !wakes.is_empty() || state.ready_checks.contains_key(&id) {
+                    deliveries.schedule(id, &mut state, wakes);
+                }
             }
-            let check =
-                workspace.and_then(|id| state.ready_checks.get(&id).map(|ticket| (id, *ticket)));
-            let reservations = workspace
-                .map(|id| state.refresh_workspace(id, unix_now()))
-                .unwrap_or_default();
-            (reservations, check)
-        };
-        self.deliver(reservations).await;
-        if let Some((id, ticket)) = check {
-            self.deliver_ready_check(id, ticket).await;
         }
         None
+    }
+}
+
+// Single-step fixtures await the same deliveries that the live watches run concurrently.
+#[cfg(test)]
+impl WorkspaceObservations {
+    async fn drain(&self, deliveries: &Deliveries) {
+        while let Some((id, batch)) = deliveries.take() {
+            self.write_workspace(id, batch).await;
+            deliveries.finish(id);
+        }
+    }
+
+    async fn apply_event<K: ObservedResource>(
+        &self,
+        event: WatchEvent<K>,
+        resource_version: &mut Option<String>,
+    ) -> Option<WatchOutcome> {
+        let deliveries = Deliveries::new(self);
+        let outcome = self.schedule_event(&deliveries, event, resource_version);
+        self.drain(&deliveries).await;
+        outcome
+    }
+
+    async fn repair(&self) -> Result<(), StorageError> {
+        let deliveries = Deliveries::new(self);
+        self.schedule_repair(&deliveries).await?;
+        self.drain(&deliveries).await;
+        Ok(())
+    }
+
+    async fn scan_ready_after_relist(&self) -> Result<(), StorageError> {
+        let deliveries = Deliveries::new(self);
+        self.schedule_ready_scan(&deliveries).await?;
+        self.drain(&deliveries).await;
+        Ok(())
     }
 }
 
@@ -1211,6 +1352,9 @@ async fn wait_retry(shutdown: &mut watch::Receiver<bool>) -> bool {
         _ = tokio::time::sleep(Duration::from_secs(5)) => *shutdown.borrow(),
     }
 }
+
+#[cfg(test)]
+pub(super) use ready_loss_tests::seed as seed_ready_workspace;
 
 #[cfg(test)]
 mod tests;

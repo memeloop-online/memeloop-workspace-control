@@ -141,6 +141,7 @@ pub(super) fn builder(mtls_enabled: bool, web_shell_domain: Option<&str>) -> Res
         installation_id: INSTALLATION_ID.parse().unwrap(),
         ttyd_image: "example/ttyd:1".to_owned(),
         buildkit_image: "moby/buildkit:test".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: mtls_enabled.then(|| {
             TtydMtlsConfig::new(
                 SERVER_SECRET_NAME.to_owned(),
@@ -163,6 +164,7 @@ pub(super) fn builder(mtls_enabled: bool, web_shell_domain: Option<&str>) -> Res
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 

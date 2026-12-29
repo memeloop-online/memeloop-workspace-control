@@ -260,6 +260,7 @@ fn resource_builder(database: &Database) -> ResourceBuilder {
         installation_id: database.installation_id().clone(),
         ttyd_image: "example/ttyd:1".into(),
         buildkit_image: "example/buildkit:1".into(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".into(),
         higress_pod_labels: BTreeMap::from([("app".into(), "gateway".into())]),
@@ -274,6 +275,7 @@ fn resource_builder(database: &Database) -> ResourceBuilder {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 
@@ -360,6 +362,7 @@ fn port_state(database: &Database, client: kube::Client) -> AppState {
             replica_count: 1,
             instance_id: "test".into(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: Some(DOMAIN.into()),

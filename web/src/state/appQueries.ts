@@ -3,6 +3,10 @@ import type { ApiClient } from "../api";
 import type { Principal, WorkspacePage } from "../types";
 
 const PREVIEW_LIMIT = 30;
+export const workspacePolling = {
+  refetchInterval: 10_000,
+  refetchIntervalInBackground: false,
+};
 
 /**
  * Authentication changes clear the QueryClient before the next request. Keep
@@ -39,7 +43,6 @@ export function useWorkspacePreviewQuery(api: ApiClient, organizationId: string,
     queryKey: workspacePreviewQueryKey(organizationId),
     queryFn: () => api.workspacesPage(organizationId, { limit: PREVIEW_LIMIT }),
     enabled: enabled && Boolean(api.token) && Boolean(organizationId),
-    refetchInterval: 10_000,
-    refetchIntervalInBackground: false,
+    ...workspacePolling,
   });
 }

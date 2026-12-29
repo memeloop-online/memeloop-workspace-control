@@ -75,6 +75,7 @@ async fn management_api_enforces_system_and_organization_boundaries() {
             replica_count: 1,
             instance_id: "test".to_owned(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: None,
@@ -330,6 +331,23 @@ async fn management_api_enforces_system_and_organization_boundaries() {
         ))
         .unwrap()
     };
+
+    // This editor can change the template below, but not opt its nodes into pre-pulling.
+    let mut warmed = template_spec.clone();
+    warmed.prepull_image = true;
+    let warmed_yaml = WorkspaceTemplateDocument::new("Standard", warmed)
+        .to_yaml()
+        .unwrap();
+    let forbidden_prepull = app
+        .clone()
+        .oneshot(update_request(
+            "organization-admin-prepull",
+            CREATED_TOKEN,
+            &warmed_yaml,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(forbidden_prepull.status(), StatusCode::FORBIDDEN);
 
     let organization_admin_update = app
         .clone()
@@ -641,6 +659,7 @@ async fn admin_user_initial_key_policy_rejects_escalation_and_invalid_expiry() {
             replica_count: 1,
             instance_id: "test".to_owned(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: None,
@@ -812,6 +831,7 @@ async fn creating_a_user_with_an_organization_membership_is_atomic_and_authorize
             replica_count: 1,
             instance_id: "test".to_owned(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: None,
@@ -989,6 +1009,7 @@ async fn user_and_organization_management_are_paginated_and_safe() {
             replica_count: 1,
             instance_id: "test".to_owned(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: None,
@@ -1201,6 +1222,7 @@ async fn user_page_search_treats_like_metacharacters_literally() {
             replica_count: 1,
             instance_id: "test".to_owned(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: None,

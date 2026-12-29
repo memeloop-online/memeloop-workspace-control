@@ -177,8 +177,7 @@ impl Database {
         now: i64,
         request: Option<&mut super::CreateRequest<'_>>,
     ) -> Result<WorkspaceTemplate, StorageError> {
-        let yaml = normalize_yaml(&command.yaml)?;
-        let document = parse_catalog_document(&yaml)?;
+        let (document, yaml) = prepare_catalog_write(&command.yaml, None)?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
         let template = WorkspaceTemplate {
@@ -278,8 +277,7 @@ impl Database {
         allow_cluster_access: bool,
         now: i64,
     ) -> Result<WorkspaceTemplate, StorageError> {
-        let yaml = normalize_yaml(yaml)?;
-        let document = parse_catalog_document(&yaml)?;
+        let (document, yaml) = prepare_catalog_write(yaml, Some(expected_yaml))?;
         ensure_cluster_access(&document.spec, allow_cluster_access)?;
         validate_image(&document.spec.image)?;
         match self {
@@ -469,15 +467,20 @@ fn parse_document(yaml: &str) -> Result<WorkspaceTemplateDocument, StorageError>
     WorkspaceTemplateDocument::parse(yaml).map_err(|_| StorageError::InvalidTemplate)
 }
 
-fn normalize_yaml(yaml: &str) -> Result<String, StorageError> {
+fn prepare_catalog_write(
+    yaml: &str,
+    expected_yaml: Option<&str>,
+) -> Result<(WorkspaceTemplateDocument, String), StorageError> {
     if yaml.trim().is_empty() || yaml.len() > 128 * 1024 {
         return Err(StorageError::InvalidTemplate);
     }
-    Ok(if yaml.ends_with('\n') {
+    let yaml = if yaml.ends_with('\n') {
         yaml.to_owned()
     } else {
         format!("{yaml}\n")
-    })
+    };
+    WorkspaceTemplateDocument::for_catalog_write(yaml, expected_yaml)
+        .map_err(|_| StorageError::InvalidTemplate)
 }
 
 fn ensure_cluster_access(

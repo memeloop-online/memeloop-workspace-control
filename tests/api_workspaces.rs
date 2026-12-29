@@ -44,6 +44,14 @@ async fn test_app() -> (Router, Database, Uuid) {
 }
 
 async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) {
+    test_state_with_domain(database, database_url, None).await
+}
+
+async fn test_state_with_domain(
+    database: Database,
+    database_url: &str,
+    port_mapping_public_domain: Option<String>,
+) -> (AppState, Uuid) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -82,9 +90,10 @@ async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) 
         replica_count: 1,
         instance_id: "test".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
-        port_mapping_public_domain: None,
+        port_mapping_public_domain,
         prometheus_url: None,
         plugin_dir: None,
     };
@@ -96,6 +105,12 @@ async fn test_state(database: Database, database_url: &str) -> (AppState, Uuid) 
 
 #[path = "api_workspaces/creation_capacity.rs"]
 mod creation_capacity;
+
+#[path = "api_workspaces/member_onboarding.rs"]
+mod member_onboarding;
+
+#[path = "api_workspaces/storage_capacity_hints.rs"]
+mod storage_capacity_hints;
 
 #[path = "api_workspaces/port_mapping_isolation.rs"]
 mod port_mapping_isolation;
@@ -657,6 +672,120 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
     assert_eq!(stop_status, StatusCode::ACCEPTED);
     let stopped: Value = serde_json::from_slice(&stop_body).unwrap();
     assert_eq!(stopped["workspace"]["state"], "stopping");
+}
+
+#[tokio::test]
+async fn template_put_preserves_implicit_scratch_and_checks_the_original_yaml() {
+    let (app, db, admin) = test_app().await;
+    let payload = creation_capacity::scope_payload(&db, admin, "implicit", 1).await;
+    let id: Uuid = serde_json::from_value(payload["template_id"].clone()).unwrap();
+    let template = db.get_workspace_template(id).await.unwrap();
+    // Reproduce the original YAML of a pre-single-volume row in the in-memory fixture.
+    let original = template.yaml.replace("    temporary_storage_gib: 10\n", "");
+    assert!(!original.contains("temporary_storage_gib"));
+    let Database::Sqlite { pool, .. } = &db else {
+        unreachable!()
+    };
+    sqlx::query("UPDATE workspace_templates SET template_yaml = ? WHERE id = ?")
+        .bind(&original)
+        .bind(id.to_string())
+        .execute(pool)
+        .await
+        .unwrap();
+    let put = |key: &str, expected: &str, yaml: &str| {
+        app.clone().oneshot(request(
+            Method::PUT,
+            &format!("/api/v1/templates/{id}"),
+            Some(ADMIN_TOKEN),
+            Some(key),
+            Some(json!({"expected_yaml": expected, "yaml": yaml})),
+        ))
+    };
+    let renamed = original.replace("Acceptance template", "Renamed");
+    let (status, bytes) = body(put("rename", &original, &renamed).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let saved: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(saved["yaml"], renamed);
+    assert_eq!(saved["storage_policy"]["temporary_storage_gib"], 10);
+    let (status, bytes) = body(put("stale", &original, &original).await.unwrap()).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    let conflict: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(conflict["error"]["code"], "template_update_conflict");
+
+    let resized = renamed.replace("disk_gib: 1\n", "disk_gib: 20\n");
+    let result = put("resize", &renamed, &resized).await.unwrap();
+    assert_eq!(result.status(), StatusCode::OK);
+    let updated = db.get_workspace_template(id).await.unwrap();
+    assert_eq!(updated.template.resources.disk_gib, 20);
+    assert_eq!(updated.template.storage_policy.temporary_storage_gib, 0);
+}
+
+#[tokio::test]
+async fn template_disk_is_the_total_unless_scratch_is_explicit() {
+    let (app, db, owner) = test_app().await;
+    let org = db
+        .create_organization(
+            CreateOrganization {
+                name: "storage defaults".into(),
+                owner_user_id: owner,
+            },
+            2,
+        )
+        .await
+        .unwrap();
+    for (name, policy, total) in [
+        ("single", "", 20),
+        ("split", "  storage_policy: {temporary_storage_gib: 10}", 30),
+    ] {
+        let yaml = format!(
+            "apiVersion: workspace.memeloop.dev/v1
+kind: WorkspaceTemplate
+metadata: {{name: {name}}}
+spec:
+  image: registry.example/workspace:1
+  access_mode: internal
+  resources: {{cpu_millis: 500, memory_mib: 512, gpu_count: 0, disk_gib: 20}}
+  pod_requests: {{cpu_millis: 500, memory_mib: 512}}
+  workspace_user: workspace
+  workspace_home: /workspace
+{policy}"
+        );
+        let post = |path: &str, data| {
+            app.clone().oneshot(request(
+                Method::POST,
+                path,
+                Some(ADMIN_TOKEN),
+                Some(name),
+                Some(data),
+            ))
+        };
+        let template = post(
+            "/api/v1/templates",
+            json!({"organization_id": org.id, "yaml": yaml}),
+        )
+        .await
+        .unwrap();
+        let (status, bytes) = body(template).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let template: Value = serde_json::from_slice(&bytes).unwrap();
+        let workspace = post(
+            "/api/v1/workspaces",
+            json!({"organization_id": org.id, "owner_id": owner, "name": name, "template_id": template["id"]}),
+        )
+        .await
+        .unwrap();
+        let (status, bytes) = body(workspace).await;
+        assert_eq!(status, StatusCode::CREATED);
+        let result: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(result["workspace"]["resources"]["disk_gib"], total);
+        assert_eq!(
+            result["workspace"]["storage_policy"]["temporary_storage_gib"],
+            0
+        );
+    }
+    let usage = db.workspace_usage_summary(org.id, None).await.unwrap();
+    assert_eq!(usage.requested.disk_gib, 50);
+    assert_eq!(usage.requested.temporary_storage_gib, 0);
 }
 
 #[tokio::test]
