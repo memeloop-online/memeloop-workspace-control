@@ -5,6 +5,7 @@ import {
   showStorageVolumeStats,
   storageMoveCutoverErrorKey,
   storageMovePaused,
+  storageRecoveryActions,
   storageShrinkInFlight,
   storageShrinkPhaseActive,
   storageShrinkReclaimable,
@@ -288,6 +289,7 @@ test("historical cutover timeouts describe the recorded outcome, not the old rol
   assert.equal(storageMoveCutoverErrorKey(move), "workspaceMoveCutoverFailed");
   assert.equal(storageMoveCutoverErrorKey({ ...move, switched: true }), "workspaceMoveCutoverFailedSwitched");
   assert.equal(storageMoveCutoverErrorKey({ ...move, phase: "rolling_back" }), "workspaceMoveCutoverRollingBack");
+  assert.equal(storageMoveCutoverErrorKey({ ...move, phase: "rolling_back", paused: true }), "workspaceMoveCutoverTimeout");
   assert.equal(storageMoveCutoverErrorKey({ ...move, phase: "switching" }), "workspaceMoveCutoverTimeout");
   assert.equal(storageMoveCutoverErrorKey({ ...move, error: `${move.error}: another failure` }), null);
   assert.equal(storageMoveCutoverErrorKey({ ...move, request: { expected_generation: 1 } }), null);
@@ -311,10 +313,12 @@ test("queued moves omit empty volume stats before and during live transfer progr
   assert.equal(showStorageVolumeStats({ phase: "queued", request: { expected_generation: 1 } }, empty), true);
 });
 
-test("a move operation with an error on an active phase is paused for recovery", () => {
+test("explicit pause status overrides the fallback for older move responses", () => {
   const moveRequest = { move_to: { node_name: "worker-2", node_pool: "pool" }, expected_generation: 1 };
   const paused = { phase: "copying", error: "connection reset", request: moveRequest } as const;
   assert.equal(storageMovePaused(paused), true);
+  assert.equal(storageMovePaused({ ...paused, paused: false }), false);
+  assert.equal(storageMovePaused({ ...paused, paused: true, error: null }), true);
   assert.equal(storageMovePaused({ ...paused, phase: "switching" }), true);
   // Rolling back or reclaiming is already recovering, not paused.
   assert.equal(storageMovePaused({ ...paused, phase: "rolling_back" }), false);
@@ -324,7 +328,29 @@ test("a move operation with an error on an active phase is paused for recovery",
   assert.equal(storageMovePaused({ ...paused, phase: "completed" }), false);
   // No error means the migration is still making progress.
   assert.equal(storageMovePaused({ phase: "copying", error: null, request: moveRequest }), false);
-  // In-place shrinks never pause for move recovery.
+  // Without a pause flag an in-place error alone does not imply a pause.
   assert.equal(storageMovePaused({ phase: "copying", error: "boom", request: { expected_generation: 1 } }), false);
   assert.equal(storageMovePaused(null), false);
+});
+
+test("paused recovery follows retry permissions and never offers rollback during cleanup", () => {
+  const operator = { canManage: true, canShrink: false };
+  const shrink = { canManage: false, canShrink: true };
+  const move = {
+    phase: "queued", paused: true, switched: false, error: "interrupted",
+    request: { expected_generation: 1, move_to: { node_name: "worker-2", node_pool: "pool" } },
+  } as const;
+  const only = { recoveryOnly: true, canRollback: false };
+  assert.deepEqual(storageRecoveryActions(move, operator), { recoveryOnly: false, canRollback: true });
+  assert.equal(storageRecoveryActions(move, shrink), null);
+  assert.deepEqual(storageRecoveryActions({ ...move, switched: true }, shrink), { recoveryOnly: false, canRollback: false });
+  assert.deepEqual(storageRecoveryActions({ ...move, phase: "rolling_back" }, operator), only);
+  assert.deepEqual(storageRecoveryActions({ ...move, recovery_only: true }, operator), only);
+  const inPlace = { ...move, recovery_only: true, request: { expected_generation: 1, home_gib: 12 } };
+  assert.deepEqual(storageRecoveryActions(inPlace, shrink), only);
+  assert.equal(storageRecoveryActions(inPlace, operator), null);
+  assert.equal(storageRecoveryActions({ ...inPlace, paused: false }, shrink), null);
+  const upgrade = { ...inPlace, switched: true, request: { expected_generation: 1, upgrade_scratch_runtime: true } };
+  assert.equal(storageRecoveryActions(upgrade, shrink), null);
+  assert.deepEqual(storageRecoveryActions(upgrade, operator), only);
 });

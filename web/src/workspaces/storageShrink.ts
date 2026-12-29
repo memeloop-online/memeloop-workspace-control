@@ -28,33 +28,45 @@ export function storageShrinkReclaimable(operation: OperationStatus | null): boo
     && operation.sources_retained;
 }
 
-/**
- * A move_to operation that keeps its original active phase but carries an error
- * is paused on failure: the backend waits for the user to continue the
- * migration or roll it back, instead of rolling back automatically.
- */
+type PauseStatus = Pick<StorageShrinkOperation, "phase" | "error" | "request" | "paused">;
+
 export function storageMovePaused(
-  operation: Pick<StorageShrinkOperation, "phase" | "error" | "request"> | null,
+  operation: PauseStatus | null,
 ): boolean {
-  return operation !== null
-    && operation.request.move_to != null
+  if (!operation) return false;
+  // Older responses omit paused. An error can remain during active cleanup.
+  return operation.paused ?? (operation.request.move_to != null
     && operation.error != null
     && storageShrinkPhaseActive(operation.phase)
     && operation.phase !== "rolling_back"
-    && operation.phase !== "reclaiming";
+    && operation.phase !== "reclaiming");
+}
+
+export function storageRecoveryActions(
+  operation: (PauseStatus & Pick<StorageShrinkOperation, "switched" | "recovery_only">) | null,
+  { canManage, canShrink }: { canManage: boolean; canShrink: boolean },
+) {
+  if (!operation || !storageMovePaused(operation)) return null;
+  const { request, switched } = operation;
+  // Match StorageMaintenanceAccess::allows_retry, not permission to start a move.
+  const allowed = request.upgrade_scratch_runtime ? canManage
+    : request.move_to ? canManage || (switched && canShrink) : canShrink;
+  if (!allowed) return null;
+  const recoveryOnly = operation.recovery_only || operation.phase === "rolling_back" || !request.move_to;
+  return { recoveryOnly, canRollback: !recoveryOnly && !switched };
 }
 
 // Older controllers kept this text after rollback. Only the recorded phase
 // describes what is happening now; the operation has no separate error code.
 export function storageMoveCutoverErrorKey(
-  operation: Pick<StorageShrinkOperation, "request" | "error" | "phase" | "switched">,
+  operation: PauseStatus & Pick<StorageShrinkOperation, "switched">,
 ): MessageKey | null {
   if (!operation.request.move_to
     || operation.error !== "online migration exceeded its cutover window; restoring the original volumes") return null;
   if (operation.phase === "failed") {
     return operation.switched ? "workspaceMoveCutoverFailedSwitched" : "workspaceMoveCutoverFailed";
   }
-  if (operation.phase === "rolling_back" && !operation.switched) return "workspaceMoveCutoverRollingBack";
+  if (operation.phase === "rolling_back" && !operation.switched && !operation.paused) return "workspaceMoveCutoverRollingBack";
   return "workspaceMoveCutoverTimeout";
 }
 

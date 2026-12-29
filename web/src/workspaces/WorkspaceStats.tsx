@@ -10,6 +10,7 @@ type ResourceKind = "cpu" | "memory" | "disk" | "temporary";
 export function WorkspaceStats({ summary, quota, stale = false }: Props) {
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
+  const separateTemporary = (summary?.temporary_requested_gib ?? 0) > 0;
   const observed = summary?.observed_at === null || summary?.observed_at === undefined
     ? t("usageNotObserved")
     : new Intl.DateTimeFormat(locale, { dateStyle: "medium", timeStyle: "short" }).format(summary.observed_at * 1000);
@@ -24,14 +25,16 @@ export function WorkspaceStats({ summary, quota, stale = false }: Props) {
         <Caption1 className={styles.statHint}>{summary ? `${summary.state_counts.ready ?? 0} ${t("stateReady")}` : t("usageLoading")}</Caption1>
       </Card>
     </Tooltip>
-    <UsageStat kind="cpu" summary={summary} quota={quota?.cpu_millis ?? null} observed={observed} stale={stale} />
-    <UsageStat kind="memory" summary={summary} quota={quota?.memory_mib ?? null} observed={observed} stale={stale} />
-    <UsageStat kind="disk" summary={summary} quota={quota?.disk_gib ?? null} observed={observed} stale={stale} />
-    <UsageStat kind="temporary" summary={summary} quota={null} observed={observed} stale={stale} />
+    <UsageStat kind="cpu" label="CPU" summary={summary} quota={quota?.cpu_millis ?? null} observed={observed} stale={stale} />
+    <UsageStat kind="memory" label={t("memory")} summary={summary} quota={quota?.memory_mib ?? null} observed={observed} stale={stale} />
+    <UsageStat kind="disk" label={t(separateTemporary ? "persistentDisk" : "workspaceStorage")}
+      summary={summary} quota={quota?.disk_gib ?? null} observed={observed} stale={stale} />
+    {separateTemporary && <UsageStat kind="temporary" label={t("temporaryStorage")}
+      summary={summary} quota={null} observed={observed} stale={stale} />}
   </section>;
 }
 
-function UsageStat({ kind, summary, quota, observed, stale }: { kind: ResourceKind; summary: OrganizationUsageSummary | null; quota: number | null; observed: string; stale: boolean }) {
+function UsageStat({ kind, label, summary, quota, observed, stale }: { kind: ResourceKind; label: string; summary: OrganizationUsageSummary | null; quota: number | null; observed: string; stale: boolean }) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const requested = summary?.requested ?? EMPTY_RESOURCES;
@@ -52,7 +55,7 @@ function UsageStat({ kind, summary, quota, observed, stale }: { kind: ResourceKi
   return <Tooltip content={detail} relationship="description">
     <Card className={styles.stat} appearance="filled-alternative" tabIndex={0}>
       {fill !== null && <span className={styles.statFill} style={{ width: `${fill}%` }} aria-hidden="true" />}
-      <Text className={styles.statLabel}>{kind === "cpu" ? "CPU" : kind === "memory" ? t("memory") : kind === "disk" ? t("persistentDisk") : t("temporaryStorage")}</Text>
+      <Text className={styles.statLabel}>{label}</Text>
       <Title3 className={styles.statValue}>{value}</Title3>
       <Caption1 className={styles.statHint}>{footnote}</Caption1>
     </Card>
