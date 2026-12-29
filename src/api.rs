@@ -271,6 +271,20 @@ impl AppState {
         task
     }
 
+    pub fn spawn_runtime_incidents(
+        &self,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        Some(tokio::spawn(
+            crate::runtime_incidents::collect_until_shutdown(
+                self.kubernetes_client.clone()?,
+                self.database.clone(),
+                self.scheduling.clone(),
+                shutdown,
+            ),
+        ))
+    }
+
     pub fn spawn_pod_metrics(
         &self,
         shutdown: tokio::sync::watch::Receiver<bool>,
