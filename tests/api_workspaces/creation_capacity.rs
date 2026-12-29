@@ -257,12 +257,18 @@ pub(super) async fn scope_payload(
         .set_organization_quota(organization.id, quota(slots), 2)
         .await
         .unwrap();
-    let template = database
+    let template_id = seed_template(database, organization.id, "Acceptance template").await;
+    json!({"organization_id": organization.id, "owner_id": owner,
+        "name": name, "template_id": template_id})
+}
+
+pub(super) async fn seed_template(database: &Database, org: Uuid, name: &str) -> Uuid {
+    database
         .create_workspace_template(
             CreateWorkspaceTemplate {
-                organization_id: Some(organization.id),
+                organization_id: Some(org),
                 yaml: WorkspaceTemplateDocument::new(
-                    "Acceptance template",
+                    name,
                     WorkspaceTemplateSpec::standard(
                         "registry.example/workspace:1",
                         AccessMode::Internal,
@@ -281,9 +287,8 @@ pub(super) async fn scope_payload(
             2,
         )
         .await
-        .unwrap();
-    json!({"organization_id": organization.id, "owner_id": owner,
-        "name": name, "template_id": template.id})
+        .unwrap()
+        .id
 }
 
 struct PostResult {

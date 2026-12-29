@@ -25,6 +25,7 @@ fn mock_coordinator(address: std::net::SocketAddr) -> KubernetesCoordinator {
             installation_id: "move-observation".parse().unwrap(),
             ttyd_image: "example/ttyd:1".to_owned(),
             buildkit_image: "moby/buildkit:test".to_owned(),
+            gpu_by_node: Default::default(),
             ttyd_mtls: None,
             higress_namespace: "higress-system".to_owned(),
             higress_pod_labels: BTreeMap::new(),
@@ -39,6 +40,7 @@ fn mock_coordinator(address: std::net::SocketAddr) -> KubernetesCoordinator {
             higress_gateway_name: "higress".to_owned(),
             higress_https_section_name: "https".to_owned(),
             internal_ssh_node_port_enabled: false,
+            internal_ssh_via_jump: false,
         },
     )
 }

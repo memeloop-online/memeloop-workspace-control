@@ -24,6 +24,7 @@ fn export_actual_rust_storage_cases() {
     let directory = Path::new(&directory);
     std::fs::create_dir_all(directory).unwrap();
     let builder = ResourceBuilder {
+        gpu_by_node: Default::default(),
         installation_id: "storage-ci".parse().unwrap(),
         ttyd_image: "ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:cc408d2cb9c3fe457b206cffae4a15264ae15f037eac0b1f4dde86058d499012".into(),
         buildkit_image: "moby/buildkit:v0.33.0-rootless@sha256:80b15f0735e87bab7bf59ec4d695dfb4a7cfb25521cf56dc75d6f256285b63ef".into(),
@@ -41,6 +42,7 @@ fn export_actual_rust_storage_cases() {
         higress_gateway_name: "higress-gateway".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     for (index, runtime) in ["mwc-native", "mwc-runsc"].into_iter().enumerate() {
         for buildkit in [false, true] {

@@ -182,6 +182,7 @@ fn setup(
         installation_id: "mapping-test".parse().unwrap(),
         ttyd_image: "example/ttyd:1".to_owned(),
         buildkit_image: "example/buildkit:1".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".to_owned(),
         higress_pod_labels: BTreeMap::new(),
@@ -196,6 +197,7 @@ fn setup(
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let mock = Arc::new(PruneMock {
         workspace_id: workspace.id,

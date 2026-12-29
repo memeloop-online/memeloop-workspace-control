@@ -27,7 +27,7 @@ use tower::service_fn;
 
 const INSTALLATION: &str = "ready-loss-test";
 
-async fn seed(database: &Database, buildkit: bool) -> Workspace {
+pub(in crate::kubernetes) async fn seed(database: &Database, buildkit: bool) -> Workspace {
     let now = unix_now();
     database.migrate().await.unwrap();
     database
@@ -134,6 +134,7 @@ fn builder() -> ResourceBuilder {
         installation_id: INSTALLATION.parse().unwrap(),
         ttyd_image: "example/ttyd:1".into(),
         buildkit_image: "moby/buildkit:test".into(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".into(),
         higress_pod_labels: BTreeMap::new(),
@@ -155,6 +156,7 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 

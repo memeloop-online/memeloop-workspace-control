@@ -230,6 +230,39 @@ Leave it empty until every template's default pool has an eligible automatic nod
 Clearing the setting stops applying the rule to future creations. Once a nonempty
 rule has been saved, keep a controller version that understands it.
 
+## GPU devices by hostname
+
+Use the exact `kubernetes.io/hostname` labels of the nodes in each pool.
+Replace the examples with extended resources advertised by the device plugin
+and, only when needed, an installed RuntimeClass:
+
+```yaml
+workspace:
+  gpuByNode:
+    worker-a:
+      resourceName: devices.example.org/graphics
+      runtimeClassName: graphics
+    worker-b:
+      resourceName: devices.example.org/compute
+```
+
+The chart passes this administrator-owned map as `MWC_GPU_BY_NODE_JSON`.
+For positive `gpu_count`, the main container requests and limits the same
+number of units of the selected resource. The node runtime is used only if
+the template leaves `runtime_class_name` unset. Check that an explicit
+sandbox runtime supports the device; MWC does not remove isolation.
+
+MWC looks up an explicit `node_name` first, otherwise the pool's exact
+`kubernetes.io/hostname` selector. Without either, it uses `required_hosts`
+minus the workspace's manual-only exclusions. At least one host must remain
+and all must have the same `resourceName` and `runtimeClassName` (including
+omission). `preferred_hosts` never narrows this set.
+
+Missing or mixed mappings and unconstrained placement keep `nvidia.com/gpu`
+and the existing runtime selection. A zero count
+requests no device and never changes the runtime. The map does not select
+a node, install a plugin, or grant additional quota.
+
 ## Access
 
 Access features appear in the console when their values and template settings
@@ -237,10 +270,32 @@ are present:
 
 | Feature | Main values |
 | --- | --- |
-| Internal SSH | `workspace.internalSshHost`, optional `workspace.internalSshNodeHosts` |
+| Internal SSH | `workspace.internalSshViaJump`, `workspace.internalSshHost`, optional `workspace.internalSshNodeHosts` |
 | Public SSH | `public.sshHost`, `jumpHost.*`, `higress.*` |
 | Web terminal | `public.webShellDomain`, `public.webShellOrigin`, `workspace.ttydMtls.*`, `higress.ttydMtls.*` |
 | Port mappings | `public.portMappingDomain`, `higress.extAuthPluginUrl`, `oidc.origin` or `public.apiDomain` for login redirects |
+
+Set `public.sshHost` (`MWC_SSH_PUBLIC_HOST`) to the client-facing jump address:
+a lowercase DNS name or IPv4 address with an optional port (1–65535), for
+example `ssh.example.com` or `10.50.0.1:2222`. The port applies to OpenSSH
+`-J` and `ProxyJump` only. It does not configure a listener or change the
+workspace SSH port. For a separate TCP load balancer or a Tailnet VIP,
+set `higress.sshListenerPort: 0` to skip the SSH `TCPRoute`. Point that
+entry at the jump Service's port 22, not at individual workspaces.
+
+To move existing Internal workspaces onto the same jump host:
+
+1. Set `workspace.internalSshViaJump: true` (`MWC_INTERNAL_SSH_VIA_JUMP`),
+   `public.sshHost` and the jump host key. Keep `workspace.internalSshHost`
+   during the transition. The API publishes ProxyJump while existing direct
+   ports keep working. No workspace template or user credentials are rewritten.
+2. Test new sessions with each client's existing alias and host key. The first
+   hop requires a user SSH key accepted by MWC. The destination still checks
+   the key inside the workspace.
+3. Once clients use the jump host, clear `workspace.internalSshHost` and
+   `workspace.internalSshNodeHosts` while keeping `internalSshViaJump: true`.
+   This retires the direct SSH NodePorts and applies jump-only SSH ingress.
+   If direct access is later re-enabled, Kubernetes may assign different ports.
 
 Public routes use the configured Higress Gateway. Web terminal and port
 mapping domains require matching DNS and TLS configuration. Port mappings use

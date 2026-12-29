@@ -97,12 +97,13 @@ pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error
         installation_id: config.installation_id.clone(),
         ttyd_image,
         buildkit_image,
+        gpu_by_node: gpu_by_node()?,
         ttyd_mtls,
         higress_namespace,
         higress_pod_labels,
         higress_source_cidrs,
         internet_egress,
-        jump_host_namespace: jump_host_namespace.clone(),
+        jump_host_namespace,
         jump_host_pod_labels: BTreeMap::from([(
             "app.kubernetes.io/name".to_owned(),
             "mwc-ssh-jump".to_owned(),
@@ -116,6 +117,7 @@ pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error
         higress_https_section_name: std::env::var("MWC_HIGRESS_HTTPS_SECTION_NAME")
             .unwrap_or_else(|_| "https".to_owned()),
         internal_ssh_node_port_enabled: config.internal_ssh_host.is_some(),
+        internal_ssh_via_jump: config.internal_ssh_via_jump,
     })
 }
 
@@ -236,7 +238,7 @@ fn internet_egress_config() -> Result<Option<InternetEgressConfig>, io::Error> {
 
 pub fn shared_storage_class_by_node_pool() -> Result<BTreeMap<String, String>, io::Error> {
     const KEY: &str = "MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON";
-    let classes = optional_json_map(KEY)?.unwrap_or_default();
+    let classes = optional_json_map::<String>(KEY)?.unwrap_or_default();
     for (pool, class) in &classes {
         if !crate::templates::valid_node_pool_name(pool)
             || !super::ttyd_mtls::valid_dns_subdomain(class)
@@ -288,14 +290,31 @@ fn env_bool(name: &'static str, default: bool) -> Result<bool, io::Error> {
     }
 }
 
-fn optional_json_map(name: &'static str) -> Result<Option<BTreeMap<String, String>>, io::Error> {
+fn gpu_by_node() -> Result<BTreeMap<String, super::NodeGpu>, io::Error> {
+    const KEY: &str = "MWC_GPU_BY_NODE_JSON";
+    let nodes = optional_json_map::<super::NodeGpu>(KEY)?.unwrap_or_default();
+    // An unqualified key like "cpu" would overwrite a standard container limit.
+    for (node, gpu) in &nodes {
+        if !gpu.resource_name.contains('/') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("{KEY}: {node} needs an extended resourceName (domain/name)"),
+            ));
+        }
+    }
+    Ok(nodes)
+}
+
+fn optional_json_map<T: serde::de::DeserializeOwned>(
+    name: &'static str,
+) -> Result<Option<BTreeMap<String, T>>, io::Error> {
     let Some(value) = optional_env(name)? else {
         return Ok(None);
     };
     serde_json::from_str(&value).map(Some).map_err(|error| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("{name} must be a JSON string map: {error}"),
+            format!("{name} must be a JSON map: {error}"),
         )
     })
 }

@@ -12,10 +12,21 @@ use utoipa::IntoParams;
 use crate::{
     injections::{InjectionKind, InjectionScope, InjectionValue},
     storage::InjectionScopeRef,
-    workspaces::{AccessMode, WorkspaceState},
+    workspace_runtime::WorkspaceRuntimeNames,
+    workspaces::WorkspaceState,
 };
 
 use super::{ApiError, AppState};
+
+pub(super) fn cluster_ssh_endpoint(names: &WorkspaceRuntimeNames) -> (String, u16) {
+    (
+        format!(
+            "{}.{}.svc.cluster.local",
+            names.resources.service, names.namespace
+        ),
+        2222,
+    )
+}
 
 #[derive(Debug, Deserialize, IntoParams)]
 pub(super) struct AuthorizedKeyQuery {
@@ -50,7 +61,7 @@ pub(super) async fn authorized_key(
         .ok_or(ApiError::Unauthorized)?;
     let workspace = state.database.get_workspace_by_short_id(short_id).await?;
     if workspace.state != WorkspaceState::Ready
-        || workspace.template.access_mode != AccessMode::Public
+        || !state.config.ssh_via_jump(workspace.template.access_mode)
     {
         return Err(ApiError::Unauthorized);
     }
@@ -80,20 +91,15 @@ pub(super) async fn authorized_key(
         }
     }
     let user_id = authorized_user.ok_or(ApiError::Unauthorized)?;
-    let target = format!(
-        "{}.{}.svc.cluster.local:2222",
-        crate::workspace_runtime::WorkspaceRuntimeNames::for_workspace(
-            &state.config.installation_id,
-            &workspace.runtime,
-            &workspace.short_id,
-        )
-        .map_err(|_| ApiError::Unauthorized)?
-        .resources
-        .service,
-        workspace.runtime.namespace(),
-    );
+    let names = WorkspaceRuntimeNames::for_workspace(
+        &state.config.installation_id,
+        &workspace.runtime,
+        &workspace.short_id,
+    )
+    .map_err(|_| ApiError::Unauthorized)?;
+    let (host, port) = cluster_ssh_endpoint(&names);
     let line = format!(
-        "restrict,port-forwarding,permitopen=\"{target}\" {} {} mwc-user-{user_id}\n",
+        "restrict,port-forwarding,permitopen=\"{host}:{port}\" {} {} mwc-user-{user_id}\n",
         query.key_type, query.key_base64
     );
     let response = Response::builder()
@@ -120,7 +126,11 @@ pub(super) async fn login_users(
     headers: HeaderMap,
 ) -> Result<Response<Body>, ApiError> {
     verify_internal_caller(&state, &headers)?;
-    let mut body = state.database.list_public_ssh_logins().await?.join("\n");
+    let mut body = state
+        .database
+        .list_jump_ssh_logins(state.config.internal_ssh_via_jump)
+        .await?
+        .join("\n");
     if !body.is_empty() {
         body.push('\n');
     }

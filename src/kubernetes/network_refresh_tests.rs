@@ -13,6 +13,8 @@ use tower::service_fn;
 use super::*;
 #[path = "http_proxy_tests.rs"]
 mod http_proxy;
+#[path = "ssh_rollout_tests.rs"]
+mod ssh_rollout;
 #[path = "workspace_port_api_tests.rs"]
 mod workspace_port_api;
 use crate::{
@@ -30,6 +32,7 @@ fn fixture() -> (ResourceBuilder, Workspace) {
         installation_id: "refresh-test".parse().unwrap(),
         ttyd_image: "example/ttyd:1".to_owned(),
         buildkit_image: "moby/buildkit:test".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".to_owned(),
         higress_pod_labels: BTreeMap::new(),
@@ -43,7 +46,10 @@ fn fixture() -> (ResourceBuilder, Workspace) {
             .unwrap(),
         ),
         jump_host_namespace: "access".to_owned(),
-        jump_host_pod_labels: BTreeMap::new(),
+        jump_host_pod_labels: BTreeMap::from([(
+            "app.kubernetes.io/name".into(),
+            "mwc-ssh-jump".into(),
+        )]),
         storage_class_name: None,
         scratch_storage_class_name: "local-nvme-scratch".to_owned(),
         web_shell_domain: None,
@@ -51,6 +57,7 @@ fn fixture() -> (ResourceBuilder, Workspace) {
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let workspace = Workspace {
         id: Uuid::parse_str("018f0000-0000-7000-8000-000000000001").unwrap(),

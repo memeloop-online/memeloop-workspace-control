@@ -47,6 +47,7 @@ pub(super) struct WorkspacePod<'a> {
     pub login_user: &'a str,
     pub home: &'a str,
     template: &'a WorkspaceTemplateSpec,
+    pub(super) gpu: Option<&'a super::NodeGpu>,
     pub(super) shared_claim: bool,
 }
 
@@ -63,6 +64,7 @@ impl<'a> WorkspacePod<'a> {
             login_user: &template.workspace_user,
             home: &template.workspace_home,
             template,
+            gpu: None,
             shared_claim: false,
         }
     }
@@ -131,11 +133,18 @@ impl<'a> WorkspacePod<'a> {
         )
     }
 
+    pub(super) fn runtime_class_name(&self) -> Option<&str> {
+        if self.restricted_ssh() {
+            return None;
+        }
+        self.template
+            .runtime_class_name
+            .as_deref()
+            .or_else(|| self.gpu?.runtime_class_name.as_deref())
+    }
+
     fn quota_runtime(&self) -> bool {
-        matches!(
-            self.template.runtime_class_name.as_deref(),
-            Some("mwc-native" | "mwc-runsc")
-        )
+        matches!(self.runtime_class_name(), Some("mwc-native" | "mwc-runsc"))
     }
 
     fn scratch_runtime_container(&self, mut container: Container) -> Container {
