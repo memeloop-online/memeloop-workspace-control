@@ -17,6 +17,37 @@ fn event(message: &str) -> Event {
     })).unwrap()
 }
 
+fn normalized_incident(event: &Event) -> Option<NewWorkspaceRuntimeIncident> {
+    super::normalized_incident(event, &SchedulingClassifier::default())
+}
+
+#[test]
+fn scheduling_warning_recognizes_only_default_and_configured_gpu_resources() {
+    let configured = SchedulingClassifier::new([&crate::kubernetes::NodeGpu {
+        resource_name: "devic.es/private-accelerator".into(),
+        runtime_class_name: None,
+    }]);
+    for message in [
+        "1 Insufficient nvidia.com/gpu",
+        "1 Insufficient devic.es/private-accelerator. preemption: no victims",
+    ] {
+        let mut source = event(message);
+        source.reason = Some("FailedScheduling".into());
+        let incident = super::normalized_incident(&source, &configured).unwrap();
+        assert_eq!(incident.category, RuntimeEventCategory::Scheduling);
+        let details = serde_json::to_value(incident.details).unwrap();
+        assert_eq!(details["scheduling_blockers"], json!(["gpu_capacity"]));
+        assert!(!details.to_string().contains("private"));
+    }
+
+    let mut source = event(
+        "1 Insufficient nvidia.com/gpu-memory, 1 Insufficient devic.es/private-accelerator2, 1 Insufficient example.org/gpu",
+    );
+    source.reason = Some("FailedScheduling".into());
+    let details = event_details(&source, &configured);
+    assert!(details.scheduling_blockers.is_empty());
+}
+
 // Exercise scheduler fixtures through the same normalization as collected warnings.
 pub(super) fn runtime_event_category(
     reason: Option<&str>,
@@ -238,7 +269,9 @@ async fn collector_pages_namespace_events_without_querying_individual_pods() {
         kube::Client::new(service, WORKSPACE_NAMESPACE),
         WORKSPACE_NAMESPACE,
     );
-    collect_once(&api, &database).await.unwrap();
+    collect_once(&api, &database, &SchedulingClassifier::default())
+        .await
+        .unwrap();
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 2);
     assert!(
@@ -332,14 +365,14 @@ fn normalization_keeps_exact_source_and_pod_identity_with_bounded_details() {
     );
     source.involved_object.field_path = Some("spec.initContainers{workspace-bootstrap}".into());
     assert_eq!(
-        event_details(&source).container,
+        event_details(&source, &SchedulingClassifier::default()).container,
         Some(RuntimeContainer::WorkspaceBootstrap)
     );
     source.involved_object.field_path = Some("spec.containers{private-token}".into());
     source.involved_object.uid = Some("private-pod-token".into());
     source.reason = Some("private-reason-token".into());
     source.message = Some("Readiness probe failed: https://private-token.invalid/secret".into());
-    let details = event_details(&source);
+    let details = event_details(&source, &SchedulingClassifier::default());
     assert!(details.container.is_none());
     assert!(details.pod_uid.is_none());
     assert!(details.reason.is_none());

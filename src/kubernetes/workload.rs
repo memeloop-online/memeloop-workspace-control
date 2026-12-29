@@ -248,9 +248,9 @@ fn workspace_resources(pod: WorkspacePod<'_>, workspace: &Workspace) -> Resource
     let mut limits = pod.resource_limits();
     if workspace.template.resources.gpu_count > 0 {
         let quantity = Quantity(workspace.template.resources.gpu_count.to_string());
-        let resource = pod
-            .gpu
-            .map_or("nvidia.com/gpu", |gpu| gpu.resource_name.as_str());
+        let resource = pod.gpu.map_or(NodeGpu::DEFAULT_RESOURCE_NAME, |gpu| {
+            gpu.resource_name.as_str()
+        });
         requests.insert(resource.to_owned(), quantity.clone());
         limits.insert(resource.to_owned(), quantity);
     }

@@ -511,7 +511,6 @@ pub(super) async fn get(
         "{OWNER_INSTALLATION_LABEL}={},{WORKSPACE_ID_LABEL}={workspace_id}",
         state.config.installation_id,
     );
-    let show_runtime = has_live_runtime(workspace.state);
     let observed_now = unix_timestamp();
     let workspace_ids = [workspace_id];
     let installation_id = state.config.installation_id.to_string();
@@ -522,7 +521,7 @@ pub(super) async fn get(
             namespace,
             &selector,
             &workspace,
-            show_runtime,
+            &state.scheduling,
             &installation_id,
             metrics
                 .as_ref()
@@ -644,7 +643,7 @@ fn merge_current_events(
             events.push(live.clone());
         }
     }
-    newest_events(&mut events, 50);
+    newest_events(&mut events, current, 50);
     events
 }
 

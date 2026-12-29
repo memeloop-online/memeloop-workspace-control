@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use super::{SchedulingBlocker, safe_reason, scheduling_blockers};
+use super::{SchedulingBlocker, SchedulingClassifier, safe_reason};
 use crate::storage::RuntimeEventCategory;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
@@ -74,7 +74,10 @@ pub enum RuntimePressureResource {
     Pids,
 }
 
-pub(super) fn event_details(event: &Event) -> RuntimeEventDetails {
+pub(super) fn event_details(
+    event: &Event,
+    scheduling: &SchedulingClassifier,
+) -> RuntimeEventDetails {
     let field = event.involved_object.field_path.as_deref();
     let container = field
         .and_then(|field| {
@@ -102,7 +105,7 @@ pub(super) fn event_details(event: &Event) -> RuntimeEventDetails {
             .as_deref()
             .is_some_and(|reason| reason.eq_ignore_ascii_case("FailedScheduling"))
         {
-            scheduling_blockers(event.message.as_deref())
+            scheduling.blockers(event.message.as_deref())
         } else {
             Vec::new()
         },

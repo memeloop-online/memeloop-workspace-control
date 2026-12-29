@@ -9,8 +9,7 @@ use kube::{Api, api::ListParams};
 use tokio::sync::watch;
 
 mod scheduling;
-pub use scheduling::SchedulingBlocker;
-pub(crate) use scheduling::scheduling_blockers;
+pub use scheduling::{SchedulingBlocker, SchedulingClassifier};
 mod details;
 use details::event_details;
 pub use details::{
@@ -93,6 +92,7 @@ use crate::{
 pub async fn collect_until_shutdown(
     client: kube::Client,
     database: Database,
+    scheduling: SchedulingClassifier,
     mut shutdown: watch::Receiver<bool>,
 ) {
     let api = Api::<Event>::namespaced(client, WORKSPACE_NAMESPACE);
@@ -112,7 +112,7 @@ pub async fn collect_until_shutdown(
                 // Shutdown also cancels an in-flight Kubernetes/database request.
                 tokio::select! {
                     _ = shutdown.changed() => return,
-                    result = collect_once(&api, &database) => {
+                    result = collect_once(&api, &database, &scheduling) => {
                         if let Err(stage) = result {
                             // Kubernetes error bodies can contain diagnostic data.
                             tracing::warn!(stage, "runtime incident collection failed; retrying next interval");
@@ -124,7 +124,11 @@ pub async fn collect_until_shutdown(
     }
 }
 
-async fn collect_once(api: &Api<Event>, database: &Database) -> Result<(), &'static str> {
+async fn collect_once(
+    api: &Api<Event>,
+    database: &Database,
+    scheduling: &SchedulingClassifier,
+) -> Result<(), &'static str> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_err(|_| "clock")?
@@ -143,7 +147,7 @@ async fn collect_once(api: &Api<Event>, database: &Database) -> Result<(), &'sta
             let Some(short_id) = workspace_short_id(&event) else {
                 continue;
             };
-            let Some(incident) = normalized_incident(&event) else {
+            let Some(incident) = normalized_incident(&event, scheduling) else {
                 continue;
             };
             grouped
@@ -189,11 +193,14 @@ fn workspace_short_id(event: &Event) -> Option<&str> {
     .then_some(short_id)
 }
 
-fn normalized_incident(event: &Event) -> Option<NewWorkspaceRuntimeIncident> {
+fn normalized_incident(
+    event: &Event,
+    scheduling: &SchedulingClassifier,
+) -> Option<NewWorkspaceRuntimeIncident> {
     if event.type_.as_deref() != Some("Warning") || startup_gate_pending(event) {
         return None;
     }
-    let details = event_details(event);
+    let details = event_details(event, scheduling);
     let category = classify_event(event, &details);
     if !details.is_informative(category) {
         return None;
