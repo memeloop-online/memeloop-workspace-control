@@ -394,10 +394,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gpu_history_keeps_legacy_blockers_readable_and_restores_the_original_order() {
+    fn gpu_history_keeps_prior_blockers_readable_and_restores_the_original_order() {
         use SchedulingBlocker::{CpuCapacity, GpuCapacity, Taint};
 
-        for (blockers, legacy) in [
+        for (blockers, expected_prior_view) in [
             (vec![GpuCapacity], vec![]),
             (
                 vec![Taint, GpuCapacity, CpuCapacity],
@@ -411,7 +411,7 @@ mod tests {
             };
             let stored = encode_details(details.clone()).unwrap();
             let old_view: RuntimeEventDetails = serde_json::from_str(&stored).unwrap();
-            assert_eq!(old_view.scheduling_blockers, legacy);
+            assert_eq!(old_view.scheduling_blockers, expected_prior_view);
             assert_eq!(old_view.reason, details.reason);
             assert_eq!(decode_details(&stored).unwrap(), details);
             let api = serde_json::to_value(&details).unwrap();
@@ -426,9 +426,9 @@ mod tests {
             scheduling_blockers: vec![SchedulingBlocker::MemoryCapacity],
             ..Default::default()
         };
-        let legacy = serde_json::to_string(&details).unwrap();
-        assert_eq!(encode_details(details.clone()).unwrap(), legacy);
-        assert_eq!(decode_details(&legacy).unwrap(), details);
+        let original_json = serde_json::to_string(&details).unwrap();
+        assert_eq!(encode_details(details.clone()).unwrap(), original_json);
+        assert_eq!(decode_details(&original_json).unwrap(), details);
     }
 
     #[test]
