@@ -1,5 +1,41 @@
 # Upgrade and recovery rehearsal / 正常升级与失败恢复演练
 
+## Frozen release pair — acceptance evidence
+
+After freezing a main candidate, run [Frozen release-pair recovery](../../.github/workflows/frozen-recovery.yml)
+from trusted `main` in Actions. The dispatch ref selects the **harness**, not the
+binaries. Supply `previous_tag` from the accepted GitHub Release (for example
+`v0.7.0` for the first `v0.8.0` candidate). Copy `candidate_sha` from `sha`,
+and `run_id`, `attempt` and `manifest_sha256` directly from that candidate's
+`stage.json`. Do not hash the Stage JSON itself. Example from the MWC checkout:
+
+```sh
+gh workflow run frozen-recovery.yml --ref main -f previous_tag=v0.7.0 \
+  -f candidate_sha="$(jq -er .sha stage.json)" -f run_id="$(jq -er .run_id stage.json)" \
+  -f attempt="$(jq -er .attempt stage.json)" \
+  -f manifest_sha256="$(jq -er .manifest_sha256 stage.json)"
+```
+
+The read-only job uses the previous annotated tag's commit and `MWC-Candidate`
+pin to check the published assets. It downloads `candidate-<sha>-<attempt>`
+from the specified successful main push, not a PR, tag build or latest run.
+For both sets it verifies the manifest and six image attestations, then uses
+the archive bound by the manifest's `binary_sha256` and checksum companion.
+The archive is not separately attested. No rebuild or mutable image tag fallback:
+an expired candidate needs a new freeze. The prior chart comes from the exact
+tagged Git tree, not an installed Helm release.
+
+Record the dispatch URL and harness SHA, both logged version/SHA/run/attempt
+and manifest/archive hashes, and **both successful database steps**. Each runs
+the A/B/C checks below with the expected schema from each pinned revision.
+For 35 → 35, A proves failure at listener bind and B proves matched recovery
+with the previous executable, not a migration. Retain the separate 34 → 35
+run for post-migration failure evidence. C verifies normal startup, a new key
+and restart. This does not exercise a live database, real volumes, SSH, Helm
+rollout, browser onboarding or Stage cutover. No private fixtures are uploaded.
+
+## Historical migration — CI regression evidence
+
 Run [Failed upgrade and old MWC recovery](../../.github/workflows/upgrade-recovery.yml)
 in Actions (`workflow_dispatch`, also filtered PRs). No inputs, registry login,
 deployment credentials or existing database. The disposable Ubuntu runner builds

@@ -1,5 +1,6 @@
 """CI only: run actual MWC builds against disposable, private databases."""
 
+import argparse
 import base64
 from contextlib import contextmanager
 import hashlib
@@ -18,8 +19,15 @@ from uuid import uuid4
 
 
 RECOVERY = Path(__file__).resolve().with_name("recovery.py")
-MODE, BUILD_DIR = sys.argv[1:]
-BUILD = Path(BUILD_DIR).resolve()
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("mode", choices=("sqlite", "postgresql"))
+parser.add_argument("build", type=Path)
+parser.add_argument("--release-pair", action="store_true")
+args = parser.parse_args()
+MODE, BUILD = args.mode, args.build.resolve()
+PAIR = json.loads((BUILD / "pair.json").read_bytes()) if args.release_pair else None
+OLD_SCHEMA = PAIR["old"]["schema"] if args.release_pair else "34"
+NEW_SCHEMA = PAIR["candidate"]["schema"] if args.release_pair else "35"
 OLD = BUILD / "old"
 CANDIDATE = BUILD / "candidate"
 BASE = {"PATH": os.environ["PATH"], "LC_ALL": "C"}
@@ -246,24 +254,29 @@ def fail_upgrade(root, env):
                                 env=dict(env, MWC_LISTEN_ADDRESS=address), timeout=60)
     check(result.returncode != 0 and b"AddrInUse" in result.stderr,
           "Expected candidate failure at listener bind")
-    check(sql(root, SCHEMA) == "35", "Candidate did not commit schema 35")
-    # Both values exceed the actual schema 34 CHECK constraints.
+    check(sql(root, SCHEMA) == NEW_SCHEMA, f"Expected schema {NEW_SCHEMA} after bind failure")
+    # Both values exceed the historical schema 34 CHECK constraints. On same-schema
+    # releases this is a divergence witness only, not evidence of a migration.
     sql(root, "UPDATE installation_runtime_settings SET job_worker_concurrency=257,"
               "cpu_overcommit_ratio=1001 WHERE installation_id='drill'")
-    check(sql(root, SETTINGS) == "257|1001", "Schema 35 constraints not in effect")
+    check(sql(root, SETTINGS) == "257|1001", "Failed clone did not retain changed settings")
 
 
 def write_inputs(root):
-    digest = json.loads((BUILD / "old.json").read_bytes())["containerimage.digest"]
-    version = (BUILD / "old.sha").read_text().strip()
+    if PAIR:
+        release = PAIR["old"]
+    else:
+        release = {"imageDigest": json.loads((BUILD / "old.json").read_bytes())["containerimage.digest"],
+                   "version": (BUILD / "old.sha").read_text().strip()}
     with OLD.open("rb") as binary:
         binary_hash = hashlib.file_digest(binary, "sha256").hexdigest()
     (root / "release.json").write_text(json.dumps({
-        "installationId": "drill", "mode": MODE, "version": version, "imageDigest": digest,
+        "installationId": "drill", "mode": MODE, **release,
         "binarySHA256": binary_hash,
     }))
     (root / "values.yaml").write_text(json.dumps({
-        "installationId": "drill", "mode": MODE, "image": {"repository": "mwc-drill", "digest": digest},
+        "installationId": "drill", "mode": MODE,
+        "image": {"repository": release.get("imageRepository", "mwc-drill"), "digest": release["imageDigest"]},
     }))
     (root / "secrets.yaml").write_text(json.dumps({
         "encryption-key": base64.b64encode(secrets.token_bytes(32)).decode(),
@@ -285,8 +298,8 @@ def drill():
         user, org, member, _ = login
         rows = seed_rows(source, user, org)
         verify_rows(source, user, org, *rows)
-        check(sql(source, SCHEMA) == "34", "Expected an unmodified old schema")
-        print(f"{MODE}: old build ready; schema 34, member login, working then revoked key", flush=True)
+        check(sql(source, SCHEMA) == OLD_SCHEMA, f"Expected original schema {OLD_SCHEMA}")
+        print(f"{MODE}: old build ready; schema {OLD_SCHEMA}, member login, working then revoked key", flush=True)
         digest = run(sys.executable, RECOVERY, "backup", "--inputs", source, *args,
                      "--recipients", "recipients", "--output", "point.age").decode()
 
@@ -302,31 +315,33 @@ def drill():
         env = config(failed, url)
         run(OLD, "admin", "create-user", "--display-name", "AfterPoint",
             env=dict(env, MWC_ADMIN_TOKEN=secrets.token_hex(32)))
-        check(sql(failed, SCHEMA) == "34" and sql(failed, marker) == "1", "Missing later write")
+        check(sql(failed, SCHEMA) == OLD_SCHEMA and sql(failed, marker) == "1", "Missing later write")
         fail_upgrade(failed, env)
-        check(sql(failed, marker) == "1", "Later write lost in migration")
-        print(f"{MODE}: clone A migrated 34 -> 35; bind failed; later write present", flush=True)
+        check(sql(failed, marker) == "1", "Later write lost during startup")
+        transition = (f"unchanged schema {OLD_SCHEMA} (no migration)" if OLD_SCHEMA == NEW_SCHEMA
+                      else f"schema {OLD_SCHEMA} -> {NEW_SCHEMA}")
+        print(f"{MODE}: clone A {transition}; bind failed; later write present", flush=True)
 
         restore(recovered)
         with database(recovered) as (old_url, _):
-            check(sql(recovered, SCHEMA) == "34", "Unexpected recovered schema")
+            check(sql(recovered, SCHEMA) == OLD_SCHEMA, "Unexpected recovered schema")
             with server(config(recovered, old_url)) as port:
                 verify_restored(recovered, port, login, rows, value)
-            check(sql(recovered, SCHEMA) == "34" and sql(recovered, marker) == "0",
+            check(sql(recovered, SCHEMA) == OLD_SCHEMA and sql(recovered, marker) == "0",
                   "Recovered copy not at original point")
-        check(sql(failed, SCHEMA) == "35" and sql(failed, marker) == "1"
+        check(sql(failed, SCHEMA) == NEW_SCHEMA and sql(failed, marker) == "1"
               and sql(failed, SETTINGS) == "257|1001", "Failed copy modified")
-    print(f"{MODE}: clone B ready on old build; schema 34, member, revocation, workspace, "
-          "failed job and config verified; later write absent; clone A still at 35")
+    print(f"{MODE}: clone B ready on old build; schema {OLD_SCHEMA}, member, revocation, workspace, "
+          f"failed job and config verified; later write absent; clone A still at {NEW_SCHEMA}")
 
     upgraded = Path.cwd() / "upgraded"
     restore(upgraded)
     with database(upgraded) as (url, _):
-        check(sql(upgraded, SCHEMA) == "34" and sql(upgraded, marker) == "0",
+        check(sql(upgraded, SCHEMA) == OLD_SCHEMA and sql(upgraded, marker) == "0",
               "Clone C did not start at the original recovery point")
         env = config(upgraded, url)
         with server(env, CANDIDATE) as port:
-            check(sql(upgraded, SCHEMA) == "35", "Normal upgrade did not reach schema 35")
+            check(sql(upgraded, SCHEMA) == NEW_SCHEMA, f"Normal upgrade did not reach schema {NEW_SCHEMA}")
             verify_restored(upgraded, port, login, rows, value)
             created = read_key(port, member, "after-upgrade")
             check(request(port, "/api/v1/me", created["token"])["user_id"] == user,
@@ -336,15 +351,14 @@ def drill():
             verify_restored(upgraded, port, login, rows, value)
             item = request(port, f"/api/v1/workspaces/{rows[0]}", created["token"])["workspace"]
             check(item["id"] == str(rows[0]), "New member key failed after restart")
-        check(sql(upgraded, SCHEMA) == "35" and sql(upgraded, marker) == "0",
+        check(sql(upgraded, SCHEMA) == NEW_SCHEMA and sql(upgraded, marker) == "0",
               "Clone C changed schema or inherited clone A's later write")
-    print(f"{MODE}: clone C upgraded 34 -> 35 and restarted; member, revoked key, workspace, "
+    print(f"{MODE}: clone C upgraded and restarted; {transition}; member, revoked key, workspace, "
           "Home reference, encrypted configuration and new read key verified")
 
 
 if __name__ == "__main__":
     os.umask(0o077)
-    check(MODE in ("sqlite", "postgresql"), "Expected sqlite or postgresql")
     with tempfile.TemporaryDirectory(prefix="mwc-drill-", dir="/tmp") as scratch:
         BASE["TMPDIR"] = scratch
         os.chdir(scratch)

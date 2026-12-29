@@ -104,6 +104,12 @@ def candidate(repo, sha, tag, run_id, attempt, directory):
     command = ["gh", "run", "download", str(run_id), "--repo", repo, "--dir", str(directory),
                "--name", f"candidate-{sha}-{attempt}"]
     subprocess.run(command, check=True, stdout=sys.stderr)
+    data, digest = read_assets(repo, sha, tag, run_id, attempt, directory)
+    return data, digest, run["html_url"]
+
+
+def read_assets(repo, sha, tag, run_id, attempt, directory):
+    """The published release and frozen CI artifact have the same three files."""
     manifest = directory / "manifest.json"
     data = json.loads(manifest.read_text())
     validate(data, repo, sha, tag, run_id, attempt)
@@ -112,7 +118,7 @@ def candidate(repo, sha, tag, run_id, attempt, directory):
     require(checksum(archive) == digest and
             (directory / (archive.name + ".sha256")).read_text() == f"{digest}  {archive.name}\n",
             "candidate binary checksum mismatch")
-    return data, checksum(manifest), run["html_url"]
+    return data, checksum(manifest)
 
 
 def verify_attestations(repo, sha, directory, images):
@@ -173,14 +179,20 @@ def retag(images, tags, *, immutable=False):
             verify_published_digest(ref, digest)
 
 
-def promote(repo, sha, tag):
+def release_pin(tag):
     ref = f"refs/tags/{tag}"
-    require(output("git", "rev-parse", ref + "^{commit}") == sha, "tag target changed")
+    sha = output("git", "rev-parse", ref + "^{commit}")
     message = output("git", "for-each-ref", "--format=%(if)%(tag)%(then)%(contents)%(end)", ref)
     pin = re.search(r"^MWC-Candidate: (\d+)/(\d+)/([0-9a-f]{64})$", message, re.MULTILINE)
     require(pin and int(pin[2]) > 0, "tag annotation must contain MWC-Candidate from milestone.py")
-    data, digest, _ = candidate(repo, sha, tag, int(pin[1]), int(pin[2]), ASSETS)
-    require(digest == pin[3], "manifest differs from Stage candidate")
+    return sha, int(pin[1]), int(pin[2]), pin[3]
+
+
+def promote(repo, sha, tag):
+    target, run_id, attempt, expected = release_pin(tag)
+    require(target == sha, "tag target changed")
+    data, digest, _ = candidate(repo, sha, tag, run_id, attempt, ASSETS)
+    require(digest == expected, "manifest differs from Stage candidate")
     verify_attestations(repo, sha, ASSETS, data["images"])
     retag(data["images"], [tag, tag[1:]], immutable=True)
 
