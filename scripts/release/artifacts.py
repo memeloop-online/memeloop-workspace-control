@@ -7,7 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import tempfile
+import time
 import tomllib
 
 
@@ -91,7 +91,7 @@ def assemble(repo, sha, tag):
     (ASSETS / "manifest.json").write_text(json.dumps(data, indent=2) + "\n")
 
 
-def candidate(repo, sha, tag, run_id, attempt=None, directory=None):
+def candidate(repo, sha, tag, run_id, attempt, directory):
     """Read only a successful push attempt, never PR artifacts or a mutable GHCR tag."""
     endpoint = f"repos/{repo}/actions/runs/{run_id}"
     if attempt:
@@ -101,20 +101,35 @@ def candidate(repo, sha, tag, run_id, attempt=None, directory=None):
             and run["head_branch"] == "main" and run["head_sha"] == sha
             and run["conclusion"] == "success", f"expected successful main push CI for {sha}")
     attempt = attempt or run["run_attempt"]
-    with tempfile.TemporaryDirectory() as tmp:
-        dest = directory or Path(tmp)
-        command = ["gh", "run", "download", str(run_id), "--repo", repo, "--dir", str(dest),
-                   "--name", f"candidate-{sha}-{attempt}"]
-        subprocess.run(command, check=True, stdout=sys.stderr)
-        manifest = dest / "manifest.json"
-        data = json.loads(manifest.read_text())
-        validate(data, repo, sha, tag, run_id, attempt)
-        archive = dest / archive_name(tag)
-        digest = data["binary_sha256"]
-        require(checksum(archive) == digest and
-                (dest / (archive.name + ".sha256")).read_text() == f"{digest}  {archive.name}\n",
-                "candidate binary checksum mismatch")
-        return data, checksum(manifest), run["html_url"]
+    command = ["gh", "run", "download", str(run_id), "--repo", repo, "--dir", str(directory),
+               "--name", f"candidate-{sha}-{attempt}"]
+    subprocess.run(command, check=True, stdout=sys.stderr)
+    data, digest = read_assets(repo, sha, tag, run_id, attempt, directory)
+    return data, digest, run["html_url"]
+
+
+def read_assets(repo, sha, tag, run_id, attempt, directory):
+    """The published release and frozen CI artifact have the same three files."""
+    manifest = directory / "manifest.json"
+    data = json.loads(manifest.read_text())
+    validate(data, repo, sha, tag, run_id, attempt)
+    archive = directory / archive_name(tag)
+    digest = data["binary_sha256"]
+    require(checksum(archive) == digest and
+            (directory / (archive.name + ".sha256")).read_text() == f"{digest}  {archive.name}\n",
+            "candidate binary checksum mismatch")
+    return data, checksum(manifest)
+
+
+def verify_attestations(repo, sha, directory, images):
+    policy = ["--repo", repo, "--signer-workflow", f"{repo}/{WORKFLOW}",
+              "--source-ref", "refs/heads/main", "--source-digest", sha,
+              "--deny-self-hosted-runners"]
+    subjects = [str(directory / "manifest.json")]
+    subjects.extend(f"oci://{name}@{image['digest']}" for name, image in images.items())
+    for subject in subjects:
+        subprocess.run(["gh", "attestation", "verify", subject, *policy],
+                       check=True, stdout=sys.stderr)
 
 
 def registry_digest(ref):
@@ -129,6 +144,19 @@ def registry_digest(ref):
     return match[1]
 
 
+def verify_published_digest(ref, expected):
+    # A newly pushed tag may not be visible to inspect immediately.
+    actual = registry_digest(ref)
+    for delay in (1, 2, 4):
+        if actual is not None:
+            break
+        print(f"{ref} missing after push; retrying inspect in {delay}s", file=sys.stderr)
+        time.sleep(delay)
+        actual = registry_digest(ref)
+    require(actual is not None, f"{ref} still missing after post-push retries; expected {expected}")
+    require(actual == expected, f"conflicting digest for {ref}: expected {expected}, got {actual}")
+
+
 def retag(images, tags, *, immutable=False):
     pending = {}
     for name, image in images.items():
@@ -136,7 +164,8 @@ def retag(images, tags, *, immutable=False):
             ref = f"{name}:{tag}"
             if immutable:
                 existing = registry_digest(ref)
-                require(existing in (None, image["digest"]), f"refusing to replace {ref}")
+                require(existing in (None, image["digest"]),
+                        f"refusing to replace {ref}: expected {image['digest']}, got {existing}")
                 if existing:
                     continue
             pending.setdefault(name, []).append(ref)
@@ -147,24 +176,24 @@ def retag(images, tags, *, immutable=False):
             command.extend(["--tag", ref])
         subprocess.run([*command, f"{name}@{digest}"], check=True)
         for ref in refs:
-            require(registry_digest(ref) == digest, f"digest changed for {ref}")
+            verify_published_digest(ref, digest)
 
 
-def promote(repo, sha, tag):
+def release_pin(tag):
     ref = f"refs/tags/{tag}"
-    require(output("git", "rev-parse", ref + "^{commit}") == sha, "tag target changed")
+    sha = output("git", "rev-parse", ref + "^{commit}")
     message = output("git", "for-each-ref", "--format=%(if)%(tag)%(then)%(contents)%(end)", ref)
     pin = re.search(r"^MWC-Candidate: (\d+)/(\d+)/([0-9a-f]{64})$", message, re.MULTILINE)
     require(pin and int(pin[2]) > 0, "tag annotation must contain MWC-Candidate from milestone.py")
-    data, digest, _ = candidate(repo, sha, tag, int(pin[1]), int(pin[2]), ASSETS)
-    require(digest == pin[3], "manifest differs from Stage candidate")
-    verify = ["--repo", repo, "--signer-workflow", f"{repo}/{WORKFLOW}",
-              "--source-ref", "refs/heads/main", "--source-digest", sha,
-              "--deny-self-hosted-runners"]
-    subjects = [str(ASSETS / "manifest.json")]
-    subjects.extend(f"oci://{name}@{image['digest']}" for name, image in data["images"].items())
-    for subject in subjects:
-        subprocess.run(["gh", "attestation", "verify", subject, *verify], check=True)
+    return sha, int(pin[1]), int(pin[2]), pin[3]
+
+
+def promote(repo, sha, tag):
+    target, run_id, attempt, expected = release_pin(tag)
+    require(target == sha, "tag target changed")
+    data, digest, _ = candidate(repo, sha, tag, run_id, attempt, ASSETS)
+    require(digest == expected, "manifest differs from Stage candidate")
+    verify_attestations(repo, sha, ASSETS, data["images"])
     retag(data["images"], [tag, tag[1:]], immutable=True)
 
 
@@ -181,6 +210,8 @@ def main():
         assemble(repo, sha, tag)
     elif action == "aliases":
         data = json.loads((ASSETS / "manifest.json").read_text())
+        validate(data, repo, sha, tag, int(os.environ["GITHUB_RUN_ID"]), int(os.environ["GITHUB_RUN_ATTEMPT"]))
+        verify_attestations(repo, sha, ASSETS, data["images"])
         tags = [f"sha-{sha[:7]}"]
         if gh_api(f"repos/{repo}/git/ref/heads/main")["object"]["sha"] == sha:
             tags.append("latest")

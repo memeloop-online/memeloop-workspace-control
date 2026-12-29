@@ -142,6 +142,9 @@ jobs:
         env:
           MWC_TEST_POSTGRES_URL: postgresql://postgres:postgres@localhost:5432/mwc_test
           MWC_COLD_START_FIXTURE_DIR: ${{ runner.temp }}/mwc-cold-start-fixtures
+      - name: First administrator and real OIDC callback in Chromium
+        timeout-minutes: 4
+        run: node web/e2e/first-install.mjs target/debug/memeloop-workspace-control
       - name: Verify administrator credential configuration against a real local backend
         timeout-minutes: 15
         run: |
@@ -822,6 +825,12 @@ jobs:
           merge-multiple: true
           path: parts
       - run: python3 scripts/release/artifacts.py assemble
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+      - name: Verify this attempt's archive and Helm installation before registry login
+        timeout-minutes: 20
+        run: bash tests/first-install.sh
       - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8
         with:
           subject-path: release-assets/manifest.json
@@ -830,7 +839,8 @@ jobs:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
-      - run: python3 scripts/release/artifacts.py aliases
+      - name: Verify manifest and six image attestations before updating aliases
+        run: python3 scripts/release/artifacts.py aliases
         env:
           GH_TOKEN: ${{ github.token }}
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02

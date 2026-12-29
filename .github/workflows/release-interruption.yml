@@ -1,0 +1,41 @@
+name: Release interruption rehearsal
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/release-interruption.yml'
+      - '.github/workflows/ci.yml'
+      - 'scripts/release/**'
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Interrupt and resume synthetic images and draft assets offline
+        run: |
+          set -euo pipefail
+          drill=$(mktemp -d)
+          ruby -ryaml -e '
+            steps = YAML.load_file(ARGV.first).fetch("jobs").fetch("publish-release").fetch("steps")
+            puts steps.find { |step| step["name"] == "Publish GitHub Release" }.fetch("run")
+          ' .github/workflows/ci.yml > "$drill/publish.sh"
+
+          # No published ports. Run the clients on the registry's loopback only,
+          # with a fresh HOME and no checkout credentials or GitHub environment.
+          registry=$(docker run -d --network none -e REGISTRY_HTTP_RELATIVEURLS=true registry:2)
+          trap 'docker rm -fv "$registry"' EXIT
+          pid=$(docker inspect -f '{{.State.Pid}}' "$registry")
+          scripts="$PWD/scripts/release"
+          cd "$drill"
+          offline=(sudo nsenter --target "$pid" --net env -i HOME="$drill" PATH=/usr/bin:/bin)
+          "${offline[@]}" curl --retry 10 --retry-connrefused --retry-delay 1 -fsS http://127.0.0.1:5000/v2/
+          "${offline[@]}" python3 -B "$scripts/interruption.py"
+          "${offline[@]}" bash "$scripts/interruption-assets.sh"

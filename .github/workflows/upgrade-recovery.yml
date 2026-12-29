@@ -1,0 +1,59 @@
+name: Failed upgrade and old MWC recovery
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/upgrade-recovery.yml'
+      - 'scripts/backup/**'
+      - 'src/storage/schema.rs'
+      - 'src/storage/migration*'
+      - 'src/storage/migration/**'
+      - 'src/main.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: candidate
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          # Last mainline revision before the schema 35 migration.
+          ref: 1f47b8b6b8d58cb7ff6551a653885ac41e49f08b
+          persist-credentials: false
+          path: old
+      - name: Prepare offline tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y age sqlite3 postgresql postgresql-client
+          pg_config --bindir >> "$GITHUB_PATH"
+      - name: Build both Dockerfiles and extract their actual executables
+        id: builds
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/drill"
+          for revision in old candidate; do
+            out="$RUNNER_TEMP/drill/$revision"
+            git -C "$revision" rev-parse HEAD > "$out.sha"
+            docker buildx build --load --provenance=false --metadata-file "$out.json" \
+              -t "mwc-drill:$revision" "$revision"
+            container=$(docker create "mwc-drill:$revision")
+            docker cp "$container:/usr/local/bin/memeloop-workspace-control" "$out"
+            docker rm "$container"
+            chmod +x "$out"
+            digest=$(jq -er '."containerimage.digest"' "$out.json")
+            echo "$revision $(cat "$out.sha") $digest"
+          done
+          helm package old/deploy/helm/memeloop-workspace-control --destination "$RUNNER_TEMP/drill"
+      - name: SQLite migration failure and recovery
+        run: python3 candidate/scripts/backup/upgrade_drill.py sqlite "$RUNNER_TEMP/drill"
+      - name: PostgreSQL migration failure and recovery
+        if: ${{ !cancelled() && steps.builds.outcome == 'success' }}
+        run: python3 candidate/scripts/backup/upgrade_drill.py postgresql "$RUNNER_TEMP/drill"
