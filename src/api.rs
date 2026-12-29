@@ -10,6 +10,7 @@ use crate::{
     kubernetes::{WorkspaceCapacitySource, WorkspaceObservations},
     observability::Observability,
     plugins::PluginRuntime,
+    runtime_incidents::SchedulingClassifier,
     storage::Database,
 };
 
@@ -77,6 +78,7 @@ pub struct AppState {
     workspace_port_snat_ips: Vec<IpAddr>,
     kubernetes_client: Option<kube::Client>,
     capacity_source: Option<WorkspaceCapacitySource>,
+    scheduling: SchedulingClassifier,
     process_inspection: Option<Arc<runtime::processes::Inspector>>,
     process_termination: bool,
     manual_only_workspace_nodes: Arc<Vec<String>>,
@@ -112,6 +114,7 @@ impl AppState {
             workspace_port_snat_ips: Vec::new(),
             kubernetes_client: None,
             capacity_source: None,
+            scheduling: SchedulingClassifier::default(),
             process_inspection: None,
             process_termination: false,
             manual_only_workspace_nodes: Arc::default(),
@@ -185,6 +188,10 @@ impl AppState {
 
     pub fn set_workspace_capacity_source(&mut self, source: Option<WorkspaceCapacitySource>) {
         self.capacity_source = source;
+    }
+
+    pub fn set_scheduling_classifier(&mut self, scheduling: SchedulingClassifier) {
+        self.scheduling = scheduling;
     }
 
     pub fn set_job_wakeup(&mut self, wakeup: Arc<Notify>) {
@@ -262,6 +269,20 @@ impl AppState {
         let (sampler, task) = runtime::ssh_endpoint_health::Sampler::spawn(observations, shutdown);
         self.ssh_endpoint_health = Some(sampler);
         task
+    }
+
+    pub fn spawn_runtime_incidents(
+        &self,
+        shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Option<tokio::task::JoinHandle<()>> {
+        Some(tokio::spawn(
+            crate::runtime_incidents::collect_until_shutdown(
+                self.kubernetes_client.clone()?,
+                self.database.clone(),
+                self.scheduling.clone(),
+                shutdown,
+            ),
+        ))
     }
 
     pub fn spawn_pod_metrics(

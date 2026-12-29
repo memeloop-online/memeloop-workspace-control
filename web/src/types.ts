@@ -513,6 +513,7 @@ export type RuntimeDiagnostic =
 export type SchedulingBlocker =
   | "cpu_capacity"
   | "memory_capacity"
+  | "gpu_capacity"
   | "storage_capacity"
   | "node_affinity"
   | "volume_affinity"

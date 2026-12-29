@@ -301,6 +301,8 @@
   "eventSchedulingBlockerCpuCapacityDescription": "The scheduler reports that candidate nodes lack enough unreserved CPU to fit the workspace request. This is scheduling capacity, not current CPU usage. Free reserved capacity, lower the request, or add suitable capacity.",
   "eventSchedulingBlockerMemoryCapacity": "Insufficient allocatable memory",
   "eventSchedulingBlockerMemoryCapacityDescription": "The scheduler reports that candidate nodes lack enough unreserved memory to fit the workspace request. This is scheduling capacity, not current memory usage. Free reserved capacity, lower the request, or add suitable capacity.",
+  "eventSchedulingBlockerGpuCapacity": "Insufficient allocatable GPUs",
+  "eventSchedulingBlockerGpuCapacityDescription": "Reduce the GPU count or choose a node with enough available GPUs.",
   "eventSchedulingBlockerStorageCapacity": "Insufficient volume storage capacity",
   "eventSchedulingBlockerStorageCapacityDescription": "The scheduler reports insufficient storage capacity for the requested volume on candidate nodes. Free storage, reduce the requested size, or add suitable storage capacity.",
   "eventSchedulingBlockerNodeAffinity": "Node selection does not match",

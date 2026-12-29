@@ -266,6 +266,47 @@ fn event_identity_keeps_same_second_events_distinct_and_does_not_borrow_details(
 }
 
 #[test]
+fn standing_gpu_condition_precedes_fifty_newer_warnings_without_changing_time() {
+    use crate::runtime_incidents::{RuntimeEventDetails, SchedulingBlocker};
+
+    let at = "2026-10-18T12:14:00Z";
+    let start = at
+        .parse::<k8s_openapi::jiff::Timestamp>()
+        .unwrap()
+        .as_second();
+    let live = PodEvent {
+        id: "pod-condition:pending".into(),
+        category: RuntimeEventCategory::Scheduling,
+        count: None,
+        observed_at: Some(at.into()),
+        last_observed_at: Some(at.into()),
+        details: RuntimeEventDetails {
+            scheduling_blockers: vec![SchedulingBlocker::GpuCapacity],
+            ..Default::default()
+        },
+    };
+    let workspace_id = Uuid::now_v7();
+    let history = (1..=50)
+        .map(|i| WorkspaceRuntimeIncident {
+            id: format!("warning-{i}"),
+            workspace_id,
+            category: RuntimeEventCategory::Scheduling,
+            observed_at: start + i,
+            last_observed_at: start + i,
+            count: 1,
+            details: Default::default(),
+        })
+        .collect();
+    let events = merge_current_events(history, std::slice::from_ref(&live));
+    assert_eq!(events.len(), 50);
+    assert_eq!(events[0].details, live.details);
+    assert_eq!(events[0].observed_at, live.observed_at);
+    assert_eq!(events[0].last_observed_at, live.last_observed_at);
+    assert_eq!(events[1].id, "warning-50");
+    assert_eq!(events[49].id, "warning-2");
+}
+
+#[test]
 fn same_source_uses_latest_facts_without_decreasing_count_or_changing_start() {
     use crate::runtime_incidents::{RuntimeEventDetails, SchedulingBlocker};
     let historical = WorkspaceRuntimeIncident {

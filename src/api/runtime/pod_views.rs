@@ -3,7 +3,10 @@ use std::collections::BTreeMap;
 use k8s_openapi::api::core::v1::Pod;
 use uuid::Uuid;
 
-use crate::{kubernetes::WORKSPACE_ID_LABEL, workspaces::WorkspaceState};
+use crate::{
+    kubernetes::WORKSPACE_ID_LABEL, runtime_incidents::SchedulingClassifier,
+    workspaces::WorkspaceState,
+};
 
 use super::RuntimeEventCategory;
 use super::{PodEvent, PodRuntime};
@@ -69,7 +72,10 @@ pub(super) fn pod_runtime(pod: &Pod) -> PodRuntime {
 
 /// Pod conditions keep the current scheduling cause visible in workspace details
 /// after the Kubernetes Event expires.
-pub(super) fn pod_scheduling_event(pod: &Pod) -> Option<PodEvent> {
+pub(super) fn pod_scheduling_event(
+    pod: &Pod,
+    scheduling: &SchedulingClassifier,
+) -> Option<PodEvent> {
     if !is_active_pod(pod)
         || pod
             .spec
@@ -108,16 +114,20 @@ pub(super) fn pod_scheduling_event(pod: &Pod) -> Option<PodEvent> {
         details: crate::runtime_incidents::RuntimeEventDetails {
             pod_uid: Some(pod_uid),
             reason: Some("FailedScheduling".to_owned()),
-            scheduling_blockers: crate::runtime_incidents::scheduling_blockers(
-                condition.message.as_deref(),
-            ),
+            scheduling_blockers: scheduling.blockers(condition.message.as_deref()),
             ..Default::default()
         },
     })
 }
 
-pub(super) fn newest_events(events: &mut Vec<PodEvent>, limit: usize) {
-    events.sort_by(|left, right| right.observed_at.cmp(&left.observed_at));
+pub(super) fn newest_events(events: &mut Vec<PodEvent>, current: &[PodEvent], limit: usize) {
+    // An unscheduled Pod can keep the same transition time through many later warnings.
+    let live = |event: &PodEvent| current.iter().any(|condition| condition.id == event.id);
+    events.sort_by(|left, right| {
+        live(right)
+            .cmp(&live(left))
+            .then_with(|| right.observed_at.cmp(&left.observed_at))
+    });
     events.truncate(limit);
 }
 
@@ -157,26 +167,31 @@ mod tests {
             "status": {"phase":"Pending", "conditions":[{
                 "type":"PodScheduled", "status":"False", "reason":"Unschedulable",
                 "lastTransitionTime":"2026-10-18T12:14:00Z",
-                "message":"0/9 nodes are available: 1 Insufficient cpu, 1 node(s) had untolerated taint(s), 7 node(s) didn't match Pod's node affinity/selector. private-host private-pvc"
+                "message":"0/9 nodes are available: 1 Insufficient cpu, 1 Insufficient devic.es/private-render, 1 node(s) had untolerated taint(s), 7 node(s) didn't match Pod's node affinity/selector. private-host private-pvc"
             }]}
         })).unwrap();
-        let event = pod_scheduling_event(&pod).expect("current Pending cause");
+        let scheduling = super::SchedulingClassifier::new([&crate::kubernetes::NodeGpu {
+            resource_name: "devic.es/private-render".into(),
+            runtime_class_name: None,
+        }]);
+        let event = pod_scheduling_event(&pod, &scheduling).expect("current Pending cause");
         assert_eq!(event.category, RuntimeEventCategory::Scheduling);
         assert_eq!(event.observed_at.as_deref(), Some("2026-10-18T12:14:00Z"));
         assert_eq!(
             event.details.scheduling_blockers,
             vec![
                 crate::runtime_incidents::SchedulingBlocker::CpuCapacity,
+                crate::runtime_incidents::SchedulingBlocker::GpuCapacity,
                 crate::runtime_incidents::SchedulingBlocker::NodeAffinity,
                 crate::runtime_incidents::SchedulingBlocker::Taint,
             ]
         );
         assert!(!serde_json::to_string(&event).unwrap().contains("private"));
         pod.spec.as_mut().unwrap().node_name = Some("private-host".into());
-        assert!(pod_scheduling_event(&pod).is_none());
+        assert!(pod_scheduling_event(&pod, &scheduling).is_none());
         pod.spec.as_mut().unwrap().node_name = None;
         pod.metadata.deletion_timestamp = Some(Time(timestamp("2026-10-18T12:15:00Z")));
-        assert!(pod_scheduling_event(&pod).is_none());
+        assert!(pod_scheduling_event(&pod, &scheduling).is_none());
     }
 
     #[test]
@@ -186,7 +201,7 @@ mod tests {
             pod_event_at("2026-08-28T10:00:00Z"),
             pod_event_at("2026-08-28T09:00:00Z"),
         ];
-        newest_events(&mut events, 2);
+        newest_events(&mut events, &[], 2);
         assert_eq!(events.len(), 2);
         assert_eq!(
             events[0].observed_at.as_deref(),

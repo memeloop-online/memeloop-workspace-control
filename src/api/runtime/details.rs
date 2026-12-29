@@ -38,10 +38,11 @@ pub(super) async fn fetch_workspace_runtime_details(
     namespace: &str,
     selector: &str,
     workspace: &Workspace,
-    show_runtime: bool,
+    scheduling: &crate::runtime_incidents::SchedulingClassifier,
     installation_id: &str,
     observed_metrics: &[PodMetric],
 ) -> Result<WorkspaceRuntimeDetails, ApiError> {
+    let show_runtime = has_live_runtime(workspace.state);
     let pods_api = Api::<Pod>::namespaced(client.clone(), namespace);
     let params = ListParams::default().labels(selector);
     let storage = async {
@@ -72,7 +73,7 @@ pub(super) async fn fetch_workspace_runtime_details(
         pod_list
             .items
             .iter()
-            .filter_map(pod_scheduling_event)
+            .filter_map(|pod| pod_scheduling_event(pod, scheduling))
             .collect()
     } else {
         Vec::new()
@@ -301,7 +302,7 @@ mod tests {
                 "workspaces",
                 "test",
                 &workspace,
-                true,
+                &Default::default(),
                 "test",
                 &[],
             )
@@ -407,7 +408,7 @@ mod tests {
                 "workspaces",
                 "workspace.memeloop.dev/owner-installation=test",
                 &workspace,
-                true,
+                &Default::default(),
                 "test",
                 &[],
             ),

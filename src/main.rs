@@ -8,11 +8,11 @@ use memeloop_workspace_control::{
     crypto::EnvelopeCipher,
     jobs::{ControlPlaneJobHandler, JobWorker, WebhookDeliveryHandler, WorkspaceReconcileHandler},
     kubernetes::{
-        KubernetesCoordinator, WorkspaceCapacitySource, WorkspaceObservations,
-        config as kubernetes_config,
+        DynamicEgressRefresh, KubernetesCoordinator, ResourceBuilder, WorkspaceCapacitySource,
+        WorkspaceObservations, config as kubernetes_config,
     },
     plugins::PluginRuntime,
-    runtime_incidents::collect_until_shutdown as collect_incidents,
+    runtime_incidents::SchedulingClassifier,
     storage::{Database, RuntimeSettings},
 };
 use tokio::{net::TcpListener, sync::Notify};
@@ -63,6 +63,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     let KubernetesRuntime {
         client: kubernetes_client,
         capacity_source,
+        scheduling,
         stream_client,
         handler: workspace_handler,
         observations,
@@ -78,7 +79,6 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
         job_wakeup.clone(),
     )
     .await?;
-    let incident_client = kubernetes_client.clone();
     let mut state = app_state(
         &config,
         database.clone(),
@@ -90,6 +90,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     )?;
     state.set_job_wakeup(job_wakeup.clone());
     state.set_workspace_capacity_source(capacity_source);
+    state.set_scheduling_classifier(scheduling);
     configure_process_inspection(&mut state, stream_client)?;
     state.set_manual_only_workspace_nodes(manual_only_workspace_nodes);
     state.set_workspace_cluster_access(workspace_cluster_access);
@@ -99,8 +100,7 @@ async fn serve(config: AppConfig, database: Database) -> Result<(), Box<dyn std:
     configure_ssh_node_hosts(&mut state, observations)?;
     let storage_metrics_handle = state.spawn_storage_metrics(shutdown_tx.subscribe());
     let pod_metrics_handle = state.spawn_pod_metrics(shutdown_tx.subscribe());
-    let incident_handle =
-        start_incident_collection(incident_client, &database, shutdown_tx.subscribe());
+    let incident_handle = state.spawn_runtime_incidents(shutdown_tx.subscribe());
     let worker = job_worker(
         &config,
         &database,
@@ -146,14 +146,6 @@ type WorkerHandle =
     tokio::task::JoinHandle<Result<(), memeloop_workspace_control::jobs::JobWorkerError>>;
 type BackgroundHandle = tokio::task::JoinHandle<()>;
 
-fn start_incident_collection(
-    client: Option<kube::Client>,
-    database: &Database,
-    shutdown: tokio::sync::watch::Receiver<bool>,
-) -> Option<BackgroundHandle> {
-    client.map(|client| tokio::spawn(collect_incidents(client, database.clone(), shutdown)))
-}
-
 async fn serve_http(
     listener: TcpListener,
     app: axum::Router,
@@ -172,6 +164,7 @@ struct KubernetesRuntime {
     client: Option<kube::Client>,
     coordinator: Option<KubernetesCoordinator>,
     capacity_source: Option<WorkspaceCapacitySource>,
+    scheduling: SchedulingClassifier,
     stream_client: Option<kube::Client>,
     handler: Option<WorkspaceReconcileHandler>,
     observations: Option<WorkspaceObservations>,
@@ -290,6 +283,30 @@ fn load_cipher() -> Result<Option<EnvelopeCipher>, Box<dyn std::error::Error>> {
     }
 }
 
+async fn initialize_dynamic_egress(
+    builder: &ResourceBuilder,
+) -> Result<Option<DynamicEgressRefresh>, Box<dyn std::error::Error>> {
+    let Some(refresh) = kubernetes_config::dynamic_egress_refresh(builder)? else {
+        return Ok(None);
+    };
+    let result = refresh.refresh_addresses().await?;
+    if result.failed_queries > 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::ConnectionRefused,
+            "not every configured public DNS name could be resolved",
+        )
+        .into());
+    }
+    info!(
+        resolved_addresses = result.resolved_addresses,
+        added_addresses = result.added_addresses,
+        successful_queries = result.successful_queries,
+        failed_queries = result.failed_queries,
+        "dynamic workspace egress blocks initialized"
+    );
+    Ok(Some(refresh))
+}
+
 async fn kubernetes_runtime(
     config: Option<&AppConfig>,
     database: &Database,
@@ -312,6 +329,7 @@ async fn kubernetes_runtime(
     let client = memeloop_workspace_control::kubernetes::request_client(kube_config.clone())?;
     let stream_client = memeloop_workspace_control::kubernetes::watch_client(kube_config)?;
     let builder = kubernetes_config::resource_builder(config)?;
+    let scheduling = SchedulingClassifier::new(builder.gpu_by_node.values());
     let coordinator = KubernetesCoordinator::new(client.clone(), builder.clone())
         .with_workspace_cluster_access(workspace_cluster_access)
         .with_shared_storage_class_by_node_pool(
@@ -324,24 +342,7 @@ async fn kubernetes_runtime(
         } else {
             coordinator
         };
-    let dynamic_egress = kubernetes_config::dynamic_egress_refresh(&builder)?;
-    if let Some(refresh) = &dynamic_egress {
-        let result = refresh.refresh_addresses().await?;
-        if result.failed_queries > 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::ConnectionRefused,
-                "not every configured public DNS name could be resolved",
-            )
-            .into());
-        }
-        info!(
-            resolved_addresses = result.resolved_addresses,
-            added_addresses = result.added_addresses,
-            successful_queries = result.successful_queries,
-            failed_queries = result.failed_queries,
-            "dynamic workspace egress blocks initialized"
-        );
-    }
+    let dynamic_egress = initialize_dynamic_egress(&builder).await?;
     let observations = WorkspaceObservations::new(database.clone(), config.installation_id.clone())
         .with_job_wakeup(job_wakeup);
     let prepull = memeloop_workspace_control::kubernetes::prepull::run(
@@ -391,6 +392,7 @@ async fn kubernetes_runtime(
         client: Some(client),
         coordinator: Some(network_coordinator),
         capacity_source,
+        scheduling,
         stream_client: Some(inspection_client),
         handler: Some(handler),
         observations: Some(route_observations),

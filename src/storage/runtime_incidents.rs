@@ -6,7 +6,7 @@ use utoipa::ToSchema;
 use uuid::Uuid;
 
 use super::{Database, StorageError};
-use crate::runtime_incidents::RuntimeEventDetails;
+use crate::runtime_incidents::{RuntimeEventDetails, SchedulingBlocker};
 
 const RETENTION_SECONDS: i64 = 30 * 24 * 60 * 60;
 const MAX_INCIDENTS_PER_WORKSPACE: i64 = 200;
@@ -95,6 +95,37 @@ pub struct WorkspaceRuntimeIncident {
     pub count: u32,
 }
 
+// Older replicas reject unknown blocker variants but ignore extra JSON fields.
+// Keep their list readable and preserve the exact order for upgraded readers.
+#[derive(Serialize, Deserialize)]
+struct StoredDetails {
+    #[serde(flatten)]
+    details: RuntimeEventDetails,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    scheduling_blockers_v2: Option<Vec<SchedulingBlocker>>,
+}
+
+fn encode_details(mut details: RuntimeEventDetails) -> serde_json::Result<String> {
+    let blockers = &mut details.scheduling_blockers;
+    if !blockers.contains(&SchedulingBlocker::GpuCapacity) {
+        return serde_json::to_string(&details);
+    }
+    let all = blockers.clone();
+    blockers.retain(|&blocker| blocker != SchedulingBlocker::GpuCapacity);
+    serde_json::to_string(&StoredDetails {
+        details,
+        scheduling_blockers_v2: Some(all),
+    })
+}
+
+fn decode_details(json: &str) -> serde_json::Result<RuntimeEventDetails> {
+    let mut stored: StoredDetails = serde_json::from_str(json)?;
+    if let Some(all) = stored.scheduling_blockers_v2 {
+        stored.details.scheduling_blockers = all;
+    }
+    Ok(stored.details)
+}
+
 impl Database {
     /// Records a bounded set of normalized observations for one workspace.
     ///
@@ -124,7 +155,7 @@ impl Database {
                         .bind(incident.observed_at)
                         .bind(i64::from(incident.count))
                         .bind(incident.last_observed_at)
-                        .bind(serde_json::to_string(&incident.details)?)
+                        .bind(encode_details(incident.details)?)
                         .execute(&mut *transaction)
                         .await?;
                 }
@@ -151,7 +182,7 @@ impl Database {
                         .bind(incident.observed_at)
                         .bind(i64::from(incident.count))
                         .bind(incident.last_observed_at)
-                        .bind(serde_json::to_string(&incident.details)?)
+                        .bind(encode_details(incident.details)?)
                         .execute(&mut *transaction)
                         .await?;
                 }
@@ -335,7 +366,7 @@ where
     let count = row.try_get::<i64, _>("count")?;
     Ok(WorkspaceRuntimeIncident {
         id: row.try_get("id")?,
-        details: serde_json::from_str(&row.try_get::<String, _>("details_json")?)?,
+        details: decode_details(&row.try_get::<String, _>("details_json")?)?,
         last_observed_at: row.try_get("last_seen_at")?,
         workspace_id: Uuid::parse_str(&row.try_get::<String, _>("workspace_id")?)?,
         category: RuntimeEventCategory::from_stored(&row.try_get::<String, _>("category")?)?,
@@ -361,6 +392,44 @@ fn group_incidents(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gpu_history_keeps_prior_blockers_readable_and_restores_the_original_order() {
+        use SchedulingBlocker::{CpuCapacity, GpuCapacity, Taint};
+
+        for (blockers, expected_prior_view) in [
+            (vec![GpuCapacity], vec![]),
+            (
+                vec![Taint, GpuCapacity, CpuCapacity],
+                vec![Taint, CpuCapacity],
+            ),
+        ] {
+            let details = RuntimeEventDetails {
+                reason: Some("FailedScheduling".into()),
+                scheduling_blockers: blockers,
+                ..Default::default()
+            };
+            let stored = encode_details(details.clone()).unwrap();
+            let old_view: RuntimeEventDetails = serde_json::from_str(&stored).unwrap();
+            assert_eq!(old_view.scheduling_blockers, expected_prior_view);
+            assert_eq!(old_view.reason, details.reason);
+            assert_eq!(decode_details(&stored).unwrap(), details);
+            let api = serde_json::to_value(&details).unwrap();
+            assert!(api.get("scheduling_blockers_v2").is_none());
+            assert_eq!(decode_details(&api.to_string()).unwrap(), details);
+        }
+    }
+
+    #[test]
+    fn non_gpu_history_uses_the_original_json_unchanged() {
+        let details = RuntimeEventDetails {
+            scheduling_blockers: vec![SchedulingBlocker::MemoryCapacity],
+            ..Default::default()
+        };
+        let original_json = serde_json::to_string(&details).unwrap();
+        assert_eq!(encode_details(details.clone()).unwrap(), original_json);
+        assert_eq!(decode_details(&original_json).unwrap(), details);
+    }
 
     #[test]
     fn normalization_deduplicates_counts_and_rejects_unbounded_timestamps() {
@@ -432,7 +501,7 @@ mod tests {
 #[cfg(test)]
 mod persistence_tests {
     use super::*;
-    use crate::runtime_incidents::{RuntimeContainer, RuntimeDiagnostic, SchedulingBlocker};
+    use crate::runtime_incidents::{RuntimeContainer, RuntimeDiagnostic};
 
     async fn assert_history(database: &Database) {
         let table = super::super::schema::BASELINE
@@ -514,7 +583,11 @@ mod persistence_tests {
         let mut latest_second = second.clone();
         latest_second.last_observed_at = now;
         latest_second.count = 5;
-        latest_second.details.scheduling_blockers = vec![SchedulingBlocker::CpuCapacity];
+        latest_second.details.scheduling_blockers = vec![
+            SchedulingBlocker::CpuCapacity,
+            SchedulingBlocker::GpuCapacity,
+            SchedulingBlocker::NodeAffinity,
+        ];
         database
             .upsert_workspace_runtime_incidents(
                 workspace_id,
