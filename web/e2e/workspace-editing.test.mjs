@@ -60,6 +60,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   let failNextSettings = true;
   let storageOperation = null;
   let systemAdmin = true;
+  let temporaryRequestedGiB = 20;
   let growth = null;
   let finishGrowth = false;
   try {
@@ -113,7 +114,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available", node_name: "source-worker" },
         }];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
-        else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 6, state_counts: { ready: 2, stopped: 4 }, requested: resources, temporary_requested_gib: 20, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 6, eligible_workspaces: 2, template_label_coverage: "complete" } };
+        else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 6, state_counts: { ready: 2, stopped: 4 }, requested: resources, temporary_requested_gib: temporaryRequestedGiB, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 6, eligible_workspaces: 2, template_label_coverage: "complete" } };
         else if (path === "/api/v1/templates") body = [{ ...item("fixture-template", "stopped").workspace, name: "Fixture", enabled: true, placement: currentPlacement }];
         else if (path === "/api/v1/node-pools") body = [
           { name: "default", display_name: "Default", selectable: true, nodes: [] },
@@ -204,6 +205,9 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     const page = await context.newPage();
     page.on("pageerror", (error) => errors.push(error.message));
     await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+    const stats = page.getByRole("region", { name: messages.actualUsage, exact: true });
+    await stats.getByText(messages.persistentDisk, { exact: true }).waitFor();
+    await stats.getByText(messages.temporaryStorage, { exact: true }).waitFor();
     const stoppedSummary = page.getByRole("article", { name: "stopped-workspace", exact: true });
     await stoppedSummary.getByText("2000m", { exact: true }).waitFor();
     await stoppedSummary.getByText("4 GiB", { exact: true }).waitFor();
@@ -464,6 +468,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByRole("button", { name: messages.close, exact: true }).click();
     // Refetch the principal at the same entry point with an organization administrator identity.
     systemAdmin = false;
+    temporaryRequestedGiB = 0;
     const [actorResponse] = await Promise.all([
       page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/me" && response.ok()),
       page.reload({ waitUntil: "domcontentloaded" }),
@@ -475,6 +480,10 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.ok(!actor.api_key_scopes.includes("manage_system"));
     const renamedCard = page.getByRole("group", { name: "支付工作区", exact: true });
     await renamedCard.waitFor();
+    await stats.getByText("6", { exact: true }).waitFor();
+    await stats.getByText(messages.workspaceStorage, { exact: true }).waitFor();
+    assert.equal(await stats.getByText(messages.persistentDisk, { exact: true }).count(), 0);
+    assert.equal(await stats.getByText(messages.temporaryStorage, { exact: true }).count(), 0);
 
     await page.getByRole("group", { name: "dynamic-volume", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
     await dialog.getByText(messages.workspaceStorageContactAdmin, { exact: true }).waitFor();

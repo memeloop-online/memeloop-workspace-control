@@ -270,7 +270,7 @@ export function WorkspaceStorageSettings({
       <Text>{!sharedStorage && `${homeLabel} · `}{homeCapacity}</Text>
       {!sharedStorage && <Text>{t("temporaryStorage")} · {temporaryCapacity}</Text>}
     </>}
-    {!canManage && !moveTo && <Caption1>{t("workspaceStorageContactAdmin")}</Caption1>}
+    {!canManage && !moveTo && !active && <Caption1>{t("workspaceStorageContactAdmin")}</Caption1>}
     {moveTo && !recovering && <Caption1>
       {source && <>{source} → </>}{moveTo.node_name}
       {changes.home_gib !== undefined && <> · {homeLabel} {originalHome} → {nextHome} GiB</>}

@@ -76,7 +76,13 @@ export const useWorkspaceStyles = makeStyles({
   eventList: { display: "grid", gap: tokens.spacingVerticalS, maxHeight: "360px", overflowY: "auto" },
   event: { display: "grid", gap: tokens.spacingVerticalXXS, padding: tokens.spacingVerticalS, borderLeft: `${tokens.strokeWidthThick} solid ${tokens.colorBrandBackground}`, backgroundColor: tokens.colorNeutralBackground1 },
   eventMeta: { color: tokens.colorNeutralForeground3 },
-  statsGrid: { display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: tokens.spacingHorizontalM, "@media (max-width: 480px)": { gridTemplateColumns: "1fr 1fr", gap: tokens.spacingHorizontalS } },
+  statsGrid: {
+    display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(min(100%, 180px), 1fr))", gap: tokens.spacingHorizontalM,
+    "@media (max-width: 480px)": {
+      gridTemplateColumns: "repeat(2, minmax(0, 1fr))", gap: tokens.spacingHorizontalS,
+      "& > :last-child:nth-child(odd)": { gridColumn: "1 / -1" },
+    },
+  },
   stat: { position: "relative", display: "grid", gap: tokens.spacingVerticalXS, minHeight: "100px", overflow: "hidden", padding: tokens.spacingHorizontalL, borderRadius: tokens.borderRadiusLarge, border: `${tokens.strokeWidthThin} solid ${tokens.colorNeutralStroke2}`, backgroundColor: tokens.colorNeutralBackground1, "@media (max-width: 480px)": { padding: tokens.spacingHorizontalM, minHeight: "88px" } },
   statFill: { position: "absolute", insetInlineStart: 0, insetBlockEnd: 0, height: "4px", backgroundColor: tokens.colorBrandBackground, transitionProperty: "width", transitionDuration: tokens.durationNormal },
   statLabel: { color: tokens.colorNeutralForeground2 },
