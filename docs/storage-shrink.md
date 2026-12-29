@@ -185,6 +185,11 @@ Before switching, an explicit rollback (`rollback:true`) abandons the move
 and restores the original workspace state. After switching, resume on the
 destination to preserve new writes.
 
+For a local project move, a failed ownership probe can use the queued phase's
+one automatic helper reset. If the move pauses, correct the cause before
+continuing. The worker can then replace the failed probes on the same target
+and source clones. A missing or replaced probe is not proof of failure.
+
 Reclamation failures return to `completed` with an error and leave the recovered
 workspace running. Confirmation may be retried safely even if one old claim has
 already been deleted. Reclamation never rolls back onto deleted sources.
