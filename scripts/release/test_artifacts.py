@@ -1,9 +1,12 @@
 import json
+from pathlib import Path
 import sys
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import call, patch
 
 import artifacts
+import frozen_recovery
 import milestone
 
 
@@ -37,6 +40,47 @@ class CandidateTests(unittest.TestCase):
         self.data["attempt"] = 1
         with self.assertRaisesRegex(RuntimeError, "mismatch"):
             self.validate()
+
+    def test_release_and_ci_check_archive_bytes_and_checksum_companion(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            archive = directory / artifacts.archive_name(self.tag)
+            archive.write_bytes(b"original")
+            digest = artifacts.checksum(archive)
+            manifest = directory / "manifest.json"
+            manifest.write_text(json.dumps(dict(self.data, binary_sha256=digest)))
+            companion = directory / (archive.name + ".sha256")
+            companion.write_text(f"{digest}  {archive.name}\n")
+            args = (self.repo, self.sha, self.tag, 42, 2, directory)
+            self.assertEqual(artifacts.read_assets(*args)[1], artifacts.checksum(manifest))
+            archive.write_bytes(b"changed")
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                artifacts.read_assets(*args)
+            archive.write_bytes(b"original")
+            companion.write_text(f"{digest}  other.tar.gz\n")
+            with self.assertRaisesRegex(RuntimeError, "checksum mismatch"):
+                artifacts.read_assets(*args)
+
+    @patch("artifacts.version", return_value="v0.8.0")
+    @patch("artifacts.candidate")
+    def test_frozen_pair_rejects_another_manifest_before_extraction(self, candidate, version):
+        candidate.return_value = self.data, "d" * 64, "url"
+        with patch.dict("os.environ", CANDIDATE_SHA=self.sha, CI_RUN_ID="42", CI_ATTEMPT="2",
+                        MANIFEST_SHA256="c" * 64), self.assertRaisesRegex(RuntimeError, "frozen Stage"):
+            frozen_recovery.frozen(self.repo, Path("candidate-assets"))
+        candidate.assert_called_once_with(self.repo, self.sha, version.return_value,
+                                          42, 2, Path("candidate-assets"))
+
+    @patch("artifacts.release_pin")
+    @patch("artifacts.gh_api", return_value={"draft": False, "prerelease": False})
+    @patch("artifacts.subprocess.run")
+    @patch("artifacts.read_assets")
+    def test_previous_release_must_match_annotated_tag(self, read, download, api, pin):
+        pin.return_value = self.sha, 42, 2, "c" * 64
+        read.return_value = self.data, "d" * 64
+        with self.assertRaisesRegex(RuntimeError, "annotated tag"):
+            frozen_recovery.published(self.repo, self.tag, Path("old-assets"))
+        read.assert_called_once_with(self.repo, self.sha, self.tag, 42, 2, Path("old-assets"))
 
     @patch("milestone.gh_api")
     @patch("milestone.candidate")

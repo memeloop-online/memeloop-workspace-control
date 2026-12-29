@@ -1,0 +1,61 @@
+name: Frozen release-pair recovery
+
+on:
+  workflow_dispatch:
+    inputs:
+      previous_tag:
+        description: Published annotated GitHub Release tag (e.g. v0.7.0)
+        required: true
+        type: string
+      candidate_sha:
+        description: Full main merge SHA from stage.json
+        required: true
+        type: string
+      run_id:
+        description: Successful main ci.yml push run ID
+        required: true
+        type: string
+      attempt:
+        description: Frozen run attempt
+        required: true
+        type: string
+      manifest_sha256:
+        description: SHA-256 of the original candidate manifest.json from stage.json
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: read
+  attestations: read
+  packages: read
+
+jobs:
+  rehearse:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Verify published release and frozen main attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PREVIOUS_TAG: ${{ inputs.previous_tag }}
+          CANDIDATE_SHA: ${{ inputs.candidate_sha }}
+          CI_RUN_ID: ${{ inputs.run_id }}
+          CI_ATTEMPT: ${{ inputs.attempt }}
+          MANIFEST_SHA256: ${{ inputs.manifest_sha256 }}
+        run: python3 scripts/release/frozen_recovery.py "$RUNNER_TEMP/pair"
+      - name: Prepare offline database tools
+        id: tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --no-install-recommends -y age sqlite3 postgresql postgresql-client
+          pg_config --bindir >> "$GITHUB_PATH"
+      - name: SQLite release pair and rollback
+        run: python3 scripts/backup/upgrade_drill.py sqlite "$RUNNER_TEMP/pair" --release-pair
+      - name: PostgreSQL release pair and rollback
+        if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
+        run: python3 scripts/backup/upgrade_drill.py postgresql "$RUNNER_TEMP/pair" --release-pair
