@@ -895,8 +895,10 @@ jobs:
         run: |
           export GH_REPO="$GITHUB_REPOSITORY"
           if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
+            # The tag already exists. Supplying an older target SHA can require
+            # workflow-write access even though the release creates no ref.
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-              --target "$GITHUB_SHA" --title "Memeloop Workspace Control $GITHUB_REF_NAME"
+              --title "Memeloop Workspace Control $GITHUB_REF_NAME"
             release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets)
           fi
           for asset in release-assets/*; do

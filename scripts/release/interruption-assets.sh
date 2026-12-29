@@ -13,7 +13,11 @@ gh() {
             find "$draft" -type f -printf '%f\n' |
                 jq -Rn '{isDraft:true, assets:[inputs | {name:.}]}'
             ;;
-        create) mkdir "$draft" ;;
+        create)
+            # Model the integration's permissions for an existing non-tip tag.
+            [[ " $* " == *" --verify-tag "* && " $* " != *" --target"* ]] || return 64
+            mkdir "$draft"
+            ;;
         upload)
             local file=$4 name=${4##*/}
             [[ ! -e $draft/$name && ! -e published ]] || return 65
