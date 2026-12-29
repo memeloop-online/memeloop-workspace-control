@@ -95,12 +95,13 @@ test("recognized categories keep their category-specific copy even with a known 
   );
 });
 
-test("scheduler capacity causes distinguish CPU, memory and CSI storage", () => {
+test("scheduler capacity causes distinguish CPU, memory, GPU and CSI storage", () => {
   assert.deepEqual(eventSchedulingPresentationKeys({ category: "scheduling", details: details({ scheduling_blockers: ["cpu_capacity"] }) }), [
     { label: "eventSchedulingBlockerCpuCapacity", description: "eventSchedulingBlockerCpuCapacityDescription" },
   ]);
-  assert.deepEqual(eventSchedulingPresentationKeys({ category: "scheduling", details: details({ scheduling_blockers: ["memory_capacity", "storage_capacity"] }) }), [
+  assert.deepEqual(eventSchedulingPresentationKeys({ category: "scheduling", details: details({ scheduling_blockers: ["memory_capacity", "gpu_capacity", "storage_capacity"] }) }), [
     { label: "eventSchedulingBlockerMemoryCapacity", description: "eventSchedulingBlockerMemoryCapacityDescription" },
+    { label: "eventSchedulingBlockerGpuCapacity", description: "eventSchedulingBlockerGpuCapacityDescription" },
     { label: "eventSchedulingBlockerStorageCapacity", description: "eventSchedulingBlockerStorageCapacityDescription" },
   ]);
 });

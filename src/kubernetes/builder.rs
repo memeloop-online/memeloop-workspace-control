@@ -43,6 +43,10 @@ pub struct NodeGpu {
     pub runtime_class_name: Option<String>,
 }
 
+impl NodeGpu {
+    pub(crate) const DEFAULT_RESOURCE_NAME: &'static str = "nvidia.com/gpu";
+}
+
 #[derive(Debug, Clone)]
 pub struct ResourceBuilder {
     pub installation_id: InstallationId,

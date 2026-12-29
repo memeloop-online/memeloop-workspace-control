@@ -64,7 +64,7 @@ const runtimes = workspaces.map(({ workspace }, index) => ({
       observed_at: observedAt, last_observed_at: observedAt,
       details: { event_uid: index === 1 ? null : `scheduling-native-event-${index}`, pod_uid: null,
         reason: index === 1 ? null : "FailedScheduling", container: null, diagnostic: null,
-        scheduling_blockers: index === 0 ? ["cpu_capacity", "storage_capacity", "cpu_capacity", "node_affinity"]
+        scheduling_blockers: index === 0 ? ["cpu_capacity", "gpu_capacity", "storage_capacity", "cpu_capacity", "node_affinity"]
           : index === 2 ? ["__proto__", "unknown_cause", null, {}] : [] },
     }],
   },
@@ -244,7 +244,10 @@ test("workspace event log preserves native identity and distinguishes local limi
           } finally {
             firstHistory.resolve();
           }
-          for (const key of ["eventSchedulingBlockerCpuCapacity", "eventSchedulingBlockerStorageCapacity", "eventSchedulingBlockerNodeAffinity"]) {
+          for (const key of [
+            "eventSchedulingBlockerCpuCapacity", "eventSchedulingBlockerGpuCapacity", "eventSchedulingBlockerGpuCapacityDescription",
+            "eventSchedulingBlockerStorageCapacity", "eventSchedulingBlockerNodeAffinity",
+          ]) {
             await eventLog.getByText(messages[key], { exact: true }).waitFor();
             assert.equal(await eventLog.getByText(messages[key], { exact: true }).count(), 1);
           }

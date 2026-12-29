@@ -48,6 +48,7 @@ const otherReasonKeys: Record<string, EventPresentationKeys> = {
 const schedulingBlockerKeys: Record<SchedulingBlocker, EventPresentationKeys> = {
   cpu_capacity: { label: "eventSchedulingBlockerCpuCapacity", description: "eventSchedulingBlockerCpuCapacityDescription" },
   memory_capacity: { label: "eventSchedulingBlockerMemoryCapacity", description: "eventSchedulingBlockerMemoryCapacityDescription" },
+  gpu_capacity: { label: "eventSchedulingBlockerGpuCapacity", description: "eventSchedulingBlockerGpuCapacityDescription" },
   storage_capacity: { label: "eventSchedulingBlockerStorageCapacity", description: "eventSchedulingBlockerStorageCapacityDescription" },
   node_affinity: { label: "eventSchedulingBlockerNodeAffinity", description: "eventSchedulingBlockerNodeAffinityDescription" },
   volume_affinity: { label: "eventSchedulingBlockerVolumeAffinity", description: "eventSchedulingBlockerVolumeAffinityDescription" },

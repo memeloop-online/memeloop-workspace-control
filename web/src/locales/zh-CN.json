@@ -301,6 +301,8 @@
   "eventSchedulingBlockerCpuCapacityDescription": "调度器报告候选节点剩余的未预留 CPU 无法满足工作区请求。这表示调度容量不足，不是当前 CPU 使用率过高。需释放已预留容量、降低请求或增加符合条件的容量。",
   "eventSchedulingBlockerMemoryCapacity": "可分配内存不足",
   "eventSchedulingBlockerMemoryCapacityDescription": "调度器报告候选节点剩余的未预留内存无法满足工作区请求。这表示调度容量不足，不是当前内存使用率过高。需释放已预留容量、降低请求或增加符合条件的容量。",
+  "eventSchedulingBlockerGpuCapacity": "可分配 GPU 数量不足",
+  "eventSchedulingBlockerGpuCapacityDescription": "减少请求的 GPU 数量，或选择有足够可用 GPU 的节点。",
   "eventSchedulingBlockerStorageCapacity": "卷存储容量不足",
   "eventSchedulingBlockerStorageCapacityDescription": "调度器报告候选节点没有足够的存储容量来创建所请求的卷。需释放存储、降低请求容量或增加符合条件的存储容量。",
   "eventSchedulingBlockerNodeAffinity": "节点选择条件不匹配",
