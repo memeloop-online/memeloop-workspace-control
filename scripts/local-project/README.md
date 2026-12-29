@@ -36,7 +36,9 @@ sudo python3 -I project.py apply  "${args[@]}" --kib 100663296 --inodes 500000
 `capacityKiB`、`inodeLimit` 对账。不要把上级目录或记录交给租户。
 `volume` 根目录规范化为 `root:1000`、模式 `02770`，使 kubelet 的
 `fsGroup: 1000`/`OnRootMismatch` 检查根目录后跳过递归；`home` 和 `temporary`
-初始归 `1000:1000`，三个目录共用两个硬限额。`.mwc-projects` 和工作区槽位
+初始归 `1000:1000`，三个目录共用两个硬限额。发布后，两个子目录可保留迁移源的属主和权限；
+校验、扩容和回收按文件系统、已登记的目录 inode、项目号和继承标记识别它们。
+`.mwc-projects` 和工作区槽位
 保持 root 所有且组/其他不可写。`verify` 兼容旧版 `root:root 0755` 与 kubelet
 改过的 `root:1000 02775`；显式 `apply` 会幂等规范化为 `root:1000 02770`，
 不改变 inode、配额或父目录权限。工作负载应以非特权身份使用这两个 subPath，

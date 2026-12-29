@@ -30,26 +30,30 @@ def attributes(path):
     return int(project), "P" in flags
 
 
-def directory(path, device, owners=(0,)):
+def directory_info(path, device):
     info = path.lstat()
-    require(stat.S_ISDIR(info.st_mode) and info.st_dev == device
-            and info.st_uid == info.st_gid and info.st_uid in owners
+    require(stat.S_ISDIR(info.st_mode) and info.st_dev == device,
+            "unexpected directory or filesystem")
+    return info
+
+
+def directory(path, device, owners=(0,)):
+    info = directory_info(path, device)
+    require(info.st_uid == info.st_gid and info.st_uid in owners
             and (info.st_uid or not info.st_mode & 0o022),
-            "unexpected directory, filesystem or permissions")
+            "unexpected directory permissions")
     return info.st_ino
 
 
 def volume_root(path, device):
-    info = path.lstat()
+    info = directory_info(path, device)
     mode = stat.S_IMODE(info.st_mode)
     owner_writable_only = info.st_uid == 0 and info.st_gid in (0, 1000) and not mode & 0o022
     # Kubelet accepts 0:1000 02770 for fsGroup 1000 without recursing, and
     # older 0:0 0755 roots may already have been changed to 0:1000 02775.
     # The safe 0:1000 pre-chmod state remains retryable after an interrupted apply.
     fs_group = info.st_uid == 0 and info.st_gid == 1000 and mode in (0o2770, 0o2775)
-    require(stat.S_ISDIR(info.st_mode) and info.st_dev == device
-            and (owner_writable_only or fs_group),
-            "unexpected project volume root, filesystem or permissions")
+    require(owner_writable_only or fs_group, "unexpected project volume root permissions")
     return info.st_ino
 
 
@@ -172,7 +176,6 @@ def inspect(slot, entry, report, *, removing=False):
     paths = volume_paths(slot)
     device = slot.stat().st_dev
     fresh = entry["limits"] is None
-    child_owners = (0, 1000) if fresh else (1000,)
     expected = entry["inodes"]
     require(len(expected) == len(paths) and volume_root(paths[0], device) == expected[0],
             "volume directory replaced")
@@ -181,7 +184,9 @@ def inspect(slot, entry, report, *, removing=False):
         # A prior removal may already have unlinked one of the two subdirectories.
         if removing and not os.path.lexists(path):
             continue
-        require(directory(path, device, child_owners) == inode, "volume directory replaced")
+        # Published subpaths preserve source ownership and modes across migrations.
+        actual = directory(path, device, (0, 1000)) if fresh else directory_info(path, device).st_ino
+        require(actual == inode, "volume directory replaced")
         checked.append(path)
 
     hard, ihard, soft, isoft, blocks, files = report.get(project, [0] * 6)

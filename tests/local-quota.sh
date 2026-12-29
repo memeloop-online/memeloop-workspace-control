@@ -1005,6 +1005,9 @@ pv_uid=$(jq -er .pv_uid <<<"$target")
 reclaim_pv=mwc-project-pv-$workspace
 before=$(sudo jq -c . "$slot/record")
 echo retained | sudo tee "$slot/volume/home/probe"
+# Reproduce the root metadata preserved by a TopoLVM → ext4 migration.
+sudo chown 0:1000 "$slot/volume/home"
+sudo chmod 2777 "$slot/volume/home"
 refuse_reclaim --static
 kubectl delete pvc "mwc-project-$workspace" --wait --timeout=60s
 kubectl wait --for=jsonpath='{.status.phase}'=Released "pv/$reclaim_pv" --timeout=60s
@@ -1013,6 +1016,7 @@ refuse_reclaim --static --storage-class mwc-local-project
 refuse_reclaim --static --claim-uid "$(uuidgen)"
 refuse_reclaim --static --pv-uid "$(uuidgen)"
 reclaim --static | jq -e '.result == "checked"'
+test "$(sudo stat -c '%u:%g:%a' "$slot/volume/home")" = 0:1000:2777
 test "$before" = "$(sudo jq -c . "$slot/record")"
 
 # Interrupt after PV deletion. Neither a different UID nor a dynamic retry may finish it.
