@@ -469,6 +469,7 @@ fn builder() -> ResourceBuilder {
         installation_id: "cpu-overcommit-api".parse().unwrap(),
         ttyd_image: "tsl0922/ttyd:1.7.7".to_owned(),
         buildkit_image: "moby/buildkit:test".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".to_owned(),
         higress_pod_labels: std::collections::BTreeMap::from([(

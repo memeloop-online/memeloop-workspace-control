@@ -1593,6 +1593,7 @@ async fn online_move_readiness_disconnect_keeps_resume_and_rollback_checkpoint()
             installation_id: "storage-shrink-test".parse().unwrap(),
             ttyd_image: "example/ttyd:1".into(),
             buildkit_image: "moby/buildkit:test".into(),
+            gpu_by_node: Default::default(),
             ttyd_mtls: None,
             higress_namespace: "higress-system".into(),
             higress_pod_labels: Default::default(),

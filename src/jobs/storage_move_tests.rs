@@ -156,6 +156,7 @@ async fn transient_stop_and_switch_reads_keep_the_original_cutover_window() {
         installation_id: "move-test".parse().unwrap(),
         ttyd_image: "example/ttyd:1".into(),
         buildkit_image: "moby/buildkit:test".into(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".into(),
         higress_pod_labels: Default::default(),

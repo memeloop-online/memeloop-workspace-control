@@ -24,6 +24,7 @@ fn export_actual_rust_storage_cases() {
     let directory = Path::new(&directory);
     std::fs::create_dir_all(directory).unwrap();
     let builder = ResourceBuilder {
+        gpu_by_node: Default::default(),
         installation_id: "storage-ci".parse().unwrap(),
         ttyd_image: "ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:cc408d2cb9c3fe457b206cffae4a15264ae15f037eac0b1f4dde86058d499012".into(),
         buildkit_image: "moby/buildkit:v0.33.0-rootless@sha256:80b15f0735e87bab7bf59ec4d695dfb4a7cfb25521cf56dc75d6f256285b63ef".into(),

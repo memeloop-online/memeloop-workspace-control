@@ -182,6 +182,7 @@ fn setup(
         installation_id: "mapping-test".parse().unwrap(),
         ttyd_image: "example/ttyd:1".to_owned(),
         buildkit_image: "example/buildkit:1".to_owned(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".to_owned(),
         higress_pod_labels: BTreeMap::new(),

@@ -209,6 +209,29 @@ Administrators can open **Change workspace location** on a stopped workspace or 
 retained temporary volume is tied to a node, the new placement must include
 that node. Changing placement does not move storage.
 
+## Request a GPU
+
+Choose a regular template with the software you need. Select a node pool
+and enter the GPU count (for example, `1`). Select a **hostname** if you
+need a particular device in a mixed pool. To
+change the count later, stop the workspace, edit its resources and start it
+again. The image stays the same; requesting a device does not install drivers
+or application libraries.
+
+For `POST /api/v1/workspaces`, send `node_pool` and optionally `node_name`. Omit
+`resources` to inherit the template GPU count, or send the full `resources`
+object with `cpu_millis`, `memory_mib`, `disk_gib` and `gpu_count`. A
+template-scoped key must keep the template's GPU count.
+
+For a positive count, MWC looks up the selected hostname or, if omitted,
+the pool's exact hostname selector in Helm `workspace.gpuByNode`. Otherwise,
+MWC can use a pool's required host list if at least one host remains after
+excluding manual-only nodes and all remaining hosts map to the same device
+resource and optional RuntimeClass. A preference alone is not a requirement.
+Mixed or unknown mappings fall back to `nvidia.com/gpu` without a runtime
+override. An explicit template `runtime_class_name` takes precedence. A count
+of zero skips the mapping entirely.
+
 ## Updating the image
 
 A workspace's image can be updated in place through

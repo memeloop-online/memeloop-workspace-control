@@ -36,11 +36,19 @@ use resource_helpers::{
     service, workspace_config,
 };
 
+#[derive(Debug, Clone, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct NodeGpu {
+    pub resource_name: String,
+    pub runtime_class_name: Option<String>,
+}
+
 #[derive(Debug, Clone)]
 pub struct ResourceBuilder {
     pub installation_id: InstallationId,
     pub ttyd_image: String,
     pub buildkit_image: String,
+    pub gpu_by_node: BTreeMap<String, NodeGpu>,
     pub ttyd_mtls: Option<TtydMtlsConfig>,
     pub higress_namespace: String,
     pub higress_pod_labels: BTreeMap<String, String>,

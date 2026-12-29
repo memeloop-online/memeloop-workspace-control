@@ -134,6 +134,7 @@ fn builder() -> ResourceBuilder {
         installation_id: INSTALLATION.parse().unwrap(),
         ttyd_image: "example/ttyd:1".into(),
         buildkit_image: "moby/buildkit:test".into(),
+        gpu_by_node: Default::default(),
         ttyd_mtls: None,
         higress_namespace: "higress-system".into(),
         higress_pod_labels: BTreeMap::new(),
