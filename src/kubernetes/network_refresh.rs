@@ -1,22 +1,22 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use k8s_openapi::api::networking::v1::NetworkPolicy;
+use k8s_openapi::api::{core::v1::Service, networking::v1::NetworkPolicy};
 use kube::{
     Api,
-    api::{ListParams, Patch, PatchParams},
+    api::{ListParams, Patch, PatchParams, PostParams},
 };
 use thiserror::Error;
 use uuid::Uuid;
 
 use crate::{
     storage::{Database, StorageError},
-    workspace_runtime::WORKSPACE_NAMESPACE,
-    workspaces::{Workspace, WorkspaceState},
+    workspace_runtime::{WORKSPACE_NAMESPACE, WorkspaceResourceNames},
+    workspaces::{AccessMode, Workspace, WorkspaceState},
 };
 
 use super::{
     BuildError, KubernetesCoordinator, ORGANIZATION_ID_LABEL, OWNER_INSTALLATION_LABEL,
-    OwnershipError, WORKSPACE_ID_LABEL,
+    OwnershipError, ReconcileError, WORKSPACE_ID_LABEL, resource_helpers,
 };
 
 #[cfg(test)]
@@ -33,6 +33,8 @@ pub enum NetworkRefreshError {
     Build(#[from] BuildError),
     #[error(transparent)]
     Ownership(#[from] OwnershipError),
+    #[error(transparent)]
+    SshService(#[from] ReconcileError),
 }
 
 impl KubernetesCoordinator {
@@ -55,7 +57,7 @@ impl KubernetesCoordinator {
                 params = params.continue_token(&cursor);
             }
             let page = api.list(&params).await?;
-            for (organization, policies) in group_policies(page.items) {
+            for (organization, policies) in group_resources(page.items) {
                 let ids: Vec<_> = policies.iter().map(|(id, _)| *id).collect();
                 let workspaces = database.list_workspaces_by_ids(organization, &ids).await?;
                 for workspace in workspaces {
@@ -94,6 +96,148 @@ impl KubernetesCoordinator {
                 return Ok(updated);
             }
         }
+    }
+
+    /// Converge SSH Services independently of workload and policy reconciliation.
+    pub async fn reconcile_ssh_services(
+        &self,
+        database: &Database,
+    ) -> Result<(), NetworkRefreshError> {
+        let direct = self.builder.internal_ssh_node_port_enabled;
+        if !direct && !self.builder.internal_ssh_jump_only() {
+            return Ok(());
+        }
+        let api = Api::<Service>::namespaced(self.client.clone(), WORKSPACE_NAMESPACE);
+        let selector = format!(
+            "{OWNER_INSTALLATION_LABEL}={},{WORKSPACE_ID_LABEL},!{}",
+            self.builder.installation_id,
+            super::port_mappings::PORT_MAPPING_ID_LABEL
+        );
+        let mut params = ListParams::default().labels(&selector).limit(100);
+        // The main and SSH Service may fall on different pages. Keep only names
+        // and identities for restoration; never GET one Service per workspace.
+        let mut present = BTreeSet::new();
+        let mut mains = BTreeMap::<Uuid, BTreeMap<String, Uuid>>::new();
+        loop {
+            let page = api.list(&params).await?;
+            if direct {
+                present.extend(page.items.iter().filter_map(|s| s.metadata.name.clone()));
+                for (org, services) in group_resources(page.items) {
+                    for (id, service) in services {
+                        if service.spec.as_ref().and_then(|s| s.type_.as_deref())
+                            == Some("ClusterIP")
+                            && let Some(name) = &service.metadata.name
+                        {
+                            self.builder
+                                .verify_delete_ownership(&service.metadata, id)?;
+                            mains.entry(org).or_default().insert(name.clone(), id);
+                        }
+                    }
+                }
+            } else {
+                self.retire_ssh_node_ports(database, &api, page.items)
+                    .await?;
+            }
+            let Some(cursor) = page.metadata.continue_.filter(|s| !s.is_empty()) else {
+                break;
+            };
+            params = params.continue_token(&cursor);
+        }
+        for (org, mut services) in mains {
+            services.retain(|name, _| {
+                !present.contains(&WorkspaceResourceNames::for_prefix(name).ssh_service)
+            });
+            let missing: Vec<_> = services.values().copied().collect();
+            for ids in missing.chunks(100) {
+                for workspace in database.list_workspaces_by_ids(org, ids).await? {
+                    self.restore_ssh_node_port(&api, &workspace, &services)
+                        .await?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn restore_ssh_node_port(
+        &self,
+        api: &Api<Service>,
+        workspace: &Workspace,
+        mains: &BTreeMap<String, Uuid>,
+    ) -> Result<(), NetworkRefreshError> {
+        if !matches!(
+            workspace.state,
+            WorkspaceState::Provisioning
+                | WorkspaceState::Starting
+                | WorkspaceState::Restarting
+                | WorkspaceState::Ready
+        ) {
+            return Ok(());
+        }
+        let names = self
+            .builder
+            .runtime_names(workspace)
+            .map_err(BuildError::from)?;
+        if mains.get(&names.resources.service) != Some(&workspace.id) {
+            return Ok(());
+        }
+        let Some(service) = resource_helpers::internal_ssh_service(
+            &names,
+            &self.builder.workspace_labels(workspace),
+            &resource_helpers::pod_labels(&self.builder.labels(workspace.id)),
+            workspace.template.access_mode,
+            self.builder.internal_ssh_node_port_enabled,
+        ) else {
+            return Ok(());
+        };
+        let params = PostParams {
+            field_manager: Some("memeloop-workspace-control".into()),
+            ..PostParams::default()
+        };
+        match api.create(&params, &service).await {
+            Ok(_) => Ok(()),
+            Err(kube::Error::Api(error)) if error.code == 409 => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
+    async fn retire_ssh_node_ports(
+        &self,
+        database: &Database,
+        api: &Api<Service>,
+        page: Vec<Service>,
+    ) -> Result<(), NetworkRefreshError> {
+        let candidates = page.into_iter().filter(super::client::is_node_port);
+        for (organization, services) in group_resources(candidates) {
+            let ids: Vec<_> = services.iter().map(|(id, _)| *id).collect();
+            for workspace in database.list_workspaces_by_ids(organization, &ids).await? {
+                if workspace.template.access_mode != AccessMode::Internal
+                    || matches!(
+                        workspace.state,
+                        WorkspaceState::Deleting | WorkspaceState::Deleted
+                    )
+                {
+                    continue;
+                }
+                let names = self
+                    .builder
+                    .runtime_names(&workspace)
+                    .map_err(BuildError::from)?;
+                if let Some((_, service)) = services.iter().find(|(id, service)| {
+                    *id == workspace.id
+                        && service.metadata.name.as_ref() == Some(&names.resources.ssh_service)
+                }) {
+                    match self.delete_ssh_node_port(api, service, workspace.id).await {
+                        Err(ReconcileError::Kubernetes(kube::Error::Api(error)))
+                            if error.code == 409 =>
+                        {
+                            continue;
+                        }
+                        result => result?,
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     fn desired_network_policies(
@@ -193,13 +337,15 @@ impl KubernetesCoordinator {
     }
 }
 
-fn group_policies(policies: Vec<NetworkPolicy>) -> BTreeMap<Uuid, Vec<(Uuid, NetworkPolicy)>> {
-    let mut groups = BTreeMap::<Uuid, Vec<(Uuid, NetworkPolicy)>>::new();
-    for policy in policies {
-        if policy.metadata.deletion_timestamp.is_some() {
+fn group_resources<K: kube::Resource>(
+    resources: impl IntoIterator<Item = K>,
+) -> BTreeMap<Uuid, Vec<(Uuid, K)>> {
+    let mut groups = BTreeMap::<Uuid, Vec<(Uuid, K)>>::new();
+    for resource in resources {
+        if resource.meta().deletion_timestamp.is_some() {
             continue;
         }
-        let Some(labels) = &policy.metadata.labels else {
+        let Some(labels) = &resource.meta().labels else {
             continue;
         };
         let ids = labels
@@ -211,7 +357,7 @@ fn group_policies(policies: Vec<NetworkPolicy>) -> BTreeMap<Uuid, Vec<(Uuid, Net
             groups
                 .entry(organization)
                 .or_default()
-                .push((workspace, policy));
+                .push((workspace, resource));
         }
     }
     groups

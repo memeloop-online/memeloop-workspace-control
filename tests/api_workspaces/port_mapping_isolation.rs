@@ -274,6 +274,7 @@ fn resource_builder(database: &Database) -> ResourceBuilder {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 
@@ -360,6 +361,7 @@ fn port_state(database: &Database, client: kube::Client) -> AppState {
             replica_count: 1,
             instance_id: "test".into(),
             ssh_public_host: None,
+            internal_ssh_via_jump: false,
             internal_ssh_host: None,
             web_shell_public_origin: None,
             port_mapping_public_domain: Some(DOMAIN.into()),

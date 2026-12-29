@@ -27,7 +27,7 @@ use tower::service_fn;
 
 const INSTALLATION: &str = "ready-loss-test";
 
-async fn seed(database: &Database, buildkit: bool) -> Workspace {
+pub(in crate::kubernetes) async fn seed(database: &Database, buildkit: bool) -> Workspace {
     let now = unix_now();
     database.migrate().await.unwrap();
     database
@@ -155,6 +155,7 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 

@@ -145,6 +145,7 @@ async fn app() -> (
         replica_count: 1,
         instance_id: "test".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
         port_mapping_public_domain: None,
@@ -495,6 +496,7 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress-gateway".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 

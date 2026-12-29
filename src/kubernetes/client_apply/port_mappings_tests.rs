@@ -196,6 +196,7 @@ fn setup(
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let mock = Arc::new(PruneMock {
         workspace_id: workspace.id,

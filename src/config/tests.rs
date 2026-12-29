@@ -16,6 +16,7 @@ fn sqlite_rejects_horizontal_scaling() {
         replica_count: 2,
         instance_id: "one".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
         port_mapping_public_domain: None,
@@ -96,12 +97,29 @@ fn ssh_config() -> AppConfig {
         replica_count: 1,
         instance_id: "one".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
         port_mapping_public_domain: None,
         prometheus_url: None,
         plugin_dir: None,
     }
+}
+
+#[test]
+fn internal_jump_requires_a_destination_and_allows_direct_overlap() {
+    use crate::workspaces::AccessMode;
+
+    let mut config = ssh_config();
+    assert!(config.ssh_via_jump(AccessMode::Public));
+    assert!(!config.ssh_via_jump(AccessMode::Internal));
+    config.internal_ssh_via_jump = true;
+    assert_eq!(config.validate(), Err(ConfigError::MissingSshJumpHost));
+    config.ssh_public_host = Some("10.50.0.1:2222".to_owned());
+    assert_eq!(config.validate(), Ok(()));
+    config.internal_ssh_host = Some("10.50.0.1".to_owned());
+    assert!(config.ssh_via_jump(AccessMode::Internal));
+    assert_eq!(config.validate(), Ok(()));
 }
 
 #[test]
@@ -138,6 +156,7 @@ fn prometheus_url_accepts_safe_base_urls_only() {
         replica_count: 1,
         instance_id: "one".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
         port_mapping_public_domain: None,
