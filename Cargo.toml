@@ -1,6 +1,6 @@
 [package]
 name = "memeloop-workspace-control"
-version = "0.7.0"
+version = "0.8.0"
 edition = "2024"
 rust-version = "1.98"
 description = "Kubernetes workspace management control plane"
