@@ -2054,6 +2054,8 @@ async fn continuing_a_paused_move_hands_pending_delta_cleanup_to_the_new_job() {
     for operator in [false, true] {
         let public =
             serde_json::to_value(paused.clone().status_for_storage_reader(operator)).unwrap();
+        assert_eq!(public["paused"], true);
+        assert!(public.get("recovery_only").is_none());
         assert!(public.get("reset_delta").is_none());
     }
     let resumed = database

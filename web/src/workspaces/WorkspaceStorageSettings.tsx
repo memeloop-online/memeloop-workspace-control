@@ -12,7 +12,7 @@ import type {
 import { formatBytes } from "./StorageMeter";
 import { WorkspaceMoveProgress } from "./WorkspaceMoveProgress";
 import {
-  showStorageVolumeStats, storageMoveCutoverErrorKey, storageMovePaused, storageShrinkInFlight,
+  showStorageVolumeStats, storageMoveCutoverErrorKey, storageMovePaused, storageRecoveryActions, storageShrinkInFlight,
   storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
@@ -217,8 +217,7 @@ export function WorkspaceStorageSettings({
   const mayResume = operation && mayManageOperation && (operation.request.move_to
     ? recovering && operation.resume && operation.sources_retained && !operation.reclaimable && eligible
     : storageShrinkResumable(operation, workspace));
-  const movePaused = operation !== null && storageMovePaused(operation)
-    && (canManage || (operation.switched && canShrink));
+  const recovery = storageRecoveryActions(operation, { canManage, canShrink });
   const movePauseDisabled = disabled || writing;
   const mayReclaim = operation && (operation.request.move_to || runtimeUpgrade ? canManage : canShrink)
     && storageShrinkReclaimable(operation);
@@ -316,10 +315,10 @@ export function WorkspaceStorageSettings({
       && <Caption1>{t("workspaceGrowthNeedsRunning")}</Caption1>}
     {move && <WorkspaceMoveProgress move={move} ready={sshAvailable}
       sourceReady={sshAvailable && move.phase === "failed" && operation !== null
-        && operation.request.move_to?.node_name === move.target_node && !operation.switched} />}
+        && operation.request.move_to?.node_name === move.target_node && !operation.switched && operation.sources_retained} />}
     {operation && !move && <Text role="status">
       {runtimeUpgrade && <>{t("workspaceScratchRuntimeUpgrade")} · </>}
-      {t(storageShrinkPhaseLabelKey(operation.phase))}
+      {t(operation.paused ? "workspaceStorageRecoveryPaused" : storageShrinkPhaseLabelKey(operation.phase))}
     </Text>}
     {volumeDetails.length > 0 && <div className={styles.dialogFacts}>
       {volumeDetails.map(({ label, volume }) => <div className={styles.dialogFact} key={label}>
@@ -338,14 +337,14 @@ export function WorkspaceStorageSettings({
       {cutoverError && operation.phase === "failed" && operation.sources_retained && <> {t("workspaceStorageSourcesRetained")}</>}
       {cutoverError && canEditFailedRequest && eligible && !changeDisabled && <> {t("workspaceMoveCutoverRetry", { action: t("workspaceEditFailedStorageRequest") })}</>}
     </Text>}
-    {movePaused && operation && <div className={styles.formActions}>
+    {recovery && operation && <div className={styles.formActions}>
       <Button appearance="primary" disabled={movePauseDisabled} onClick={() => void perform(async () => {
         setOperation(await api.recoverStorageMove(workspace.id, operation.id, false));
-      })}>{t("workspaceMoveContinue")}</Button>
-      {!operation.switched && <Button appearance="subtle" disabled={movePauseDisabled}
+      })}>{t(recovery.recoveryOnly ? "workspaceStorageContinueRecovery" : "workspaceMoveContinue")}</Button>
+      {recovery.canRollback && <Button appearance="subtle" disabled={movePauseDisabled}
         onClick={() => setRollbackId(operation.id)}>{t("workspaceMoveRollback")}</Button>}
     </div>}
-    {movePaused && operation?.switched && <Caption1>{t("workspaceMoveSwitchedContinueHint")}</Caption1>}
+    {recovery && !recovery.recoveryOnly && operation?.switched && <Caption1>{t("workspaceMoveSwitchedContinueHint")}</Caption1>}
     {canEditFailedRequest && <Button appearance="subtle" disabled={busy}
       onClick={() => editFailedRequest(operation)}>{t("workspaceEditFailedStorageRequest")}</Button>}
     {mayResume && operation && <Button disabled={busy} onClick={() => void perform(async () => {
@@ -370,7 +369,7 @@ export function WorkspaceStorageSettings({
         setOperation(await api.confirmStorageShrinkReclaim(workspace.id, operation.id));
         setConfirmReclaim(false);
       })} />}
-    {movePaused && operation && !operation.switched && <ConfirmDialog open={rollbackId === operation.id} title={t("workspaceMoveRollback")}
+    {recovery?.canRollback && operation && <ConfirmDialog open={rollbackId === operation.id} title={t("workspaceMoveRollback")}
       description={t("workspaceMoveRollbackWarning")} confirmLabel={t("workspaceMoveRollbackConfirm")}
       cancelLabel={t("cancel")} busy={writing} danger onClose={() => setRollbackId(null)}
       onConfirm={() => void perform(async () => {

@@ -58,7 +58,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   const unexpected = [];
   const errors = [];
   let failNextSettings = true;
-  let moveStarted = false;
+  let storageOperation = null;
   let systemAdmin = true;
   let growth = null;
   let finishGrowth = false;
@@ -90,7 +90,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           body = workspaces.find(({ workspace }) => workspace.id === id);
         }
         else if (/^\/api\/v1\/workspaces\/[^/]+\/storage-shrink$/.test(path)) {
-          if (path.includes("/ready-workspace/") && moveStarted) body = moving;
+          if (path.includes("/ready-workspace/") && storageOperation) body = storageOperation;
           else if (path.includes("/dynamic-volume/") || path.includes("/running-single/") || path.includes("/shared-csi-volume/")) body = null;
           else if (path.includes("/shared-volume/")) body = {
             phase: "completed", switched: true, request: moving.request, home: movedVolume, temporary: movedVolume,
@@ -127,10 +127,14 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         assert.ok(request.headers()["idempotency-key"]);
         if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") {
           assert.equal(systemAdmin, false, "the migration is submitted as an organization administrator");
-          moveStarted = true;
+          storageOperation = moving;
           workspaces[0].storage_move = { phase: "queued", target_node: "test-worker", progress: moving.move_progress };
           status = 202;
           body = moving;
+        } else if (path === "/api/v1/workspaces/ready-workspace/storage-shrink/recover") {
+          assert.deepEqual(input, { operation_id: "paused-shrink", rollback: false });
+          status = 202;
+          body = storageOperation = { ...storageOperation, paused: false, recovery_only: false };
         } else if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
           assert.equal(input.expected_generation, workspaces[0].workspace.generation);
           if (input.volume === "home") {
@@ -523,6 +527,24 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     workspaces[0].workspace.node_name = "test-worker";
     await dialog.getByText(messages.workspaceStorageSourcesRetained, { exact: true }).waitFor();
     assert.equal(await dialog.getByRole("button", { name: messages.shrinkStorageReclaim, exact: true }).count(), 0);
+    await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+
+    // An organization admin can resume a paused in-place rollback without system access.
+    workspaces[0].storage_move = null;
+    storageOperation = {
+      id: "paused-shrink", workspace_id: "ready-workspace", phase: "rolling_back",
+      request: { home_gib: 16, expected_generation: expectedGeneration }, switched: false,
+      paused: true, recovery_only: true, error: "cleanup interrupted",
+      home: { target_gib: 16, used_bytes: null, verified: false }, temporary: { target_gib: null },
+    };
+    await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+    await dialog.getByText(messages.workspaceStorageRecoveryPaused, { exact: true }).waitFor();
+    assert.equal(await dialog.getByText(messages.shrinkPhaseRollingBack, { exact: true }).count(), 0);
+    for (const name of [messages.workspaceMoveRollback, messages.workspaceMoveContinue]) {
+      assert.equal(await dialog.getByRole("button", { name, exact: true }).count(), 0);
+    }
+    await dialog.getByRole("button", { name: messages.workspaceStorageContinueRecovery, exact: true }).click();
+    await dialog.getByText(messages.shrinkPhaseRollingBack, { exact: true }).waitFor();
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     assert.deepEqual(unexpected, []);

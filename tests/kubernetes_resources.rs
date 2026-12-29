@@ -86,6 +86,27 @@ fn workspace(state: WorkspaceState) -> Workspace {
 }
 
 #[test]
+fn restricted_ssh_gateway_can_burst_without_increasing_requests() {
+    let mut workspace = workspace(WorkspaceState::Ready);
+    workspace.template.restricted_ssh = true;
+    workspace.template.cpu_overcommit_ratio = Some(2);
+    let rendered = builder().build(&workspace).unwrap();
+    let pod = rendered.stateful_set.spec.unwrap().template.spec.unwrap();
+    let init = &pod.init_containers.as_ref().unwrap()[0];
+    let gateway = &pod.containers[1];
+    assert_eq!(gateway.name, "ssh-gateway");
+    for (container, cpu_limit) in [(init, "100m"), (gateway, "500m")] {
+        let resources = container.resources.as_ref().unwrap();
+        let requests = resources.requests.as_ref().unwrap();
+        let limits = resources.limits.as_ref().unwrap();
+        assert_eq!(requests["cpu"].0, "5m");
+        assert_eq!(requests["memory"].0, "16Mi");
+        assert_eq!(limits["cpu"].0, cpu_limit);
+        assert_eq!(limits["memory"].0, "64Mi");
+    }
+}
+
+#[test]
 fn restricted_ssh_keeps_the_platform_host_key_outside_the_login_container() {
     let mut workspace = workspace(WorkspaceState::Ready);
     workspace.template.restricted_ssh = true;

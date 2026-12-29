@@ -966,6 +966,7 @@
   "workspaceStorageTmpPurpose": "Used for the default TMP directories /tmp and /var/tmp, and for build caches.",
   "workspaceStorageUsageWarning": "Recent usage may not fit. The operation checks actual usage.",
   "workspaceStorageContinueRecovery": "Continue recovery",
+  "workspaceStorageRecoveryPaused": "Storage recovery paused",
   "workspaceScratchRuntimeUpgrade": "Temporary storage runtime upgrade",
   "workspaceGrowthNeedsRunning": "Start the workspace before expanding an attached volume on the current node.",
   "workspaceMoveSubmit": "Move to {{node}}",

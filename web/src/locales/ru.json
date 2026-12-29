@@ -966,6 +966,7 @@
   "workspaceStorageTmpPurpose": "Используется для стандартных каталогов TMP /tmp и /var/tmp, а также для кеша сборки.",
   "workspaceStorageUsageWarning": "По последнему замеру данные могут не поместиться. Перед переносом будет проверен фактический объём.",
   "workspaceStorageContinueRecovery": "Продолжить восстановление",
+  "workspaceStorageRecoveryPaused": "Восстановление хранилища приостановлено",
   "workspaceScratchRuntimeUpgrade": "Обновление среды временного хранилища",
   "workspaceGrowthNeedsRunning": "Запустите рабочую область, прежде чем увеличивать подключённый том на текущем узле.",
   "workspaceMoveSubmit": "Перенести на {{node}}",

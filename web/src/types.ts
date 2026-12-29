@@ -623,6 +623,9 @@ export interface StorageShrinkOperation {
   workspace_id: string;
   phase: StorageShrinkPhase;
   error: string | null;
+  paused?: boolean;
+  /** Cleanup or rollback itself needs to be resumed. */
+  recovery_only?: boolean;
   home: StorageShrinkVolume;
   temporary: StorageShrinkVolume;
   resume: boolean;

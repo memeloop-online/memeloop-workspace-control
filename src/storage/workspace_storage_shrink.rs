@@ -346,6 +346,9 @@ pub struct StorageShrinkOperation {
     /// Whether the operation is waiting for an explicit recovery request.
     #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
     pub paused: Option<bool>,
+    /// A paused recovery must continue its existing step, not start another rollback.
+    #[serde(skip_deserializing, skip_serializing_if = "Option::is_none")]
+    pub recovery_only: Option<bool>,
     pub home: StorageShrinkVolume,
     pub temporary: StorageShrinkVolume,
     pub resume: bool,
@@ -1475,12 +1478,14 @@ impl StorageShrinkOperation {
     pub(crate) fn public_status(self) -> Self {
         let mut status = self.status_for_storage_reader(false);
         status.paused = None;
+        status.recovery_only = None;
         status
     }
 
     pub(crate) fn status_for_storage_reader(mut self, operator: bool) -> Self {
         // `operator` grants external transfer details, not general status access.
         self.paused = Some(self.move_paused());
+        self.recovery_only = self.recovery_paused.then_some(true);
         if !operator && let Some(target) = &mut self.request.move_to {
             target.local_project = None;
         }
@@ -1536,6 +1541,7 @@ impl StorageShrinkOperation {
             move_seed_complete: false,
             reset_delta: false,
             paused: None,
+            recovery_only: None,
             recovery_paused: false,
             project_idmap_max: None,
             move_cutover_deadline: None,
