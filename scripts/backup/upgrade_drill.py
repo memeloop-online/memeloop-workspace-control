@@ -282,7 +282,10 @@ def write_inputs(root):
         "encryption-key": base64.b64encode(secrets.token_bytes(32)).decode(),
         "internal-auth-token": secrets.token_hex(32),
     }))
-    chart, = BUILD.glob("*.tgz")
+    if PAIR:
+        chart = BUILD / "chart.tgz"
+    else:
+        chart, = BUILD.glob("*.tgz")
     shutil.copyfile(chart, root / "chart.tgz")
 
 

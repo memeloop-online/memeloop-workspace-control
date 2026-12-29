@@ -59,3 +59,5 @@ jobs:
       - name: PostgreSQL release pair and rollback
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: python3 scripts/backup/upgrade_drill.py postgresql "$RUNNER_TEMP/pair" --release-pair
+      - name: Restore the predecessor control plane and reconnect to the retained workspace
+        run: bash tests/release_recovery.sh "$RUNNER_TEMP/pair"

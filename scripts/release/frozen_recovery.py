@@ -56,10 +56,16 @@ def prepare(repo, root, role):
     (root / role).chmod(0o700)
     repository = f"ghcr.io/{repo.lower()}"
     image = data["images"][repository]["digest"]
+    workspace = repository + "-workspace"
+    # Releases carry image identities; the matching chart lives at the attested SHA.
+    chart = "chart.tgz" if role == "old" else "candidate-chart.tgz"
+    subprocess.run(["git", "archive", "--format=tar.gz", "--prefix=memeloop-workspace-control/",
+                    "-o", root / chart, f"{sha}:deploy/helm/memeloop-workspace-control"], check=True)
     print(f"{role}: {tag} {sha} CI {data['run_id']}/{data['attempt']} {url}\n"
           f"manifest={digest} archive={data['binary_sha256']} control={image} schema={schema[1]}")
     return {"version": tag, "sha": sha, "imageRepository": repository,
-            "imageDigest": image, "schema": schema[1], "manifestSHA256": digest}
+            "imageDigest": image, "workspaceImage": f"{workspace}@{data['images'][workspace]['digest']}",
+            "schema": schema[1], "manifestSHA256": digest}
 
 
 def main(root):
@@ -69,10 +75,6 @@ def main(root):
     candidate = prepare(repo, root, "candidate")
     a.require(tuple(map(int, previous["version"][1:].split("."))) <
               tuple(map(int, candidate["version"][1:].split("."))), "Expected an older release")
-    # GitHub Releases do not include a chart asset. Archive the exact previous chart tree.
-    subprocess.run(["git", "archive", "--format=tar.gz", "--prefix=memeloop-workspace-control/",
-                    "-o", root / "chart.tgz",
-                    f"{previous['sha']}:deploy/helm/memeloop-workspace-control"], check=True)
     (root / "pair.json").write_text(json.dumps({"old": previous, "candidate": candidate}))
 
 

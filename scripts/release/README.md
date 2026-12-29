@@ -53,3 +53,25 @@ atomically update six repositories. If promotion is interrupted, rerun the
 failed tag jobs with the same pin. Matching tags are skipped, conflicting
 digests stop promotion before writes. Draft uploads resume without replacing
 existing assets. Do not move a tag or overwrite a published release to retry.
+
+## Rehearse the exact upgrade and restore
+
+Use the previous published tag and the frozen `stage.json` from step 1:
+
+```sh
+gh workflow run frozen-recovery.yml --ref main \
+  -f previous_tag=v0.8.0 \
+  -f candidate_sha="$(jq -r .sha stage.json)" \
+  -f run_id="$(jq -r .run_id stage.json)" \
+  -f attempt="$(jq -r .attempt stage.json)" \
+  -f manifest_sha256="$(jq -r .manifest_sha256 stage.json)"
+```
+
+The workflow verifies both builds, exercises SQLite and PostgreSQL recovery,
+and runs a separate Helm rehearsal on disposable K3s. It upgrades a working
+SQLite installation, then starts the predecessor against a **fresh** control
+claim restored from the pre-upgrade backup. The original workspace claim
+stays in place. A new workspace Pod must accept the original SSH key and
+present the same host key and file contents. The candidate-only setting must
+disappear. This checks control-plane recovery with retained workspace storage;
+recovering lost workspace volumes needs a separate volume backup and test.

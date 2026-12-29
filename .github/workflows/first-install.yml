@@ -5,6 +5,7 @@ on:
     paths:
       - '.github/workflows/first-install.yml'
       - 'tests/first-install.sh'
+      - 'tests/hosted-k3s.sh'
       - 'web/e2e/first-install.mjs'
       - 'deploy/helm/memeloop-workspace-control/**'
       - 'Dockerfile'
