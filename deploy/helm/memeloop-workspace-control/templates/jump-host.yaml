@@ -19,6 +19,20 @@ spec:
         workspace.memeloop.dev/owner-installation: {{ .Values.installationId | quote }}
     spec:
       automountServiceAccountToken: false
+      dnsConfig:
+        options:
+          - name: ndots
+            value: "1"
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: mwc-ssh-jump
+                    app.kubernetes.io/instance: {{ include "mwc.name" . }}
       securityContext:
         fsGroup: 19000
         seccompProfile:
@@ -36,6 +50,8 @@ spec:
             - name: ssh
               containerPort: 2222
           env:
+            - name: MWC_AUTH_SERVICE_HOST_ENV
+              value: {{ include "mwc.name" . | upper | replace "-" "_" }}_INTERNAL_SERVICE_HOST
             - name: MWC_CONTROL_PLANE_URL
               value: http://{{ include "mwc.name" . }}-internal.{{ .Release.Namespace }}.svc.cluster.local:8081
             - name: MWC_INTERNAL_AUTH_TOKEN_FILE

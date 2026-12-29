@@ -19,6 +19,11 @@ sidebar_position: 5
 为 Kubernetes 节点配置可直连的内网域名或地址。MWC 按运行中 Pod 的实际节点选择入口；
 未配置的节点继续使用共享入口。端口和主机密钥不变。
 
+将 `public.sshHost` 设为跳板机的小写域名或 IPv4 地址。只填 `ssh.example.com`
+时由 OpenSSH 选择端口；要指定端口，可在地址后加 `:端口`（1–65535），
+例如 `10.50.0.1:2222`。MWC 会将该地址写入 `-J` 和 `ProxyJump`，
+工作区的目标端口（`-p` 或 `Port`）不变。
+
 可用 `ssh_public_key` 类型的注入项向工作区注入额外公钥（见
 [凭据与文件](./credentials-and-files.md)）。
 

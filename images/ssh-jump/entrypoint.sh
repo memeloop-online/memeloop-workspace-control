@@ -4,6 +4,16 @@ set -eu
 : "${MWC_CONTROL_PLANE_URL:?}"
 : "${MWC_INTERNAL_AUTH_TOKEN_FILE:?}"
 
+# Use the kubelet's Service address for both account sync and key checks.
+# Service links may be absent on first install or disabled by the cluster.
+if [ -n "${MWC_AUTH_SERVICE_HOST_ENV:-}" ]; then
+  auth_ip=$(printenv "$MWC_AUTH_SERVICE_HOST_ENV" || :)
+  case "$auth_ip" in
+    *:*) MWC_CONTROL_PLANE_URL="http://[$auth_ip]:8081" ;;
+    ?*) MWC_CONTROL_PLANE_URL="http://$auth_ip:8081" ;;
+  esac
+fi
+
 # fsGroup makes the Secret group-readable. Keep both copies under a root-only directory.
 test -s /etc/ssh/host-keys/source/ssh_host_ed25519_key
 install -m 0600 /etc/ssh/host-keys/source/ssh_host_ed25519_key /etc/ssh/host-keys/ssh_host_ed25519_key
@@ -33,7 +43,10 @@ sync_users() {
   mv /run/mwc/passwd.next /run/mwc/passwd
 }
 
-sync_users
+until [ -s /run/mwc/passwd ]; do
+  sync_users
+  [ -s /run/mwc/passwd ] || sleep 2
+done
 (
   while :; do
     sleep 5

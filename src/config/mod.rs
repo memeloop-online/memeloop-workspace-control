@@ -1,4 +1,4 @@
-use std::{fmt, net::SocketAddr, path::PathBuf, str::FromStr};
+use std::{fmt, net::SocketAddr, num::NonZeroU16, path::PathBuf, str::FromStr};
 
 use clap::Args;
 use serde::{Deserialize, Serialize};
@@ -32,7 +32,8 @@ pub struct AppConfig {
     #[arg(long, env = "MWC_INSTANCE_ID", default_value = "local")]
     pub instance_id: String,
 
-    /// Public OpenSSH jump-host DNS name. Omit for an internal-only installation.
+    /// Public OpenSSH jump host (DNS name or IPv4, optionally followed by :port).
+    /// Omit for an internal-only installation.
     #[arg(long, env = "MWC_SSH_PUBLIC_HOST")]
     pub ssh_public_host: Option<String>,
 
@@ -72,15 +73,11 @@ impl AppConfig {
         if self.instance_id.trim().is_empty() {
             return Err(ConfigError::EmptyInstanceId);
         }
-        if self.ssh_public_host.as_deref().is_some_and(|host| {
-            host.is_empty()
-                || host.len() > 253
-                || !host.chars().all(|character| {
-                    character.is_ascii_lowercase()
-                        || character.is_ascii_digit()
-                        || ".-".contains(character)
-                })
-        }) {
+        if self
+            .ssh_public_host
+            .as_deref()
+            .is_some_and(|address| !valid_ssh_jump_address(address))
+        {
             return Err(ConfigError::InvalidSshPublicHost);
         }
         if self
@@ -214,7 +211,9 @@ pub enum ConfigError {
     SqliteMultipleReplicas(u16),
     #[error("instance id must not be empty")]
     EmptyInstanceId,
-    #[error("SSH public host must be a lower-case DNS hostname")]
+    #[error(
+        "SSH public host must be a lower-case DNS hostname or IPv4 address, optionally followed by :port (1-65535)"
+    )]
     InvalidSshPublicHost,
     #[error("internal SSH host must be an IP address or lower-case DNS hostname")]
     InvalidInternalSshHost,
@@ -224,6 +223,23 @@ pub enum ConfigError {
     InvalidPortMappingDomain,
     #[error("Prometheus URL must be an http(s) base URL without credentials, query, or fragment")]
     InvalidPrometheusUrl,
+}
+
+fn valid_ssh_jump_address(address: &str) -> bool {
+    let host = match address.split_once(':') {
+        Some((host, port)) => {
+            if port.starts_with('+') || port.parse::<NonZeroU16>().is_err() {
+                return false;
+            }
+            host
+        }
+        None => address,
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host
+            .split('.')
+            .all(|label| validate_dns_label(label, 63, "SSH public host").is_ok())
 }
 
 pub(crate) fn valid_ssh_host(host: &str) -> bool {
