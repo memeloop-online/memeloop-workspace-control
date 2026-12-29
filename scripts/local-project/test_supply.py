@@ -5,8 +5,35 @@ import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from uuid import UUID
 
+import reclaim
 import supply
+
+
+class ReclaimTest(unittest.TestCase):
+    def test_static_requires_original_classless_binding(self):
+        workspace = UUID("4975e189-4555-4732-b765-8c57324a9a8b")
+        args = SimpleNamespace(workspace=workspace, static=True, storage_class="", node="worker",
+                               namespace="mwc", claim_uid=UUID(int=1), pv_uid=UUID(int=2))
+        volume = Path("/srv/projects/.mwc-projects") / str(workspace) / "volume"
+        ref = {"name": f"mwc-project-{workspace}", "namespace": "mwc", "uid": str(args.claim_uid)}
+        pv = reclaim.provision.volume_manifest(
+            "worker", f"mwc-project-pv-{workspace}", "", {"storage": "1Gi"}, ref, str(volume))
+        pv["metadata"]["uid"] = str(args.pv_uid)
+        pv["status"] = {"phase": "Released"}
+        del pv["spec"]["storageClassName"]  # Kubernetes can omit the empty class.
+        objects = {"statefulset": None, "pvc": {"items": []}, "pods": {"items": []},
+                   "pv": {"items": [pv]}}
+        entry = {"limits": [1048576, 10000]}
+        with patch.object(reclaim.provision, "kube", lambda verb, kind, *rest: objects[kind]):
+            self.assertEqual(reclaim.check_cluster(args, entry, volume), pv["metadata"])
+            for obj, key, value in ((ref, "name", "workspace-data-w-b7658c57324a9a8b-0"),
+                                    (ref, "namespace", "other"), (ref, "uid", str(UUID(int=3))),
+                                    (pv["spec"], "storageClassName", "mwc-local-project")):
+                with self.subTest(key=key), patch.dict(obj, {key: value}):
+                    with self.assertRaisesRegex(SystemExit, "does not match the requested binding"):
+                        reclaim.check_cluster(args, entry, volume)
 
 
 class SupplyTest(unittest.TestCase):
