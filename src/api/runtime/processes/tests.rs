@@ -188,9 +188,45 @@ fn same_pod_name_does_not_identify_a_container_instance() {
     assert!(observed(pod, "pod-a", "").is_none());
 }
 
+async fn fixture_rows(inspector: &Inspector, id: Uuid, supervisor: &str) -> Vec<Sample> {
+    let sample = python(SAMPLE_HELPER);
+    timeout(Duration::from_secs(10), async {
+        loop {
+            let body = inspector.exec(id, &sample, None).await.unwrap();
+            let rows = snapshot(&body).unwrap().rows;
+            if rows
+                .iter()
+                .any(|row| row.process.pid == 1 && row.process.name == supervisor)
+            {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("fixture supervisor did not reach the expected state")
+}
+
+fn fixture_child<'a>(rows: &'a [Sample], name: &str) -> &'a Target {
+    let mut matching = rows.iter().filter(|row| row.process.name == name);
+    let row = matching.next().expect("missing fixture child");
+    assert!(matching.next().is_none());
+    let target = row.target.as_ref().expect("child is not actionable");
+    assert!(target.pid > 1 && target.pid == row.process.pid);
+    target
+}
+
 #[tokio::test]
 #[ignore = "tests/guarded-rescue/lab.sh supplies a disposable K3s service account"]
 async fn guarded_connect_vectors() {
+    use std::env::var;
+
+    assert_eq!(var("CI").unwrap(), "true");
+    assert_eq!(var("GITHUB_ACTIONS").unwrap(), "true");
+    assert_eq!(var("RUNNER_ENVIRONMENT").unwrap(), "github-hosted");
+    let nonce = var("MWC_GUARDED_CI_NONCE").unwrap();
+    assert!(nonce.len() == 14 && nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+    let uid = var("MWC_GUARDED_CI_POD_UID").unwrap();
     // Use the real Inspector and WebSocket parameters, not commands copied out
     // of the policy. A single byte of drift must break this acceptance check.
     let path = std::env::var_os("MWC_GUARDED_CI_KUBECONFIG").unwrap();
@@ -198,14 +234,23 @@ async fn guarded_connect_vectors() {
     let config = kube::Config::from_custom_kubeconfig(config, &Default::default())
         .await
         .unwrap();
+    assert_eq!(config.cluster_url.host(), Some("127.0.0.1"));
     let inspector = Inspector::guarded(Client::try_from(config).unwrap());
     let id = Uuid::from_u128(0x8000_0000_0000_0042);
+    let name = pod_name(id);
+    assert_eq!(name, "w-8000000000000042-0");
+    let pod = inspector.pods.get(&name).await.unwrap();
+    assert_eq!(pod.metadata.uid.as_ref(), Some(&uid));
+    assert_eq!(
+        pod.metadata.labels.unwrap()["guarded-rescue"],
+        format!("ci-{nonce}")
+    );
     let rows = inspector.exec(id, &READ_ONLY, None).await.unwrap();
     assert!(parse(split_pressure(&rows).0).is_some());
-    let sample = python(SAMPLE_HELPER);
-    let rows = inspector.exec(id, &sample, None).await.unwrap();
-    assert!(snapshot(&rows).is_some());
-    // Exercise stdin and the real termination command without signaling a process.
+    let before = fixture_rows(&inspector, id, &format!("p{nonce}")).await;
+    let target = fixture_child(&before, &format!("t{nonce}"));
+    let control = fixture_child(&before, &format!("c{nonce}"));
+    assert_ne!(target.pid, control.pid);
     let stale = Target {
         pid: 1,
         identity: "not-a-sampled-identity".into(),
@@ -213,6 +258,19 @@ async fn guarded_connect_vectors() {
     let terminate = python(TERMINATE_HELPER);
     let result = inspector.exec(id, &terminate, Some(&stale)).await;
     assert_eq!(result.as_deref(), Some("stale\n"));
+    let result = inspector.exec(id, &terminate, Some(target)).await;
+    assert_eq!(result.as_deref(), Some("sent\n"));
+
+    // PID 1 changes its comm only after reaping the selected sleeper with SIGTERM.
+    let after = fixture_rows(&inspector, id, &format!("d{nonce}")).await;
+    assert!(after.iter().all(|row| row.process.pid != target.pid));
+    let survivor = fixture_child(&after, &format!("c{nonce}"));
+    assert_eq!(survivor.pid, control.pid);
+    assert!(survivor.identity == control.identity);
+    let replay = inspector.exec(id, &terminate, Some(target)).await;
+    assert_eq!(replay.as_deref(), Some("stale\n"));
+    let pod = inspector.pods.get(&name).await.unwrap();
+    assert_eq!(pod.metadata.uid.as_ref(), Some(&uid));
 }
 
 const SAMPLE: &str = r#"{"rows":[{"pid":1,"name":"sshd","rss_bytes":9000,"termination_token":"fake"},

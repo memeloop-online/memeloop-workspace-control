@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Disposable hosted runner only. No ambient cluster credentials.
 set -Eeuo pipefail
+test "${CI:-}" = true
 test "${GITHUB_ACTIONS:-}" = true
 test "${RUNNER_ENVIRONMENT:-}" = github-hosted
 umask 077
@@ -95,26 +96,51 @@ docker build -t "$image" images/workspace-base
 docker save -o "$dir/image.tar" "$image"
 sudo env K3S_DATA_DIR="$dir/data" "$dir/k3s" ctr --namespace k8s.io images import "$dir/image.tar"
 for instance in first replacement; do
+  # Each comm fits Linux's 15-byte limit. Only this Pod's PID 1 can attest wait status.
+  nonce=$(openssl rand -hex 7)
   # No sshd, no agent, and no controller token in the fixture.
-  k create -f - <<EOF
+  pod_uid=$(k create -o jsonpath='{.metadata.uid}' -f - <<EOF
 apiVersion: v1
 kind: Pod
 metadata:
   name: $pod
+  labels: {guarded-rescue: "ci-$nonce"}
 spec:
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 1
   automountServiceAccountToken: false
   containers:
     - name: workspace
       image: $image
       imagePullPolicy: Never
-      command: ["sleep", "infinity"]
+      command: ["python3", "-IB", "-c"]
+      args:
+        - |
+          import os, signal, socket, subprocess
+          from pathlib import Path
+          if os.getpid() != 1 or socket.gethostname() != "$pod":
+              raise SystemExit("unexpected rescue fixture")
+          def sleeper(role):
+              path = Path("/tmp") / (role + "$nonce")
+              path.symlink_to("/bin/sleep")
+              return subprocess.Popen([path, "infinity"], user="workspace", group="workspace", extra_groups=[])
+          target = sleeper("t")
+          control = sleeper("c")
+          comm = Path("/proc/self/comm")
+          comm.write_text("p$nonce")
+          if target.wait() != -signal.SIGTERM or control.poll() is not None:
+              raise SystemExit("unexpected child exit")
+          comm.write_text("d$nonce")
+          control.wait()
       env: [{name: MWC_WORKSPACE_USER, value: workspace}]
 EOF
+  )
   k wait --for=condition=Ready "pod/$pod" --timeout=120s
   # The namespace's other callers must not be subject to the controller guard.
   k exec "$pod" -c workspace -- /bin/true
   echo "Controller vectors on $instance Pod"
-  MWC_GUARDED_CI_KUBECONFIG="$dir/controller" cargo test --locked --lib \
+  MWC_GUARDED_CI_KUBECONFIG="$dir/controller" MWC_GUARDED_CI_NONCE="$nonce" \
+    MWC_GUARDED_CI_POD_UID="$pod_uid" cargo test --locked --lib \
     api::runtime::processes::tests::guarded_connect_vectors -- --ignored --exact |
     tee "$dir/test.log"
   grep -Fq 'test result: ok. 1 passed;' "$dir/test.log"
