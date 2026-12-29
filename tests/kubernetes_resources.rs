@@ -49,6 +49,7 @@ fn builder() -> ResourceBuilder {
         higress_gateway_name: "higress-gateway".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     }
 }
 
@@ -1225,6 +1226,49 @@ fn configured_tailnet_access_adds_an_ssh_only_automatic_node_port() {
             .as_ref()
             .is_some_and(|block| block.cidr == "100.64.0.0/10")
     }));
+}
+
+#[test]
+fn internal_jump_rollout_preserves_direct_access_until_the_host_is_removed() {
+    let mut workspace = workspace(WorkspaceState::Ready);
+    let mut builder = builder();
+    let public = builder.build(&workspace).unwrap();
+    workspace.template.access_mode = AccessMode::Internal;
+    builder.internal_ssh_node_port_enabled = true;
+    let direct = builder.build(&workspace).unwrap();
+    builder.internal_ssh_via_jump = true;
+    let dual = builder.build(&workspace).unwrap();
+    assert!(dual.internal_ssh_service.is_some());
+    assert_eq!(dual.internal_ssh_service, direct.internal_ssh_service);
+    assert_eq!(dual.network_policy, direct.network_policy);
+
+    builder.internal_ssh_node_port_enabled = false;
+    let jump = builder.build(&workspace).unwrap();
+    assert!(jump.internal_ssh_service.is_none());
+    let spec = jump.network_policy.spec.as_ref().unwrap();
+    let ingress = spec.ingress.as_ref().unwrap();
+    let original = direct.network_policy.spec.as_ref().unwrap();
+    assert_eq!(ingress[0], original.ingress.as_ref().unwrap()[0]);
+    let peers = ingress[1].from.as_ref().unwrap();
+    assert_eq!(peers.len(), 2);
+    workspace.template.access_mode = AccessMode::Public;
+    assert_eq!(
+        builder.build(&workspace).unwrap().network_policy,
+        public.network_policy
+    );
+    let public_rules = public.network_policy.spec.unwrap().ingress.unwrap();
+    let public_peers = public_rules[1].from.as_ref().unwrap();
+    assert_eq!(public_peers.len(), 1);
+    let selector = public_peers[0].pod_selector.as_ref().unwrap();
+    assert_eq!(
+        selector.match_labels.as_ref(),
+        Some(&builder.jump_host_pod_labels)
+    );
+    for rendered in [dual, jump] {
+        assert_eq!(rendered.stateful_set, direct.stateful_set);
+        assert_eq!(rendered.service, direct.service);
+        assert_eq!(rendered.ssh_identity, direct.ssh_identity);
+    }
 }
 
 #[test]

@@ -11,6 +11,8 @@ enum Code {
     ContainerRestarting,
     MemoryHigh,
     SshTimeout,
+    HomeInodesExhausted,
+    TemporaryInodesExhausted,
     HomeFull,
     TemporaryFull,
 }
@@ -41,6 +43,16 @@ fn storage(code: Code, sample: &StorageTelemetry) -> Option<Finding> {
         }),
         _ => None,
     }
+}
+
+fn exhausted_inodes(code: Code, sample: &StorageTelemetry) -> Option<Finding> {
+    (matches!(sample.coverage, StorageTelemetryCoverage::Exact)
+        && sample.available_inodes == Some(0))
+    .then_some(Finding {
+        code,
+        action: Action::ReviewStorage,
+        percent: None,
+    })
 }
 
 // These are independent observations in display order, not inferred causes.
@@ -74,6 +86,8 @@ impl WorkspaceRuntimeStatus {
                 action: Action::Retry,
                 percent: None,
             }),
+            exhausted_inodes(Code::HomeInodesExhausted, &self.persistent_storage),
+            exhausted_inodes(Code::TemporaryInodesExhausted, &self.temporary_storage),
             storage(Code::HomeFull, &self.persistent_storage),
             storage(Code::TemporaryFull, &self.temporary_storage),
         ]
@@ -134,6 +148,26 @@ mod tests {
         );
         status.metrics[0].memory_used_percent = None;
         status.ssh_endpoint_health = SshEndpointHealth::Unknown;
+        status.persistent_storage.pressure = Some(StoragePressure::Normal);
+        status.persistent_storage.used_percent = Some(5.0);
+        status.persistent_storage.available_inodes = Some(0);
+        status.temporary_storage.available_inodes = Some(0);
+        status = status.diagnose();
+        assert_eq!(
+            serde_json::to_value(&status.diagnostics).unwrap(),
+            serde_json::json!([{"code":"home_inodes_exhausted","action":"review_storage"}])
+        );
+        status.temporary_storage.coverage = StorageTelemetryCoverage::Exact;
+        status.persistent_storage.available_inodes = Some(1);
+        status = status.diagnose();
+        assert_eq!(
+            serde_json::to_value(&status.diagnostics).unwrap(),
+            serde_json::json!([
+                {"code":"temporary_inodes_exhausted","action":"review_storage"},
+                {"code":"temporary_full","action":"review_storage","percent":96.0}
+            ])
+        );
+        status.temporary_storage.coverage = StorageTelemetryCoverage::Stale;
         status.persistent_storage.coverage = StorageTelemetryCoverage::Unavailable;
         assert!(status.diagnose().diagnostics.is_empty());
     }

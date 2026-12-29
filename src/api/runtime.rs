@@ -76,6 +76,9 @@ pub(super) struct WorkspaceRuntimeStatus {
 pub(super) struct WorkspaceRuntimeResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     top_processes: Option<Vec<processes::Process>>,
+    /// Optional I/O stall percentages for the main workspace container, not node utilization.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    io_pressure: Option<processes::IoPressure>,
     /// For an authorized sample only: the container denied the helper's SIGTERM
     /// probe (signal_denied), or only the read-only collector returned rows
     /// (fallback_sample). Absence does not imply that termination is supported.
@@ -558,6 +561,7 @@ pub(super) async fn get(
         observed_now,
     );
     let response = WorkspaceRuntimeResponse {
+        io_pressure: sample.as_ref().and_then(|s| s.io_pressure),
         process_termination_unavailable_reason: sample.as_ref().and_then(|s| s.reason),
         top_processes: sample.map(|s| s.rows),
         status: WorkspaceRuntimeStatus {

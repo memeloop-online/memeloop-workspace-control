@@ -20,5 +20,23 @@ BEGIN {
         rows[j+1] = sprintf("%.0f\t%d\t%s", rss, pid, name)
     }
     for (i = 1; i <= 5 && rows[i] != ""; i++) print rows[i]
+    group = "/proc/self/cgroup"
+    psi = "/sys/fs/cgroup/io.pressure"
+    if ((getline line < group) == 1 && line == "0::/" && (getline line < group) == 0) {
+        mounts = "/proc/self/mountinfo"
+        while ((status = (getline < mounts)) > 0) {
+            if ($5 == psi) exit
+            if ($5 == "/sys/fs/cgroup") {
+                if (mounted || $4 != "/" || !/ - cgroup2 /) exit
+                mounted = 1
+            }
+        }
+        if (status < 0 || !mounted) exit
+        prefix = "psi\t"
+        while ((getline line < psi) > 0) {
+            print prefix line
+            prefix = ""
+        }
+    }
     exit
 }' /proc/[0-9]*/status

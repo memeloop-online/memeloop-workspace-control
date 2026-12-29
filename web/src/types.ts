@@ -401,18 +401,27 @@ export interface WorkspaceRuntimeStatus {
   diagnostics?: WorkspaceDiagnostic[];
 }
 
+export interface IoWaitPercent {
+  avg10: number;
+  avg60: number;
+  avg300: number;
+}
+
 export interface WorkspaceRuntime extends WorkspaceRuntimeStatus {
   memory_resize_failure: string | null;
   events: WorkspaceRuntimeEvent[];
   /** Highest memory processes, present only when requested with ?processes=true. */
   top_processes?: WorkspaceProcess[] | null;
+  /** Workspace container PSI percentages from this process sample, not node utilization. */
+  io_pressure?: { some: IoWaitPercent; full: IoWaitPercent } | null;
   /** Evidence from this sample only. An absent reason does not imply termination is available. */
   process_termination_unavailable_reason?: "signal_denied" | "fallback_sample" | null;
 }
 
 export type WorkspaceRuntimeView = WorkspaceRuntimeStatus & { events?: WorkspaceRuntimeEvent[] };
 
-export type WorkspaceDiagnosticCode = "ssh_timeout" | "memory_high" | "home_full" | "temporary_full" | "container_restarting";
+export type WorkspaceDiagnosticCode = "ssh_timeout" | "memory_high" | "home_full" | "temporary_full"
+  | "home_inodes_exhausted" | "temporary_inodes_exhausted" | "container_restarting";
 
 export type WorkspaceDiagnosticAction = "inspect_processes" | "review_storage" | "view_events" | "retry";
 
@@ -515,6 +524,7 @@ export interface WorkspaceStorageTelemetry {
   used_bytes: number | null;
   capacity_bytes: number | null;
   available_bytes: number | null;
+  available_inodes?: number | null;
   observed_at: number | null;
   used_percent: number | null;
   pressure: "normal" | "warning" | "critical" | null;

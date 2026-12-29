@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     auth::Role,
-    storage::{Database, Principal},
+    storage::{Database, Principal, StorageError},
     workspace_runtime::workspace_short_id_for,
     workspaces::WorkspaceState,
 };
@@ -62,6 +62,57 @@ pub(in crate::api) enum ProcessTerminationReason {
 pub(super) struct Snapshot<T> {
     pub(super) rows: Vec<T>,
     pub(super) reason: Option<ProcessTerminationReason>,
+    pub(super) io_pressure: Option<IoPressure>,
+}
+
+#[derive(Clone, Copy, Serialize, ToSchema)]
+pub(in crate::api) struct IoPressure {
+    /// At least one task stalled on I/O.
+    some: IoWaitPercent,
+    /// All non-idle tasks stalled on I/O.
+    full: IoWaitPercent,
+}
+
+/// Percentage of time stalled, averaged over 10, 60 and 300 seconds.
+#[derive(Clone, Copy, Serialize, ToSchema)]
+pub(in crate::api) struct IoWaitPercent {
+    avg10: f64,
+    avg60: f64,
+    avg300: f64,
+}
+
+// Both helpers append the same optional trailer outside the process payload.
+// A malformed reading must never invalidate rows or trigger a second exec.
+fn split_pressure(body: &str) -> (&str, Option<IoPressure>) {
+    let Some((rows, raw)) = body.split_once("\npsi\t") else {
+        return (body, None);
+    };
+    (rows, parse_pressure(raw))
+}
+
+fn parse_pressure(raw: &str) -> Option<IoPressure> {
+    let averages = |kind: &str| {
+        let line = raw
+            .lines()
+            .find(|line| line.split_ascii_whitespace().next() == Some(kind))?;
+        let percent = |prefix: &str| {
+            let value = line
+                .split_ascii_whitespace()
+                .find_map(|field| field.strip_prefix(prefix))?
+                .parse::<f64>()
+                .ok()?;
+            (0.0..=100.0).contains(&value).then_some(value)
+        };
+        Some(IoWaitPercent {
+            avg10: percent("avg10=")?,
+            avg60: percent("avg60=")?,
+            avg300: percent("avg300=")?,
+        })
+    };
+    Some(IoPressure {
+        some: averages("some")?,
+        full: averages("full")?,
+    })
 }
 
 #[derive(Deserialize)]
@@ -208,7 +259,11 @@ impl Inspector {
         // Only opted-in, authorized samples can run the helper's SIGTERM probe.
         // A denied probe still returns valid rows, just without targets.
         let helper = python(SAMPLE_HELPER);
-        let Snapshot { rows, reason } = collect_sample(
+        let Snapshot {
+            rows,
+            reason,
+            io_pressure,
+        } = collect_sample(
             Instant::now() + SAMPLE_TIMEOUT,
             container
                 .as_ref()
@@ -218,11 +273,24 @@ impl Inspector {
         .await?;
         let rows = match container {
             Some(container) if reason.is_none() => {
-                issue_tokens(database, workspace, actor, container, rows).await
+                issue_tokens(container, rows, async |selections| {
+                    let write = database.issue_process_tickets(
+                        workspace,
+                        actor,
+                        selections,
+                        unix_timestamp(),
+                    );
+                    bounded_ticket_write(write).await
+                })
+                .await
             }
             _ => rows.into_iter().map(|row| row.process).collect(),
         };
-        Some(Snapshot { rows, reason })
+        Some(Snapshot {
+            rows,
+            reason,
+            io_pressure,
+        })
     }
 
     async fn send(
@@ -270,8 +338,10 @@ async fn collect_sample(
     let body = timeout_at(deadline.min(now + EXEC_TIMEOUT), fallback)
         .await
         .ok()??;
+    let (body, io_pressure) = split_pressure(&body);
     Some(Snapshot {
-        rows: parse(&body)?,
+        rows: parse(body)?,
+        io_pressure,
         reason: attempted_primary.then_some(ProcessTerminationReason::FallbackSample),
     })
 }
@@ -291,6 +361,7 @@ fn snapshot(body: &str) -> Option<Snapshot<Sample>> {
         #[serde(default)]
         signal_denied: bool,
     }
+    let (body, io_pressure) = split_pressure(body);
     let HelperOutput {
         rows,
         signal_denied,
@@ -300,16 +371,22 @@ fn snapshot(body: &str) -> Option<Snapshot<Sample>> {
     }
     Some(Snapshot {
         rows,
+        io_pressure,
         reason: signal_denied.then_some(ProcessTerminationReason::SignalDenied),
     })
 }
 
+// Ticket persistence is optional: a slow write must not hold up the process list.
+async fn bounded_ticket_write(
+    write: impl Future<Output = Result<Vec<String>, StorageError>>,
+) -> Option<Vec<String>> {
+    timeout(TICKET_WRITE_TIMEOUT, write).await.ok()?.ok()
+}
+
 async fn issue_tokens(
-    database: &Database,
-    workspace: &Workspace,
-    actor: Uuid,
     container: Container,
     mut rows: Vec<Sample>,
+    write: impl AsyncFnOnce(&[String]) -> Option<Vec<String>>,
 ) -> Vec<Process> {
     let mut selections = Vec::new();
     let mut eligible = Vec::new();
@@ -327,11 +404,7 @@ async fn issue_tokens(
         }
     }
     if !selections.is_empty()
-        && let Ok(Ok(tokens)) = timeout(
-            TICKET_WRITE_TIMEOUT,
-            database.issue_process_tickets(workspace, actor, &selections, unix_timestamp()),
-        )
-        .await
+        && let Some(tokens) = write(&selections).await
     {
         for (process, token) in eligible.into_iter().zip(tokens) {
             process.termination_token = Some(token);

@@ -103,7 +103,7 @@ pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error
         higress_pod_labels,
         higress_source_cidrs,
         internet_egress,
-        jump_host_namespace: jump_host_namespace.clone(),
+        jump_host_namespace,
         jump_host_pod_labels: BTreeMap::from([(
             "app.kubernetes.io/name".to_owned(),
             "mwc-ssh-jump".to_owned(),
@@ -117,6 +117,7 @@ pub fn resource_builder(config: &AppConfig) -> Result<ResourceBuilder, io::Error
         higress_https_section_name: std::env::var("MWC_HIGRESS_HTTPS_SECTION_NAME")
             .unwrap_or_else(|_| "https".to_owned()),
         internal_ssh_node_port_enabled: config.internal_ssh_host.is_some(),
+        internal_ssh_via_jump: config.internal_ssh_via_jump,
     })
 }
 

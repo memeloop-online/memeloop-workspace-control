@@ -477,11 +477,18 @@ fn ssh_entry_node(service: &Service) -> Option<&String> {
     service.metadata.annotations.as_ref()?.get(SSH_ENTRY_NODE)
 }
 
+pub(super) fn is_node_port(service: &Service) -> bool {
+    service
+        .spec
+        .as_ref()
+        .is_some_and(|spec| spec.type_.as_deref() == Some("NodePort"))
+}
+
 fn cluster_node_port(service: &Service) -> bool {
-    service.spec.as_ref().is_some_and(|spec| {
-        spec.type_.as_deref() == Some("NodePort")
-            && spec.external_traffic_policy.as_deref().unwrap_or("Cluster") == "Cluster"
-    })
+    is_node_port(service)
+        && service.spec.as_ref().is_some_and(|spec| {
+            spec.external_traffic_policy.as_deref().unwrap_or("Cluster") == "Cluster"
+        })
 }
 
 /// Returns the apiserver-assigned SSH NodePort for an internal workspace.

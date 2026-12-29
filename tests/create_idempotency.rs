@@ -177,6 +177,7 @@ async fn create_rolls_back_on_lost_reservation_and_replays_the_committed_respons
         replica_count: 1,
         instance_id: "create-retry".into(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: None,
         port_mapping_public_domain: Some("example.test".into()),

@@ -104,6 +104,7 @@ fn mock_workload(
         higress_gateway_name: "higress".to_owned(),
         higress_https_section_name: "https".to_owned(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let mut stateful_set = builder.build(&workspace).unwrap().stateful_set;
     stateful_set.metadata.uid = Some("set-uid".to_owned());

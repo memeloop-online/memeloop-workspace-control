@@ -35,6 +35,7 @@ fn handler(db: &Database, uid: Option<&'static str>) -> WorkspaceReconcileHandle
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let service = tower::service_fn(move |request: Request<kube::client::Body>| async move {
         assert_eq!(request.method(), "GET");

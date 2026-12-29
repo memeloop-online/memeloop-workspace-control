@@ -143,6 +143,10 @@ spec:
               value: {{ .Values.workspace.egress.publicDnsServers | toJson | quote }}
             - name: MWC_EGRESS_DYNAMIC_REFRESH_SECONDS
               value: {{ .Values.workspace.egress.dynamicRefreshSeconds | quote }}
+            {{- if .Values.workspace.internalSshViaJump }}
+            - name: MWC_INTERNAL_SSH_VIA_JUMP
+              value: "true"
+            {{- end }}
             {{- if .Values.workspace.internalSshHost }}
             - name: MWC_INTERNAL_SSH_HOST
               value: {{ .Values.workspace.internalSshHost | quote }}

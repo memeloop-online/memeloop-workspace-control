@@ -171,6 +171,7 @@ async fn transient_stop_and_switch_reads_keep_the_original_cutover_window() {
         higress_gateway_name: "higress".into(),
         higress_https_section_name: "https".into(),
         internal_ssh_node_port_enabled: false,
+        internal_ssh_via_jump: false,
     };
     let fault = Arc::new(Mutex::new((String::new(), None::<u16>)));
     let injected = fault.clone();

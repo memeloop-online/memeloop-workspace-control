@@ -10,6 +10,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 COPY mwc-workspace-bootstrap /usr/local/bin/mwc-workspace-bootstrap
+COPY --chmod=0755 mwc-session-restore /usr/local/bin/mwc-session-restore
 RUN chmod 0755 /usr/local/bin/mwc-workspace-bootstrap
 
 EXPOSE 2222

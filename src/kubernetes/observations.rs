@@ -1354,6 +1354,9 @@ async fn wait_retry(shutdown: &mut watch::Receiver<bool>) -> bool {
 }
 
 #[cfg(test)]
+pub(super) use ready_loss_tests::seed as seed_ready_workspace;
+
+#[cfg(test)]
 mod tests;
 
 #[cfg(test)]

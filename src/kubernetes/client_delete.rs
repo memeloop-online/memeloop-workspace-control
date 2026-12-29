@@ -19,6 +19,20 @@ use crate::{workspace_runtime::WorkspaceResourceNames, workspaces::Workspace};
 use super::{DeleteProgress, KubernetesCoordinator, ReconcileError, ResourceBuilder};
 
 impl KubernetesCoordinator {
+    pub(in crate::kubernetes) async fn delete_ssh_node_port(
+        &self,
+        services: &Api<Service>,
+        service: &Service,
+        workspace_id: Uuid,
+    ) -> Result<(), ReconcileError> {
+        // A listed Service can change ownership or type before the delete reaches Kubernetes.
+        let version = service.metadata.resource_version.clone();
+        match delete_owned_object(services, service, &self.builder, workspace_id, version).await {
+            Err(ReconcileError::Kubernetes(kube::Error::Api(error))) if error.code == 404 => Ok(()),
+            result => result,
+        }
+    }
+
     pub(crate) async fn scratch_claim_gone(
         &self,
         workspace: &Workspace,
@@ -363,7 +377,7 @@ where
     let Some(existing) = api.get_opt(name).await? else {
         return Ok(false);
     };
-    delete_owned_object(api, &existing, builder, workspace_id).await?;
+    delete_owned_object(api, &existing, builder, workspace_id, None).await?;
     Ok(true)
 }
 
@@ -378,7 +392,7 @@ where
 {
     let objects = api.list(list).await?;
     for existing in &objects.items {
-        delete_owned_object(api, existing, builder, workspace_id).await?;
+        delete_owned_object(api, existing, builder, workspace_id, None).await?;
     }
     Ok(!objects.items.is_empty())
 }
@@ -388,6 +402,7 @@ async fn delete_owned_object<K>(
     existing: &K,
     builder: &ResourceBuilder,
     workspace_id: Uuid,
+    resource_version: Option<String>,
 ) -> Result<(), ReconcileError>
 where
     K: Clone + DeserializeOwned + Debug + Resource,
@@ -405,7 +420,7 @@ where
         &existing.name_any(),
         &DeleteParams::default().preconditions(Preconditions {
             uid: Some(uid),
-            resource_version: None,
+            resource_version,
         }),
     )
     .await?;

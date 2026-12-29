@@ -15,9 +15,19 @@ sidebar_position: 5
 内网部署可通过 `workspace.internalSshHost` 发布每个工作区的 SSH 端口；公网
 部署可通过 `images/ssh-jump` 中的标准 OpenSSH 跳板机转发连接。认证使用
 调用方自己的密钥对。从工作区页面复制连接信息：公网连接使用跳板机，内网连接
-使用配置的主机和系统分配的工作区端口。管理员可以用 `workspace.internalSshNodeHosts`
+默认使用配置的主机和系统分配的工作区端口。管理员可以用 `workspace.internalSshNodeHosts`
 为 Kubernetes 节点配置可直连的内网域名或地址。MWC 按运行中 Pod 的实际节点选择入口；
 未配置的节点继续使用共享入口。端口和主机密钥不变。
+
+将 `public.sshHost` 设为跳板机的小写域名或 IPv4 地址。只填 `ssh.example.com`
+时由 OpenSSH 选择端口；要指定端口，可在地址后加 `:端口`（1–65535），
+例如 `10.50.0.1:2222`。MWC 会将该地址写入 `-J` 和 `ProxyJump`，
+工作区的目标端口（`-p` 或 `Port`）不变。
+
+开启 `workspace.internalSshViaJump: true` 后，新旧内网工作区都会使用共享跳板机。
+更新桌面端 SSH 配置时，保留原来的 `Host` 和 `HostKeyAlias`，分别核对跳板机和
+工作区的主机公钥。管理员可以在迁移期间保留 `workspace.internalSshHost`，
+让仍使用旧配置的客户端继续直连。
 
 可用 `ssh_public_key` 类型的注入项向工作区注入额外公钥（见
 [凭据与文件](./credentials-and-files.md)）。

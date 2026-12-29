@@ -14,13 +14,30 @@ pub struct SshAccessCandidate {
 }
 
 impl Database {
-    pub async fn list_public_ssh_logins(&self) -> Result<Vec<String>, StorageError> {
-        let sql = "SELECT short_id FROM workspaces WHERE installation_id = {install} AND access_mode = 'public' AND state = 'ready' ORDER BY short_id";
+    pub async fn list_jump_ssh_logins(
+        &self,
+        include_internal: bool,
+    ) -> Result<Vec<String>, StorageError> {
+        // Preload NSS names while the workspace starts. AuthorizedKeysCommand
+        // still checks Ready and the offered key on every connection.
+        let modes = if include_internal {
+            "access_mode IN ('public', 'internal')"
+        } else {
+            "access_mode = 'public'"
+        };
+        let sql = |install: &str| {
+            format!(
+                "SELECT short_id FROM workspaces WHERE installation_id = {install} \
+                 AND {modes} \
+                 AND state IN ('provisioning', 'starting', 'restarting', 'ready') \
+                 ORDER BY short_id"
+            )
+        };
         match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => sqlx::query(&sql.replace("{install}", "?1"))
+            } => sqlx::query(&sql("?1"))
                 .bind(installation_id.as_str())
                 .fetch_all(pool)
                 .await?
@@ -30,7 +47,7 @@ impl Database {
             Self::Postgres {
                 pool,
                 installation_id,
-            } => sqlx::query(&sql.replace("{install}", "$1"))
+            } => sqlx::query(&sql("$1"))
                 .bind(installation_id.as_str())
                 .fetch_all(pool)
                 .await?

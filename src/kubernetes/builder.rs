@@ -65,6 +65,7 @@ pub struct ResourceBuilder {
     pub higress_gateway_name: String,
     pub higress_https_section_name: String,
     pub internal_ssh_node_port_enabled: bool,
+    pub internal_ssh_via_jump: bool,
 }
 
 #[derive(Debug)]
@@ -85,6 +86,10 @@ pub struct DesiredResources {
 }
 
 impl ResourceBuilder {
+    pub(super) fn internal_ssh_jump_only(&self) -> bool {
+        self.internal_ssh_via_jump && !self.internal_ssh_node_port_enabled
+    }
+
     pub(crate) fn runtime_names(
         &self,
         workspace: &Workspace,
@@ -196,18 +201,12 @@ impl ResourceBuilder {
                 self, &names, &labels, workspace, placement, replicas, port_api,
             ),
             network_policy: network_policy::build(
+                self,
                 &names,
                 &labels,
                 &selector_labels,
-                &self.higress_namespace,
-                &self.higress_pod_labels,
-                &self.higress_source_cidrs,
-                self.internet_egress.as_ref(),
-                &self.jump_host_namespace,
-                &self.jump_host_pod_labels,
                 workspace.template.access_mode,
                 workspace.template.egress_policy,
-                self.internal_ssh_node_port_enabled,
                 port_api.is_some(),
             ),
             injections,

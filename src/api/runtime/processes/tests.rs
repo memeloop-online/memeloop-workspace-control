@@ -20,7 +20,7 @@ fn only_accept_bounded_snapshots() {
 #[tokio::test]
 async fn hung_python_leaves_time_for_read_only_fallback() {
     // Start at the primary deadline so there is no six-second sleep in CI.
-    let Snapshot { rows, reason } = collect_sample(
+    let Snapshot { rows, reason, .. } = collect_sample(
         Instant::now() + FALLBACK_RESERVE,
         Some(std::future::pending()),
         async { Some("2048\t42\tnode\n".into()) },
@@ -201,7 +201,7 @@ async fn guarded_connect_vectors() {
     let inspector = Inspector::guarded(Client::try_from(config).unwrap());
     let id = Uuid::from_u128(0x8000_0000_0000_0042);
     let rows = inspector.exec(id, &READ_ONLY, None).await.unwrap();
-    assert!(parse(&rows).is_some());
+    assert!(parse(split_pressure(&rows).0).is_some());
     let sample = python(SAMPLE_HELPER);
     let rows = inspector.exec(id, &sample, None).await.unwrap();
     assert!(snapshot(&rows).is_some());
@@ -219,6 +219,128 @@ const SAMPLE: &str = r#"{"rows":[{"pid":1,"name":"sshd","rss_bytes":9000,"termin
     {"pid":42,"name":"node","rss_bytes":8000,"target":{"pid":42,"identity":"a"}},
     {"pid":43,"name":"cargo","rss_bytes":7000,"target":{"pid":43,"identity":"b"}}]}"#;
 
+const PSI: &str = "some avg10=100.00 avg60=2.50 avg300=0.01 total=1234567\n\
+                   full avg10=13.25 avg60=1.00 avg300=0.00 total=123\n";
+const EXTENDED_PSI: &str = "full avg300=0 avg10=13.250 extra=42 avg60=1\n\
+                            other avg10=12\n\
+                            some avg60=2.5 total=unused avg300=1e-2 avg10=100\n";
+
+#[cfg(target_os = "linux")]
+#[test]
+fn helpers_only_read_pressure_at_the_container_cgroup_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let write = |name: &str, data: &str| std::fs::write(dir.path().join(name), data).unwrap();
+    write("status", "Name:\tnode\nPid:\t42\nVmRSS:\t2048 kB\n");
+    let shell = READ_ONLY[2].replace("/proc/[0-9]*/status", "status");
+    let python = format!("__name__ = 'fixture'\n{SAMPLE_HELPER}\nprint_pressure()");
+    let run = |expected: &str| {
+        for (program, script, rows) in [
+            ("/bin/sh", &shell, "2048\t42\tnode\n"),
+            ("python3", &python, ""),
+        ] {
+            let script = script
+                .replace("/proc/self/cgroup", "cgroup")
+                .replace("/proc/self/mountinfo", "mountinfo")
+                .replace("getline line < psi", "getline line < \"io.pressure\"")
+                .replace(
+                    "read(\"/sys/fs/cgroup/io.pressure\")",
+                    "read(\"io.pressure\")",
+                );
+            let output = std::process::Command::new(program)
+                .current_dir(dir.path())
+                .args(["-c", &script])
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(output.stdout, format!("{rows}{expected}").as_bytes());
+        }
+    };
+    let mount = "21 20 0:26 / /sys/fs/cgroup ro shared:3 - cgroup2 cgroup rw\n";
+    write("cgroup", "0::/\n");
+    write("io.pressure", PSI);
+    run(""); // No mountinfo.
+    for mismatch in [
+        mount.replace(" / /sys", " /.. /sys"),
+        mount.replace("cgroup2", "tmpfs"),
+        mount.replace("/sys/fs/cgroup", "/other"),
+        format!(
+            "{mount}22 21 0:26 /io.pressure /sys/fs/cgroup/io.pressure ro - cgroup2 cgroup rw\n"
+        ),
+    ] {
+        write("mountinfo", &mismatch);
+        run("");
+    }
+    write("mountinfo", mount);
+    run(&format!("psi\t{PSI}"));
+    std::fs::remove_file(dir.path().join("io.pressure")).unwrap();
+    run("");
+    write("io.pressure", EXTENDED_PSI);
+    run(&format!("psi\t{EXTENDED_PSI}"));
+    write("cgroup", "0::/kubepods/pod/container\n");
+    run("");
+}
+
+#[tokio::test]
+async fn both_collectors_report_only_the_six_wait_percentages() {
+    let primary = snapshot(&format!("{SAMPLE}\npsi\t{PSI}")).unwrap();
+    let fallback = collect_sample(
+        Instant::now() + SAMPLE_TIMEOUT,
+        Some(async { None }),
+        async { Some(format!("2048\t42\tnode\npsi\t{EXTENDED_PSI}")) },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        fallback.reason,
+        Some(ProcessTerminationReason::FallbackSample)
+    ));
+    for pressure in [primary.io_pressure, fallback.io_pressure] {
+        assert_eq!(
+            serde_json::to_value(pressure).unwrap(),
+            serde_json::json!({
+                "some": {"avg10":100.0,"avg60":2.5,"avg300":0.01},
+                "full": {"avg10":13.25,"avg60":1.0,"avg300":0.0}
+            })
+        );
+    }
+}
+
+#[tokio::test]
+async fn invalid_pressure_never_changes_process_results_or_triggers_fallback() {
+    for raw in [
+        String::new(),
+        PSI.lines().next().unwrap().to_owned(),
+        PSI.replace("full", "some"),
+        PSI.replace("avg60", "avg10"),
+        PSI.replace("100.00", "100.01"),
+        PSI.replace("13.25", "-1.00"),
+        PSI.replace("0.01", "NaN"),
+        PSI.replace("avg60=1.00", ""),
+        PSI.replace("avg300=0.00", "avg300=invalid"),
+    ] {
+        let sample = collect_sample(
+            Instant::now() + SAMPLE_TIMEOUT,
+            Some(async { Some(format!("{SAMPLE}\npsi\t{raw}")) }),
+            async { panic!("invalid PSI must not retry exec") },
+        )
+        .await
+        .unwrap();
+        assert!(sample.io_pressure.is_none());
+        assert!(sample.reason.is_none());
+        assert_eq!(sample.rows[1].target.as_ref().unwrap().pid, 42);
+        let shell = collect_sample(
+            Instant::now() + SAMPLE_TIMEOUT,
+            None::<std::future::Ready<Option<String>>>,
+            async { Some(format!("2048\t42\tnode\npsi\t{raw}")) },
+        )
+        .await
+        .unwrap();
+        assert!(shell.io_pressure.is_none());
+        assert!(shell.reason.is_none());
+        assert_eq!(shell.rows[0].process.pid, 42);
+    }
+}
+
 #[tokio::test]
 async fn failed_ticket_write_keeps_the_original_sample_read_only() {
     // No schema: the optional write fails, but no second exec is needed.
@@ -227,8 +349,31 @@ async fn failed_ticket_write_keeps_the_original_sample_read_only() {
         .unwrap();
     let w = workspace_fixture();
     let sample = snapshot(SAMPLE).unwrap();
-    let rows = issue_tokens(&db, &w, w.owner_id, Container("c".into()), sample.rows).await;
+    let rows = issue_tokens(Container("c".into()), sample.rows, async |selections| {
+        let result = db
+            .issue_process_tickets(&w, w.owner_id, selections, unix_timestamp())
+            .await;
+        assert!(result.is_err());
+        bounded_ticket_write(std::future::ready(result)).await
+    })
+    .await;
     assert!(sample.reason.is_none());
+    assert_eq!(rows.len(), 3);
+    assert_eq!(rows[1].pid, 42);
+    assert!(rows.iter().all(|r| r.termination_token.is_none()));
+}
+
+#[tokio::test]
+async fn stalled_ticket_write_keeps_the_sample_read_only() {
+    let mut attempted = false;
+    let sample = snapshot(SAMPLE).unwrap();
+    let rows = issue_tokens(Container("c".into()), sample.rows, async |selections| {
+        assert_eq!(selections.len(), 2);
+        attempted = true;
+        bounded_ticket_write(std::future::pending()).await
+    })
+    .await;
+    assert!(attempted);
     assert_eq!(rows.len(), 3);
     assert_eq!(rows[1].pid, 42);
     assert!(rows.iter().all(|r| r.termination_token.is_none()));
@@ -255,7 +400,16 @@ async fn exercise_replicas(url: &str) {
     let user = w.owner_id;
     let container = Container("container".into());
     let sample = snapshot(SAMPLE).unwrap();
-    let rows = issue_tokens(&first, &w, user, container.clone(), sample.rows).await;
+    // Exercise the real commit across replicas, independent of the UI latency budget.
+    let rows = issue_tokens(container.clone(), sample.rows, async |selections| {
+        let tokens = first
+            .issue_process_tickets(&w, user, selections, unix_timestamp())
+            .await
+            .unwrap();
+        assert_eq!(tokens.len(), 2);
+        bounded_ticket_write(std::future::ready(Ok(tokens))).await
+    })
+    .await;
     assert!(rows[0].termination_token.is_none());
     let token = rows[1].termination_token.as_deref().unwrap();
     let other = rows[2].termination_token.as_deref().unwrap();
