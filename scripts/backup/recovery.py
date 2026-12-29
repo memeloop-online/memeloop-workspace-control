@@ -174,8 +174,12 @@ def main():
     load.add_argument("--target", required=True, type=Path)
     args = parser.parse_args()
     try:
-        # Do not silently fall back to system temp if the chosen scratch disk fails.
-        scratch = args.target.absolute().parent if args.action is restore else os.environ.get("TMPDIR")
+        if args.action is restore:
+            scratch = args.target.absolute().parent
+        else:
+            scratch = os.environ.get("TMPDIR")
+            if not scratch:
+                sys.exit("Set TMPDIR to a private directory on encrypted storage for backup")
         with TemporaryDirectory(prefix="mwc-", dir=scratch) as work:
             args.action(args, Path(work).absolute())
     except FileExistsError:

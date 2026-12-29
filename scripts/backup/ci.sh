@@ -85,6 +85,13 @@ os._exit(0)'
     expect_failure "${save[@]}" --pg-service CI_BAD_SERVICE
     expected=before
   fi
+  # Backup must not put plaintext in system temp or the current directory.
+  (unset TMPDIR; expect_failure "${save[@]}" "${source_args[@]}")
+  tail -n 1 cli.log | grep -q 'Set TMPDIR'
+  TMPDIR='' expect_failure "${save[@]}" "${source_args[@]}"
+  tail -n 1 cli.log | grep -q 'Set TMPDIR'
+  TMPDIR="$scratch/missing" expect_failure "${save[@]}" "${source_args[@]}"
+  [[ ! -e $mode.age ]]
   sed -i 's/"drill"/"other"/' inputs/release.json
   expect_mismatch "${save[@]}" "${source_args[@]}"
   [[ ! -e $mode.age ]]
@@ -118,7 +125,8 @@ os._exit(0)'
   mv original "$mode.age"
   [[ ! -e $target ]]
   load+=(--sha256 "$hash" --identity identity)
-  PGHOST="$scratch/live/pgdata" PGDATABASE=mwc python3 "$tool" "${load[@]}" >>cli.log 2>&1
+  TMPDIR="$scratch/missing" PGHOST="$scratch/live/pgdata" PGDATABASE=mwc \
+    python3 "$tool" "${load[@]}" >>cli.log 2>&1
   grep -qx "$mode schema=35" "$target/RESTORED"
   for file in inputs/*; do cmp "$file" "$target/${file##*/}"; done
   expect_failure "${load[@]}"

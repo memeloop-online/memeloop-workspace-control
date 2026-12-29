@@ -35,8 +35,10 @@ A missing or mismatched ID fails the operation. PostgreSQL capture uses
 | `secrets.yaml` | Actual original envelope key, internal token and applicable SSH host, OIDC, TLS and DB Secrets from the authorized secret store, not names alone. Include any required external configuration or retain its immutable version. |
 | `volumes.json` | Map workspace ID, home/scratch/plugin PVC, PV, storage class, node, volume handle and independent backup ID/time; `[]` only if none. |
 
-3. Use private encrypted scratch (`TMPDIR`, allow space for plaintext files,
-   tar, ciphertext and restore), a protected output directory and no shell
+3. Set `TMPDIR` to an existing private directory on encrypted storage. Backup
+   stages plaintext there and fails if `TMPDIR` is unset, empty or unusable;
+   it never falls back to system temp. Allow space for plaintext files, tar
+   and ciphertext. Use a protected output directory and no shell
    tracing. Keep the age identity separate from the archive. `recipients.txt`
    contains approved public recipients. Pick **one** source:
 
