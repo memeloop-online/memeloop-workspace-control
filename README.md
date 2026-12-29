@@ -13,13 +13,14 @@ still there when you start the workspace again after a stop.
 
 ## Capabilities
 
-- **Workspace lifecycle** — create, start, stop, restart, and delete
-  workspaces from templates your admins have reviewed. Home volumes persist
-  across stops, temporary storage stays bounded, and you can pick a node pool
-  or an individual node.
-- **Storage shrink** — move Home and scratch data to smaller volumes offline,
-  with checksums verifying every copy and automatic recovery if a migration
-  fails; the old volume is reclaimed only after you confirm. See [the guide](docs/storage-shrink.md).
+- **Workspace lifecycle** — create a workspace from a reviewed template,
+  choose a node pool or a specific node, and start, stop, restart or delete it.
+  New workspaces share one disk across Home, `/tmp` and build caches.
+  [Set the total capacity once](docs/workspaces.md).
+- **Storage and migration** — resume a paused node move after fixing the
+  cause, or choose manual rollback before cutover. After cutover, continue
+  on the destination to preserve new writes. Older workspaces with separate
+  volumes also support offline shrink. See [the storage guide](docs/storage-shrink.md).
 - **Environment variables and files** — hand workspaces the API keys, config
   files, and SSH keys they need, scoped to an organization, a user, or one
   workspace. Administrators can lock organization-wide items.
