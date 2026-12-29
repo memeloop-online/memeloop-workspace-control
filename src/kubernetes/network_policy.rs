@@ -8,7 +8,7 @@ use k8s_openapi::{
     apimachinery::pkg::{apis::meta::v1::LabelSelector, util::intstr::IntOrString},
 };
 
-use super::{InternetEgressConfig, OWNER_INSTALLATION_LABEL, namespaced_metadata};
+use super::{InternetEgressConfig, ResourceBuilder, namespaced_metadata};
 use crate::{
     templates::EgressPolicy, workspace_runtime::WorkspaceRuntimeNames, workspaces::AccessMode,
 };
@@ -36,25 +36,43 @@ const PRIVATE_OR_RESERVED_IPV4: &[&str] = &[
 
 const PRIVATE_OR_RESERVED_IPV6: &[&str] = &["2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20"];
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn build(
+    builder: &ResourceBuilder,
     runtime: &WorkspaceRuntimeNames,
     ownership_labels: &BTreeMap<String, String>,
     pod_labels: &BTreeMap<String, String>,
-    higress_namespace: &str,
-    higress_pod_labels: &BTreeMap<String, String>,
-    higress_source_cidrs: &[String],
-    internet_egress: Option<&InternetEgressConfig>,
-    jump_host_namespace: &str,
-    jump_host_pod_labels: &BTreeMap<String, String>,
     access_mode: AccessMode,
     egress_policy: EgressPolicy,
-    internal_ssh_node_port_enabled: bool,
     workspace_port_api_enabled: bool,
 ) -> NetworkPolicy {
-    let ssh_rule = match access_mode {
-        AccessMode::Public => ingress_rule(jump_host_namespace, jump_host_pod_labels, 2222),
-        AccessMode::Internal => internal_cluster_ssh_rule(internal_ssh_node_port_enabled),
+    // Match the Helm Service's mwc.selectorLabels in the workspace namespace.
+    let instance = || format!("mwc-{}", builder.installation_id);
+    let controller = || {
+        let labels = BTreeMap::from([
+            (
+                "app.kubernetes.io/name".into(),
+                "memeloop-workspace-control".into(),
+            ),
+            ("app.kubernetes.io/instance".into(), instance()),
+        ]);
+        pod_peer(&runtime.namespace, &labels)
+    };
+    let ssh_rule = if access_mode == AccessMode::Internal && !builder.internal_ssh_jump_only() {
+        // Dual access already admits the jump Pods through the existing cluster rule.
+        internal_cluster_ssh_rule(builder.internal_ssh_node_port_enabled)
+    } else if access_mode == AccessMode::Public {
+        ingress_rule(
+            &builder.jump_host_namespace,
+            &builder.jump_host_pod_labels,
+            2222,
+        )
+    } else {
+        let mut labels = builder.jump_host_pod_labels.clone();
+        labels.insert("app.kubernetes.io/instance".into(), instance());
+        let mut rule = ingress_rule(&builder.jump_host_namespace, &labels, 2222);
+        // Preserve the controller's Pod-IP SSH banner probe after retiring direct access.
+        rule.from.get_or_insert_default().push(controller());
+        rule
     };
     let internet_only = egress_policy == EgressPolicy::InternetOnly;
     NetworkPolicy {
@@ -77,33 +95,20 @@ pub(super) fn build(
             ),
             ingress: Some(vec![
                 ingress_rule_with_ip_blocks(
-                    higress_namespace,
-                    higress_pod_labels,
-                    higress_source_cidrs,
+                    &builder.higress_namespace,
+                    &builder.higress_pod_labels,
+                    &builder.higress_source_cidrs,
                     7681,
                 ),
                 ssh_rule,
             ]),
             egress: internet_only.then(|| {
-                let mut rules = internet_egress_rules(internet_egress.expect(
+                let mut rules = internet_egress_rules(builder.internet_egress.as_ref().expect(
                     "ResourceBuilder rejects internet_only templates without egress config",
                 ));
                 if workspace_port_api_enabled {
-                    // Match the Helm Service's mwc.selectorLabels in this installation.
-                    let installation = &ownership_labels[OWNER_INSTALLATION_LABEL];
-                    let labels = BTreeMap::from([
-                        (
-                            "app.kubernetes.io/name".to_owned(),
-                            "memeloop-workspace-control".to_owned(),
-                        ),
-                        (
-                            "app.kubernetes.io/instance".to_owned(),
-                            format!("mwc-{installation}"),
-                        ),
-                    ]);
                     rules.push(pod_egress_rule(
-                        &runtime.namespace,
-                        &labels,
+                        controller(),
                         vec![network_port("TCP", 8082)],
                     ));
                 }
@@ -116,8 +121,7 @@ pub(super) fn build(
 fn internet_egress_rules(config: &InternetEgressConfig) -> Vec<NetworkPolicyEgressRule> {
     let blocked_cidrs = config.blocked_cidrs();
     let mut rules = vec![pod_egress_rule(
-        &config.dns_namespace,
-        &config.dns_pod_labels,
+        pod_peer(&config.dns_namespace, &config.dns_pod_labels),
         vec![network_port("UDP", 53), network_port("TCP", 53)],
     )];
     if let Some(rule) = public_egress_rule("0.0.0.0/0", PRIVATE_OR_RESERVED_IPV4, &blocked_cidrs) {
@@ -130,25 +134,11 @@ fn internet_egress_rules(config: &InternetEgressConfig) -> Vec<NetworkPolicyEgre
 }
 
 fn pod_egress_rule(
-    namespace: &str,
-    pod_labels: &BTreeMap<String, String>,
+    peer: NetworkPolicyPeer,
     ports: Vec<NetworkPolicyPort>,
 ) -> NetworkPolicyEgressRule {
     NetworkPolicyEgressRule {
-        to: Some(vec![NetworkPolicyPeer {
-            namespace_selector: Some(LabelSelector {
-                match_labels: Some(BTreeMap::from([(
-                    "kubernetes.io/metadata.name".to_owned(),
-                    namespace.to_owned(),
-                )])),
-                ..LabelSelector::default()
-            }),
-            pod_selector: Some(LabelSelector {
-                match_labels: Some(pod_labels.clone()),
-                ..LabelSelector::default()
-            }),
-            ..NetworkPolicyPeer::default()
-        }]),
+        to: Some(vec![peer]),
         ports: Some(ports),
     }
 }
@@ -243,26 +233,30 @@ fn internal_cluster_ssh_rule(tailnet_enabled: bool) -> NetworkPolicyIngressRule 
     }
 }
 
+fn pod_peer(namespace: &str, pod_labels: &BTreeMap<String, String>) -> NetworkPolicyPeer {
+    NetworkPolicyPeer {
+        namespace_selector: Some(LabelSelector {
+            match_labels: Some(BTreeMap::from([(
+                "kubernetes.io/metadata.name".to_owned(),
+                namespace.to_owned(),
+            )])),
+            ..LabelSelector::default()
+        }),
+        pod_selector: Some(LabelSelector {
+            match_labels: Some(pod_labels.clone()),
+            ..LabelSelector::default()
+        }),
+        ..NetworkPolicyPeer::default()
+    }
+}
+
 fn ingress_rule(
     namespace: &str,
     pod_labels: &BTreeMap<String, String>,
     port: i32,
 ) -> NetworkPolicyIngressRule {
     NetworkPolicyIngressRule {
-        from: Some(vec![NetworkPolicyPeer {
-            namespace_selector: Some(LabelSelector {
-                match_labels: Some(BTreeMap::from([(
-                    "kubernetes.io/metadata.name".to_owned(),
-                    namespace.to_owned(),
-                )])),
-                ..LabelSelector::default()
-            }),
-            pod_selector: Some(LabelSelector {
-                match_labels: Some(pod_labels.clone()),
-                ..LabelSelector::default()
-            }),
-            ..NetworkPolicyPeer::default()
-        }]),
+        from: Some(vec![pod_peer(namespace, pod_labels)]),
         ports: Some(vec![NetworkPolicyPort {
             port: Some(IntOrString::Int(port)),
             protocol: Some("TCP".to_owned()),

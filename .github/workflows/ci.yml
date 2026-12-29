@@ -285,6 +285,16 @@ jobs:
             --namespace memeloop-workspace-control \
             -f deploy/helm/memeloop-workspace-control/values.example.yaml)
           grep -q 'phase: AUTHN' <<<"${rendered_public}"
+          if grep -q 'MWC_INTERNAL_SSH_VIA_JUMP' <<<"${rendered_public}"; then exit 1; fi
+          rendered_jump=$(linux-amd64/helm template jump deploy/helm/memeloop-workspace-control \
+            --namespace memeloop-workspace-control \
+            -f deploy/helm/memeloop-workspace-control/values.example.yaml \
+            --set public.sshHost=10.50.0.1:2222 --set higress.sshListenerPort=0 \
+            --set workspace.internalSshViaJump=true --set workspace.internalSshHost=10.50.0.1)
+          grep -A1 'name: MWC_INTERNAL_SSH_VIA_JUMP' <<<"${rendered_jump}" | grep -q 'value: "true"'
+          grep -A1 'name: MWC_SSH_PUBLIC_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1:2222"'
+          grep -A1 'name: MWC_INTERNAL_SSH_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1"'
+          if grep -q '^kind: TCPRoute' <<<"${rendered_jump}"; then exit 1; fi
           if grep -q 'pods/exec' <<<"${rendered_public}"; then exit 1; fi
           inspection=$(linux-amd64/helm template public deploy/helm/memeloop-workspace-control \
             --namespace memeloop-workspace-control \

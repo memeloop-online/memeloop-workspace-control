@@ -617,11 +617,12 @@ impl KubernetesCoordinator {
             services
                 .patch(&names.ssh_service, &apply, &Patch::Apply(service))
                 .await?;
-        } else if let Some(existing) = services.get_opt(&names.ssh_service).await? {
-            self.builder
-                .verify_delete_ownership(&existing.metadata, workspace_id)?;
-            services
-                .delete(&names.ssh_service, &DeleteParams::default())
+        } else if let Some(existing) = services
+            .get_opt(&names.ssh_service)
+            .await?
+            .filter(super::is_node_port)
+        {
+            self.delete_ssh_node_port(&services, &existing, workspace_id)
                 .await?;
         }
         Ok(())

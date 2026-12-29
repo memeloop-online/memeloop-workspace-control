@@ -17,7 +17,7 @@ Internal deployments can publish a per-workspace SSH port through
 `workspace.internalSshHost`. Public deployments can route connections through
 the standard OpenSSH jump host in `images/ssh-jump`. Authentication uses the
 caller's key pair. Copy the connection details from the workspace page. Public
-connections use the jump host; internal connections use the configured host
+connections use the jump host; by default, internal connections use the configured host
 and assigned workspace port. Set `workspace.internalSshNodeHosts` to map a
 Kubernetes node name to its reachable private DNS name or address when clients
 should connect directly to that node. MWC uses the node of the running Pod;
@@ -27,6 +27,12 @@ Set `public.sshHost` to the jump host's lowercase DNS name or IPv4 address.
 Use `ssh.example.com` to let OpenSSH choose the port, or append `:port`
 (1–65535), for example `10.50.0.1:2222`. MWC includes the address in `-J`
 and `ProxyJump`. The workspace port (`-p` or `Port`) stays unchanged.
+
+With `workspace.internalSshViaJump: true`, existing and new Internal
+workspaces also use the shared jump host. Keep the original `Host` and
+`HostKeyAlias` when updating a saved connection. Verify the jump host key
+separately from the workspace key. Administrators can keep direct ports open
+while clients switch by retaining `workspace.internalSshHost`.
 
 Inject additional public keys into the workspace with `ssh_public_key`
 injection items (see [Credentials and files](./credentials-and-files.md)).

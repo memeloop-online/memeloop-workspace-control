@@ -32,13 +32,15 @@ pub struct AppConfig {
     #[arg(long, env = "MWC_INSTANCE_ID", default_value = "local")]
     pub instance_id: String,
 
-    /// Public OpenSSH jump host (DNS name or IPv4, optionally followed by :port).
-    /// Omit for an internal-only installation.
+    /// Client-facing OpenSSH jump host (DNS name or IPv4, optionally followed by :port).
     #[arg(long, env = "MWC_SSH_PUBLIC_HOST")]
     pub ssh_public_host: Option<String>,
 
-    /// Stable Tailnet node address used with Kubernetes-assigned workspace SSH NodePorts.
-    /// When omitted, internal SSH remains available only through ClusterIP DNS.
+    /// Route Internal SSH through the jump host without changing workspace access modes.
+    #[arg(long, env = "MWC_INTERNAL_SSH_VIA_JUMP")]
+    pub internal_ssh_via_jump: bool,
+
+    /// Stable Tailnet entry for direct SSH NodePorts. Keep during a jump-host migration.
     #[arg(long, env = "MWC_INTERNAL_SSH_HOST")]
     pub internal_ssh_host: Option<String>,
 
@@ -62,6 +64,10 @@ pub struct AppConfig {
 }
 
 impl AppConfig {
+    pub fn ssh_via_jump(&self, mode: crate::workspaces::AccessMode) -> bool {
+        self.internal_ssh_via_jump || mode == crate::workspaces::AccessMode::Public
+    }
+
     pub fn validate(&self) -> Result<(), ConfigError> {
         let database_mode = DatabaseMode::from_url(&self.database_url)?;
         if self.replica_count == 0 {
@@ -72,6 +78,9 @@ impl AppConfig {
         }
         if self.instance_id.trim().is_empty() {
             return Err(ConfigError::EmptyInstanceId);
+        }
+        if self.internal_ssh_via_jump && self.ssh_public_host.is_none() {
+            return Err(ConfigError::MissingSshJumpHost);
         }
         if self
             .ssh_public_host
@@ -215,6 +224,8 @@ pub enum ConfigError {
         "SSH public host must be a lower-case DNS hostname or IPv4 address, optionally followed by :port (1-65535)"
     )]
     InvalidSshPublicHost,
+    #[error("internal SSH via jump requires MWC_SSH_PUBLIC_HOST")]
+    MissingSshJumpHost,
     #[error("internal SSH host must be an IP address or lower-case DNS hostname")]
     InvalidInternalSshHost,
     #[error("Web Shell public origin must be an https origin without a trailing slash")]

@@ -1607,6 +1607,7 @@ async fn online_move_readiness_disconnect_keeps_resume_and_rollback_checkpoint()
             higress_gateway_name: "higress".into(),
             higress_https_section_name: "https".into(),
             internal_ssh_node_port_enabled: false,
+            internal_ssh_via_jump: false,
         };
         let coordinator =
             KubernetesCoordinator::new(kube::Client::new(service, "default"), builder.clone());

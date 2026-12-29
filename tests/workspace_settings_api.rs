@@ -157,6 +157,7 @@ async fn app(
         replica_count: 1,
         instance_id: "test".to_owned(),
         ssh_public_host: None,
+        internal_ssh_via_jump: false,
         internal_ssh_host: None,
         web_shell_public_origin: Some("https://shell.example.test".to_owned()),
         port_mapping_public_domain: None,
