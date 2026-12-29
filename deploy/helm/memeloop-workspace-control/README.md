@@ -242,6 +242,14 @@ are present:
 | Web terminal | `public.webShellDomain`, `public.webShellOrigin`, `workspace.ttydMtls.*`, `higress.ttydMtls.*` |
 | Port mappings | `public.portMappingDomain`, `higress.extAuthPluginUrl`, `oidc.origin` or `public.apiDomain` for login redirects |
 
+Set `public.sshHost` (`MWC_SSH_PUBLIC_HOST`) to the client-facing jump address:
+a lowercase DNS name or IPv4 address with an optional port (1–65535), for
+example `ssh.example.com` or `10.50.0.1:2222`. The port applies to OpenSSH
+`-J` and `ProxyJump` only. It does not configure a listener or change the
+workspace SSH port. For a separate TCP load balancer or a Tailnet VIP,
+set `higress.sshListenerPort: 0` to skip the SSH `TCPRoute`. Point that
+entry at the jump Service's port 22, not at individual workspaces.
+
 Public routes use the configured Higress Gateway. Web terminal and port
 mapping domains require matching DNS and TLS configuration. Port mappings use
 ClusterIP Services and authenticated HTTPS URLs. When port mappings are enabled

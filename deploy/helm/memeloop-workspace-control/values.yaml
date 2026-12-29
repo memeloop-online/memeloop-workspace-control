@@ -147,6 +147,7 @@ higress:
     clientSecretName: ""
   httpSectionName: http
   httpsSectionName: https
+  # Set to 0 when an independent TCP service routes to the jump host.
   sshListenerPort: 22
   extAuthPluginUrl: ""
 

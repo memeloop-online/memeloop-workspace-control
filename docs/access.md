@@ -23,6 +23,11 @@ Kubernetes node name to its reachable private DNS name or address when clients
 should connect directly to that node. MWC uses the node of the running Pod;
 workspaces on other nodes keep the shared host. The port and host key stay the same.
 
+Set `public.sshHost` to the jump host's lowercase DNS name or IPv4 address.
+Use `ssh.example.com` to let OpenSSH choose the port, or append `:port`
+(1–65535), for example `10.50.0.1:2222`. MWC includes the address in `-J`
+and `ProxyJump`. The workspace port (`-p` or `Port`) stays unchanged.
+
 Inject additional public keys into the workspace with `ssh_public_key`
 injection items (see [Credentials and files](./credentials-and-files.md)).
 

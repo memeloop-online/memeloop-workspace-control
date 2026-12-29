@@ -229,16 +229,16 @@ fn internal_ssh_entry_host<'a>(
 fn build_ssh_connection(
     workspace: &Workspace,
     endpoint: Option<&(String, u16)>,
-    public_host: Option<&str>,
+    jump_address: Option<&str>,
     alias: String,
     host_key: Option<&crate::storage::WorkspaceSshPublicIdentity>,
 ) -> Option<WorkspaceSshConnection> {
     let (host, port) = endpoint?;
     let user = workspace.template.workspace_user.as_str();
-    let (command, config) = match (workspace.template.access_mode, public_host) {
-        (AccessMode::Public, Some(jump_host)) => {
+    let (command, config) = match (workspace.template.access_mode, jump_address) {
+        (AccessMode::Public, Some(address)) => {
             let short = workspace.short_id.as_str();
-            let jump_login = format!("access+{short}@{jump_host}");
+            let jump_login = format!("access+{short}@{address}");
             (
                 format!("ssh -o HostKeyAlias={alias} -J {jump_login} -p {port} {user}@{host}"),
                 format!(
@@ -323,15 +323,14 @@ async fn injection_sources(
 mod tests {
     use super::*;
 
-    #[test]
-    fn internal_ssh_connection_survives_moves_from_default_and_direct_nodes() {
+    fn ssh_workspace(access_mode: AccessMode) -> Workspace {
         use crate::{
             quota::Resources, templates::WorkspaceTemplateSpec,
             workspace_runtime::WorkspaceRuntimeIdentity,
         };
         use uuid::Uuid;
 
-        let ws = Workspace {
+        Workspace {
             id: Uuid::now_v7(),
             short_id: "8000000000000001".into(),
             organization_id: Uuid::now_v7(),
@@ -345,7 +344,7 @@ mod tests {
             runtime: WorkspaceRuntimeIdentity,
             template: WorkspaceTemplateSpec::standard(
                 "example/workspace:1",
-                AccessMode::Internal,
+                access_mode,
                 Resources {
                     cpu_millis: 1000,
                     memory_mib: 1024,
@@ -357,7 +356,39 @@ mod tests {
             generation: 1,
             created_at: 1,
             updated_at: 1,
-        };
+        }
+    }
+
+    #[test]
+    fn public_ssh_uses_the_jump_port_only_in_jump_arguments() {
+        let ws = ssh_workspace(AccessMode::Public);
+        let endpoint = ("dev.svc.cluster.local".to_owned(), 2222);
+        let connection =
+            |jump| build_ssh_connection(&ws, Some(&endpoint), jump, "dev".into(), None);
+        assert!(connection(None).is_none());
+        for address in ["ssh.example.com", "10.50.0.1:2201"] {
+            let ssh = connection(Some(address)).unwrap();
+            let login = format!("access+8000000000000001@{address}");
+            assert_eq!(ssh.hostname, endpoint.0);
+            assert_eq!(ssh.port, endpoint.1);
+            assert_eq!(
+                ssh.command,
+                format!(
+                    "ssh -o HostKeyAlias=dev -J {login} -p 2222 workspace@dev.svc.cluster.local"
+                )
+            );
+            assert_eq!(
+                ssh.config,
+                format!(
+                    "Host dev\n  HostName dev.svc.cluster.local\n  Port 2222\n  User workspace\n  ProxyJump {login}\n  HostKeyAlias dev\n"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn internal_ssh_connection_survives_moves_from_default_and_direct_nodes() {
+        let ws = ssh_workspace(AccessMode::Internal);
         let key = crate::storage::WorkspaceSshPublicIdentity {
             algorithm: "ssh-ed25519",
             public_key: "ssh-ed25519 test".into(),

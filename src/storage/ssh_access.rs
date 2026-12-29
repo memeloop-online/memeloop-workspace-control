@@ -15,7 +15,12 @@ pub struct SshAccessCandidate {
 
 impl Database {
     pub async fn list_public_ssh_logins(&self) -> Result<Vec<String>, StorageError> {
-        let sql = "SELECT short_id FROM workspaces WHERE installation_id = {install} AND access_mode = 'public' AND state = 'ready' ORDER BY short_id";
+        // Preload NSS names while the workspace starts. AuthorizedKeysCommand
+        // still checks Ready and the offered key on every connection.
+        let sql = "SELECT short_id FROM workspaces WHERE installation_id = {install} \
+                   AND access_mode = 'public' \
+                   AND state IN ('provisioning', 'starting', 'restarting', 'ready') \
+                   ORDER BY short_id";
         match self {
             Self::Sqlite {
                 pool,

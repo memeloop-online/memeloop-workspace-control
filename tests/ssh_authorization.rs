@@ -100,17 +100,6 @@ async fn authorized_keys_command_returns_only_restricted_workspace_target() {
         )
         .await
         .unwrap();
-    database
-        .record_workspace_observation(
-            workspace.id,
-            workspace.generation,
-            WorkspaceObservation::Ready,
-            user.user_id,
-            103,
-        )
-        .await
-        .unwrap()
-        .unwrap();
     let cipher = EnvelopeCipher::from_base64(&STANDARD.encode([9_u8; 32])).unwrap();
     database
         .replace_injection(
@@ -121,7 +110,7 @@ async fn authorized_keys_command_returns_only_restricted_workspace_target() {
             },
             ssh_key("ssh-ed25519 AQIDBA== laptop"),
             user.user_id,
-            104,
+            103,
         )
         .await
         .unwrap();
@@ -149,6 +138,28 @@ async fn authorized_keys_command_returns_only_restricted_workspace_target() {
         "/api/v1/internal/ssh/authorized-key?login=access%2B{}&key_type=ssh-ed25519&key_base64=AQIDBA%3D%3D",
         workspace.short_id
     );
+
+    assert_eq!(
+        database.list_public_ssh_logins().await.unwrap(),
+        vec![format!("access+{}", workspace.short_id)]
+    );
+    let pending = app
+        .clone()
+        .oneshot(internal_request(&uri, INTERNAL_TOKEN))
+        .await
+        .unwrap();
+    assert_eq!(pending.status(), StatusCode::UNAUTHORIZED);
+    database
+        .record_workspace_observation(
+            workspace.id,
+            workspace.generation,
+            WorkspaceObservation::Ready,
+            user.user_id,
+            104,
+        )
+        .await
+        .unwrap()
+        .unwrap();
 
     let response = app
         .clone()
