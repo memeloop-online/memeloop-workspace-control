@@ -110,6 +110,19 @@ jobs:
         run: |
           docker build --tag mwc-ttyd-ci images/ttyd-ssh
           bash tests/ttyd_mtls.sh mwc-ttyd-ci
+      - name: Verify bounded SSH jump draining
+        timeout-minutes: 5
+        run: |
+          shellcheck images/ssh-jump/drain.sh tests/ssh_jump_drain.sh
+          docker build --tag mwc-ssh-jump-ci images/ssh-jump
+          docker build --tag mwc-ssh-jump-test - <<'EOF'
+          FROM mwc-ssh-jump-ci
+          RUN apt-get update && apt-get install -y --no-install-recommends bash openssh-client socat
+          EOF
+          network=$(docker network create --internal --ipv6 mwc-jump-ci)
+          trap 'docker network rm "$network"' EXIT
+          docker run --rm --network "$network" --entrypoint /bin/bash \
+            -v "$PWD/tests/ssh_jump_drain.sh:/test-drain:ro" mwc-ssh-jump-test /test-drain
       - name: Verify storage shrink helper toolchain
         run: |
           docker build --tag mwc-storage-shrink-ci images/storage-shrink
@@ -298,6 +311,22 @@ jobs:
           grep -A1 'name: MWC_SSH_PUBLIC_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1:2222"'
           grep -A1 'name: MWC_INTERNAL_SSH_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1"'
           if grep -q '^kind: TCPRoute' <<<"${rendered_jump}"; then exit 1; fi
+          if grep -q 'mwc-ssh-jump-drain' <<<"${rendered_jump}"; then exit 1; fi
+          jump_drain() {
+            linux-amd64/helm template jump deploy/helm/memeloop-workspace-control \
+              --namespace memeloop-workspace-control \
+              --set installationId=ci-a,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth \
+              --set workspace.ttydImage=tsl0922/ttyd:1.7.7,jumpHost.hostKeySecretName=jump \
+              --show-only templates/jump-host.yaml "$@"
+          }
+          default_drain=$(jump_drain)
+          grep -Fq 'terminationGracePeriodSeconds: 615' <<<"${default_drain}"
+          grep -Fq 'command: ["/usr/local/bin/mwc-ssh-jump-drain", "600"]' <<<"${default_drain}"
+          custom_drain=$(jump_drain --set jumpHost.drainTimeoutSeconds=37)
+          grep -Fq 'terminationGracePeriodSeconds: 52' <<<"${custom_drain}"
+          grep -Fq 'command: ["/usr/local/bin/mwc-ssh-jump-drain", "37"]' <<<"${custom_drain}"
+          without_drain=$(jump_drain --set jumpHost.drainTimeoutSeconds=0)
+          if grep -q 'preStop:' <<<"${without_drain}"; then exit 1; fi
           if grep -q 'pods/exec' <<<"${rendered_public}"; then exit 1; fi
           inspection=$(linux-amd64/helm template public deploy/helm/memeloop-workspace-control \
             --namespace memeloop-workspace-control \
@@ -895,8 +924,10 @@ jobs:
         run: |
           export GH_REPO="$GITHUB_REPOSITORY"
           if ! release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets); then
+            # The tag already exists. Supplying an older target SHA can require
+            # workflow-write access even though the release creates no ref.
             gh release create "$GITHUB_REF_NAME" --draft --verify-tag --generate-notes \
-              --target "$GITHUB_SHA" --title "Memeloop Workspace Control $GITHUB_REF_NAME"
+              --title "Memeloop Workspace Control $GITHUB_REF_NAME"
             release=$(gh release view "$GITHUB_REF_NAME" --json isDraft,assets)
           fi
           for asset in release-assets/*; do

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check one deleted workspace's retained dynamic project. Only --execute reclaims it."""
+"""Check one deleted workspace's retained project. Only --execute reclaims it."""
 import argparse
 from array import array
 import fcntl
@@ -21,8 +21,9 @@ from project import require
 
 
 def check_cluster(a, entry, volume):
-    claim = f"workspace-data-w-{a.workspace.hex[-16:]}-0"
-    name = f"pvc-{a.claim_uid}"
+    home = f"workspace-data-w-{a.workspace.hex[-16:]}-0"
+    claim, name = provision.static_names(a.workspace) if a.static else (home, f"pvc-{a.claim_uid}")
+    claims = {home, claim}
     ns = ["--namespace", a.namespace]
     require(not provision.kube("get", "statefulset", f"w-{a.workspace.hex[-16:]}",
                                *ns, "--ignore-not-found"), "workspace StatefulSet still exists")
@@ -30,13 +31,13 @@ def check_cluster(a, entry, volume):
         meta = pvc["metadata"]
         owner = (meta.get("labels") or {}).get(provision.WORKSPACE_ID_LABEL)
         require(not (meta["namespace"] == a.namespace
-                     and (meta["name"] == claim or owner == str(a.workspace)))
+                     and (meta["name"] in claims or owner == str(a.workspace)))
                 and meta["uid"] != str(a.claim_uid) and pvc["spec"].get("volumeName") != name,
                 "original, replacement or referencing PVC still exists")
     for pod in provision.kube("get", "pods", *ns)["items"]:
         labels = pod["metadata"].get("labels") or {}
         require(labels.get(provision.WORKSPACE_ID_LABEL) != str(a.workspace) and not any(
-            v.get("persistentVolumeClaim", {}).get("claimName") == claim
+            v.get("persistentVolumeClaim", {}).get("claimName") in claims
             for v in pod["spec"].get("volumes", [])), "workspace or consumer Pod still exists")
 
     target = None
@@ -56,7 +57,7 @@ def check_cluster(a, entry, volume):
         require("reclaimPV" in entry, "expected Released PV is missing")
         return None
     kib = entry["limits"][0]
-    require(kib > 0 and kib % 1048576 == 0, "unexpected dynamic project capacity")
+    require(kib > 0 and kib % 1048576 == 0, "unexpected project capacity")
     desired = provision.volume_manifest(
         a.node, name, a.storage_class, provision.capacity_gib(kib // 1048576),
         {"namespace": a.namespace, "name": claim, "uid": str(a.claim_uid)}, str(volume))
@@ -154,7 +155,10 @@ def check_inodes(volume, charged):
 def reclaim(a, slot, entry, ns_uid, mount_fd):
     require(entry.get("claimUID") == str(a.claim_uid) and entry.get("namespaceUID") == ns_uid
             and entry.get("limits") and "pending" not in entry, "wrong or unfinished allocation")
-    require(entry.get("reclaimPV", str(a.pv_uid)) == str(a.pv_uid), "different reclamation UID")
+    if "reclaimPV" in entry:
+        require(entry["reclaimPV"] == str(a.pv_uid), "different reclamation UID")
+        # After PV deletion its name and class are unavailable. Older markers are dynamic.
+        require(entry.get("reclaimStatic", False) is a.static, "different reclamation mode")
     volume, home, temporary = project.volume_paths(slot)
     meta = check_cluster(a, entry, volume)
     users = process_inodes(a.mount, volume)
@@ -177,6 +181,8 @@ def reclaim(a, slot, entry, ns_uid, mount_fd):
         fcntl.flock(mount_fd, fcntl.LOCK_EX)
         require(project.load(slot, os.fstat(mount_fd).st_dev) == entry, "allocation changed")
         entry["reclaimPV"] = str(a.pv_uid)
+        if a.static:
+            entry["reclaimStatic"] = True
         project.save(slot, entry)
         fcntl.flock(mount_fd, fcntl.LOCK_UN)
     if meta:
@@ -207,7 +213,10 @@ def main():
     parser.add_argument("--node", required=True)
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--installation-id", required=True)
-    parser.add_argument("--storage-class", default="mwc-local-project")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--storage-class", default="mwc-local-project")
+    mode.add_argument("--static", action="store_true",
+                      help="expect provision.py's pre-bound classless mwc-project PV/PVC")
     parser.add_argument("--mount", type=Path, required=True)
     parser.add_argument("--filesystem-uuid", type=UUID, required=True)
     parser.add_argument("--range", nargs=2, type=int, required=True)
@@ -217,7 +226,10 @@ def main():
             "expected node root and a reserved project range")
     project.trusted_mount(a.mount)
     provision.check_node(a.node)
-    provision.wffc_class_uid(a.storage_class)
+    if a.static:
+        a.storage_class = ""
+    else:
+        provision.wffc_class_uid(a.storage_class)
     ns = provision.kube("get", "namespace", a.namespace)["metadata"]
     require(ns["labels"].get(provision.OWNER_INSTALLATION_LABEL) == a.installation_id,
             "unexpected installation")

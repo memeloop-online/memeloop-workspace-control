@@ -29,15 +29,16 @@ def request(method, path, expected, body=b"", media="application/octet-stream"):
         return response.headers
 
 
-def seed(suffix, *, omit_blob=False):
-    # Real schema-2 scratch images. Withhold the sixth config to force a
-    # registry rejection, then upload it on the simulated matrix retry.
+def image_config(suffix):
+    return json.dumps({
+        "architecture": "amd64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": []},
+        "config": {"Labels": {"fixture": REPO + suffix}},
+    }).encode()
+
+
+def seed(suffix, config, *, omit_blob=False):
     name = REPO + suffix
     base = f"/v2/{name}"
-    config = json.dumps({
-        "architecture": "amd64", "os": "linux", "rootfs": {"type": "layers", "diff_ids": []},
-        "config": {"Labels": {"fixture": name}},
-    }).encode()
     digest = "sha256:" + hashlib.sha256(config).hexdigest()
     if not omit_blob:
         location = request("POST", base + "/blobs/uploads/", 202)["Location"]
@@ -58,15 +59,8 @@ def seed(suffix, *, omit_blob=False):
     Path(f"parts/control{suffix}.json").write_text(json.dumps(part))
 
 
-def assemble():
-    os.environ.update(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1")
-    Path("parts").mkdir()
-    Path("parts", artifacts.archive_name(TAG)).write_bytes(b"synthetic archive")
-    *first, last = artifacts.SUFFIXES
-    assert len(first) == 5
-    for suffix in first:
-        seed(suffix)
-    seed(last, omit_blob=True)
+def reject_incomplete(last):
+    assert len(list(Path("parts").glob("*.json"))) == 5
     try:
         artifacts.assemble(REPO, SHA, TAG)
     except RuntimeError as error:
@@ -74,9 +68,43 @@ def assemble():
     else:
         raise AssertionError("incomplete candidate accepted")
     assert not artifacts.ASSETS.exists()
+
+
+def build_sixth_config(last):
+    # Export only the scratch filesystem. Its config feeds both registry attempts.
+    context = Path("context")
+    context.mkdir()
+    (context / "Dockerfile").write_text("FROM scratch\nCOPY fixture.json /config.json\n")
+    build = ["docker", "buildx", "build", "--network=none", "--progress=plain",
+             "--output=type=local,dest=built", str(context)]
+    result = subprocess.run(build, capture_output=True, text=True)
+    output = Path("built/config.json")
+    assert result.returncode != 0 and any(
+        "fixture.json" in line and "not found" in line for line in result.stderr.splitlines()
+    ), result.stderr
+    assert not output.exists()
+    reject_incomplete(last)
+    print("5/6 images: BuildKit COPY failed on missing fixture.json; no candidate")
+
+    (context / "fixture.json").write_bytes(image_config(last))
+    subprocess.run(build, check=True)
+    return output.read_bytes()
+
+
+def assemble():
+    os.environ.update(GITHUB_RUN_ID="42", GITHUB_RUN_ATTEMPT="1")
+    Path("parts").mkdir()
+    Path("parts", artifacts.archive_name(TAG)).write_bytes(b"synthetic archive")
+    *first, last = artifacts.SUFFIXES
+    assert len(first) == 5
+    for suffix in first:
+        seed(suffix, image_config(suffix))
+    config = build_sixth_config(last)
+    seed(last, config, omit_blob=True)
+    reject_incomplete(last)
     print("5/6 images: registry rejected missing config; no candidate")
 
-    seed(last)
+    seed(last, config)
     os.environ["GITHUB_RUN_ATTEMPT"] = "2"
     artifacts.assemble(REPO, SHA, TAG)
     candidate = json.loads((artifacts.ASSETS / "manifest.json").read_text())

@@ -24,6 +24,11 @@ impl KubernetesCoordinator {
         operation: &StorageShrinkOperation,
     ) -> Result<bool, MoveError> {
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
+        if operation.request.local_project().is_some()
+            && Self::project_probe_helpers_only(operation)?
+        {
+            return self.failed_project_probe(workspace, operation, &pods).await;
+        }
         for volume in DeltaVolume::ALL {
             for side in [Side::Import, Side::Export] {
                 let name = volume.resource_name(operation, side);
@@ -39,6 +44,34 @@ impl KubernetesCoordinator {
             }
         }
         Ok(false)
+    }
+
+    async fn failed_project_probe(
+        &self,
+        workspace: &Workspace,
+        operation: &StorageShrinkOperation,
+        pods: &Api<Pod>,
+    ) -> Result<bool, MoveError> {
+        if operation.phase != crate::storage::StorageShrinkPhase::Queued
+            || operation.project_idmap_max.is_some()
+        {
+            return Ok(false);
+        }
+        // Reset removes the pair. A failed sibling cannot authorize replacing a stale pin.
+        let mut failed = false;
+        for (name, uid) in &operation.helper_pod_uids {
+            let Some(pod) = pods.get_opt(name).await.map_err(MoveError::Observe)? else {
+                return Ok(false);
+            };
+            if pod.metadata.uid.as_ref() != Some(uid)
+                || pod.labels().get(OPERATION_LABEL) != Some(&operation.id.to_string())
+            {
+                return Ok(false);
+            }
+            self.shrink_owned(&pod.metadata, workspace)?;
+            failed |= move_pod_failed(&pod)?;
+        }
+        Ok(failed)
     }
 
     pub(crate) async fn advance_move_delta(

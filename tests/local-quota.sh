@@ -766,6 +766,7 @@ target=$(bind_wffc "$uid")
 wait_supply_log '*' "$target"
 
 pv_uid=$(jq -er .pv_uid <<<"$target")
+reclaim_pv=$(jq -er .pv_name <<<"$target")
 reclaim_script=(scripts/local-project/reclaim.py)
 reclaim() {
   sudo env KUBECONFIG="$KUBECONFIG" python3 -I "${reclaim_script[@]}" \
@@ -773,14 +774,17 @@ reclaim() {
     --mount "$project_mount" --filesystem-uuid "$fs_uuid" --range 20000 29999 \
     --deleted-workspace "$workspace" --claim-uid "$uid" --pv-uid "$pv_uid" "$@"
 }
-refuse_reclaim() {
+expect_reclaim_failure() {
   if reclaim --execute "$@"; then
     echo "Unexpectedly reclaimed an unsafe target" >&2
     exit 1
   fi
+}
+refuse_reclaim() {
+  expect_reclaim_failure "$@"
   test "$before" = "$(sudo jq -c . "$slot/record")"
   test "$(sudo cat "$slot/volume/home/probe")" = retained
-  test "$(kubectl get pv "pvc-$uid" -o jsonpath='{.metadata.uid}')" = "$pv_uid"
+  test "$(kubectl get pv "$reclaim_pv" -o jsonpath='{.metadata.uid}')" = "$pv_uid"
 }
 refuse_open_file() {
   local -a reclaim_script=(-c '
@@ -818,6 +822,7 @@ refuse_reclaim
 kubectl delete sts "$supply_sts" --cascade=foreground --wait --timeout=60s
 refuse_reclaim  # The replacement PVC is still present.
 kubectl delete pvc "$claim" --wait --timeout=60s
+refuse_reclaim --static
 refuse_reclaim --pv-uid "$(uuidgen)"
 refuse_reclaim --claim-uid "$(uuidgen)"
 refuse_reclaim --deleted-workspace "$(uuidgen)"
@@ -918,6 +923,7 @@ if reclaim --execute; then
 fi
 test -z "$(kubectl get pv "pvc-$uid" --ignore-not-found -o name)"
 sudo chattr -i "$slot/volume/temporary/probe"
+expect_reclaim_failure --static
 # On retry there is no PV. Intervene after the first walk or during the final cluster check.
 (
   for file in probe late replace cluster; do
@@ -988,6 +994,39 @@ if provision "$fs_uuid"; then
   exit 1
 fi
 workspace=$(uuidgen)
-provision "$fs_uuid" | jq -e --arg old "$slot/volume" '.path != $old'
+target=$(provision "$fs_uuid")
+jq -e --arg old "$slot/volume" '.path != $old' <<<"$target"
 sudo jq -e --argjson old "$number" '.project != $old' "$project_mount/.mwc-projects/$workspace/record"
 echo "Explicit release removed only the selected dynamic volume and reserved its project ID"
+
+slot=$project_mount/.mwc-projects/$workspace
+uid=$(jq -er .claim_uid <<<"$target")
+pv_uid=$(jq -er .pv_uid <<<"$target")
+reclaim_pv=mwc-project-pv-$workspace
+before=$(sudo jq -c . "$slot/record")
+echo retained | sudo tee "$slot/volume/home/probe"
+refuse_reclaim --static
+kubectl delete pvc "mwc-project-$workspace" --wait --timeout=60s
+kubectl wait --for=jsonpath='{.status.phase}'=Released "pv/$reclaim_pv" --timeout=60s
+refuse_reclaim
+refuse_reclaim --static --storage-class mwc-local-project
+refuse_reclaim --static --claim-uid "$(uuidgen)"
+refuse_reclaim --static --pv-uid "$(uuidgen)"
+reclaim --static | jq -e '.result == "checked"'
+test "$before" = "$(sudo jq -c . "$slot/record")"
+
+# Interrupt after PV deletion. Neither a different UID nor a dynamic retry may finish it.
+sudo chattr +i "$slot/volume/home/probe"
+expect_reclaim_failure --static
+sudo chattr -i "$slot/volume/home/probe"
+test -z "$(kubectl get pv "$reclaim_pv" --ignore-not-found -o name)"
+sudo jq -e --arg id "$pv_uid" --argjson old "$before" \
+  '. == ($old + {reclaimPV:$id,reclaimStatic:true})' "$slot/record"
+expect_reclaim_failure --static --pv-uid "$(uuidgen)"
+expect_reclaim_failure
+test "$(sudo cat "$slot/volume/home/probe")" = retained
+reclaim --static --execute | jq -e '.result == "reclaimed"'
+reclaim --static --execute | jq -e '.result == "reclaimed"'
+sudo test ! -e "$slot/volume"
+test "$(sudo cat "$path/home/probe")" = home
+echo "Static release resumed only with the original identity and preserved the neighbor"

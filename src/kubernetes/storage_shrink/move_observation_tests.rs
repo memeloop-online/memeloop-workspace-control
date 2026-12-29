@@ -286,6 +286,66 @@ async fn reclaim_accepts_completed_growth_only_on_the_verified_destination() {
 }
 
 #[tokio::test]
+async fn project_probe_retry_requires_a_failed_pod_and_the_original_pair() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let coordinator = mock_coordinator(listener.local_addr().unwrap());
+    let workspace = super::super::super::tests::workspace();
+    let mut op = online_project_operation();
+    op.workspace_id = workspace.id;
+    op.project_idmap_max = None;
+    let source = project_ids::probe_name(&op, false);
+    let target = project_ids::probe_name(&op, true);
+    let mut labels = coordinator.builder.labels(workspace.id);
+    labels.insert(OPERATION_LABEL.into(), op.id.to_string());
+    let mut pods = BTreeMap::new();
+    for (name, phase) in [(&source, "Succeeded"), (&target, "Failed")] {
+        let uid = format!("uid-{name}");
+        pods.insert(
+            name.clone(),
+            json!({
+                "metadata": {"name": name, "uid": uid, "namespace": workspace.runtime.namespace(),
+                             "labels": labels, "resourceVersion": "7"},
+                "status": {"phase": phase}
+            }),
+        );
+        op.helper_pod_uids.insert(name.clone(), uid);
+    }
+    let pods = Arc::new(Mutex::new(pods));
+    let live = pods.clone();
+    let router = Router::new().fallback(move |method: Method, uri: Uri| {
+        assert_eq!(method, Method::GET);
+        let name = uri.path().rsplit('/').next().unwrap();
+        let pod = live.lock().unwrap()[name].clone();
+        async move { Json(pod) }
+    });
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let failed = async |op: &StorageShrinkOperation| {
+        coordinator
+            .failed_delta_helper(&workspace, op)
+            .await
+            .unwrap()
+    };
+    assert!(failed(&op).await);
+    for name in [&target, &source] {
+        let mut stale = op.clone();
+        stale
+            .helper_pod_uids
+            .insert(name.clone(), "replaced".into());
+        assert!(!failed(&stale).await);
+    }
+    let mut completed = op.clone();
+    completed.project_idmap_max = Some(65535);
+    assert!(!failed(&completed).await);
+    for phase in ["Pending", "Running", "Succeeded"] {
+        pods.lock().unwrap().get_mut(&target).unwrap()["status"]["phase"] = json!(phase);
+        assert!(!failed(&op).await);
+    }
+    pods.lock().unwrap().get_mut(&source).unwrap()["status"]["phase"] = json!("Failed");
+    assert!(failed(&op).await);
+    server.abort();
+}
+
+#[tokio::test]
 async fn project_seed_recovers_only_the_exact_importer_after_create_before_save() {
     use super::super::super::move_manifests::{DeltaVolume, delta_move_pod, delta_move_policy};
 
