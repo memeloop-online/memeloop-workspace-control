@@ -15,10 +15,13 @@ export function WorkspaceMoveProgress({ move, ready, sourceReady, expandable }: 
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
   const paused = move.paused === true;
+  const pauseLabel = move.phase === "rolling_back" ? "workspaceRollbackPaused" : "workspaceMovePaused";
   const status = <Badge
     appearance="tint"
     color={paused || move.phase === "failed" ? "danger" : move.phase === "completed" ? "success" : "informative"}
-  >{t(paused ? "workspaceMovePaused" : workspaceMovePhaseLabelKey(move))}</Badge>;
+  >{t(paused ? pauseLabel : workspaceMovePhaseLabelKey(move))}
+    {paused && expandable && <> · {t("editParameters")} → {t("workspaceStorageSettings")}</>}
+  </Badge>;
   const destination = t("workspaceMoveToNode", { node: move.target_node });
   const progress = move.progress;
   const segments = progress

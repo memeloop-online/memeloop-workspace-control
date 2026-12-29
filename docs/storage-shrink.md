@@ -185,6 +185,16 @@ Before switching, an explicit rollback (`rollback:true`) abandons the move
 and restores the original workspace state. After switching, resume on the
 destination to preserve new writes.
 
+In **Edit workspace → Storage**, a paused cleanup or rollback offers
+**Continue recovery**. This resumes the interrupted step. API clients should
+read `paused` from `GET /api/v1/workspaces/{workspace_id}/storage-shrink`:
+an error can remain visible while recovery is running. When `paused` and
+`recovery_only` are both true, send the same recovery request with
+`rollback: false`, even for an interrupted in-place shrink. A completed
+manual return leaves the move marked `failed`; check that it is no longer
+paused, `switched` is false, and the original workspace is back in its
+previous state (Ready or stopped).
+
 For a local project move, a failed ownership probe can use the queued phase's
 one automatic helper reset. If the move pauses, correct the cause before
 continuing. The worker can then replace the failed probes on the same target

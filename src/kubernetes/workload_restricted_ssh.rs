@@ -1,8 +1,8 @@
 use std::collections::BTreeMap;
 
 use k8s_openapi::api::core::v1::{
-    Capabilities, Container, ContainerPort, PodSecurityContext, PodSpec, SeccompProfile,
-    SecurityContext, Volume,
+    Capabilities, Container, ContainerPort, PodSecurityContext, PodSpec, ResourceRequirements,
+    SeccompProfile, SecurityContext, Volume,
 };
 
 use crate::templates::RESTRICTED_SSH_UID;
@@ -10,7 +10,7 @@ use crate::templates::RESTRICTED_SSH_UID;
 use super::{
     super::{
         bootstrap_refresh::RESTRICTED_SSH,
-        workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod, codex_daemon_mount},
+        workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod, codex_daemon_mount, quantities},
     },
     bounded_empty_dir, mount,
 };
@@ -96,7 +96,6 @@ pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) 
             false,
         ));
     }
-    let gateway_resources = init.resources.clone();
     spec.init_containers = Some(vec![init]);
 
     spec.containers.push(Container {
@@ -112,7 +111,16 @@ pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) 
             ..ContainerPort::default()
         }]),
         readiness_probe,
-        resources: gateway_resources,
+        resources: Some(ResourceRequirements {
+            requests: Some(quantities(
+                format!("{}m", pod.cpu_request_millis(10)),
+                "16Mi",
+                None,
+            )),
+            // Allow a CPU burst for both SSH handshakes: incoming and backend.
+            limits: Some(quantities("500m", "64Mi", None)),
+            ..ResourceRequirements::default()
+        }),
         volume_mounts: Some(vec![
             mount("ssh-identity", "/etc/ssh/platform", true),
             mount("workspace-config", "/etc/workspace-platform", true),

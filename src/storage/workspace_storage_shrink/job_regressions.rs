@@ -173,10 +173,12 @@ fn assert_pause_status(op: &StorageShrinkOperation, paused: bool) {
     for operator in [true, false] {
         let status = serde_json::to_value(op.clone().status_for_storage_reader(operator)).unwrap();
         assert_eq!(status["paused"], paused);
+        assert_eq!(status["recovery_only"].as_bool(), paused.then_some(true));
         assert!(status.get("recovery_paused").is_none());
         assert!(status.get("reset_delta").is_none());
     }
     let public = serde_json::to_value(op.clone().public_status()).unwrap();
+    assert!(public.get("recovery_only").is_none());
     assert!(public.get("recovery_paused").is_none());
 }
 
