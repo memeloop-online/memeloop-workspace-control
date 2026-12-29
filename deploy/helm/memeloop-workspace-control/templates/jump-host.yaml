@@ -1,4 +1,8 @@
 {{- if .Values.jumpHost.enabled }}
+{{- $drain := .Values.jumpHost.drainTimeoutSeconds | toString }}
+{{- if not (regexMatch "^(0|[1-9][0-9]*)$" $drain) }}
+{{- fail "jumpHost.drainTimeoutSeconds must be a non-negative whole number of seconds" }}
+{{- end }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -7,6 +11,11 @@ metadata:
     {{- include "mwc.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.jumpHost.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: mwc-ssh-jump
@@ -19,6 +28,9 @@ spec:
         workspace.memeloop.dev/owner-installation: {{ .Values.installationId | quote }}
     spec:
       automountServiceAccountToken: false
+      {{- if ne $drain "0" }}
+      terminationGracePeriodSeconds: {{ add $drain 15 }}
+      {{- end }}
       dnsConfig:
         options:
           - name: ndots
@@ -41,6 +53,12 @@ spec:
         - name: openssh
           image: {{ include "mwc.jumpHostImage" . | quote }}
           imagePullPolicy: {{ .Values.jumpHost.image.pullPolicy }}
+          {{- if ne $drain "0" }}
+          lifecycle:
+            preStop:
+              exec:
+                command: ["/usr/local/bin/mwc-ssh-jump-drain", {{ $drain | quote }}]
+          {{- end }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

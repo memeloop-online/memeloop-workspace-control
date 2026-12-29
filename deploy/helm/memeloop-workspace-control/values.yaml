@@ -159,6 +159,8 @@ higress:
 jumpHost:
   enabled: true
   replicas: 2
+  # Maximum time for existing SSH connections to finish on Pod deletion. Zero disables draining.
+  drainTimeoutSeconds: 600
   image:
     repository: memeloop-workspace-control-ssh-jump
     tag: latest

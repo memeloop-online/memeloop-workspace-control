@@ -37,6 +37,27 @@ while clients switch by retaining `workspace.internalSshHost`.
 Inject additional public keys into the workspace with `ssh_public_key`
 injection items (see [Credentials and files](./credentials-and-files.md)).
 
+### SSH during jump host upgrades
+
+During a normal rolling replacement, new connections go to ready jump Pods.
+An old Pod waits up to 10 minutes for established SSH connections to close.
+This includes up to five seconds for routing updates, even when idle. Operators
+can set `jumpHost.drainTimeoutSeconds` in Helm to a whole number of seconds
+or `0` to disable draining. Reserve capacity for the new replicas and any
+terminating Pods still draining. The one-Pod surge limit does not count
+terminating Pods.
+
+Use a compatible chart and jump image together: the image must include
+`/usr/local/bin/mwc-ssh-jump-drain` for the chart's shutdown hook. Keep the
+timeout at `0` with older images, as in `values.example.yaml`, including
+when rolling back just the image.
+
+Connections cannot move between Pods. Reconnect if the deadline expires,
+a gateway closes the connection, or a Pod is forcibly stopped. For long
+tasks, use a persistent session such as `tmux` inside the workspace.
+The first upgrade can still disconnect users: only Pods already running
+the drain-enabled chart and image can wait during their own termination.
+
 ## Web terminal
 
 The console shows the browser terminal when the deployment has a Web Shell

@@ -14,6 +14,7 @@ RUN apt-get update \
 COPY sshd_config /etc/ssh/sshd_config
 COPY mwc-authorized-keys /usr/local/bin/mwc-authorized-keys
 COPY entrypoint.sh /usr/local/bin/mwc-ssh-jump-entrypoint
+COPY --chmod=0755 drain.sh /usr/local/bin/mwc-ssh-jump-drain
 
 RUN chmod 0755 /usr/local/bin/mwc-authorized-keys /usr/local/bin/mwc-ssh-jump-entrypoint \
     && chmod 0644 /etc/ssh/sshd_config
