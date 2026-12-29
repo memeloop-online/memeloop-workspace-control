@@ -69,6 +69,10 @@ def capacity_gib(size):
     return {"storage": f"{size}{suffix}"}
 
 
+def static_names(workspace):
+    return f"mwc-project-{workspace}", f"mwc-project-pv-{workspace}"
+
+
 def volume_manifest(node, name, storage_class, capacity, claim_ref, path):
     selector = {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
     return {
@@ -166,11 +170,12 @@ def main():
     namespace_obj = kube("get", "namespace", a.namespace)
     namespace_uid = namespace_obj["metadata"]["uid"]
     ownership = workspace_labels(a.namespace, namespace_obj, a.workspace, a.installation_id)
-    claim = a.existing_claim if existing else f"mwc-project-{a.workspace}"
-    volume = f"pvc-{a.claim_uid}" if existing else f"mwc-project-pv-{a.workspace}"
     if existing:
+        claim, volume = a.existing_claim, f"pvc-{a.claim_uid}"
         class_uid = wffc_class_uid(a.storage_class)
         ownership[STORAGE_ROLE_LABEL] = "home"
+    else:
+        claim, volume = static_names(a.workspace)
     ns = ["--namespace", a.namespace]
 
     def read_pair():

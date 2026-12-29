@@ -175,3 +175,36 @@ sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}" --execute
 确认块和 inode 用量都为零后清除限额。保留 `record` 永久占用原项目号；不要手工删除记录。
 中断时排除报错原因，按**相同参数**重试。未写回收标记的记录缺少 PV 时拒绝执行；
 已经完成的重复执行仍返回 `reclaimed`。
+
+## Retire a static project after permanent workspace deletion
+
+Use `--static` only for a classless pair created by `provision.py`. Without it,
+reclaim expects a dynamic WFFC volume. Never use either mode for a stopped
+workspace, a move, or data that may still need recovery.
+
+1. Save the workspace UUID and the original `claim_uid` and `pv_uid` from
+   provisioning. Confirm permanent deletion in MWC yourself; the command does
+   not query MWC. Wait for the StatefulSet and consumers to disappear. If the
+   claim remains, verify its UID and arrange its separately approved deletion.
+   Leave `mwc-project-pv-<workspace UUID>` intact, `Released` and `Retain`,
+   referencing `mwc-project-<workspace UUID>` in the original namespace.
+2. Use the same exclusive host access, root-managed scripts and administrator
+   kubeconfig as above. Static mode needs no StorageClass lookup. The namespace
+   must retain its installation owner and recorded UID. Keep the original
+   mount, filesystem UUID, project range and allocation record.
+
+```bash
+args=(--static --node "$NODE" --namespace "$NAMESPACE" --installation-id "$INSTALLATION_ID"
+      --mount "$MOUNT" --filesystem-uuid "$FS_UUID" --range "$FIRST_ID" "$LAST_ID"
+      --deleted-workspace "$WORKSPACE_UUID" --claim-uid "$PVC_UID" --pv-uid "$PV_UID")
+sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}"
+# Only after reviewing the checked result and confirming irreversible data loss:
+sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}" --execute
+```
+
+Execution records `reclaimPV` and `reclaimStatic` before deleting the PV
+with UID and resource-version preconditions. If interrupted, resolve the error
+and repeat both steps with identical arguments. A missing PV without the
+matching marker is not recoverable this way. The shared checks still guard
+volume removal and quota clearing. Keep the record permanently; the project
+number stays reserved.
