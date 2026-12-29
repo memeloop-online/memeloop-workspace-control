@@ -143,6 +143,9 @@ sudo test -f "$pv/temporary/keep"
 test "$(sudo stat -c '%u:%g:%a' "$pv")" = 0:0:755
 sudo lsattr -pd "$pv/temporary" | awk '$1 != 0 || $2 ~ /P/ {exit 1}'
 sudo unlink "$pv/temporary/keep"
+sudo chown 0:1000 "$pv/home"
+reject project apply "$a" 8192 16
+sudo chown 1000:1000 "$pv/home"
 
 # Two retries for one unfinished allocation race two creates for its neighbor.
 pids=()
@@ -223,7 +226,11 @@ tenant "$a" '
   grep -qi "quota exceeded" <<<"$err"
 '
 tenant "$b" 'echo neighbor > temporary/check'
+# A migrated Home can inherit the source root's metadata on the original inode.
+sudo chown 0:1000 "$pv/home"
+sudo chmod 2777 "$pv/home"
 project verify "$a" 8192 16
+project apply "$a" 8192 16
 pending '.pending = [16384, 32]'
 sudo setquota -P 20002 0 16384 0 32 "$mount"
 reject project verify "$a" 16384 32
@@ -233,6 +240,7 @@ project apply "$a" 16384 32
 wait "$retry"
 project apply "$a" 24576 48
 project verify "$a" 24576 48
+test "$(sudo stat -c '%i:%u:%g:%a' "$pv/home")" = "$home_inode:0:1000:2777"
 # shellcheck disable=SC2016 # Expand in the tenant shell.
 tenant "$a" '
   test "$(stat -c %s home/data)" = 5242880
@@ -245,6 +253,9 @@ sudo chattr -P "$pv/home"
 reject project apply "$a" 32768 64
 sudo chattr +P "$pv/home"
 sudo mv "$pv/home" "$pv/saved"
+sudo mkdir "$pv/home"
+reject project apply "$a" 32768 64
+sudo rmdir "$pv/home"
 sudo ln -s "$mount/foreign" "$pv/home"
 reject project apply "$a" 32768 64
 sudo unlink "$pv/home"
