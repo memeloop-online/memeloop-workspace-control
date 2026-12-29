@@ -36,6 +36,8 @@ higress:
   extAuthPluginUrl: oci://higress-registry.cn-hangzhou.cr.aliyuncs.com/plugins/ext-auth@sha256:7179a769128a6db8612242ae4ccc1486d0cf48eacacbf56445c85915d7c9c2bf
 
 jumpHost:
+  # This pinned image predates the drain helper. Upgrade the image before enabling it.
+  drainTimeoutSeconds: 0
   image:
     repository: ghcr.io/memeloop-online/memeloop-workspace-control-ssh-jump
     tag: latest
