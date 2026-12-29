@@ -962,6 +962,55 @@ async fn shared_source_moves_only_home_and_requires_one_exact_source_identity() 
 }
 
 #[tokio::test]
+async fn resume_failed_project_probe_keeps_the_seed_and_allows_fresh_probe_pins() {
+    let (db, ws, mut op) = project_move_fixture(Some(0), true).await;
+    let name = format!("move-{}-ids-target", op.id.simple());
+    op.move_seeds
+        .insert("home".into(), binding("home-clone", op.original_home_gib));
+    op.helper_pod_uids.insert(name.clone(), "failed".into());
+    db.save_storage_shrink(&op, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    complete_fixture_jobs(&db, 10).await;
+    db.pause_storage_move(&op, "probe failed".into(), false, 11)
+        .await
+        .unwrap();
+    let mut retry = db
+        .recover_storage_move(ws.id, op.id, op.actor_user_id, MOVE_ACCESS, false, 12)
+        .await
+        .unwrap();
+    assert!(!retry.move_paused());
+    assert_eq!(retry.helper_pod_uids, op.helper_pod_uids);
+    let job = db
+        .claim_job("retry", 12, std::time::Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(job.payload, serde_json::json!({"operation_id": op.id}));
+
+    // Mirror the two durable saves: cleanup observed, then replacement pinned.
+    retry.helper_pod_uids.clear();
+    db.save_storage_shrink(&retry, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    retry.helper_pod_uids.insert(name.clone(), "fresh".into());
+    db.save_storage_shrink(&retry, ShrinkWorkspaceUpdate::None)
+        .await
+        .unwrap();
+    let saved = db.latest_storage_shrink(ws.id).await.unwrap().unwrap();
+    assert_eq!(saved.id, op.id);
+    assert_eq!(saved.helper_pod_uids[&name], "fresh");
+    assert_eq!(saved.move_seeds, op.move_seeds);
+    assert_eq!(saved.home.source, op.home.source);
+    assert_eq!(saved.home.destination, op.home.destination);
+    assert_eq!(saved.phase, StorageShrinkPhase::Queued);
+    assert_eq!(
+        db.get_workspace(ws.id).await.unwrap().state,
+        WorkspaceState::Ready
+    );
+}
+
+#[tokio::test]
 async fn online_project_stop_requires_both_recorded_clones_and_completed_seed() {
     let (database, workspace, mut queued) = project_move_fixture(None, true).await;
     let ready = database.get_workspace(workspace.id).await.unwrap();
