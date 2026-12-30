@@ -675,6 +675,71 @@ async fn authenticated_workspace_api_enforces_rbac_and_exact_idempotent_replay()
 }
 
 #[tokio::test]
+async fn workspace_actions_wake_one_worker_only_for_new_jobs() {
+    use futures::FutureExt;
+    use tokio::sync::Notify;
+
+    let db = Database::connect("sqlite::memory:", "api-test".parse().unwrap())
+        .await
+        .unwrap();
+    let (mut state, admin) = test_state(db.clone(), "sqlite::memory:").await;
+    let payload = creation_capacity::scope_payload(&db, admin, "wake-worker", 1).await;
+    let workspace = db
+        .create_workspace(serde_json::from_value(payload).unwrap(), true, admin, 3)
+        .await
+        .unwrap();
+    let wakeup = Arc::new(Notify::new());
+    state.set_job_wakeup(wakeup.clone());
+    let app = router(Arc::new(state));
+    let post = |action: &str, key: &str| {
+        app.clone().oneshot(request(
+            Method::POST,
+            &format!("/api/v1/workspaces/{}/actions/{action}", workspace.id),
+            Some(ADMIN_TOKEN),
+            Some(key),
+            None,
+        ))
+    };
+
+    let notified = wakeup.notified();
+    let rejected = post("start", "invalid-start").await.unwrap();
+    assert_eq!(rejected.status(), StatusCode::CONFLICT);
+    assert!(notified.now_or_never().is_none());
+
+    for action in ["stop", "start", "restart", "delete"] {
+        // The second POST replays the same idempotency key without enqueueing a job.
+        for expected_wakes in [1, 0] {
+            let first = wakeup.notified();
+            let second = wakeup.notified();
+            tokio::pin!(first, second);
+            first.as_mut().enable();
+            second.as_mut().enable();
+            let response = post(action, action).await.unwrap();
+            assert_eq!(response.status(), StatusCode::ACCEPTED, "{action}");
+            assert_eq!(
+                usize::from(first.now_or_never().is_some())
+                    + usize::from(second.now_or_never().is_some()),
+                expected_wakes,
+                "{action}"
+            );
+        }
+        if action == "stop" {
+            let stopping = db.get_workspace(workspace.id).await.unwrap();
+            db.record_workspace_observation(
+                stopping.id,
+                stopping.generation,
+                WorkspaceObservation::Stopped,
+                admin,
+                stopping.updated_at,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        }
+    }
+}
+
+#[tokio::test]
 async fn template_put_preserves_implicit_scratch_and_checks_the_original_yaml() {
     let (app, db, admin) = test_app().await;
     let payload = creation_capacity::scope_payload(&db, admin, "implicit", 1).await;

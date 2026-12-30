@@ -106,10 +106,7 @@ pub(super) async fn create_admitted_workspace(
             now,
         })
         .await?;
-    if let Some(wakeup) = &state.job_wakeup {
-        // The job is committed. Wake one idle worker and keep polling as a fallback.
-        wakeup.notify_one();
-    }
+    state.wake_job_worker();
     Ok(workspace)
 }
 

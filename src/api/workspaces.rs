@@ -440,6 +440,7 @@ pub(super) async fn action(
             return Err(error.into());
         }
     };
+    state.wake_job_worker();
     let expose_connection = actor.allows(Permission::ConnectWorkspace, workspace.organization_id);
     complete_workspace_response(
         &state,
