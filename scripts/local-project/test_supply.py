@@ -1,10 +1,12 @@
 """Offline tests: mock both kubectl and the one-shot provisioning command."""
 from copy import deepcopy
+import json
 from pathlib import Path
 import subprocess
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
 import reclaim
@@ -70,6 +72,33 @@ class SupplyTest(unittest.TestCase):
             {"name": "workspace-data", "persistentVolumeClaim": {"claimName": claim}}]
         self.objects = {"pvc": {"items": [self.pvc]}, "namespace": {"metadata": {"labels": base}},
                         "pods": {"items": [self.pod]}, "statefulset": self.sts}
+        self.objects["pvc"]["metadata"] = {"resourceVersion": "123"}
+
+    def test_idle_scan_watches_from_same_snapshot_and_wakes_on_node_selection(self):
+        self.objects["pvc"]["items"] = []
+        with patch.object(subprocess, "check_output", return_value=json.dumps(self.objects["pvc"])) as get, \
+                patch.object(subprocess, "Popen") as popen, patch.object(supply.time, "sleep") as sleep:
+            watch = popen.return_value.__enter__.return_value
+            watch.stdout.readline.return_value = b'{"type":"MODIFIED"}\n'
+            supply.wait_for_claim(self.env, *supply.scan(self.args, self.env))
+            self.assertEqual(get.call_args.args[0][-2], "--raw")
+            url = urlsplit(popen.call_args.args[0][-1])
+            self.assertEqual(url.path, "/api/v1/namespaces/mwc/persistentvolumeclaims")
+            query = parse_qs(url.query)
+            self.assertEqual(query["resourceVersion"], ["123"])
+            snapshot = urlsplit(get.call_args.args[0][-1])
+            self.assertEqual(snapshot.path, url.path)
+            self.assertEqual(query["labelSelector"], parse_qs(snapshot.query)["labelSelector"])
+            self.assertIs(popen.call_args.kwargs["env"], self.env)
+            watch.terminate.assert_called_once()
+            sleep.assert_not_called()
+
+    def test_failed_watch_keeps_poll_interval(self):
+        with patch.object(subprocess, "Popen") as popen, patch.object(supply.time, "sleep") as sleep, \
+                patch.object(supply.time, "monotonic", side_effect=[10, 12]):
+            popen.return_value.__enter__.return_value.stdout.readline.return_value = b''
+            supply.wait_for_claim(self.env, "/claims?labelSelector=home", "123")
+            sleep.assert_called_once_with(13)
 
     def scan(self, failure=None):
         def get(env, verb, kind, *args):
@@ -77,7 +106,8 @@ class SupplyTest(unittest.TestCase):
             self.assertEqual(verb, "get")
             return self.objects[kind]
 
-        with patch.object(supply, "kube", get), patch.object(subprocess, "run") as run:
+        with patch.object(supply, "kube", get), patch.object(subprocess, "run") as run, \
+                patch.object(subprocess, "check_output", return_value=json.dumps(self.objects["pvc"])):
             run.side_effect = failure
             supply.scan(self.args, self.env)
             return run
