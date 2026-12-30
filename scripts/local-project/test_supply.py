@@ -1,14 +1,17 @@
 """Offline tests: mock both kubectl and the one-shot provisioning command."""
 from copy import deepcopy
+from io import StringIO
 import json
 from pathlib import Path
 import subprocess
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+import provision
 import reclaim
 import supply
 
@@ -131,6 +134,75 @@ class SupplyTest(unittest.TestCase):
         self.assertEqual(self.scan().call_args, failed.call_args)
         self.sts["metadata"]["uid"] = "replacement"
         self.scan().assert_not_called()
+
+    def test_provision_parallel_reads_and_fresh_binding_checks(self):
+        meta = self.pvc["metadata"]
+        args = ["provision.py", "--node", "worker", "--namespace", "mwc",
+                "--mount", self.args.mount, "--filesystem-uuid", self.args.filesystem_uuid,
+                "--range", "20000", "29999", "--workspace", meta["labels"][supply.WORKSPACE],
+                "--gib", "30", "--inodes", "1966080", "--tenant-userns", "--installation-id", "dev",
+                "--existing-claim", meta["name"], "--claim-uid", meta["uid"], "--storage-class", "local"]
+        self.pvc["spec"].update(accessModes=["ReadWriteOnce"], volumeMode="Filesystem",
+                                resources={"requests": {"storage": "30Gi"}})
+        self.objects["namespace"]["metadata"]["uid"] = str(UUID(int=1))
+        storage = {"metadata": {"uid": "original"}, "provisioner": provision.PROVISIONER,
+                   "volumeBindingMode": "WaitForFirstConsumer", "reclaimPolicy": "Retain"}
+        node = {"metadata": {"labels": {"kubernetes.io/hostname": "worker"}},
+                "status": {"addresses": [{"type": "InternalIP", "address": "10.1.1.1"}]}}
+        initial = dict(self.objects, node=node, storageclass=storage, pvc=self.pvc, pv=None)
+
+        def output(cmd, **kwargs):
+            nonlocal phase
+            if cmd[0] == "hostname":
+                return "10.1.1.1"
+            self.assertEqual((phase, cmd[3]), (0, "allocate"))
+            phase = 1
+            return json.dumps({"relativePath": "slot/volume"})
+
+        def kube(verb, kind, *rest, manifest=None):
+            nonlocal phase
+            if verb == "get":
+                # All reads in this phase must overlap, independent of scheduling order.
+                snapshot = snapshots[phase]
+                barriers[phase].wait(timeout=5)
+                return snapshot[kind]
+            self.assertEqual((verb, phase, change), ("create", 1, None))
+            phase = 2
+            pv = deepcopy(manifest)
+            pv["metadata"]["uid"] = "bound-pv"
+            pv["status"] = {"phase": "Bound"}
+            pvc = deepcopy(self.pvc)
+            pvc["spec"]["volumeName"] = pv["metadata"]["name"]
+            pvc["status"] = {"phase": "Bound", "capacity": {"storage": "30Gi"}}
+            snapshots.append({"pvc": pvc, "pv": pv})
+            return pv
+
+        for change, error in ((None, None), ("class", "StorageClass replaced"),
+                              ("claim", "missing or replaced"), ("node", "not scheduled")):
+            phase = 0
+            barriers = [Barrier(n) for n in (6, 3, 2)]
+            fresh = deepcopy({"storageclass": storage, "pvc": self.pvc, "pv": None})
+            if change == "class":
+                fresh["storageclass"]["metadata"]["uid"] = "replacement"
+            elif change == "claim":
+                fresh["pvc"]["metadata"]["uid"] = "replacement"
+            elif change == "node":
+                fresh["pvc"]["metadata"]["annotations"][supply.SELECTED] = "other"
+            snapshots = [initial, fresh]
+            with self.subTest(change=change), patch("sys.argv", args), \
+                    patch.object(provision, "kube", kube), patch.object(subprocess, "check_output", output), \
+                    patch("sys.stdout", new_callable=StringIO) as stdout, \
+                    patch("sys.stderr", new_callable=StringIO) as stderr:
+                if error:
+                    with self.assertRaisesRegex(SystemExit, error):
+                        provision.main()
+                    self.assertEqual(phase, 1)
+                    continue
+                provision.main()
+                self.assertEqual(json.loads(stdout.getvalue())["pv_uid"], "bound-pv")
+                self.assertIn("action=allocate polls=1", stderr.getvalue())
+                for stage in ("preflight", "prepare", "recheck", "publish", "wait_bound", "total"):
+                    self.assertIn(f"{stage}_s=", stderr.getvalue())
 
     def test_scope(self):
         meta = self.pvc["metadata"]

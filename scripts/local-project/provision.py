@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Prepare a project on this node and pre-bind a retained local PV and PVC."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 from pathlib import Path
 import subprocess
@@ -118,10 +119,7 @@ def check_claim(pvc, pv, desired, args):
     return check(pvc, desired)
 
 
-def workspace_labels(namespace, namespace_obj, workspace, installation_id):
-    stateful_set = f"w-{workspace.hex[-16:]}"
-    obj = kube("get", "statefulset", stateful_set, "--namespace", namespace,
-               "--ignore-not-found")
+def workspace_labels(stateful_set, obj, namespace_obj, workspace, installation_id):
     labels = (obj or {}).get("metadata", {}).get("labels") or {}
     namespace_owner = (namespace_obj["metadata"].get("labels") or {}).get(
         OWNER_INSTALLATION_LABEL)
@@ -166,23 +164,39 @@ def main():
     existing = any(value is not None for value in binding)
     if existing and not all(binding):
         parser.error("--existing-claim, --claim-uid and --storage-class must be supplied together")
-    check_node(a.node)
-    namespace_obj = kube("get", "namespace", a.namespace)
-    namespace_uid = namespace_obj["metadata"]["uid"]
-    ownership = workspace_labels(a.namespace, namespace_obj, a.workspace, a.installation_id)
+    with ThreadPoolExecutor(max_workers=6) as reads:
+        provision(a, reads)
+
+
+def provision(a, reads):
+    started = time.monotonic()
+    existing = bool(a.existing_claim)
     if existing:
         claim, volume = a.existing_claim, f"pvc-{a.claim_uid}"
-        class_uid = wffc_class_uid(a.storage_class)
-        ownership[STORAGE_ROLE_LABEL] = "home"
     else:
         claim, volume = static_names(a.workspace)
     ns = ["--namespace", a.namespace]
 
-    def read_pair():
-        return (kube("get", "pvc", claim, *ns, "--ignore-not-found"),
-                kube("get", "pv", volume, "--ignore-not-found"))
+    def submit_pair():
+        return (reads.submit(kube, "get", "pvc", claim, *ns, "--ignore-not-found"),
+                reads.submit(kube, "get", "pv", volume, "--ignore-not-found"))
 
-    pvc, pv = read_pair()
+    # Only overlap reads within a phase. Never prefetch across allocation or publication.
+    stateful_set = f"w-{a.workspace.hex[-16:]}"
+    node = reads.submit(check_node, a.node)
+    namespace = reads.submit(kube, "get", "namespace", a.namespace)
+    sts = reads.submit(kube, "get", "statefulset", stateful_set, *ns, "--ignore-not-found")
+    if existing:
+        storage = reads.submit(wffc_class_uid, a.storage_class)
+    claim_read, volume_read = submit_pair()
+    node.result()
+    namespace_obj = namespace.result()
+    namespace_uid = namespace_obj["metadata"]["uid"]
+    ownership = workspace_labels(stateful_set, sts.result(), namespace_obj, a.workspace, a.installation_id)
+    if existing:
+        class_uid = storage.result()
+        ownership[STORAGE_ROLE_LABEL] = "home"
+    pvc, pv = claim_read.result(), volume_read.result()
     require(pvc or not pv, "existing PV has no matching PVC")
 
     def project(action, *extra):
@@ -201,20 +215,25 @@ def main():
         "metadata": {**claim_meta, "labels": ownership},
         "spec": {**common, "resources": {"requests": capacity}, "volumeName": volume},
     }
+    preflight = time.monotonic()
     if not existing and not pvc:
         project("apply")
         pvc = kube("create", *ns, "-f", "-", manifest=wanted_claim)
     claim_uid = check_claim(pvc, pv, wanted_claim, a)
     action = "verify" if pv else ("allocate" if existing else "bind")
     record = project(action, "--claim-uid", claim_uid)
+    prepared = time.monotonic()
     path = str(a.mount / record["relativePath"])
     wanted_volume = volume_manifest(a.node, volume, a.storage_class, capacity,
                                       {**claim_meta, "uid": claim_uid}, path)
     if existing and not pv:
         # A claim can be deleted or rescheduled during node-side allocation.
-        require(wffc_class_uid(a.storage_class) == class_uid, "StorageClass replaced")
-        pvc, pv = read_pair()
+        storage = reads.submit(wffc_class_uid, a.storage_class)
+        claim_read, volume_read = submit_pair()
+        require(storage.result() == class_uid, "StorageClass replaced")
+        pvc, pv = claim_read.result(), volume_read.result()
         check_claim(pvc, pv, wanted_claim, a)
+    rechecked = time.monotonic()
     if not pv:
         try:
             pv = kube("create", "-f", "-", manifest=wanted_volume)
@@ -225,9 +244,13 @@ def main():
                 raise
             pv = kube("get", "pv", volume)
     pv_uid = check(pv, wanted_volume)
-    deadline = time.monotonic() + 60
+    published = time.monotonic()
+    deadline = published + 60
+    polls = 0
     while True:
-        pvc, pv = read_pair()
+        polls += 1
+        claim_read, volume_read = submit_pair()
+        pvc, pv = claim_read.result(), volume_read.result()
         require(pvc and pv and check_claim(pvc, pv, wanted_claim, a) == claim_uid
                 and check(pv, wanted_volume) == pv_uid, "binding replaced during provisioning")
         if all(obj.get("status", {}).get("phase") == "Bound" for obj in (pvc, pv)):
@@ -235,6 +258,11 @@ def main():
             break
         require(time.monotonic() < deadline, "timed out waiting for PV/PVC binding")
         time.sleep(1)
+    bound = time.monotonic()
+    print(f"provision claim_uid={claim_uid} action={action} polls={polls} "
+          f"preflight_s={preflight - started:.3f} prepare_s={prepared - preflight:.3f} "
+          f"recheck_s={rechecked - prepared:.3f} publish_s={published - rechecked:.3f} "
+          f"wait_bound_s={bound - published:.3f} total_s={bound - started:.3f}", file=sys.stderr)
     print(json.dumps({"claim_name": claim, "claim_uid": claim_uid,
                       "pv_name": volume, "pv_uid": pv_uid, "path": path}))
 
