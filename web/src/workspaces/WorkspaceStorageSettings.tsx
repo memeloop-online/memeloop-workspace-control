@@ -204,12 +204,14 @@ export function WorkspaceStorageSettings({
     setReclaimSource(false);
   }
 
-  const move = listedActive && !operationActive ? item.storage_move : operation?.request.move_to ? {
+  const useListedMove = !operation || (listedActive && !operationActive);
+  const move = useListedMove ? item.storage_move : operation.request.move_to ? {
     phase: operation.phase,
     target_node: operation.request.move_to.node_name,
     progress: operation.move_progress ?? null,
     paused: storageMovePaused(operation),
-  } : !operation ? item.storage_move : null;
+  } : null;
+  const notSwitched = !useListedMove && operation.switched === false && (move?.paused || move?.phase === "failed");
   const runtimeUpgrade = operation?.request.upgrade_scratch_runtime === true;
   const mayManageOperation = operation?.request.move_to ? canMove : runtimeUpgrade ? canManage : canShrink;
   const canEditFailedRequest = operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && !sharedStorage && mayManageOperation;
@@ -314,8 +316,11 @@ export function WorkspaceStorageSettings({
     {!moveTo && canManage && stopped && (nextHome > originalHome || (!canSetTemporary && nextTemporary > originalTemporary))
       && <Caption1>{t("workspaceGrowthNeedsRunning")}</Caption1>}
     {move && <WorkspaceMoveProgress move={move} ready={sshAvailable}
-      sourceReady={sshAvailable && move.phase === "failed" && operation !== null
-        && operation.request.move_to?.node_name === move.target_node && !operation.switched && operation.sources_retained} />}
+      sourceReady={notSwitched && move.phase === "failed" && operation?.sources_retained} />}
+    {notSwitched && cutoverError !== "workspaceMoveCutoverFailed" && <Text>
+      {t("workspaceMoveNotSwitched")}
+      {operation?.sources_retained && <> {t("workspaceStorageSourcesRetained")}</>}
+    </Text>}
     {operation && !move && <Text role="status">
       {runtimeUpgrade && <>{t("workspaceScratchRuntimeUpgrade")} · </>}
       {t(operation.paused ? "workspaceStorageRecoveryPaused" : storageShrinkPhaseLabelKey(operation.phase))}
