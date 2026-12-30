@@ -961,6 +961,84 @@ mod coordinator_tests {
     }
 
     #[tokio::test]
+    async fn adopting_applied_home_growth_never_writes_even_after_capacity_drift() {
+        use crate::kubernetes::storage_growth::{
+            GrowthClaim,
+            GrowthError::{CapacityChanged, ClaimChanged, ClaimGone},
+            GrowthVolume, grow_claim, select_claim,
+        };
+        use serde_json::json;
+
+        let mut ws = workspace(workspace_id());
+        ws.state = WorkspaceState::Ready;
+        ws.template.resources.disk_gib = 26;
+        let dynamic = ws.clone();
+        ws.template.storage_policy.temporary_storage_gib = 26;
+        let name = "workspace-data-w-8000000000000001-0";
+        bind_home(&mut ws, name);
+        ws.scratch_volume_binding = ws.home_volume_binding.clone();
+        let labels = ownership_labels("public-a", ws.id);
+        let pod = json!({
+            "metadata":{"labels":labels},
+            "spec":{"volumes":[{"name":"workspace-data","persistentVolumeClaim":{"claimName":name}}],
+                "containers":[{"name":"workspace","volumeMounts":[{"name":"workspace-data","mountPath":"/home"}]}]}
+        });
+        let pvc = Arc::new(Mutex::new(json!({
+            "metadata":{"name":name,"labels":labels,"uid":"home-uid","resourceVersion":"1"},
+            "spec":{"volumeName":"pv","storageClassName":"local","resources":{"requests":{"storage":"30Gi"}}},
+            "status":{"phase":"Bound","capacity":{"storage":"30Gi"}}
+        })));
+        let client = kube::Client::new(
+            service_fn({
+                let pvc = pvc.clone();
+                move |request: Request<kube::client::Body>| {
+                    assert_eq!(request.method(), Method::GET);
+                    let path = request.uri().path();
+                    let body = if path.contains("/pods/") {
+                        pod.clone()
+                    } else if path.ends_with("/storageclasses/local") {
+                        json!({"provisioner":"topolvm.io","allowVolumeExpansion":true})
+                    } else {
+                        assert!(path.ends_with(name));
+                        pvc.lock().unwrap().clone()
+                    };
+                    async move { Ok::<_, Infallible>(json_response(StatusCode::OK, body)) }
+                }
+            }),
+            "default",
+        );
+        let installation = "public-a".parse().unwrap();
+        assert!(matches!(
+            select_claim(&client, &installation, &dynamic, GrowthVolume::Home, 30).await,
+            Err(CapacityChanged)
+        ));
+        let select = |size| select_claim(&client, &installation, &ws, GrowthVolume::Home, size);
+        let selected = select(30).await.unwrap();
+        let target: GrowthClaim =
+            serde_json::from_value(serde_json::to_value(selected).unwrap()).unwrap();
+        let grow = || grow_claim(&client, ws.runtime.namespace(), &target, 26, 30);
+        assert!(grow().await.unwrap());
+        assert!(matches!(select(31).await, Err(CapacityChanged)));
+        pvc.lock().unwrap()["metadata"]["uid"] = json!("replacement");
+        assert!(matches!(select(30).await, Err(ClaimChanged)));
+        assert!(matches!(grow().await, Err(ClaimGone)));
+        pvc.lock().unwrap()["metadata"]["uid"] = json!("home-uid");
+        pvc.lock().unwrap()["metadata"]["deletionTimestamp"] = json!("2026-01-01T00:00:00Z");
+        assert!(matches!(select(30).await, Err(ClaimGone)));
+        pvc.lock().unwrap()["metadata"]["deletionTimestamp"] = json!(null);
+        pvc.lock().unwrap()["status"]["conditions"] =
+            json!([{"type":"FileSystemResizePending","status":"True"}]);
+        assert!(matches!(select(30).await, Err(CapacityChanged)));
+        assert!(!grow().await.unwrap());
+        pvc.lock().unwrap()["status"] = json!({"phase":"Bound","capacity":{"storage":"26Gi"}});
+        assert!(matches!(select(30).await, Err(CapacityChanged)));
+        assert!(matches!(grow().await, Err(CapacityChanged)));
+        pvc.lock().unwrap()["spec"]["resources"]["requests"]["storage"] = json!("26Gi");
+        assert!(matches!(grow().await, Err(CapacityChanged)));
+        assert!(!select(30).await.unwrap().adopt_applied);
+    }
+
+    #[tokio::test]
     async fn bound_home_is_retained_even_when_its_name_matches_the_existing_generated_claim() {
         let mut workspace = workspace(workspace_id());
         bind_home(&mut workspace, "workspace-data-w-8000000000000001-0");

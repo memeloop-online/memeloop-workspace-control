@@ -130,14 +130,16 @@ async fn enqueue(
         &state.config.installation_id,
         &workspace,
         request.volume,
+        request.capacity_gib,
     )
     .await
     .map_err(|error| match error {
         GrowthError::Unsupported => ApiError::from(StorageError::WorkspaceStorageGrowthUnavailable),
         GrowthError::Kubernetes(error) => ApiError::Kubernetes(error),
-        GrowthError::CapacityChanged | GrowthError::ClaimChanged | GrowthError::Rejected => {
-            ApiError::from(StorageError::WorkspaceStorageGrowthConflict)
-        }
+        GrowthError::CapacityChanged
+        | GrowthError::ClaimChanged
+        | GrowthError::ClaimGone
+        | GrowthError::Rejected => ApiError::from(StorageError::WorkspaceStorageGrowthConflict),
     })?;
     let growth = StorageGrowth {
         volume: request.volume,

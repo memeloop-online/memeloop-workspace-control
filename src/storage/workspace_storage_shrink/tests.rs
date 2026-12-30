@@ -214,6 +214,7 @@ async fn growth_reserves_home_and_commits_the_applied_size_without_a_new_revisio
         claim: GrowthClaim {
             name: "data".to_owned(),
             uid: "claim-uid".to_owned(),
+            adopt_applied: false,
         },
         volume: GrowthVolume::Home,
         previous_gib: 60,
@@ -1150,6 +1151,7 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
         claim: GrowthClaim {
             name: shared.claim_name,
             uid: shared.claim_uid,
+            adopt_applied: false,
         },
         volume: GrowthVolume::TemporaryStorage,
         previous_gib: 80,
@@ -1163,6 +1165,7 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
         Err(StorageError::WorkspaceStorageGrowthConflict)
     ));
     growth.volume = GrowthVolume::Home;
+    growth.claim.adopt_applied = true;
     database
         .apply_storage_growth(current.id, &growth, 101)
         .await
@@ -1172,6 +1175,15 @@ async fn project_switch_pins_two_sources_and_commits_one_binding() {
     assert_eq!(grown.template.storage_policy.temporary_storage_gib, 90);
     assert_eq!(grown.home_volume_binding, grown.scratch_volume_binding);
     assert_eq!(grown.home_volume_binding.unwrap().capacity_gib, 90);
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!()
+    };
+    let charged: i64 = sqlx::query_scalar("SELECT disk_gib FROM workspaces WHERE id = ?1")
+        .bind(current.id.to_string())
+        .fetch_one(pool)
+        .await
+        .unwrap();
+    assert_eq!(charged, 90);
 }
 
 async fn assert_atomic_node_move(database: Database) -> Database {
