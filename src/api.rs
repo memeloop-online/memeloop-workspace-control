@@ -198,6 +198,13 @@ impl AppState {
         self.job_wakeup = Some(wakeup);
     }
 
+    /// Wake one idle worker after the job commits. Polling remains the fallback.
+    fn wake_job_worker(&self) {
+        if let Some(wakeup) = &self.job_wakeup {
+            wakeup.notify_one();
+        }
+    }
+
     /// Publish configured direct SSH hosts for nodes seen by the existing Pod watch.
     pub fn set_ssh_node_hosts(
         &mut self,
