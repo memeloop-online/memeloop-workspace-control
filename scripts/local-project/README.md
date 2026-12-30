@@ -132,7 +132,10 @@ PVC 的 `volumeName`。确认双方 `Bound` 后返回与静态模式相同的 JS
 
 ## 节点自动供应（可选）
 
-`supply.py` 只处理选中本节点的待绑定 Home PVC。先按 `mwc-project-supply.service`
+`supply.py` 只处理选中本节点的待绑定 Home PVC。给节点身份授予工作区命名空间内
+PVC 的 `get/list/watch` 权限。程序从列表的 `resourceVersion` 开始监听 Home PVC，
+收到变更后立即重新扫描并核对归属。无事件时每 15 秒补扫；旧角色缺少 `watch`
+权限时仍按原间隔扫描。先按 `mwc-project-supply.service`
 中的权限说明准备节点专用凭据及 PV 准入规则，限定卷路径、节点、存储类、命名空间、
 绑定身份和 Retain 策略。使用实际挂载 UUID、预留项目 ID 区间和 inode 密度替换示例值。
 将三个 Python 脚本置于示例指定的 root 管理目录，配置并启动服务。

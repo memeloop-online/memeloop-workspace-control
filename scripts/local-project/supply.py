@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Poll for scheduled MWC Home claims on this node using provision.py --existing-claim."""
+"""Supply scheduled MWC Home claims on this node using provision.py --existing-claim."""
 import argparse
 import json
 from pathlib import Path
@@ -7,6 +7,7 @@ import re
 import subprocess
 import sys
 import time
+from urllib.parse import urlencode
 from uuid import UUID
 
 
@@ -17,6 +18,7 @@ MANAGER = "app.kubernetes.io/managed-by"
 COMPONENT = "app.kubernetes.io/component"
 SELECTED = "volume.kubernetes.io/selected-node"
 DATA = "workspace-data"
+RESCAN_SECONDS = 15
 
 
 def require(ok, message):
@@ -117,10 +119,15 @@ def scan(a, env):
     labels = {INSTALLATION: a.installation_id, MANAGER: "memeloop-workspace-control"}
     home = {**labels, ROLE: "home"}
     selector = ",".join(f"{key}={value}" for key, value in home.items())
-    claims = kube(env, "get", "pvc", "--namespace", a.namespace, "-l", selector)["items"]
-    pending = [pvc for pvc in claims if selected(a, pvc, home)]
+    # kubectl's normal JSON printer rebuilds the list with an empty resourceVersion.
+    path = f"/api/v1/namespaces/{a.namespace}/persistentvolumeclaims?" + urlencode(
+        {"labelSelector": selector})
+    page = json.loads(subprocess.check_output(
+        ["kubectl", "--request-timeout=20s", "get", "--raw", path], env=env))
+    cursor = (path, page["metadata"]["resourceVersion"])
+    pending = [pvc for pvc in page["items"] if selected(a, pvc, home)]
     if not pending:
-        return
+        return cursor
     require(matches(kube(env, "get", "namespace", a.namespace), labels),
             "namespace is not owned by this installation")
     for pvc in pending:
@@ -140,6 +147,27 @@ def scan(a, env):
             ], env=env, check=True)
         except (ValueError, KeyError, TypeError, subprocess.CalledProcessError) as exc:
             print(f"deferred {meta['name']}: {exc}", file=sys.stderr)
+    return cursor
+
+
+def wait_for_claim(env, path, version):
+    # Watch from the list snapshot, including changes made while provisioning.
+    # Events only wake the next scan; authorization always uses fresh objects.
+    path += "&" + urlencode(dict(watch="true", resourceVersion=version, timeoutSeconds=RESCAN_SECONDS))
+    deadline = time.monotonic() + RESCAN_SECONDS
+    with subprocess.Popen(["kubectl", f"--request-timeout={RESCAN_SECONDS + 1}s",
+                           "get", "--raw", path], env=env, stdout=subprocess.PIPE) as watch:
+        line = watch.stdout.readline()
+        if line:
+            watch.terminate()
+            try:
+                event = json.loads(line)
+            except json.JSONDecodeError:
+                event = {}
+            if event.get("type") in ("ADDED", "MODIFIED", "DELETED"):
+                return
+    # Older Roles may only grant get/list. Keep their previous polling rate.
+    time.sleep(max(0, deadline - time.monotonic()))
 
 
 def main():
@@ -160,8 +188,7 @@ def main():
         parser.error("a single target scope and a positive inode density are required")
     env = node_identity(a)
     while True:
-        scan(a, env)
-        time.sleep(15)
+        wait_for_claim(env, *scan(a, env))
 
 
 if __name__ == "__main__":

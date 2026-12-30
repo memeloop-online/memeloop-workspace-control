@@ -3,7 +3,7 @@
 # Linux root is for ext4 project quotas, NOT a Kubernetes administrator.
 # Use a separate, root-only, self-contained kubeconfig per node. Client cert CN:
 # mwc-supply:mwc-dev:memeloop-workspace-control:chenhouse (no privileged groups).
-# Namespace Role: list pods, get/list PVCs, get apps/statefulsets.
+# Namespace Role: list pods, get/list/watch PVCs, get apps/statefulsets.
 # ClusterRole: get only the named namespace, node and storageclass (resourceNames
 # per resource); get/create PVs. Also allow selfsubjectreviews and
 # selfsubjectaccessreviews (normally system:basic-user). No update/delete rights.
