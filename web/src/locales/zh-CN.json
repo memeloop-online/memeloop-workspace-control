@@ -999,6 +999,7 @@
   "workspaceMoveRollbackConfirm": "确认回滚",
   "workspaceMoveSwitchedContinueHint": "已切换到目标卷，继续迁移会保留新写入的数据。",
   "workspaceMoveAvailable": "工作区当前可用。",
+  "workspaceMoveNotSwitched": "本次迁移未将工作区切换到目标节点。",
   "workspaceMoveSourceAvailable": "原节点的工作区仍可使用。",
   "workspaceMoveTransferred": "累计已传输 {{size}}（压缩后）",
   "workspaceMoveDeltaTransferred": "已传输 {{size}}",

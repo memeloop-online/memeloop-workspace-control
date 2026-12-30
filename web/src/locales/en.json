@@ -999,6 +999,7 @@
   "workspaceMoveRollbackConfirm": "Confirm rollback",
   "workspaceMoveSwitchedContinueHint": "Already switched to the destination volumes; continuing the migration keeps newly written data.",
   "workspaceMoveAvailable": "The workspace is available.",
+  "workspaceMoveNotSwitched": "The workspace has not switched to the destination node.",
   "workspaceMoveSourceAvailable": "The workspace is still available on the source node.",
   "workspaceMoveTransferred": "{{size}} transferred in total (compressed)",
   "workspaceMoveDeltaTransferred": "{{size}} transferred",

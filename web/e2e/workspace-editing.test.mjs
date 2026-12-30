@@ -59,6 +59,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   const errors = [];
   let failNextSettings = true;
   let storageOperation = null;
+  let sshHealth = "available";
   let systemAdmin = true;
   let temporaryRequestedGiB = 20;
   let growth = null;
@@ -111,7 +112,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         }
         else if (path === "/api/v1/workspace-runtimes") body = [{
           workspace_id: "ready-workspace",
-          runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available", node_name: "source-worker" },
+          runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: sshHealth, node_name: "source-worker" },
         }];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
         else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 6, state_counts: { ready: 2, stopped: 4 }, requested: resources, temporary_requested_gib: temporaryRequestedGiB, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 6, eligible_workspaces: 2, template_label_coverage: "complete" } };
@@ -555,6 +556,43 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     await dialog.getByRole("button", { name: messages.workspaceStorageContinueRecovery, exact: true }).click();
     await dialog.getByText(messages.shrinkPhaseRollingBack, { exact: true }).waitFor();
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+
+    // A migration outcome is independent of SSH reachability, including after reopening settings.
+    const failedMove = {
+      ...moving, id: "next-move", phase: "failed", switched: false, sources_retained: true, reclaimable: false,
+      request: { move_to: { node_name: "next-worker", node_pool: "replacement" } },
+      error: "transfer interrupted",
+    };
+    const openMove = async (operation) => {
+      storageOperation = operation;
+      await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+      await dialog.getByText(operation.error, { exact: true }).waitFor();
+    };
+    const closeMove = () => dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+    const outcome = dialog.getByText(`${messages.workspaceMoveNotSwitched} ${messages.workspaceStorageSourcesRetained}`, { exact: true });
+    await openMove(failedMove);
+    await outcome.waitFor();
+    await dialog.getByText(messages.workspaceMoveSourceAvailable, { exact: true }).waitFor();
+    await closeMove();
+
+    sshHealth = "unknown";
+    await Promise.all([
+      page.waitForResponse((response) => new URL(response.url()).pathname === "/api/v1/workspace-runtimes" && response.ok()),
+      page.reload({ waitUntil: "domcontentloaded" }),
+    ]);
+    await openMove(failedMove);
+    await outcome.waitFor();
+    for (const message of [messages.workspaceMoveAvailable, messages.workspaceMoveSourceAvailable]) {
+      assert.equal(await dialog.getByText(message, { exact: true }).count(), 0);
+    }
+    await closeMove();
+    await openMove({ ...failedMove, phase: "queued", paused: true, sources_retained: false });
+    await dialog.getByText(messages.workspaceMovePaused, { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceMoveNotSwitched, { exact: true }).waitFor();
+    await closeMove();
+    await openMove({ ...failedMove, switched: true });
+    assert.equal(await dialog.getByText(messages.workspaceMoveNotSwitched).count(), 0);
+    await closeMove();
 
     assert.deepEqual(unexpected, []);
     assert.deepEqual(errors, []);

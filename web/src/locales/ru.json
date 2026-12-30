@@ -999,6 +999,7 @@
   "workspaceMoveRollbackConfirm": "Подтвердить откат",
   "workspaceMoveSwitchedContinueHint": "Переключение на целевые тома уже выполнено; продолжение переноса сохранит новые записанные данные.",
   "workspaceMoveAvailable": "Рабочая область доступна.",
+  "workspaceMoveNotSwitched": "Переключения на целевой узел не было.",
   "workspaceMoveSourceAvailable": "Рабочая область по-прежнему доступна на исходном узле.",
   "workspaceMoveTransferred": "Всего передано {{size}} (после сжатия)",
   "workspaceMoveDeltaTransferred": "Передано {{size}}",
