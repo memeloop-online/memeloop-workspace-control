@@ -33,6 +33,11 @@ sync_users() {
     > /run/mwc/logins.next; then
     return
   fi
+  # Most refreshes have the same sorted login list. Keep the live NSS file
+  # intact unless a successful response changed it (including an empty list).
+  if [ -s /run/mwc/passwd ] && cmp -s /run/mwc/logins.next /run/mwc/logins; then
+    return
+  fi
   cp /run/mwc/passwd.base /run/mwc/passwd.next
   uid=20000
   grep -E '^access\+[a-z0-9]+$' /run/mwc/logins.next | while IFS= read -r login; do
@@ -41,6 +46,7 @@ sync_users() {
     uid=$((uid + 1))
   done >> /run/mwc/passwd.next
   mv /run/mwc/passwd.next /run/mwc/passwd
+  mv /run/mwc/logins.next /run/mwc/logins
 }
 
 until [ -s /run/mwc/passwd ]; do
@@ -49,7 +55,9 @@ until [ -s /run/mwc/passwd ]; do
 done
 (
   while :; do
-    sleep 5
+    # A new workspace can be ready in under five seconds. Preload its
+    # account during provisioning, before OpenSSH does its first lookup.
+    sleep 1
     sync_users
   done
 ) &
