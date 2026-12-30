@@ -55,8 +55,13 @@ impl WorkspaceReconcileHandler {
             Err(error) => {
                 let reason = match error {
                     GrowthError::Rejected => error.to_string(),
-                    // ClaimChanged also covers transient missing capacity/status.
-                    GrowthError::ClaimChanged
+                    // Adoption cannot repair a lost claim or a different disk size.
+                    GrowthError::CapacityChanged | GrowthError::ClaimGone
+                        if growth.claim.adopt_applied =>
+                    {
+                        error.to_string()
+                    }
+                    GrowthError::ClaimChanged | GrowthError::ClaimGone
                         if matches!(growth.volume, GrowthVolume::TemporaryStorage)
                             && workspace.scratch_volume_binding.is_none()
                             && self

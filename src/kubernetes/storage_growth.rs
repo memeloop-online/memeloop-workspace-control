@@ -66,12 +66,17 @@ impl GrowthVolume {
 pub(crate) struct GrowthClaim {
     pub name: String,
     pub uid: String,
+    // Persist read-only intent across job retries. Older jobs request normal growth.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adopt_applied: bool,
 }
 
 #[derive(Debug, Error)]
 pub(crate) enum GrowthError {
     #[error("the current workspace disk could not be identified")]
     ClaimChanged,
+    #[error("the original workspace disk was deleted, is terminating or was replaced")]
+    ClaimGone,
     #[error("online growth is unavailable for this storage class")]
     Unsupported,
     #[error("the current disk size changed")]
@@ -106,6 +111,7 @@ pub(crate) async fn select_claim(
     installation: &InstallationId,
     workspace: &Workspace,
     volume: GrowthVolume,
+    requested_gib: u64,
 ) -> Result<GrowthClaim, GrowthError> {
     let names =
         WorkspaceRuntimeNames::for_workspace(installation, &workspace.runtime, &workspace.short_id)
@@ -139,7 +145,12 @@ pub(crate) async fn select_claim(
     }
     let (requested, applied) = claim_sizes(&claim, &uid)?;
     let current = volume.capacity(workspace) * GIB;
-    if requested != current || applied < current {
+    let adopt_applied = matches!(volume, GrowthVolume::Home)
+        && binding.is_some()
+        && requested == requested_gib * GIB
+        && applied == requested
+        && !resize_pending(&claim);
+    if !adopt_applied && (requested != current || applied < current) {
         return Err(GrowthError::CapacityChanged);
     }
     let class_name = claim
@@ -153,7 +164,27 @@ pub(crate) async fn select_claim(
     if class.allow_volume_expansion != Some(true) || class.provisioner != "topolvm.io" {
         return Err(GrowthError::Unsupported);
     }
-    Ok(GrowthClaim { name, uid })
+    Ok(GrowthClaim {
+        name,
+        uid,
+        adopt_applied,
+    })
+}
+
+fn resize_pending(claim: &PersistentVolumeClaim) -> bool {
+    claim
+        .status
+        .as_ref()
+        .and_then(|status| status.conditions.as_ref())
+        .into_iter()
+        .flatten()
+        .any(|condition| {
+            condition.status == "True"
+                && matches!(
+                    condition.type_.as_str(),
+                    "FileSystemResizePending" | "Resizing"
+                )
+        })
 }
 
 fn pod_mounts_claim(pod: &Pod, volume_name: &str, claim_name: &str) -> bool {
@@ -190,24 +221,14 @@ pub(crate) async fn grow_claim(
     let current = claims
         .get_opt(&target.name)
         .await?
-        .ok_or(GrowthError::ClaimChanged)?;
+        .ok_or(GrowthError::ClaimGone)?;
     let (requested, applied) = claim_sizes(&current, &target.uid)?;
     let required = requested_gib * GIB;
+    if target.adopt_applied && (requested != required || applied != required) {
+        return Err(GrowthError::CapacityChanged);
+    }
     if requested == required {
-        let pending = current
-            .status
-            .as_ref()
-            .and_then(|status| status.conditions.as_ref())
-            .into_iter()
-            .flatten()
-            .any(|condition| {
-                condition.status == "True"
-                    && matches!(
-                        condition.type_.as_str(),
-                        "FileSystemResizePending" | "Resizing"
-                    )
-            });
-        return Ok(applied >= required && !pending);
+        return Ok(applied >= required && !resize_pending(&current));
     }
     if requested != previous_gib * GIB {
         return Err(GrowthError::CapacityChanged);
@@ -241,8 +262,14 @@ pub(super) fn claim_sizes(
     claim: &PersistentVolumeClaim,
     uid: &str,
 ) -> Result<(u64, u64), GrowthError> {
-    if claim.metadata.uid.as_deref() != Some(uid) || claim.metadata.deletion_timestamp.is_some() {
+    if claim.metadata.deletion_timestamp.is_some() {
+        return Err(GrowthError::ClaimGone);
+    }
+    let Some(current_uid) = claim.metadata.uid.as_deref().filter(|uid| !uid.is_empty()) else {
         return Err(GrowthError::ClaimChanged);
+    };
+    if current_uid != uid {
+        return Err(GrowthError::ClaimGone);
     }
     let requested = claim.spec.as_ref().and_then(|spec| {
         if spec
@@ -338,10 +365,9 @@ mod tests {
             }),
             "test",
         );
-        let identity = GrowthClaim {
-            name: "disk".to_owned(),
-            uid: "original-pvc".to_owned(),
-        };
+        // A pending job written before adoption support must still expand the PVC.
+        let identity: GrowthClaim =
+            serde_json::from_value(json!({"name":"disk","uid":"original-pvc"})).unwrap();
         assert!(!grow_claim(&client, "test", &identity, 4, 8).await.unwrap());
         assert!(!grow_claim(&client, "test", &identity, 4, 8).await.unwrap());
         pvc.lock().unwrap()["status"] = json!({
@@ -354,7 +380,7 @@ mod tests {
         pvc.lock().unwrap()["metadata"]["uid"] = json!("a-replacement-pvc");
         assert!(matches!(
             grow_claim(&client, "test", &identity, 4, 8).await,
-            Err(GrowthError::ClaimChanged)
+            Err(GrowthError::ClaimGone)
         ));
         assert_eq!(*patches.lock().unwrap(), 1);
     }

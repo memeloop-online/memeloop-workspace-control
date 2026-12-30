@@ -15,7 +15,7 @@ use axum::{
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 
-fn handler(db: &Database, uid: Option<&'static str>) -> WorkspaceReconcileHandler {
+fn handler_with_client(db: &Database, client: kube::Client) -> WorkspaceReconcileHandler {
     let builder = ResourceBuilder {
         installation_id: "storage-shrink-test".parse().unwrap(),
         gpu_by_node: Default::default(),
@@ -37,6 +37,15 @@ fn handler(db: &Database, uid: Option<&'static str>) -> WorkspaceReconcileHandle
         internal_ssh_node_port_enabled: false,
         internal_ssh_via_jump: false,
     };
+    WorkspaceReconcileHandler::new(
+        db.clone(),
+        EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap(),
+        builder.clone(),
+        KubernetesCoordinator::new(client, builder),
+    )
+}
+
+fn handler(db: &Database, uid: Option<&'static str>) -> WorkspaceReconcileHandler {
     let service = tower::service_fn(move |request: Request<kube::client::Body>| async move {
         assert_eq!(request.method(), "GET");
         assert!(
@@ -72,12 +81,7 @@ fn handler(db: &Database, uid: Option<&'static str>) -> WorkspaceReconcileHandle
                 .unwrap(),
         )
     });
-    WorkspaceReconcileHandler::new(
-        db.clone(),
-        EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap(),
-        builder.clone(),
-        KubernetesCoordinator::new(kube::Client::new(service, "default"), builder),
-    )
+    handler_with_client(db, kube::Client::new(service, "default"))
 }
 
 #[tokio::test]
@@ -182,47 +186,53 @@ fn assert_pause_status(op: &StorageShrinkOperation, paused: bool) {
     assert!(public.get("recovery_paused").is_none());
 }
 
+async fn ready_for_growth() -> (Database, Workspace, Uuid) {
+    let (db, ws, actor) = stopped_workspace().await;
+    let starting = db
+        .request_workspace_action(ws.id, WorkspaceAction::Start, actor, 7)
+        .await
+        .unwrap();
+    let ready = db
+        .record_workspace_observation(
+            ws.id,
+            starting.generation,
+            WorkspaceObservation::Ready,
+            actor,
+            8,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    complete_fixture_jobs(&db, 8).await;
+    (db, ready, actor)
+}
+
 #[tokio::test]
 async fn dynamic_growth_only_waits_for_the_original_disk() {
     for uid in [None, Some("replacement"), Some("original")] {
-        let (db, ws, actor) = stopped_workspace().await;
-        let starting = db
-            .request_workspace_action(ws.id, WorkspaceAction::Start, actor, 7)
-            .await
-            .unwrap();
-        let ready = db
-            .record_workspace_observation(
-                ws.id,
-                starting.generation,
-                WorkspaceObservation::Ready,
-                actor,
-                8,
-            )
-            .await
-            .unwrap()
-            .unwrap();
-        complete_fixture_jobs(&db, 8).await;
+        let (db, ready, actor) = ready_for_growth().await;
         let growth = StorageGrowth {
             volume: GrowthVolume::TemporaryStorage,
             claim: GrowthClaim {
                 name: "scratch".into(),
                 uid: "original".into(),
+                adopt_applied: false,
             },
             previous_gib: 10,
             requested_gib: 20,
             rejection: None,
         };
-        db.enqueue_storage_growth(ws.id, ready.generation, actor, growth, 9)
+        db.enqueue_storage_growth(ready.id, ready.generation, actor, growth, 9)
             .await
             .unwrap();
         let worker = JobWorker::new(db.clone(), Arc::new(handler(&db, uid)), "worker".into());
         assert!(worker.run_once(10).await.unwrap());
-        let status = db.latest_storage_growth(ws.id).await.unwrap().unwrap();
+        let status = db.latest_storage_growth(ready.id).await.unwrap().unwrap();
         let waiting = uid == Some("original");
         assert_eq!(status.status, if waiting { "pending" } else { "failed" });
         assert_eq!(status.rejection.is_none(), waiting);
         assert_eq!(
-            db.get_workspace(ws.id)
+            db.get_workspace(ready.id)
                 .await
                 .unwrap()
                 .template
@@ -230,6 +240,83 @@ async fn dynamic_growth_only_waits_for_the_original_disk() {
                 .temporary_storage_gib,
             10
         );
+    }
+}
+
+#[tokio::test]
+async fn home_adoption_releases_the_reservation_only_on_confirmed_claim_loss() {
+    let missing = json!({"status":"Failure","reason":"NotFound","message":"gone","code":404});
+    let unavailable =
+        json!({"status":"Failure","reason":"ServiceUnavailable","message":"busy","code":503});
+    let deleting =
+        json!({"metadata":{"uid":"uid-home","deletionTimestamp":"2026-01-01T00:00:00Z"}});
+    for (code, body, lost) in [
+        (404_u16, missing, true),
+        (200, json!({"metadata":{"uid":"replacement"}}), true),
+        (200, deleting, true),
+        (200, json!({"metadata":{"uid":"uid-home"}}), false),
+        (200, json!({"metadata":{}}), false),
+        (503, unavailable, false),
+    ] {
+        let (db, ready, actor) = ready_for_growth().await;
+        let home = binding("home", 26);
+        let ws = db
+            .bind_workspace_home_volume(ready.id, &home, ready.generation, actor, 9, true)
+            .await
+            .unwrap();
+        let enqueue = || {
+            let growth = StorageGrowth {
+                volume: GrowthVolume::Home,
+                claim: GrowthClaim {
+                    name: home.claim_name.clone(),
+                    uid: home.claim_uid.clone(),
+                    adopt_applied: true,
+                },
+                previous_gib: 26,
+                requested_gib: 30,
+                rejection: None,
+            };
+            db.enqueue_storage_growth(ws.id, ws.generation, actor, growth, 10)
+        };
+        enqueue().await.unwrap();
+        let service = tower::service_fn(move |request: Request<kube::client::Body>| {
+            assert_eq!(request.method(), "GET");
+            assert!(
+                request
+                    .uri()
+                    .path()
+                    .ends_with("/persistentvolumeclaims/home")
+            );
+            let response = Response::builder()
+                .status(code)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            async move { Ok::<_, std::convert::Infallible>(response) }
+        });
+        let worker = handler_with_client(&db, kube::Client::new(service, "default"));
+        let worker = JobWorker::new(db.clone(), Arc::new(worker), "worker".into());
+        assert!(worker.run_once(11).await.unwrap());
+        let status = db.latest_storage_growth(ws.id).await.unwrap().unwrap();
+        assert_eq!(status.status, if lost { "failed" } else { "pending" });
+        assert_eq!(status.rejection.is_some(), lost);
+        assert_eq!(
+            db.get_workspace(ws.id).await.unwrap().home_volume_binding,
+            Some(home.clone())
+        );
+        let usage = db
+            .workspace_usage_summary(ws.organization_id, None)
+            .await
+            .unwrap();
+        assert_eq!(usage.requested.disk_gib, if lost { 26 } else { 30 });
+        if lost {
+            enqueue().await.unwrap();
+        } else {
+            assert!(matches!(
+                enqueue().await,
+                Err(StorageError::WorkspaceStorageGrowthConflict)
+            ));
+        }
     }
 }
 
