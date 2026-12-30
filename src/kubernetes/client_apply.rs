@@ -659,7 +659,7 @@ impl KubernetesCoordinator {
                 return Err(ReconcileError::StatefulSetRecreationPending);
             }
             keep_resize_strategy(workspace.state, &mut stateful_set, existing)?;
-            preserve_ttyd_image(workspace.generation, &mut stateful_set, existing);
+            preserve_rollout_defaults(workspace.generation, &mut stateful_set, existing);
             preserve_claim_storage_classes(&mut stateful_set, existing);
             self.preserve_expanded_home_template(workspace, &mut stateful_set, existing)
                 .await?;
@@ -1116,7 +1116,7 @@ fn claim_labels_need_update(
     })
 }
 
-fn preserve_ttyd_image(generation: u64, desired: &mut StatefulSet, existing: &StatefulSet) {
+fn preserve_rollout_defaults(generation: u64, desired: &mut StatefulSet, existing: &StatefulSet) {
     let (Some(current), Some(next)) = (&existing.spec, &mut desired.spec) else {
         return;
     };
@@ -1133,6 +1133,25 @@ fn preserve_ttyd_image(generation: u64, desired: &mut StatefulSet, existing: &St
     let (Some(current), Some(next)) = (&current.template.spec, &mut next.template.spec) else {
         return;
     };
+    // Keep the previous one-second delay until the next rollout. Do not copy
+    // the probe command or thresholds: those follow the desired template.
+    for name in ["workspace", "ssh-gateway"] {
+        let delay = current
+            .containers
+            .iter()
+            .find(|c| c.name == name)
+            .and_then(|c| c.readiness_probe.as_ref())
+            .and_then(|p| p.initial_delay_seconds);
+        if delay == Some(1)
+            && let Some(probe) = next
+                .containers
+                .iter_mut()
+                .find(|c| c.name == name)
+                .and_then(|c| c.readiness_probe.as_mut())
+        {
+            probe.initial_delay_seconds = delay;
+        }
+    }
     if let Some(image) = current
         .containers
         .iter()

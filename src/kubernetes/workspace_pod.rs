@@ -232,7 +232,8 @@ impl<'a> WorkspacePod<'a> {
                         self.readiness_check(),
                     ]),
                 }),
-                initial_delay_seconds: Some(1),
+                // Let kubelet probe as soon as the process is running. The PID
+                // checks still gate traffic while SSH or the desktop starts.
                 period_seconds: Some(2),
                 timeout_seconds: Some(3),
                 success_threshold: Some(1),
