@@ -22,7 +22,8 @@ mod write;
 
 use persistence::{
     decode_summary_postgres, decode_summary_sqlite, decrypt_postgres, decrypt_sqlite,
-    encrypted_sql, readable_item_sql, summary, summary_sql, workspace_scopes_sql,
+    encrypted_sql, readable_item_sql, ssh_public_keys_sql, summary, summary_sql,
+    workspace_scopes_sql,
 };
 pub(super) use write::{
     insert_initial_workspace_injection_postgres, insert_initial_workspace_injection_sqlite,
@@ -237,6 +238,46 @@ impl Database {
             );
         }
         result
+    }
+
+    pub(crate) async fn matching_ssh_user(
+        &self,
+        cipher: &EnvelopeCipher,
+        organization_id: Uuid,
+        matches: impl Fn(&InjectionItem) -> bool,
+    ) -> Result<Option<Uuid>, StorageError> {
+        macro_rules! lookup {
+            ($pool:expr, $installation:expr, $decrypt:ident, $i:literal, $org:literal) => {{
+                let installation = $installation.as_str();
+                // Release the connection before decrypting only up to the first match.
+                let rows = sqlx::query(&ssh_public_keys_sql($i, $org))
+                    .bind(installation)
+                    .bind(organization_id.to_string())
+                    .fetch_all($pool)
+                    .await?;
+                for row in rows {
+                    let scope_ref = InjectionScopeRef {
+                        scope: InjectionScope::User,
+                        scope_id: Uuid::parse_str(&row.try_get::<String, _>("scope_id")?)?,
+                    };
+                    let item = $decrypt(cipher, installation, scope_ref, row)?;
+                    if matches(&item) {
+                        return Ok(Some(scope_ref.scope_id));
+                    }
+                }
+                Ok(None)
+            }};
+        }
+        match self {
+            Self::Sqlite {
+                pool,
+                installation_id,
+            } => lookup!(pool, installation_id, decrypt_sqlite, "?1", "?2"),
+            Self::Postgres {
+                pool,
+                installation_id,
+            } => lookup!(pool, installation_id, decrypt_postgres, "$1", "$2"),
+        }
     }
 
     /// Returns organization, user and workspace items in precedence order.

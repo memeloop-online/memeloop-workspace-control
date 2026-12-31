@@ -1,6 +1,7 @@
 use std::{collections::BTreeMap, net::SocketAddr, sync::Arc};
 
 use axum::{
+    Router,
     body::Body,
     http::{Request, StatusCode},
 };
@@ -21,21 +22,58 @@ use memeloop_workspace_control::{
     workspaces::{AccessMode, WorkspaceObservation},
 };
 use tower::ServiceExt;
+use uuid::Uuid;
 
 const USER_TOKEN: &str = "ssh-user-token-000000000000000000000000000000";
 const INTERNAL_TOKEN: &str = "ssh-internal-token-00000000000000000000000000";
 
 #[tokio::test]
 async fn authorized_keys_command_returns_only_restricted_workspace_target() {
-    check_jump_authorization(AccessMode::Public, false, true).await;
-    check_jump_authorization(AccessMode::Public, true, true).await;
-    check_jump_authorization(AccessMode::Internal, false, false).await;
-    check_jump_authorization(AccessMode::Internal, true, true).await;
+    let url = "sqlite::memory:";
+    check_jump_authorization(url, AccessMode::Public, false, true).await;
+    check_jump_authorization(url, AccessMode::Public, true, true).await;
+    check_jump_authorization(url, AccessMode::Internal, false, false).await;
+    check_jump_authorization(url, AccessMode::Internal, true, true).await;
 }
 
-async fn check_jump_authorization(mode: AccessMode, internal_ssh_via_jump: bool, allowed: bool) {
+#[tokio::test]
+async fn postgres_jump_authorization_tracks_eligible_key_holders() {
+    let Ok(url) = std::env::var("MWC_TEST_POSTGRES_URL") else {
+        return;
+    };
+    let schema = format!("mwc_ssh_auth_{}", Uuid::now_v7().simple());
+    let admin = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    sqlx::query(&format!("CREATE SCHEMA {schema}"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let mut scoped = url::Url::parse(&url).unwrap();
+    scoped
+        .query_pairs_mut()
+        .append_pair("options", &format!("-c search_path={schema}"));
+    let result = tokio::spawn(async move {
+        check_jump_authorization(scoped.as_str(), AccessMode::Internal, true, true).await;
+    })
+    .await;
+    sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+        .execute(&admin)
+        .await
+        .unwrap();
+    result.unwrap();
+}
+
+async fn check_jump_authorization(
+    url: &str,
+    mode: AccessMode,
+    internal_ssh_via_jump: bool,
+    allowed: bool,
+) {
     let installation_id = "ssh-test".parse::<InstallationId>().unwrap();
-    let database = Database::connect("sqlite::memory:", installation_id.clone())
+    let database = Database::connect(url, installation_id.clone())
         .await
         .unwrap();
     database.migrate().await.unwrap();
@@ -124,13 +162,14 @@ async fn check_jump_authorization(mode: AccessMode, internal_ssh_via_jump: bool,
         .await
         .unwrap();
     let cipher = EnvelopeCipher::from_base64(&STANDARD.encode([9_u8; 32])).unwrap();
+    let user_scope = |scope_id| InjectionScopeRef {
+        scope: InjectionScope::User,
+        scope_id,
+    };
     database
         .replace_injection(
             &cipher,
-            InjectionScopeRef {
-                scope: InjectionScope::User,
-                scope_id: user.user_id,
-            },
+            user_scope(user.user_id),
             ssh_key("ssh-ed25519 AQIDBA== laptop"),
             user.user_id,
             103,
@@ -142,7 +181,7 @@ async fn check_jump_authorization(mode: AccessMode, internal_ssh_via_jump: bool,
         AppConfig {
             installation_id: installation_id.clone(),
             listen_address: SocketAddr::from(([127, 0, 0, 1], 0)),
-            database_url: "sqlite::memory:".to_owned(),
+            database_url: url.to_owned(),
             replica_count: 1,
             instance_id: "test".to_owned(),
             ssh_public_host: Some("jump.example.com".into()),
@@ -256,39 +295,100 @@ async fn check_jump_authorization(mode: AccessMode, internal_ssh_via_jump: bool,
     database
         .replace_injection(
             &cipher,
-            InjectionScopeRef {
-                scope: InjectionScope::User,
-                scope_id: user.user_id,
-            },
+            user_scope(user.user_id),
             ssh_key("ssh-ed25519 BQYHCA== replacement"),
             user.user_id,
             105,
         )
         .await
         .unwrap();
-    let revoked = app
-        .clone()
-        .oneshot(internal_request(&uri, INTERNAL_TOKEN))
-        .await
-        .unwrap();
-    assert_eq!(revoked.status(), StatusCode::UNAUTHORIZED);
+    assert_key_holder(&app, &uri, None).await;
 
     let replacement = uri.replace("AQIDBA", "BQYHCA");
-    let accepted = app
-        .clone()
-        .oneshot(internal_request(&replacement, INTERNAL_TOKEN))
+    assert_key_holder(&app, &replacement, Some(user.user_id)).await;
+    database
+        .update_user(user.user_id, None, None, Some(true))
         .await
         .unwrap();
-    assert_eq!(accepted.status(), StatusCode::OK);
+    assert_key_holder(&app, &replacement, None).await;
+    database
+        .update_user(user.user_id, None, None, Some(false))
+        .await
+        .unwrap();
+    assert_key_holder(&app, &replacement, Some(user.user_id)).await;
+
+    // A membership in another organization must not authorize this workspace.
+    database
+        .create_organization(
+            CreateOrganization {
+                name: "Other SSH Org".to_owned(),
+                owner_user_id: user.user_id,
+            },
+            106,
+        )
+        .await
+        .unwrap();
     database
         .remove_membership(organization.id, user.user_id)
         .await
         .unwrap();
-    let removed = app
-        .oneshot(internal_request(&replacement, INTERNAL_TOKEN))
+    assert_key_holder(&app, &replacement, None).await;
+
+    let shared_key = ssh_key("ssh-ed25519 BQYHCA== owner");
+    database
+        .replace_injection(
+            &cipher,
+            user_scope(owner.user_id),
+            InjectionItem {
+                kind: InjectionKind::EnvironmentVariable,
+                target: "KEY_COPY".to_owned(),
+                ..shared_key.clone()
+            },
+            owner.user_id,
+            107,
+        )
         .await
         .unwrap();
-    assert_eq!(removed.status(), StatusCode::UNAUTHORIZED);
+    assert_key_holder(&app, &replacement, None).await;
+
+    // System administrators need no membership in the workspace organization.
+    database
+        .update_user(user.user_id, None, Some(true), None)
+        .await
+        .unwrap();
+    assert_key_holder(&app, &replacement, Some(user.user_id)).await;
+    database
+        .replace_injection(
+            &cipher,
+            user_scope(owner.user_id),
+            shared_key,
+            owner.user_id,
+            108,
+        )
+        .await
+        .unwrap();
+    let first = owner.user_id.min(user.user_id);
+    let second = owner.user_id.max(user.user_id);
+    assert_key_holder(&app, &replacement, Some(first)).await;
+    database
+        .delete_injection(user_scope(first), "primary-ssh-key", false, first, 109)
+        .await
+        .unwrap();
+    assert_key_holder(&app, &replacement, Some(second)).await;
+}
+
+async fn assert_key_holder(app: &Router, uri: &str, expected: Option<Uuid>) {
+    let response = app
+        .clone()
+        .oneshot(internal_request(uri, INTERNAL_TOKEN))
+        .await
+        .unwrap();
+    if let Some(id) = expected {
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-mwc-user-id"], id.to_string());
+    } else {
+        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    }
 }
 
 fn ssh_key(value: &str) -> InjectionItem {
