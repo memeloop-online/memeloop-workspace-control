@@ -64,12 +64,14 @@ for ((n=1; n<=${#workers[@]}; n++)); do
   fi
   for role in home scratch; do
     disk=$dir/$n-$role.raw
-    # At 4x thin provisioning the native ramp needs 40 GiB of advertised Home.
+    # At 4x thin provisioning a native wave of 20 needs 40 GiB of advertised Home.
     # Keep the original two pools for the two-volume move scenario.
     pool_gib=3
     if [[ ${MWC_CI_STARTUP:-false} == true && $role == home ]]; then
       pool_gib=6
-      if [[ ${MWC_CI_STARTUP_WAVE:-} == ramp ]]; then pool_gib=12; fi
+      case ${MWC_CI_STARTUP_WAVE:-} in
+        ramp|native-poll-*) pool_gib=12 ;;
+      esac
     fi
     truncate -s "$((pool_gib + 1))G" "$disk"
     device=$(sudo losetup --find --show "$disk")
