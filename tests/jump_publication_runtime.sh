@@ -3,6 +3,7 @@
 jump_pid=
 quota_active=false
 selector_held=false
+gap_pid=
 
 forward_jump() {
   jump_k port-forward --address=127.0.0.1 "service/$controller-ssh-jump" 22222:22 > "$dir/jump-forward.log" 2>&1 &
@@ -15,9 +16,13 @@ forward_jump() {
   return 1
 }
 
+run_jump() {
+  LC_ALL=C timeout 15 ssh "$@" -F "$dir/workspace-ssh-config" -T "$alias" 'printf jump-ok'
+}
+
 first_jump() {
   local result
-  result=$(timeout 15 ssh -F "$dir/workspace-ssh-config" -T "$alias" 'printf jump-ok')
+  result=$(run_jump)
   test "$result" = jump-ok
   jq -nc --arg phase "$1" --argjson elapsed "$(($(now_ms) - api_ready_ms))" \
     '{phase:$phase,route:"proxyjump",attempts:1,ready_to_command_ms:$elapsed}'
@@ -40,6 +45,7 @@ change_selector() {
 }
 
 cleanup_jump() {
+  if [[ -n $gap_pid ]]; then gap_nft "$gap_pid" delete table ip mwc_ci_gap || true; fi
   if $selector_held; then change_selector "$held_service" "$service_before" || true; fi
   if $quota_active; then k delete quota/jump-publication --ignore-not-found || true; fi
   if [[ -n $jump_pid ]]; then kill "$jump_pid" 2>/dev/null || true; fi
@@ -115,4 +121,56 @@ check_publication() {
         any(.endpoints[]?; .targetRef.uid == $pod.uid and (.addresses | index($pod.ip)) != null and
             .conditions.ready == true and .conditions.terminating != true))' >/dev/null
   printf '{"phase":"publication_recovered","release_to_api_ready_ms":%d}\n' "$((api_ready_ms - release_ms))"
+}
+
+# Use the runner's tools, not extra capabilities or binaries in the jump image.
+# Check the namespace *after* entry so even a stale PID cannot target the host.
+gap_nft() {
+  # shellcheck disable=SC2016 # Expand the arguments in the namespace's shell.
+  sudo nsenter --target "$1" --net -- sh -ec '
+    test ! /proc/self/ns/net -ef /proc/1/ns/net
+    exec nft "$@"
+  ' sh "${@:2}"
+}
+
+jump_forward_gap() {
+  local expected=$1 cid pid ip result status=0 hits began ended hold_ms=400
+  cid=$(jump_k get pods -l "app.kubernetes.io/instance=$controller,app.kubernetes.io/name=mwc-ssh-jump" -o json |
+    jq -er --arg node "$unit" '.items | select(length == 1) | .[0] |
+      select(.spec.nodeName == $node and .spec.hostNetwork != true) |
+      .status.containerStatuses[] | select(.name == "openssh" and .ready) |
+      .containerID | capture("^containerd://(?<id>[0-9a-f]{64})$").id')
+  pid=$(sudo env K3S_DATA_DIR="$dir/data" "$k3s" ctr --namespace k8s.io tasks list |
+    awk -v id="$cid" '$1 == id && $3 == "RUNNING" {print $2}')
+  [[ $pid =~ ^[1-9][0-9]*$ ]]
+  ip=$(jq -er '.ip | select(test("^[0-9.]+$"))' <<< "$service_before")
+
+  # Arm once for the first SYN, not for a wall-clock interval during SSH auth.
+  # The token cannot refill within run_jump's 15s deadline. Subsequent attempts
+  # see the same refusal until the element expires, without a Service patch.
+  gap_nft "$pid" -f - <<EOF
+create table ip mwc_ci_gap
+add set ip mwc_ci_gap blocked { type ipv4_addr; flags dynamic; timeout ${hold_ms}ms; size 1; }
+add chain ip mwc_ci_gap jump_output { type filter hook output priority filter; policy accept; }
+add rule ip mwc_ci_gap jump_output ip daddr $ip tcp dport 2222 tcp flags & (syn | ack) == syn limit rate 1/minute burst 1 packets add @blocked { ip daddr }
+add rule ip mwc_ci_gap jump_output ip daddr @blocked tcp dport 2222 tcp flags & (syn | ack) == syn counter reject with tcp reset
+EOF
+  gap_pid=$pid
+  began=$(now_ms)
+  result=$(run_jump -v 2>"$dir/jump-gap.log") || status=$?
+  ended=$(now_ms)
+  hits=$(gap_nft "$pid" -j list chain ip mwc_ci_gap jump_output |
+    jq -er '.nftables[].rule.expr[]? | .counter.packets // empty')
+  gap_nft "$pid" delete table ip mwc_ci_gap
+  gap_pid=
+  printf '{"phase":"jump_forward_gap","attempts":1,"configured_gap_ms":%d,"rejected_syns":%d,"ssh_exit":%d,"ssh_ms":%d}\n' \
+    "$hold_ms" "$hits" "$status" "$((ended - began))"
+  ((hits > 0))
+  if [[ $expected == refused ]]; then
+    [[ $status == 255 && -z $result ]]
+    grep -Fq 'Authenticated to 127.0.0.1 ' "$dir/jump-gap.log"
+    grep -Fq 'open failed: connect failed: Connection refused' "$dir/jump-gap.log"
+  else
+    [[ $expected == recovered && $status == 0 && $result == jump-ok ]]
+  fi
 }
