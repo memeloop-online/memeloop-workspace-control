@@ -237,19 +237,45 @@ fn internet_egress_config() -> Result<Option<InternetEgressConfig>, io::Error> {
 }
 
 pub fn shared_storage_class_by_node_pool() -> Result<BTreeMap<String, String>, io::Error> {
-    const KEY: &str = "MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON";
-    let classes = optional_json_map::<String>(KEY)?.unwrap_or_default();
-    for (pool, class) in &classes {
-        if !crate::templates::valid_node_pool_name(pool)
+    storage_classes_by_pool("MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON", true)
+}
+
+pub fn longhorn_storage_class_by_node_pool() -> Result<BTreeMap<String, String>, io::Error> {
+    storage_classes_by_pool("MWC_LONGHORN_STORAGE_CLASS_BY_NODE_POOL_JSON", false)
+}
+
+fn storage_classes_by_pool(
+    key: &'static str,
+    allow_host: bool,
+) -> Result<BTreeMap<String, String>, io::Error> {
+    let classes = optional_json_map::<String>(key)?.unwrap_or_default();
+    for (target, class) in &classes {
+        if !valid_storage_class_target(target, allow_host)
             || !super::ttyd_mtls::valid_dns_subdomain(class)
         {
+            let targets = if allow_host {
+                "pool or pool/hostname"
+            } else {
+                "pool"
+            };
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!("{KEY} must map valid node pool names to StorageClass names"),
+                format!("{key} must map {targets} keys to valid StorageClass names"),
             ));
         }
     }
     Ok(classes)
+}
+
+fn valid_storage_class_target(target: &str, allow_host: bool) -> bool {
+    match target.split_once('/') {
+        Some((pool, host)) => {
+            allow_host
+                && crate::templates::valid_node_pool_name(pool)
+                && crate::storage::valid_pool_host(host)
+        }
+        None => crate::templates::valid_node_pool_name(target),
+    }
 }
 
 pub fn scratch_fallback() -> Result<Option<(String, String)>, io::Error> {
@@ -359,7 +385,21 @@ fn optional_json_strings(name: &'static str) -> Result<Option<Vec<String>>, io::
 
 #[cfg(test)]
 mod tests {
-    use super::parse_ttyd_mtls;
+    use super::{parse_ttyd_mtls, valid_storage_class_target};
+
+    #[test]
+    fn only_local_storage_allows_an_explicit_pool_host() {
+        for allow_host in [false, true] {
+            assert!(valid_storage_class_target("compute", allow_host));
+            assert_eq!(
+                valid_storage_class_target("compute/worker-1.local", allow_host),
+                allow_host
+            );
+            for invalid in ["", "1pool", "/host", "pool/", "pool/a/b", "pool/a b"] {
+                assert!(!valid_storage_class_target(invalid, allow_host));
+            }
+        }
+    }
 
     #[test]
     fn mtls_configuration_requires_all_four_references() {

@@ -52,10 +52,15 @@ oidc:
 
 workspace:
   storageClassName: ""
-  # Optional node pool -> StorageClass for new shared Home + temporary PVCs only.
-  # Example: {compute: project-quota}. Unmapped pools use storageClassName.
-  # Existing claims, separate volumes and explicit Longhorn requests are unchanged.
+  # Overrides only seed new shared Home + temporary PVCs. Existing claims and
+  # split volumes keep their classes. For local storage, an explicitly chosen
+  # hostname looks up pool/hostname, then pool, then storageClassName.
+  # Automatic placement skips pool/hostname, even for a single-host pool.
+  # Example: {compute: local-home, "compute/worker-1": local-fast}
   sharedStorageClassByNodePool: {}
+  # use_longhorn=true looks up only the pool here, falling back to "longhorn".
+  # Example: {compute: replicated-home}
+  longhornStorageClassByNodePool: {}
   # Disable only on installations without any existing workspace Kubernetes identities.
   clusterAccess: true
   # Opt in after verifying in-place Pod resize on the Kubernetes and CRI versions used by workspace nodes.
