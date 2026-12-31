@@ -886,9 +886,11 @@ run_startup_wave() {
           ${MWC_CI_STARTUP_K3S:-false} == true &&
           $via_jump == true && ( $count == 2 || $count == 5 ) ]]; then
       startup_observer_log=$evidence/jump-path-$wave.jsonl
-      sudo -n python3 -I tests/online-workspace-move/startup_jump_observe.py \
-        "$lab" "$ns" "$wave" "$count" "$startup_snapshot_pid" \
-        > "$startup_observer_log" 2>/dev/null &
+      # The runner owns the evidence file; only the observer needs elevated reads.
+      (
+        exec sudo -n python3 -I tests/online-workspace-move/startup_jump_observe.py \
+          "$lab" "$ns" "$wave" "$count" "$startup_snapshot_pid"
+      ) > "$startup_observer_log" 2>/dev/null &
       startup_observer_pid=$!
     fi
   fi
