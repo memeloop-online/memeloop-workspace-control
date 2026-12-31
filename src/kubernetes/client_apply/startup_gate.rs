@@ -140,11 +140,23 @@ impl KubernetesCoordinator {
                 "injections",
                 self.apply_injections(workspace, &desired.injections, startup.compress_files)
             ),
-            observe_apply_stage(
-                workspace,
-                "workspace_identity",
-                self.apply_workspace_identity(namespace, workspace, desired)
-            ),
+            async {
+                // Scaling down an owned workload needs no new host key or bootstrap.
+                // The next start checks ownership and publishes both before releasing Pods.
+                if workspace.state == WorkspaceState::Stopping
+                    && startup.existing.is_some()
+                    && startup.gate.is_none()
+                    && startup.workload.spec.as_ref().and_then(|s| s.replicas) == Some(0)
+                {
+                    return Ok(());
+                }
+                observe_apply_stage(
+                    workspace,
+                    "workspace_identity",
+                    self.apply_workspace_identity(namespace, workspace, desired),
+                )
+                .await
+            },
             observe_apply_stage(workspace, "scratch_claim", async {
                 if scratch_start.is_some() {
                     // The durable fallback has already verified its exact replacement.
