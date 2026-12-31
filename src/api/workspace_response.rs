@@ -258,17 +258,12 @@ async fn injection_sources(
     state: &AppState,
     workspace: &Workspace,
 ) -> Result<Vec<ResolvedInjectionSummary>, ApiError> {
-    let Some(cipher) = state.cipher.as_ref() else {
+    if state.cipher.is_none() {
         return Ok(Vec::new());
-    };
+    }
     let [organization, user, workspace_items] = state
         .database
-        .load_workspace_injection_scopes(
-            cipher,
-            workspace.organization_id,
-            workspace.owner_id,
-            Some(workspace.id),
-        )
+        .workspace_injection_metadata(workspace.organization_id, workspace.owner_id, workspace.id)
         .await?;
     let selection = InjectionSelection {
         workspace_id: Some(workspace.id),
