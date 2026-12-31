@@ -67,11 +67,15 @@ case $startup_wave in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
   ramp) waves=(warmup 5 10 20); max_wave=20 ;;
-  jump-ramp|jump-worker-abba|jump-worker-baab)
+  jump-ramp|jump-hot|jump-worker-abba|jump-worker-baab)
     via_jump=true
     ssh_route=proxyjump
     max_wave=20
-    if [[ $startup_wave == jump-ramp ]]; then
+    if [[ $startup_wave == jump-hot ]]; then
+      waves=(warmup 2-jump-hot-shared 5-jump-hot-shared 10-jump-hot-shared 20-jump-hot-shared)
+      hot_cycles=$rounds
+      rounds=1
+    elif [[ $startup_wave == jump-ramp ]]; then
       waves=(warmup 5-jump-shared 10-jump-shared 20-jump-shared)
     else
       if [[ $rounds != 1 ]]; then not_started use_fixed_jump_worker_plan; exit 1; fi
@@ -870,6 +874,10 @@ run_startup_wave() {
   fi
   startup_scheduler_phase_finish "$wave" "$count" 2>/dev/null ||
     printf '%s\n' 'scheduler evidence unavailable; continuing cleanup' >&2
+  if [[ $startup_wave == jump-hot && $wave != warmup && $failed == 0 ]]; then
+    python3 tests/online-workspace-move/startup_hot.py "$data" "$evidence" "$address" "$ns" \
+      "$wave" "$count" "$hot_cycles" "$owner" "$org" > "$evidence/hot-$wave.jsonl" || failed=1
+  fi
   # Keep every sample alive until all wave probes have reached a terminal state.
   active_wave=''
   cleanup_wave "$wave" "$count" || failed=1
