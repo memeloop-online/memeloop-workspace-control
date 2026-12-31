@@ -3,34 +3,8 @@
 jump_pid=
 quota_active=false
 selector_held=false
-jump_k() { cluster -n "$MWC_JUMP_HOST_NAMESPACE" "$@"; }
 
-prepare_jump() {
-  local gateway
-  cluster -n kube-system rollout status deployment/coredns --timeout=90s
-  gateway=$(ip -j -4 addr show dev cni0 | jq -er '.[0].addr_info[0].local')
-  export MWC_INTERNAL_LISTEN_ADDRESS="$gateway:0" MWC_INTERNAL_SSH_VIA_JUMP=true
-  export MWC_JUMP_HOST_NAMESPACE=mwc-jump-ci MWC_SSH_PUBLIC_HOST=127.0.0.1:22222
-  docker save mwc-ssh-jump-ci:latest |
-    sudo env K3S_DATA_DIR="$dir/data" "$k3s" ctr --namespace k8s.io images import -
-  # The stock OpenSSH server needs its own namespace outside the Restricted workspace.
-  cluster create namespace "$MWC_JUMP_HOST_NAMESPACE"
-  ssh-keygen -q -t ed25519 -N '' -f "$dir/ssh_host_ed25519_key"
-  MWC_SSH_JUMP_HOST_PUBLIC_KEY=$(<"$dir/ssh_host_ed25519_key.pub")
-  export MWC_SSH_JUMP_HOST_PUBLIC_KEY
-  jump_k create secret generic jump-host --from-file="$dir/ssh_host_ed25519_key" \
-    --from-file="$dir/ssh_host_ed25519_key.pub"
-  printf '%s' "$MWC_INTERNAL_AUTH_TOKEN" |
-    jump_k create secret generic auth --from-file=internal-auth-token=/dev/stdin
-}
-
-start_jump() {
-  local internal
-  internal=$(jq -Rner 'first(inputs | fromjson? | .fields |
-    select(.message == "internal authorization listener started") | .actual_address)' "$dir/mwc.log")
-  render jump-host | sed "/name: MWC_CONTROL_PLANE_URL/{n;s|value: .*|value: http://$internal|;}" |
-    jump_k create -f -
-  jump_k rollout status "deployment/$controller-ssh-jump" --timeout=90s
+forward_jump() {
   jump_k port-forward --address=127.0.0.1 "service/$controller-ssh-jump" 22222:22 > "$dir/jump-forward.log" 2>&1 &
   jump_pid=$!
   for _ in {1..40}; do
@@ -39,21 +13,6 @@ start_jump() {
     sleep 0.25
   done
   return 1
-}
-
-pin_jump() {
-  grep -Fx "  ProxyJump access+${prefix#w-}@$MWC_SSH_PUBLIC_HOST" "$dir/workspace-ssh-config" >/dev/null
-  jq -e --arg key "$MWC_SSH_JUMP_HOST_PUBLIC_KEY" --arg host "$prefix.$ns.svc.cluster.local" '
-    .jump_host_key.public_key == $key and .ssh_connection.hostname == $host and
-    .ssh_connection.port == 2222' "$dir/state.json" >/dev/null
-  cp "$dir/known_hosts" "$dir/jump-known-hosts"
-  printf '[127.0.0.1]:22222 %s\n' "$MWC_SSH_JUMP_HOST_PUBLIC_KEY" >> "$dir/jump-known-hosts"
-  # -F also applies to the ProxyJump subprocess. Keep the product Host block unchanged.
-  printf 'Host 127.0.0.1\n  IdentityFile %s/jump-client\nHost %s\n  IdentityFile %s/client\n' \
-    "$dir" "$alias" "$dir" >> "$dir/workspace-ssh-config"
-  printf '%s\n' 'Host *' '  BatchMode yes' '  IdentitiesOnly yes' '  ConnectTimeout 5' \
-    '  StrictHostKeyChecking yes' "  UserKnownHostsFile $dir/jump-known-hosts" \
-    '  GlobalKnownHostsFile /dev/null' >> "$dir/workspace-ssh-config"
 }
 
 first_jump() {
