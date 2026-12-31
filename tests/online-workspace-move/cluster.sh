@@ -110,6 +110,14 @@ else
   socket=/tmp/topolvm/lvmd.sock
   for node in "${workers[@]}"; do
     docker exec "$node" test -S "$socket"
+    if [[ ${MWC_CI_STARTUP:-false} == true ]]; then
+      # https://github.com/kubernetes-sigs/kind/issues/3436
+      # kind masks DMI files under /sys. For hostUsers:false the kernel needs
+      # a fully visible sysfs to allow the sandbox's read-only sysfs mount.
+      # Keep it under a root-only parent in the disposable worker's mount namespace.
+      docker exec "$node" mkdir -m 700 /run/mwc-startup /run/mwc-startup/sysfs
+      docker exec "$node" mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /run/mwc-startup/sysfs
+    fi
   done
 fi
 kubectl wait --for=condition=Ready node --all --timeout=5m
