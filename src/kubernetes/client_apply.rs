@@ -33,7 +33,8 @@ mod http_proxy;
 mod port_mappings;
 #[path = "client_apply/request_observation.rs"]
 mod request_observation;
-use request_observation::{ErrorSummary, observe_request};
+use request_observation::ErrorSummary;
+pub(super) use request_observation::observe_request;
 
 #[path = "client_apply/startup_gate.rs"]
 mod startup_gate;
@@ -782,7 +783,15 @@ impl KubernetesCoordinator {
         if workspace.home_volume_binding.is_some() {
             return Ok(());
         }
-        let Some(existing) = persistent_volume_claims.get_opt(pvc_name).await? else {
+        let Some(existing) = observe_request(
+            workspace.id,
+            "PersistentVolumeClaim",
+            pvc_name,
+            "get_metadata",
+            persistent_volume_claims.get_metadata_opt(pvc_name),
+        )
+        .await?
+        else {
             return Ok(());
         };
         self.builder
@@ -793,18 +802,23 @@ impl KubernetesCoordinator {
             .and_then(|spec| spec.volume_claim_templates.as_ref())
             .and_then(|claims| claims.first())
             .and_then(|claim| claim.metadata.labels.as_ref());
-        if claim_labels_need_update(&existing, claim_labels) {
+        if claim_labels_need_update(&existing.metadata, claim_labels) {
             // StatefulSet-created claims already carry these labels. Avoid an unnecessary
             // write while the scheduler is updating the claim during VolumeBinding.
-            persistent_volume_claims
-                .patch(
+            observe_request(
+                workspace.id,
+                "PersistentVolumeClaim",
+                pvc_name,
+                "patch_labels",
+                persistent_volume_claims.patch_metadata(
                     pvc_name,
                     &PatchParams::default(),
                     &Patch::Merge(&serde_json::json!({
                         "metadata": {"labels": claim_labels}
                     })),
-                )
-                .await?;
+                ),
+            )
+            .await?;
         }
         Ok(())
     }
@@ -1119,13 +1133,12 @@ impl ConfigFields<'_> {
 }
 
 fn claim_labels_need_update(
-    existing: &PersistentVolumeClaim,
+    existing: &ObjectMeta,
     desired: Option<&std::collections::BTreeMap<String, String>>,
 ) -> bool {
     desired.is_some_and(|labels| {
         labels.iter().any(|(key, value)| {
             existing
-                .metadata
                 .labels
                 .as_ref()
                 .and_then(|current| current.get(key))
@@ -1291,11 +1304,10 @@ mod immutable_stateful_set_tests {
     fn matching_claim_labels_do_not_write_during_volume_binding() {
         let desired =
             std::collections::BTreeMap::from([("owner".to_owned(), "workspace".to_owned())]);
-        let mut existing = PersistentVolumeClaim::default();
+        let mut existing = kube::api::ObjectMeta::default();
         assert!(claim_labels_need_update(&existing, Some(&desired)));
-        existing.metadata.labels = Some(desired.clone());
+        existing.labels = Some(desired.clone());
         existing
-            .metadata
             .labels
             .as_mut()
             .unwrap()
@@ -1303,7 +1315,6 @@ mod immutable_stateful_set_tests {
         assert!(!claim_labels_need_update(&existing, Some(&desired)));
         assert!(!claim_labels_need_update(&existing, None));
         existing
-            .metadata
             .labels
             .as_mut()
             .unwrap()

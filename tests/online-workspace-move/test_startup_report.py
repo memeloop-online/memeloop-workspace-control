@@ -2,13 +2,14 @@
 
 import json
 import sqlite3
+import subprocess
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from startup_report import distribution, observe, publish_ms, records, recover, report
+from startup_report import PUBLISH_PHASES, distribution, observe, publish_ms, records, recover, report
 
 
 class StartupReport(unittest.TestCase):
@@ -24,6 +25,61 @@ class StartupReport(unittest.TestCase):
         self.assertIsNone(publish_ms([begin]))
         self.assertIsNone(publish_ms([begin, begin, end]))
         self.assertIsNone(publish_ms([begin, dict(end, at="2026-01-01T00:00:00Z")]))
+
+    def test_publish_projection_matches_volume_and_pod_without_forwarding_request(self):
+        volume = dict(node="worker", sample=1, role="home", handle="private-lv", pod_uid="private-uid")
+        record = dict(msg="NodePublishVolume(fs) succeeded", target_path="/pods/private-uid/mount",
+                      volume_id="private-lv", volume_context={"note": "private-context"},
+                      publish_us={"get_volume": 0, "mount": 1256, "wipefs": -1, "resize": 0.5,
+                                  "chmod": True, "get_lv_list": "private-value", "private-key": 1})
+        rows = [dict(record, target_path="/pods/private-uid2/mount"),
+                dict(record, volume_id="other"), record]
+        text = "".join(f"2026-01-01T00:00:00.123Z {json.dumps(r)}\n" for r in rows)
+        for diagnostic in (True, False):
+            output = subprocess.check_output([
+                "jq", "-Rc", "--argjson", "wave", "8", "--arg", "node", "worker",
+                "--argjson", "volumes", json.dumps([volume]), "--argjson", "diagnostic",
+                json.dumps(diagnostic), "-f", str(Path(__file__).with_name("startup-node-events.jq")),
+            ], input=text, text=True)
+            self.assertNotIn("private-", output)
+            event = json.loads(output)  # exactly one matching pair of identifiers
+            self.assertEqual(event["phase"], "node_publish_succeeded")
+            if diagnostic:
+                expected = dict.fromkeys(PUBLISH_PHASES)
+                expected.update(get_volume=0, mount=1256)
+                self.assertEqual(event["publish_us"], expected)
+            else:
+                self.assertNotIn("publish_us", event)
+
+    def test_publish_distribution_excludes_missing_and_retried_spans(self):
+        with TemporaryDirectory() as tmp:
+            data = Path(tmp)
+            evidence = data / "evidence"
+            evidence.mkdir()
+            profile = [{"event": "publish_driver"}, {"event": "wave_started", "wave": "4", "expected": 4}]
+            (evidence / "profile.jsonl").write_text("\n".join(map(json.dumps, profile)))
+            begin = {"phase": "node_publish_started", "at": "2026-01-01T00:00:00Z"}
+            end = {"phase": "node_publish_succeeded", "at": "2026-01-01T00:00:01Z",
+                   "publish_us": {"get_volume": 0, "format_and_mount": 1256}}
+            phases = []
+            for i, events in enumerate(([begin, end], [end], [begin, end, begin, end], []), 1):
+                phases.extend(dict(e, event="storage_phase", role="home", sample=i) for e in events)
+                sample = data / f"4-{i}"
+                sample.mkdir()
+                (sample / "owned").write_text(f"workspace-{i}\n")
+                log = [{"phase": "post"}, {"phase": "post_response", "details": {"http": 201}}]
+                (evidence / f"4-{i}.jsonl").write_text("\n".join(map(json.dumps, log)))
+            (evidence / "node-phases-4.jsonl").write_text("\n".join(map(json.dumps, phases)))
+            report(data, evidence)
+            first, *missing, wave, scenario = records(evidence / "summary.jsonl")
+            self.assertEqual(first["publish_us"]["get_volume"], 0)
+            self.assertIsNone(first["publish_us"]["mount"])
+            for row in missing:
+                self.assertEqual(row["publish_us"], dict.fromkeys(PUBLISH_PHASES))
+            for group in (wave, scenario):
+                self.assertEqual(group["publish_us"]["get_volume"], distribution([0]))
+                self.assertEqual(group["publish_us"]["format_and_mount"], distribution([1256]))
+                self.assertEqual(group["publish_us"]["mount"], distribution([]))
 
     def test_first_job_only(self):
         with TemporaryDirectory() as tmp:
@@ -92,6 +148,8 @@ class StartupReport(unittest.TestCase):
             output = evidence / "summary.jsonl"
             self.assertNotIn("private-", output.read_text())
             *samples, wave, scenario = records(output)
+            self.assertNotIn("publish_us", samples[2])
+            self.assertNotIn("publish_us", scenario)
             self.assertFalse(samples[0]["posted"])
             self.assertTrue(samples[1]["posted"])
             self.assertFalse(samples[1]["post_timeout"])

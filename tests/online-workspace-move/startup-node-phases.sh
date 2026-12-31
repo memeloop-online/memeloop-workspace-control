@@ -7,10 +7,26 @@ startup_node_logging() {
   # timestamps on the disposable driver before any samples are launched.
   local patch
   patch=$(k -n topolvm-system get daemonset/topolvm-node -o json |
-    jq -ce '.spec.template.spec.containers[] | select(.name=="topolvm-node") |
-      {spec:{template:{spec:{containers:[{name,args:((.args//[])+["--zap-log-level=debug"])}]}}}}') || return 1
+    jq -ce --arg image "${1:-}" '.spec.template.spec.containers[] | select(.name=="topolvm-node") |
+      {name,args:((.args//[])+["--zap-log-level=debug"])} +
+      (if $image=="" then {} else {image:$image,imagePullPolicy:"Never"} end) |
+      {spec:{template:{spec:{containers:[.]}}}}') || return 1
   k -n topolvm-system patch daemonset/topolvm-node --type=strategic -p "$patch" || return 1
   kubectl -n topolvm-system rollout status daemonset/topolvm-node --timeout=180s
+}
+
+startup_publish_driver() {
+  local diagnostic=localhost/mwc-topolvm-node:publish-phases version
+  if [[ ${MWC_CI_STARTUP_K3S:-false} == true ]]; then
+    docker save "$diagnostic" | sudo env K3S_DATA_DIR="$lab/k3s-data" "$lab/k3s" ctr -n k8s.io images import -
+  else
+    "$lab/kind" load docker-image "$diagnostic" --name move
+  fi
+  startup_node_logging "$diagnostic"
+  version=$(kubectl -n topolvm-system exec daemonset/topolvm-node -c topolvm-node -- /topolvm-node --version)
+  test "$version" = 'topolvm-node version 0.41.1-mwc-publish-phases'
+  jq -nc --arg image "$diagnostic" --arg version "$version" \
+    '{event:"publish_driver",image:$image,version:$version,clock:"monotonic",unit:"us"}' >> "$evidence/profile.jsonl"
 }
 
 startup_psi_totals() {
@@ -85,19 +101,8 @@ startup_node_phase_finish() {
       select(length==1)|.[0]
     ' <<< "$pods") || ! events=$(k -n topolvm-system logs "$pod" -c topolvm-node --timestamps \
       --since-time="$since" --limit-bytes=4000000 2>/dev/null |
-      jq -Rc --argjson wave "$wave_json" --arg node "$fixture_node" --argjson volumes "$volumes" '
-        (capture("^(?<at>[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\\.[0-9]{1,9})?Z) (?<record>\\{.*\\})$")?) as $line |
-        ($line.record|fromjson?) as $r |
-        ({"entered LV create":"lv_reconcile_entered","starting CreateLV RPC":"lv_rpc_started",
-          "completed CreateLV RPC":"lv_rpc_finished","created new LV":"lv_created",
-          "NodePublishVolume called":"node_publish_started","NodePublishVolume(fs) succeeded":"node_publish_succeeded"
-        }[$r.msg // ""] // empty) as $phase |
-        ($volumes[]|select(.node==$node)) as $v |
-        select(if $phase|startswith("node_publish_") then
-          $r.volume_id==$v.handle and (($r.target_path//"")|contains("/pods/"+$v.pod_uid+"/"))
-        else $r.name==$v.pv or $r.volume_id==$v.handle end) |
-        {event:"storage_phase",wave:$wave,node:$node,sample:$v.sample,role:$v.role,phase:$phase,at:$line.at}
-      '); then
+      jq -Rc --argjson wave "$wave_json" --arg node "$fixture_node" --argjson volumes "$volumes" \
+        --argjson diagnostic "${MWC_CI_PUBLISH_PHASES:-false}" -f tests/online-workspace-move/startup-node-events.jq); then
       jq -nc --argjson wave "$wave_json" --arg node "$fixture_node" '{event:"node_log_unavailable",wave:$wave,node:$node}' >> "$report" || return 1
     elif [[ -n $events ]]; then
       printf '%s\n' "$events" >> "$report" || return 1
