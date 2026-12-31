@@ -69,6 +69,7 @@ pub use image_policy_store::ImagePolicy;
 pub use injection_store::{InjectionScopeRef, StoredInjectionSummary};
 pub use job_types::{ClaimedJob, NewJob, ParkedWorkspaceJob, ParkedWorkspaceJobsPage};
 pub use metrics_store::{JobCounts, UserWorkspaceMetrics, WorkspaceMetrics};
+pub(crate) use node_pool_store::valid_pool_host;
 pub use node_pool_store::{
     AvailableNodePool, AvailableWorkspaceNode, NodePool, PutNodePool, WorkspacePlacementChoice,
 };

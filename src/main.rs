@@ -335,6 +335,9 @@ async fn kubernetes_runtime(
         .with_shared_storage_class_by_node_pool(
             kubernetes_config::shared_storage_class_by_node_pool()?,
         )
+        .with_longhorn_storage_class_by_node_pool(
+            kubernetes_config::longhorn_storage_class_by_node_pool()?,
+        )
         .with_storage_move_source_node_snat(env_bool("MWC_STORAGE_MOVE_SOURCE_NODE_SNAT", false)?);
     let coordinator =
         if let Some((storage_class, capacity_namespace)) = kubernetes_config::scratch_fallback()? {

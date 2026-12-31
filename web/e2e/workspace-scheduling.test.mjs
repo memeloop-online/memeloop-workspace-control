@@ -756,6 +756,40 @@ test("workspace creation offers automatic, pool and node placement without waiti
       await context.close();
     }
 
+    // A manual-only pool with one node is a single explicit choice, not a pool selection.
+    {
+      const host = "westlake";
+      const manual = { ...pools[1], display_name: "Westlake", selectable: false, nodes: [{ name: host, manual_only: true }] };
+      const { context, page, unexpected, errors, submissions, chooseTemplate } = await openCreationPage({ availablePools: [pools[0], manual] });
+      await page.route("**/api/v1/workspace-storage-capacities?*", (route) => route.fulfill({ json: [
+        { node_pool: manual.name, node_name: host, available_bytes: 42 * 1024 ** 3 },
+      ] }));
+      await chooseTemplate(templates[0].name);
+      const location = locationTrigger(page);
+      await location.click();
+      const leaf = page.getByRole("treeitem", { name: messages.workspaceRunLocationManualNode.replace("{{name}}", host), exact: true });
+      assert.equal(await leaf.getAttribute("aria-expanded"), null);
+      await leaf.click();
+      assert.equal(await location.innerText(), host);
+      await page.getByText(messages.workspaceVolumeAvailable.replace("{{size}}", "42 GiB")).waitFor();
+      await chooseTemplate(templates[1].name);
+      assert.equal(await location.innerText(), messages.workspaceRunLocationTemplateDefault);
+      await location.click();
+      const search = page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch });
+      await search.fill(manual.name);
+      await search.press("ArrowDown");
+      await page.keyboard.press("Enter");
+      assert.equal(await location.innerText(), host);
+      const name = page.getByRole("textbox", { name: messages.name, exact: true });
+      await name.fill("Manual node");
+      await page.getByRole("button", { name: messages.submitCreate, exact: true }).click();
+      await name.waitFor({ state: "hidden" });
+      assert.deepEqual(submissions.map(({ node_pool, node_name }) => [node_pool, node_name]), [[manual.name, host]]);
+      assert.deepEqual(unexpected, []);
+      assert.deepEqual(errors, []);
+      await context.close();
+    }
+
     // A template with one pool still supports choosing that pool or pinning
     // one of its nodes. Searching and choosing do not select unrelated hosts.
     {

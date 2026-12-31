@@ -16,6 +16,10 @@ const useStyles = makeStyles({
 
 export type NodePoolCatalogStatus = "loading" | "ready" | "failed";
 
+function nodeLabel(host: string, pool: string, standalone: boolean) {
+  return standalone && host.toLowerCase() === pool.toLowerCase() ? host : `${host} · ${pool}`;
+}
+
 interface Props {
   pools: AvailableNodePool[];
   status: NodePoolCatalogStatus;
@@ -25,9 +29,10 @@ interface Props {
   onRetry: () => void;
   disabled?: boolean;
   nodesOnly?: boolean;
+  flattenSingleManual?: boolean;
 }
 
-export function WorkspaceLocationPicker({ pools, status, placement, value, onChange, onRetry, disabled, nodesOnly }: Props) {
+export function WorkspaceLocationPicker({ pools, status, placement, value, onChange, onRetry, disabled, nodesOnly, flattenSingleManual }: Props) {
   const { t } = useI18n();
   const styles = useStyles();
   const [open, setOpen] = useState(false);
@@ -48,7 +53,10 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
   const label = t("workspaceRunLocation");
   const auto = t("workspaceRunLocationTemplateDefault");
   const poolLabel = value.node_pool ? nodePoolDisplayName(pools, value.node_pool) : auto;
-  const selectedLabel = value.node_name ? `${value.node_name} · ${poolLabel}` : poolLabel;
+  const standalone = (pool: AvailableNodePool) => flattenSingleManual && !pool.selectable && pool.nodes.length === 1;
+  const selectedLabel = value.node_name
+    ? nodeLabel(value.node_name, poolLabel, locations.some((pool) => pool.name === value.node_pool && standalone(pool)))
+    : poolLabel;
   const visible = locations.flatMap((pool) => {
     const poolMatches = matches(pool.display_name) || matches(pool.name);
     const nodes = poolMatches ? pool.nodes : pool.nodes.filter((node) => matches(node.name));
@@ -65,6 +73,18 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
     setOpen(false);
     setQuery("");
     trigger.current?.focus();
+  }
+
+  function nodeItem(pool: AvailableNodePool, node: AvailableNodePool["nodes"][number]) {
+    const pinned = value.node_pool === pool.name && value.node_name === node.name;
+    const flat = standalone(pool);
+    const name = flat ? nodeLabel(node.name, pool.display_name, flat) : node.name;
+    return <TreeItem key={flat ? pool.name : node.name} itemType="leaf" aria-selected={pinned}
+      onClick={() => choose({ node_pool: pool.name, node_name: node.name })}>
+      <TreeItemLayout iconAfter={pinned ? <CheckmarkRegular aria-hidden="true" /> : undefined}>
+        {node.manual_only ? t("workspaceRunLocationManualNode", { name }) : name}
+      </TreeItemLayout>
+    </TreeItem>;
   }
 
   return <Field label={<InfoLabel info={t(nodesOnly ? "workspaceRunLocationMoveHelp" : "workspaceRunLocationHelp")}>{label}</InfoLabel>}>
@@ -107,20 +127,14 @@ export function WorkspaceLocationPicker({ pools, status, placement, value, onCha
               <TreeItemLayout iconAfter={!value.node_pool ? <CheckmarkRegular aria-hidden="true" /> : undefined}>{auto}</TreeItemLayout>
             </TreeItem>}
             {visible.map(({ pool, nodes }) => {
+              if (standalone(pool)) return nodeItem(pool, pool.nodes[0]);
               const selectable = !nodesOnly && pool.selectable;
               const selected = selectable && value.node_pool === pool.name && !value.node_name;
               return <TreeItem key={pool.name} value={pool.name} itemType={nodes.length ? "branch" : "leaf"} aria-label={pool.display_name}
                 aria-selected={selectable ? selected : undefined}
                 onClick={selectable ? (event) => { event.preventDefault(); choose({ node_pool: pool.name }); } : undefined}>
                 <TreeItemLayout iconAfter={selected ? <CheckmarkRegular aria-hidden="true" /> : undefined}>{pool.display_name}</TreeItemLayout>
-                {nodes.length > 0 && <Tree>{nodes.map((node) => {
-                  const pinned = value.node_pool === pool.name && value.node_name === node.name;
-                  return <TreeItem key={node.name} itemType="leaf" aria-selected={pinned} onClick={() => choose({ node_pool: pool.name, node_name: node.name })}>
-                    <TreeItemLayout iconAfter={pinned ? <CheckmarkRegular aria-hidden="true" /> : undefined}>
-                      {node.manual_only ? t("workspaceRunLocationManualNode", { name: node.name }) : node.name}
-                    </TreeItemLayout>
-                  </TreeItem>;
-                })}</Tree>}
+                {nodes.length > 0 && <Tree>{nodes.map((node) => nodeItem(pool, node))}</Tree>}
               </TreeItem>;
             })}
           </Tree>

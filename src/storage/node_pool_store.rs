@@ -503,11 +503,15 @@ fn validate_node_pool(name: &str, command: &PutNodePool) -> Result<(), StorageEr
             .required_hosts
             .iter()
             .chain(&command.placement.preferred_hosts)
-            .any(|name| !valid_label_value(name) || name.is_empty())
+            .any(|name| !valid_pool_host(name))
     {
         return Err(StorageError::InvalidNodePool);
     }
     Ok(())
+}
+
+pub(crate) fn valid_pool_host(value: &str) -> bool {
+    !value.is_empty() && valid_label_value(value)
 }
 
 fn valid_label_key(value: &str) -> bool {

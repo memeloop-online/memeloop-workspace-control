@@ -20,8 +20,8 @@ async fn fixture() -> (AppState, Database, Uuid, Uuid) {
         .await
         .unwrap();
     for (pool, hosts) in [
-        ("default", vec!["haixia", "empty", "unknown"]),
-        ("project", vec!["haixia"]),
+        ("default", vec!["haixia", "empty", "unknown", "masked"]),
+        ("project", vec!["haixia", "empty"]),
         ("excluded", vec!["hidden"]),
     ] {
         db.put_node_pool(
@@ -67,7 +67,12 @@ async fn fixture() -> (AppState, Database, Uuid, Uuid) {
     state.set_workspace_capacity_source(Some(WorkspaceCapacitySource {
         namespace: "topolvm-system".into(),
         default_class: Some("home-thin".into()),
-        by_pool: [("project".into(), "ext4-project".into())].into(),
+        by_pool: [
+            ("project".into(), "ext4-project".into()),
+            ("project/empty".into(), "fast".into()),
+            ("default/masked".into(), "ext4-project".into()),
+        ]
+        .into(),
     }));
     (state, db, org.id, template.id)
 }
@@ -83,9 +88,9 @@ fn client(calls: Arc<AtomicUsize>) -> kube::Client {
                         "kubernetes.io/hostname":host, "topology.topolvm.io/node":format!("node-{host}")
                     }}})
                 };
-                let report = |host: &str, size: &str| {
+                let report = |host: &str, class: &str, size: &str| {
                     json!({
-                        "metadata":{"name":host}, "storageClassName":"home-thin",
+                        "metadata":{"name":format!("{host}-{class}")}, "storageClassName":class,
                         "nodeTopology":{"matchLabels":{"topology.topolvm.io/node":format!("node-{host}")}},
                         "capacity":size, "maximumVolumeSize":"4608Mi"
                     })
@@ -94,11 +99,13 @@ fn client(calls: Arc<AtomicUsize>) -> kube::Client {
                     "/api/v1/nodes" => {
                         assert!(!req.uri().query().unwrap().contains("hidden"));
                         json!({"apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadataList","metadata":{},
-                        "items":[node("haixia"),node("empty"),node("unknown"),node("hidden")]})
+                        "items":[node("haixia"),node("empty"),node("unknown"),node("masked"),node("hidden")]})
                     }
                     "/apis/storage.k8s.io/v1/namespaces/topolvm-system/csistoragecapacities" => {
                         json!({"apiVersion":"storage.k8s.io/v1","kind":"CSIStorageCapacityList","metadata":{},
-                        "items":[report("haixia","8Gi"),report("empty","0"),report("hidden","1Gi")]})
+                        "items":[report("haixia","home-thin","8Gi"),report("empty","home-thin","0"),
+                                 report("empty","fast","2Gi"),report("masked","home-thin","3Gi"),
+                                 report("hidden","home-thin","1Gi")]})
                     }
                     path => panic!("unexpected request: {path}"),
                 };
@@ -192,7 +199,8 @@ async fn capacity_is_optional_and_scoped_to_the_selected_template_and_class() {
             StatusCode::OK,
             json!([
                 {"node_pool":"default","node_name":"empty","available_bytes":0},
-                {"node_pool":"default","node_name":"haixia","available_bytes":4_831_838_208_u64}
+                {"node_pool":"default","node_name":"haixia","available_bytes":4_831_838_208_u64},
+                {"node_pool":"project","node_name":"empty","available_bytes":2_147_483_648_u64}
             ])
         )
     );
