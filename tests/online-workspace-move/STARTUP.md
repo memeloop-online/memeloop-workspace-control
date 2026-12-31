@@ -2,7 +2,8 @@
 
 Use **Two-node online workspace move → Run workflow → mode: startup**.
 `baseline` (1, 2, 4 concurrent creates), `8`, `ramp` / `jump-ramp` (5, 10, 20),
-`jump-hot` (2, 5, 10, 20), `jump-worker-*` and `native-poll-*` (20 each) use native K3s. `16`, `poll-ab`
+`jump-hot` / `jump-hot-standard` (2, 5, 10, 20), `jump-worker-*` and
+`native-poll-*` (20 each) use native K3s. `16`, `poll-ab`
 and `poll-ba` use two kind workers (8 creates per worker).
 `startup_storage_controller` still selects `released` or `upstream`.
 These are disposable GitHub-hosted fixtures, not commands for Stage.
@@ -38,7 +39,12 @@ also checks that each workspace Service disappears.
 
 After one warmup, `5-jump-shared`, `10-jump-shared` and `20-jump-shared`
 each use one shared Pod/PVC snapshot loop (`snapshot-polling.jsonl`).
-On failure `ssh_stage` can reflect either hop, not necessarily the workspace.
+On create, `ssh_attempt.details` keeps `result=ssh_error` and `exit_code`
+for nonzero exits and adds the same `ssh_error_kind` labels as hot starts
+below (wrapper exit 124 means `timeout`). When present, `ssh_stage` is the
+furthest milestone on either hop: `remote_protocol_seen` alone cannot
+identify a failed hop or distinguish a forwarding refusal from other errors.
+
 `ramp` retains per-sample polling and retrying port-forwards, so differences
 are not just jump latency. Check for 36 samples at one round and no failures:
 
@@ -76,7 +82,7 @@ explicit channel-open refusal identifies forwarding; stderr is never exported.
 For successful starts, align `hot_sample.post_wall_ms` (runner Unix epoch
 milliseconds at POST) with `hot_sample.pod` from the verified post-SSH
 snapshot. As in `observed_objects.details.pod`, `created_at`, `init_finished`,
-`container_started` (workspace and ssh-gateway) and `conditions` (status
+`container_started` (workspace and ssh-gateway or ttyd) and `conditions` (status
 `True`, including `PodScheduled`, `PodReadyToStartContainers` and `Ready`)
 use raw Kubernetes UTC timestamps. Missing observations are absent or null.
 These second-resolution times are for coarse alignment, not millisecond
@@ -89,6 +95,27 @@ of all start probes, excluding stop, verification snapshots, CSI log reads
 and cleanup. Create PSI stays in `node-phases-<wave>.jsonl`. For either
 window, `delta_us.cpu.some / (10 * duration_ms)` gives CPU stall percent;
 use `io.some` for I/O. Missing or reset counters have no delta, not zero.
+
+### Standard vs Restricted SSH
+
+Dispatch `startup_wave=jump-hot-standard` separately at the same commit,
+round count, database and storage settings as `jump-hot`. Compare matching
+waves (e.g. `10-jump-hot-standard-shared` vs `10-jump-hot-shared`) and
+cycles, not the warmup. The two runs use different disposable runners.
+
+Only the standard run uses Baseline admission in its fresh workspace
+namespace: the stock bootstrap needs root capabilities inside the Pod user
+namespace to prepare Home and start sshd. Both runs keep `hostUsers: false`,
+cluster access disabled, the same pinned Rust image, one 2 GiB Home, no
+BuildKit, and the same Member and pinned ProxyJump checks (`workspace`,
+UID 1000). This measures SSH, not browser terminal readiness.
+
+`profile.jsonl` records `startup_wave`, `restricted_ssh`, `pod_security`
+and both image pins. Standard `image_cache` is warm only if `present.workspace`
+and `present.ttyd` are both true. The shared snapshots after measured creates
+and starts require exactly the pinned `workspace` and `ttyd` containers with
+no init containers. `container_started[].image_id` records runtime IDs, which
+can differ from the manifest digests in the Pod spec.
 
 ## Compare MWC job workers with the same jump host
 

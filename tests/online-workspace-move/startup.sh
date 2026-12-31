@@ -44,6 +44,9 @@ not_started() {
   jq -nc --arg reason "$1" '{event:"startup_not_run",reason:$reason}' >> "$evidence/profile.jsonl"
 }
 startup_wave=${MWC_CI_STARTUP_WAVE:-baseline}
+restricted_ssh=true
+psa=restricted
+ttyd_image=''
 via_jump=false
 ssh_route='loopback kubectl port-forward'
 poll_pair() {
@@ -67,12 +70,19 @@ case $startup_wave in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
   ramp) waves=(warmup 5 10 20); max_wave=20 ;;
-  jump-ramp|jump-hot|jump-worker-abba|jump-worker-baab)
+  jump-ramp|jump-hot|jump-hot-standard|jump-worker-abba|jump-worker-baab)
     via_jump=true
     ssh_route=proxyjump
     max_wave=20
-    if [[ $startup_wave == jump-hot ]]; then
-      waves=(warmup 2-jump-hot-shared 5-jump-hot-shared 10-jump-hot-shared 20-jump-hot-shared)
+    if [[ $startup_wave == jump-hot-standard ]]; then
+      if [[ ${MWC_CI_STARTUP_K3S:-false} != true ]]; then not_started standard_requires_native_k3s; exit 1; fi
+      # The stock bootstrap starts sshd as root inside the Pod user namespace.
+      restricted_ssh=false
+      psa=baseline
+      ttyd_image=ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:cc408d2cb9c3fe457b206cffae4a15264ae15f037eac0b1f4dde86058d499012
+    fi
+    if [[ $startup_wave == jump-hot* ]]; then
+      waves=(warmup {2,5,10,20}-"$startup_wave"-shared)
       hot_cycles=$rounds
       rounds=1
     elif [[ $startup_wave == jump-ramp ]]; then
@@ -116,8 +126,10 @@ fi
 
 pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" --arg runner "$runner" \
-  --arg database "$database" --arg ssh_route "$ssh_route" \
-  '{event:"profile",database:$database,source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:$ssh_route,clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+  --arg database "$database" --arg ssh_route "$ssh_route" --arg wave "$startup_wave" \
+  --argjson restricted "$restricted_ssh" --arg psa "$psa" --arg ttyd "$ttyd_image" \
+  '{event:"profile",startup_wave:$wave,restricted_ssh:$restricted,pod_security:$psa,ttyd_image:(if $restricted then null else $ttyd end),
+    database:$database,source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:$ssh_route,clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 for target in "${nodes[@]}"; do
   k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
@@ -152,7 +164,7 @@ elif [[ $startup_wave != node-workers-ab ]]; then
   startup_node_logging || printf '%s\n' '{"event":"node_debug_unavailable"}' >> "$evidence/profile.jsonl"
 fi
 k create namespace "$ns"
-k label namespace "$ns" pod-security.kubernetes.io/enforce=restricted \
+k label namespace "$ns" pod-security.kubernetes.io/enforce="$psa" \
   pod-security.kubernetes.io/enforce-version="$psa_version" \
   "workspace.memeloop.dev/owner-installation=$installation" app.kubernetes.io/managed-by=memeloop-workspace-control
 k wait --for=create serviceaccount/default --timeout=30s
@@ -205,7 +217,7 @@ else
   export MWC_DATABASE_URL="sqlite://$data/ci.sqlite?mode=rwc"
 fi
 export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
-export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
+export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false MWC_TTYD_IMAGE=${ttyd_image:-unused.invalid/ttyd:ci}
 export MWC_STORAGE_CLASS_NAME=$home_class MWC_SCRATCH_STORAGE_CLASS_NAME=$tmp_class
 MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
 MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
@@ -302,8 +314,9 @@ api admin/node-pools/default --fail -X PUT -H 'Idempotency-Key: startup-pool' -d
   "$(jq -nc --argjson hosts "$pool_hosts" '{display_name:"Hosted startup worker",placement:{selector:{},required_hosts:$hosts,preferred_hosts:[]},enabled:true}')" >/dev/null
 api admin/images --fail -X PUT -H 'Idempotency-Key: startup-image' -d "$(jq -nc --arg image "$image" '{image:$image}')" >/dev/null
 template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
-  "$(jq -nc --arg image "$image" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
-    metadata:{name:"Hosted Restricted Rust"},spec:{image:$image,access_mode:"internal",restricted_ssh:true,buildkit:false,
+  "$(jq -nc --arg image "$image" --argjson restricted "$restricted_ssh" '{yaml:({apiVersion:"workspace.memeloop.dev/v1",kind:"WorkspaceTemplate",
+    metadata:{name:(if $restricted then "Hosted Restricted Rust" else "Hosted Standard Rust" end)},
+    spec:{image:$image,access_mode:"internal",restricted_ssh:$restricted,buildkit:false,
     workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:2000,memory_mib:2048,gpu_count:0,disk_gib:2},
     pod_requests:{cpu_millis:500,memory_mib:256},storage_policy:{temporary_storage_gib:0}}}|tojson)}')" | jq -er '.id')
 ssh-keygen -q -t ed25519 -N '' -f "$data/client"
@@ -360,7 +373,7 @@ sample() {
   local pod_uid='' observed_uid phase_state condition pin_port host_alias login pv claim role scheduled_node
   local wall_us wall_ms read_started api_state last_not_ready_started last_not_ready_finished=''
   local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
-  local ssh_started ssh_finished ssh_status ssh_result
+  local ssh_started ssh_finished ssh_status ssh_result ssh_kind
   local ssh_details ssh_stage k_poll_started k_poll_finished k_decode_finished snapshot_ms
   local k_poll_count=0 timeout_state probe=false
   local -a ssh_debug=() ssh_command=()
@@ -453,7 +466,9 @@ sample() {
         requests:[($pod.spec.containers[]?|{name,requests:.resources.requests,init:false}),
           ($pod.spec.initContainers[]?|{name,requests:.resources.requests,init:true})],
         init_finished:[$pod.status.initContainerStatuses[]?|{name,at:.state.terminated.finishedAt}],
-        container_started:[$pod.status.containerStatuses[]?|{name,at:.state.running.startedAt}],
+        container_started:[$pod.status.containerStatuses[]?|
+          select(.name=="workspace" or .name=="ssh-gateway" or .name=="ttyd")|
+          {name,at:.state.running.startedAt,image_id:.imageID}],
         image_id:[$pod.status.containerStatuses[]?|select(.name=="workspace")|.imageID]},
       claims:[.items[]?|select(.kind=="PersistentVolumeClaim" and (.metadata.name==$home or .metadata.name==$tmp))|
         {role:(if .metadata.name==$home then "home" else "tmp" end),size:.spec.resources.requests.storage,
@@ -559,6 +574,11 @@ sample() {
         ssh_result=success
       fi
       ssh_details="\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status"
+      if [[ $ssh_result == ssh_error ]]; then
+        ssh_kind=$(python3 tests/online-workspace-move/startup_ssh.py "$ssh_status" \
+          2>/dev/null < "$sample_dir/ssh.err") || ssh_kind=other
+        ssh_details+=",\"ssh_error_kind\":\"$ssh_kind\""
+      fi
       if "$via_jump"; then
         ssh_details+=',"route":"proxyjump"'
       else
@@ -773,8 +793,11 @@ image_cache() {
     sudo env K3S_DATA_DIR="$lab/k3s-data" "$lab/k3s" crictl images -o json
   else
     docker exec "$1" crictl images -o json
-  fi | jq -er --arg image "$image" '.images | arrays |
-    if any(.[] | .repoDigests[]?; .==$image) then "warm" else "cold" end'
+  fi | jq -ce --arg image "$image" --arg ttyd "$ttyd_image" '
+    def cached($ref): any(.[] | .repoDigests[]?; .==$ref);
+    .images | arrays |
+    {workspace:cached($image)} + (if $ttyd=="" then {} else {ttyd:cached($ttyd)} end) |
+    {present:.,cache:(if all(.[]; .) then "warm" else "cold" end)}'
 }
 
 startup_metrics() {
@@ -813,10 +836,10 @@ run_startup_wave() {
   if [[ -n ${4:-} ]]; then targets=("$4"); fi
   if [[ $wave == *-shared* ]]; then snapshot=$data/$wave.snapshot; fi
   for target in "${targets[@]}"; do
-    cache=$(image_cache "$target") || cache=unknown
-    jq -nc --arg wave "$wave" --arg node "$target" --arg cache "$cache" \
-      '{event:"image_cache",wave:$wave,node:$node,cache:$cache}' >> "$evidence/profile.jsonl"
-    if [[ $cache != warm ]]; then all_warm=false; fi
+    cache=$(image_cache "$target") || cache='{"cache":"unknown"}'
+    jq -nc --arg wave "$wave" --arg node "$target" --argjson cache "$cache" \
+      '{event:"image_cache",wave:$wave,node:$node} + $cache' >> "$evidence/profile.jsonl"
+    if ! jq -e '.cache=="warm"' <<< "$cache" >/dev/null; then all_warm=false; fi
   done
   if "$all_warm" && [[ $wave != warmup* ]]; then
     jq -nc --arg wave "$wave" '{event:"warm_image_present",wave:$wave}' >> "$evidence/profile.jsonl"
@@ -874,7 +897,7 @@ run_startup_wave() {
   fi
   startup_scheduler_phase_finish "$wave" "$count" 2>/dev/null ||
     printf '%s\n' 'scheduler evidence unavailable; continuing cleanup' >&2
-  if [[ $startup_wave == jump-hot && $wave != warmup && $failed == 0 ]]; then
+  if [[ $startup_wave == jump-hot* && $wave != warmup && $failed == 0 ]]; then
     python3 tests/online-workspace-move/startup_hot.py "$data" "$evidence" "$address" "$ns" \
       "$wave" "$count" "$hot_cycles" "$owner" "$org" > "$evidence/hot-$wave.jsonl" || failed=1
   fi

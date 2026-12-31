@@ -157,9 +157,14 @@ fi
 kubectl get node -o wide > "$dir/evidence/nodes.txt"
 sudo lvs -o vg_name,vg_uuid,lv_name,lv_uuid > "$dir/evidence/lvm.txt"
 for n in "${workers[@]}"; do
+  deadline=$((SECONDS + 180))
   kubectl wait --for=jsonpath='{.metadata.labels.topology\.topolvm\.io/node}'="$n" "node/$n" --timeout=3m
-  kubectl get "csinode/$n" -o json | jq -e \
-    'any(.spec.drivers[]?; .name=="topolvm.io" and (.topologyKeys|index("topology.topolvm.io/node")!=null))' >/dev/null
+  # Kubelet publishes the node label and the CSINode registration separately.
+  until kubectl get "csinode/$n" --ignore-not-found -o json | jq -se \
+    'any(.[].spec.drivers[]?; .name=="topolvm.io" and (.topologyKeys|index("topology.topolvm.io/node")!=null))' >/dev/null; do
+    if ((SECONDS >= deadline)); then echo "TopoLVM did not register on $n" >&2; exit 1; fi
+    sleep 1
+  done
 done
 # Check WFFC for the claims used by the selected fixture on each worker.
 claims='{"mwc-ci-home":1,"mwc-ci-scratch":1}'
