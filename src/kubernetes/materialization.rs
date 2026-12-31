@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use k8s_openapi::{
@@ -201,6 +202,13 @@ pub(super) fn build(
     for (index, item) in resolved.iter().enumerate() {
         data.insert(index, item)?;
     }
+    // Only generated projection slots, in manifest order. Never copy key bytes or user paths.
+    let mut ssh_slots = String::new();
+    for file in &data.files {
+        if file.kind == InjectionKind::SshPublicKey {
+            let _ = writeln!(ssh_slots, "{}\t{}", file.object, file.data_key);
+        }
+    }
     let files = serde_json::to_string(&FileManifest {
         version: 1,
         files: data.files,
@@ -229,6 +237,19 @@ pub(super) fn build(
         .insert("workspace-files.json".to_owned(), files);
     data.config_files
         .insert("workspace-environment.json".to_owned(), environment);
+    if !ssh_slots.is_empty() {
+        // The optional index must not push a valid ConfigMap over Kubernetes' 1 MiB limit.
+        let bytes = data.config_files.values().map(String::len).sum::<usize>()
+            + data
+                .config_binary_files
+                .values()
+                .map(|v| v.0.len())
+                .sum::<usize>();
+        if bytes + ssh_slots.len() <= 1024 * 1024 {
+            data.config_files
+                .insert("ssh-key-slots".to_owned(), ssh_slots);
+        }
+    }
 
     Ok(InjectionMaterialization {
         environment_secret: Secret {

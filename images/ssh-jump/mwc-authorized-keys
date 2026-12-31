@@ -4,8 +4,9 @@ set -eu
 login=$1
 key_type=$2
 key_base64=$3
-control_plane_url=$(cat /run/mwc/control-plane-url)
-token=$(cat /run/mwc/token)
+# A projected single-line value may end at EOF without a newline.
+IFS= read -r control_plane_url < /run/mwc/control-plane-url || [ -n "$control_plane_url" ]
+IFS= read -r token < /run/mwc/token || [ -n "$token" ]
 
 exec curl --fail --silent --show-error --max-time 3 --get \
   --header "Authorization: Bearer ${token}" \
