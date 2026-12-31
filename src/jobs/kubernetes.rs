@@ -28,6 +28,7 @@ mod storage_shrink;
 
 const MEMORY_RESIZE_DEADLINE_SECONDS: i64 = 180;
 const SSH_PUBLICATION_RETRY_SECONDS: i64 = 1;
+const DELETE_PROGRESS_RETRY_SECONDS: i64 = 1;
 
 pub struct WorkspaceReconcileHandler {
     database: Database,
@@ -609,11 +610,13 @@ impl WorkspaceReconcileHandler {
                     .await?;
                 Ok(())
             }
-            DeleteProgress::DeletionRequested | DeleteProgress::Terminating => {
-                Err(JobHandlerError::Pending(
-                    "workspace namespace deletion is still in progress".to_owned(),
-                ))
-            }
+            DeleteProgress::DeletionRequested => Err(JobHandlerError::PendingUnwatched {
+                message: "checking the next workspace deletion phase".to_owned(),
+                retry_after_seconds: DELETE_PROGRESS_RETRY_SECONDS,
+            }),
+            DeleteProgress::Terminating => Err(JobHandlerError::Pending(
+                "workspace resources are still terminating".to_owned(),
+            )),
         }
     }
 
