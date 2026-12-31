@@ -17,6 +17,8 @@ futures = "0.3"
 hmac = "0.12"
 hickory-resolver = { version = "0.26.2", default-features = false, features = ["tokio"] }
 hyper = { version = "1", default-features = false }
+hyper-timeout = "0.5.2"
+hyper-util = { version = "0.1", default-features = false, features = ["client-legacy", "http1", "tokio"] }
 ipnet = "2.12.1"
 k8s-openapi = { version = "0.28", features = ["v1_36"] }
 kube = { version = "4.2", default-features = false, features = ["client", "rustls-tls", "ws"] }
@@ -36,6 +38,7 @@ tempfile = "3"
 thiserror = "2"
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt", "json"] }
 utoipa = { version = "5", features = ["uuid"] }

@@ -6,12 +6,14 @@ use std::{
 };
 
 use axum::http::{Method, Request, Response};
-
+use hyper_timeout::TimeoutConnector;
+use hyper_util::{client::legacy::Client as HttpClient, rt::TokioExecutor};
 use kube::{
     Client, Config,
-    client::{Body, ClientBuilder},
+    client::{Body, ClientBuilder, ConfigExt},
 };
-use tower::Service;
+use tower::{BoxError, Service, ServiceBuilder};
+use tower_http::trace::TraceLayer;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(15);
@@ -26,9 +28,14 @@ pub fn request_client(mut config: Config) -> Result<Client, kube::Error> {
     // Persisted jobs already schedule retries. Hidden SDK retries, especially
     // Retry-After responses, would keep an executor occupied and unobservable.
     config.default_retry = false;
-    let client = ClientBuilder::try_from(config)?
-        .with_layer(&tower::layer::layer_fn(|inner| StartupHeaders { inner }))
-        .build();
+    let client = if config.proxy_url.is_some() || config.auth_info.exec.is_some() {
+        // Keep kube's proxy handling and exec credential expiration metadata.
+        ClientBuilder::try_from(config)?
+            .with_layer(&tower::layer::layer_fn(|inner| StartupHeaders { inner }))
+            .build()
+    } else {
+        direct_request_client(config)?
+    };
     tracing::info!(
         connect_timeout_seconds = CONNECT_TIMEOUT.as_secs(),
         read_timeout_seconds = READ_TIMEOUT.as_secs(),
@@ -37,6 +44,30 @@ pub fn request_client(mut config: Config) -> Result<Client, kube::Error> {
         "configured finite Kubernetes API requests"
     );
     Ok(client)
+}
+
+fn direct_request_client(config: Config) -> Result<Client, kube::Error> {
+    let auth_layer = config.auth_layer()?;
+    let mut connector = TimeoutConnector::new(config.rustls_https_connector()?);
+    connector.set_connect_timeout(config.connect_timeout);
+    connector.set_read_timeout(config.read_timeout);
+    connector.set_write_timeout(config.write_timeout);
+    // Hyper reads idle HTTP/1 connections to detect EOF. A new request must
+    // not inherit the time already spent waiting in the connection pool.
+    connector.set_reset_reader_on_write(true);
+
+    let http = HttpClient::builder(TokioExecutor::new()).build::<_, Body>(connector);
+    let service = ServiceBuilder::new()
+        .layer(config.base_uri_layer())
+        .option_layer(auth_layer)
+        .layer(config.extra_headers_layer()?)
+        .layer(TraceLayer::new_for_http())
+        .map_err(BoxError::from)
+        .service(http);
+    Ok(Client::new(
+        StartupHeaders { inner: service },
+        config.default_namespace,
+    ))
 }
 
 /// Watches have a server-side 60-second lifetime. Keep their read inactivity

@@ -97,7 +97,8 @@ jobs:
           retention-days: 7
       - name: Enforce the current data-model vocabulary
         run: |
-          for prohibited in 'leg''acy' 'leg''acy_v1' 'pre''fixed_v2' 'runtime''_profile'; do
+          # Match retired schema identifiers, not words in third-party API names.
+          for prohibited in 'leg''acy_v1' 'pre''fixed_v2' 'runtime''_profile'; do
             if git grep -n -i -e "${prohibited}" -- \
               . ':(exclude)Cargo.lock' ':(exclude,glob)**/package-lock.json'; then
               echo "obsolete data-model vocabulary found" >&2
