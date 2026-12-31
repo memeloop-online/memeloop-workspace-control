@@ -19,7 +19,7 @@ startup_scheduler_phase_finish() {
     return
   fi
   (
-    k get --raw "/api/v1/namespaces/$ns/events" | jq -c --arg wave "$wave" --slurpfile owned "$owned" \
+    k get --raw "/api/v1/namespaces/$ns/events" | jq -c -L tests/online-workspace-move --arg wave "$wave" --slurpfile owned "$owned" \
       -f tests/online-workspace-move/startup-scheduler-events.jq
   ) >> "$out" || jq -nc --arg wave "$wave" '{event:"scheduler_events_unavailable",wave:$wave}' >> "$out"
   (
