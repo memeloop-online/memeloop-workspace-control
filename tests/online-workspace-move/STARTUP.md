@@ -67,6 +67,13 @@ Successful samples use nearest-rank ms from each POST (`post_response`,
 create, no kubectl/jq runs on the hot path. Compare controller phases under
 `<wave>-c<cycle>-<action>`; the initial `queue` only measures creation.
 
+`hot_sample.post_wall_ms` records runner Unix epoch milliseconds at each
+start POST, even on failure. Nonzero SSH exits retain `failure=ssh_error`
+and `ssh_exit`; `ssh_error_kind` reports only `forward_connection_refused`,
+`connection_refused`, `auth`, `host_pin`, `timeout` or `other`. The command
+deadline remains `failure=TimeoutExpired` with kind `timeout`. Only an
+explicit channel-open refusal identifies forwarding; stderr is never exported.
+
 For successful starts, align `hot_sample.post_wall_ms` (runner Unix epoch
 milliseconds at POST) with `hot_sample.pod` from the verified post-SSH
 snapshot. As in `observed_objects.details.pod`, `created_at`, `init_finished`,
