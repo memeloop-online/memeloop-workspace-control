@@ -529,7 +529,7 @@
   "imageBuildService": "镜像构建",
   "imageBuildServiceHelp": "在工作区内根据 Dockerfile 构建 OCI 镜像。",
   "prepullImage": "预拉取镜像",
-  "prepullImageHelp": "允许的节点池中，只有可自动调度的节点会预先下载模板镜像，并在镜像更新后自动下载新版本。仅限手动选择的节点不预拉取。",
+  "prepullImageHelp": "模板更换镜像后，可自动调度的节点会提前下载。只包含手选节点的专用池也会下载，创建工作区时仍需手动选择这些节点。",
   "prepullRequiresSystemAdmin": "该模板已开启预拉取，更改镜像、节点池或 BuildKit 需要系统管理员操作。",
   "runtimeClassName": "运行时类",
   "runtimeClassNameHelp": "可选的工作区隔离运行时；留空使用集群默认值。",
