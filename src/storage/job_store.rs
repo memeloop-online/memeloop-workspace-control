@@ -327,7 +327,19 @@ impl Database {
             "runtime_wait".to_owned(),
             serde_json::json!({"nonce": Uuid::now_v7(), "until": until}),
         );
-        let payload_json = serde_json::to_string(&stored)?;
+        self.defer_workspace_checkpoint(job_id, lease_owner, &Value::Object(stored), until, now)
+            .await
+    }
+
+    pub(crate) async fn defer_workspace_checkpoint(
+        &self,
+        job_id: Uuid,
+        lease_owner: &str,
+        payload: &Value,
+        until: i64,
+        now: i64,
+    ) -> Result<Value, StorageError> {
+        let payload_json = serde_json::to_string(payload)?;
         let stored_json: Option<String> = match self {
             Self::Sqlite {
                 pool,

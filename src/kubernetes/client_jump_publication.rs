@@ -30,9 +30,10 @@ impl KubernetesCoordinator {
             observe_runtime_stage(workspace, "observe_ssh_publication", slices.list(&params)).await;
         match listed {
             Ok(list) if list.items.iter().any(|slice| publishes_ssh(slice, pod)) => Ok(()),
+            Ok(_) => Err(ReconcileError::SshPublicationPending),
             // Existing installations may upgrade the executable before their namespace Role.
             Err(kube::Error::Api(error)) if matches!(error.code, 403 | 404) => Ok(()),
-            _ => Err(ReconcileError::SshPublicationPending),
+            Err(_) => Err(ReconcileError::SshDiscoveryUnavailable),
         }
     }
 }

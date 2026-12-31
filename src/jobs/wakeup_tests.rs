@@ -5,6 +5,17 @@ use futures::{FutureExt, poll};
 use serde_json::json;
 use tokio::sync::{Semaphore, mpsc};
 
+#[test]
+fn retry_clock_accounts_for_boundaries_crossed_during_execution() {
+    let fraction = Duration::from_millis(900);
+    for (elapsed_ms, expected) in [(99, 100), (100, 101), (200, 101), (3_100, 104)] {
+        assert_eq!(
+            execution_finished_at(100, fraction, Duration::from_millis(elapsed_ms)),
+            expected
+        );
+    }
+}
+
 struct Handler {
     started: mpsc::UnboundedSender<Uuid>,
     release: Arc<Semaphore>,
