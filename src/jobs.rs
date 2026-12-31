@@ -185,7 +185,17 @@ impl<H: JobHandler> JobWorker<H> {
                 self.park_workspace_for_readiness(job, payload, retry_after_seconds, now)
                     .await
             }
-            Err(JobHandlerError::Pending(error)) => self.persist_pending_job(job, error, now).await,
+            Err(JobHandlerError::Pending(error)) => {
+                self.persist_pending_job(job, error, PENDING_JOB_DELAY_SECONDS, now)
+                    .await
+            }
+            Err(JobHandlerError::PendingUnwatched {
+                message,
+                retry_after_seconds,
+            }) => {
+                self.persist_pending_job(job, message, retry_after_seconds, now)
+                    .await
+            }
             Err(JobHandlerError::PendingCutover {
                 message,
                 checkpoint,
@@ -201,6 +211,7 @@ impl<H: JobHandler> JobWorker<H> {
         &self,
         job: &ClaimedJob,
         error: String,
+        delay: i64,
         now: i64,
     ) -> Result<(), StorageError> {
         tracing::debug!(
@@ -209,8 +220,7 @@ impl<H: JobHandler> JobWorker<H> {
             error = %error,
             "job execution is waiting for external readiness"
         );
-        self.defer_job_without_attempt(job, PENDING_JOB_DELAY_SECONDS, now)
-            .await
+        self.defer_job_without_attempt(job, delay, now).await
     }
 
     async fn persist_cutover_pending(

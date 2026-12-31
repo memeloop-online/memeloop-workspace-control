@@ -330,7 +330,7 @@ async fn routes_filters_workload_and_inputs_keep_their_safety_boundaries() {
     assert!(external.iter().all(|path| mock.exists(path)));
     assert_eq!(
         coordinator.delete_or_confirm(&workspace).await.unwrap(),
-        DeleteProgress::DeletionRequested
+        DeleteProgress::Terminating
     );
     assert_eq!(
         mock.deletes().len(),
@@ -350,7 +350,7 @@ async fn routes_filters_workload_and_inputs_keep_their_safety_boundaries() {
     let delete_count = mock.deletes().len();
     assert_eq!(
         coordinator.delete_or_confirm(&workspace).await.unwrap(),
-        DeleteProgress::DeletionRequested
+        DeleteProgress::Terminating
     );
     assert_eq!(
         mock.deletes().len(),
@@ -361,7 +361,7 @@ async fn routes_filters_workload_and_inputs_keep_their_safety_boundaries() {
     mock.remove(&fixed_filter);
     assert_eq!(
         coordinator.delete_or_confirm(&workspace).await.unwrap(),
-        DeleteProgress::DeletionRequested
+        DeleteProgress::Terminating
     );
     assert_eq!(
         mock.deletes().len(),
@@ -446,6 +446,10 @@ async fn terminating_inputs_still_block_home_and_foreign_inputs_are_never_delete
         } else {
             assert_eq!(result.unwrap(), DeleteProgress::DeletionRequested);
             assert_eq!(mock.deletes(), [second]);
+            assert_eq!(
+                coordinator.delete_or_confirm(&workspace).await.unwrap(),
+                DeleteProgress::Terminating
+            );
         }
         assert!(mock.exists(&first));
         assert!(mock.exists(&home));

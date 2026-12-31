@@ -116,6 +116,64 @@ async fn jump_startup_retries_publication_from_checkpoint_before_committing_read
 }
 
 #[tokio::test]
+async fn deletion_rechecks_an_accepted_delete_early_but_waits_on_a_finalizer() {
+    let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    seed(&database, 1).await;
+    let Database::Sqlite { pool, .. } = &database else {
+        unreachable!()
+    };
+    let (id, short): (String, String) =
+        sqlx::query_as("UPDATE workspaces SET state = 'deleting' RETURNING id, short_id")
+            .fetch_one(pool)
+            .await
+            .unwrap();
+    let mock = Arc::new(GateMock::default());
+    let namespace = "/api/v1/namespaces/memeloop-workspace-control";
+    mock.objects.lock().unwrap().insert(
+        namespace.to_owned(),
+        json!({"apiVersion":"v1","kind":"Namespace","metadata":{
+            "name":"memeloop-workspace-control","labels":{(OWNER_INSTALLATION_LABEL):"public-a"}
+        }}),
+    );
+    let coordinator = coordinator(mock.clone()).with_workspace_cluster_access(false);
+    let handler = WorkspaceReconcileHandler::new(
+        database.clone(),
+        EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap(),
+        coordinator.builder.clone(),
+        coordinator,
+    );
+    let worker = JobWorker::new(database.clone(), Arc::new(handler), "delete-test".into());
+    let path = format!("{namespace}/services/w-{short}");
+    let mut at = now();
+    // Kubernetes accepts the first DELETE but retains the same Service behind a finalizer.
+    for (timestamp, delay) in [(None, 1), (Some("2026-10-21T00:00:00Z"), 5)] {
+        mock.objects.lock().unwrap().insert(
+            path.clone(),
+            json!({"apiVersion":"v1","kind":"Service","metadata":{
+                "name":format!("w-{short}"),"uid":"service-uid","deletionTimestamp":timestamp,
+                "finalizers":["example.invalid/cleanup"],
+                "labels":ownership_labels("public-a", Uuid::parse_str(&id).unwrap())
+            }}),
+        );
+        assert!(worker.run_once(at).await.unwrap());
+        assert_eq!(mock.object(&path).is_some(), timestamp.is_some());
+        let (due, updated, attempts, watched): (i64, i64, i64, bool) = sqlx::query_as(
+            "SELECT available_at, updated_at, attempts, json_type(payload_json, '$.runtime_wait') IS NOT NULL \
+             FROM jobs WHERE status = 'pending'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!((due - updated, attempts, watched), (delay, 0, false));
+        assert!(!worker.run_once(due - 1).await.unwrap());
+        at = due;
+    }
+}
+
+#[tokio::test]
 async fn foreign_namespace_rejects_create_and_a_later_standalone_mapping_job_without_writes() {
     let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
         .await
