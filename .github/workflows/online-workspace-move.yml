@@ -31,6 +31,10 @@ on:
         description: Startup only — time CSI publish stages on the disposable node driver (except node-workers-ab)
         type: boolean
         default: false
+      startup_jump_observe:
+        description: Startup only — observe the first SSH path during 2/5 concurrent jump creates on disposable K3s
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/online-workspace-move.yml'
@@ -142,6 +146,7 @@ jobs:
         env:
           MWC_CI_STARTUP_WAVE: ${{ inputs.startup_wave }}
           MWC_CI_STARTUP_ROUNDS: ${{ inputs.startup_rounds }}
+          MWC_CI_JUMP_OBSERVE: ${{ inputs.startup_jump_observe }}
         run: bash tests/online-workspace-move/startup.sh
       - name: Verify provenance of the public TopoLVM node benchmark image
         if: github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && inputs.startup_wave == 'node-workers-ab'

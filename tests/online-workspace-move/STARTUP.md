@@ -53,6 +53,31 @@ jq -s 'map(select(.event=="startup_sample")) |
   {count:length, problems:map(select(.ssh_attempts!=1 or .success!=true or .cleanup!="deleted_pod_claims_and_pvs"))}' summary.jsonl
 ```
 
+### Optional first-connection evidence
+
+For a manual disposable K3s run, use `-f mode=startup -f startup_wave=jump-hot-standard
+-f startup_jump_observe=true` (also works with `jump-hot` or `jump-ramp`).
+Only **creates** at concurrency 2 or 5 are observed; the existing plan, single
+SSH attempt, hot cycles and cleanup are unchanged. Leave this off for benchmarks.
+
+Join `jump-path-<wave>.jsonl` by `wave` and `sample`. Compare each read's
+`elapsed_ms`–`end_ms` with `ssh_attempt.details.started_ms`–`ssh_attempt.elapsed_ms`
+in the sample log, relative to the same POST (10 ms shell clock resolution).
+One background observer reuses the shared Pod snapshot and checks the Pod's
+IPv4 SSH listener via procfs on a 50 ms loop. It shares `iptables-save -c`
+reads across samples on Pod discovery, observed Ready, Ready +150 ms and
+attempt completion (at most four per sample). `jump_observer` reports actual
+duration, CPU including child processes, listener samples and rule reads.
+
+For `forward_connection_refused`, increasing `reject_packets` with `listening=true`
+supports a stale no-endpoints REJECT (`route_ready=false`). Increasing
+`dnat_packets` on a complete Service→current Pod chain (`route_ready=true`)
+with `listening=false` suggests a missing listener. Neither is packet tracing:
+reads can miss transitions and rule replacement can reset counters. Zero is a
+real count; `null`, missing reads or `jump_observer_unavailable` are inconclusive.
+No port probes, rule changes or raw socket, firewall or SSH logs are collected
+as evidence. Observer failure does not fail the wave.
+
 ## Stop/start the same jump workspaces
 
 Set `startup_wave=jump-hot` and `startup_rounds=2` in the example above for
