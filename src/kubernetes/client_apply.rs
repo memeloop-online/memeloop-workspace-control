@@ -18,6 +18,7 @@ use super::super::{
     DesiredResources, InjectionMaterialization,
     bootstrap_refresh::{RESTRICTED_SSH, WORKSPACE_BOOTSTRAP},
     shared_home_scratch_claim,
+    workspace_pod::{RESTRICTED_SSH_CPU_LIMIT, SCRATCH_INIT, SCRATCH_INIT_CPU_LIMIT},
 };
 use super::{
     FIELD_MANAGER, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
@@ -1164,6 +1165,25 @@ fn preserve_rollout_defaults(generation: u64, desired: &mut StatefulSet, existin
     let (Some(current), Some(next)) = (&current.template.spec, &mut next.template.spec) else {
         return;
     };
+    // A higher startup burst must not roll a Pod that already ran the old init.
+    let previous_cpu = current
+        .init_containers
+        .iter()
+        .flatten()
+        .find(|c| c.name == SCRATCH_INIT)
+        .and_then(|c| c.resources.as_ref()?.limits.as_ref()?.get("cpu"));
+    if let Some(previous) = previous_cpu
+        && previous.0 == SCRATCH_INIT_CPU_LIMIT
+        && let Some(cpu) = next
+            .init_containers
+            .iter_mut()
+            .flatten()
+            .find(|c| c.name == SCRATCH_INIT)
+            .and_then(|c| c.resources.as_mut()?.limits.as_mut()?.get_mut("cpu"))
+        && cpu.0 == RESTRICTED_SSH_CPU_LIMIT
+    {
+        cpu.clone_from(previous);
+    }
     // Keep the previous one-second delay until the next rollout. Do not copy
     // the probe command or thresholds: those follow the desired template.
     for name in ["workspace", "ssh-gateway"] {

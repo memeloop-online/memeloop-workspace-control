@@ -631,7 +631,7 @@ async fn new_workload_prepares_volumes_before_files_but_approval_waits_for_every
 }
 
 #[tokio::test]
-async fn restricted_ssh_retries_keep_both_probe_delays_until_restart() {
+async fn restricted_ssh_keeps_probe_delays_and_init_cpu_until_restart() {
     let mut workspace = workspace(workspace_id());
     workspace.template.restricted_ssh = true;
     workspace.state = WorkspaceState::Provisioning;
@@ -645,24 +645,30 @@ async fn restricted_ssh_retries_keep_both_probe_delays_until_restart() {
             .iter_mut()
             .find(|(path, _)| path.ends_with("/statefulsets/w-8000000000000001"))
             .unwrap();
-        let containers = existing["spec"]["template"]["spec"]["containers"]
-            .as_array_mut()
-            .unwrap();
+        let pod = &mut existing["spec"]["template"]["spec"];
+        pod["initContainers"][0]["resources"]["limits"]["cpu"] = "100m".into();
+        let containers = pod["containers"].as_array_mut().unwrap();
         for name in ["workspace", "ssh-gateway"] {
             let container = containers.iter_mut().find(|c| c["name"] == name).unwrap();
             container["readinessProbe"]["initialDelaySeconds"] = 1.into();
         }
     }
     let first = workload();
-    coordinator.reconcile(&workspace).await.unwrap();
-    assert_eq!(workload()["spec"]["template"], first["spec"]["template"]);
+    for state in [WorkspaceState::Provisioning, WorkspaceState::Ready] {
+        workspace.state = state;
+        coordinator.reconcile(&workspace).await.unwrap();
+        assert_eq!(workload()["spec"]["template"], first["spec"]["template"]);
+    }
     workspace.generation += 1;
     workspace.state = WorkspaceState::Restarting;
     coordinator.reconcile(&workspace).await.unwrap();
     let template = workload();
-    let containers = template["spec"]["template"]["spec"]["containers"]
-        .as_array()
-        .unwrap();
+    let pod = &template["spec"]["template"]["spec"];
+    assert_eq!(
+        pod["initContainers"][0]["resources"]["limits"]["cpu"],
+        "500m"
+    );
+    let containers = pod["containers"].as_array().unwrap();
     for name in ["workspace", "ssh-gateway"] {
         let container = containers.iter().find(|c| c["name"] == name).unwrap();
         assert!(container["readinessProbe"]["initialDelaySeconds"].is_null());
