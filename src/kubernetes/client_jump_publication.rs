@@ -42,7 +42,7 @@ fn publishes_ssh(slice: &EndpointSlice, pod: &Pod) -> bool {
         && slice.ports.iter().flatten().any(|port| {
             port.port == Some(2222) && port.protocol.as_deref().is_none_or(|p| p == "TCP")
         })
-        && slice.endpoints.iter().any(|endpoint| {
+        && slice.endpoints.iter().flatten().any(|endpoint| {
             endpoint
                 .target_ref
                 .as_ref()
@@ -75,6 +75,8 @@ mod tests {
         let published = |slice| publishes_ssh(&serde_json::from_value(slice).unwrap(), &pod);
         assert!(published(valid.clone()));
         for (path, value) in [
+            ("/endpoints", json!(null)),
+            ("/endpoints", json!([])),
             ("/endpoints/0/targetRef/uid", json!("old")),
             ("/endpoints/0/targetRef", json!(null)),
             ("/endpoints/0/conditions", json!({"ready":false})),

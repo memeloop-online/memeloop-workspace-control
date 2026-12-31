@@ -397,6 +397,35 @@ mod coordinator_tests {
     }
 
     #[tokio::test]
+    async fn busy_discovery_api_keeps_jump_start_pending() {
+        let (mut workspace, set, pod) = ready_pod_fixture();
+        workspace.state = WorkspaceState::Starting;
+        workspace.template.access_mode = AccessMode::Public;
+        for status in [
+            StatusCode::TOO_MANY_REQUESTS,
+            StatusCode::SERVICE_UNAVAILABLE,
+        ] {
+            let unavailable = json_response(
+                status,
+                serde_json::json!({
+                    "apiVersion":"v1","kind":"Status","status":"Failure","code":status.as_u16(),
+                    "reason":"ServiceUnavailable","message":"temporarily busy"
+                }),
+            );
+            let (result, _) = observe_with_slices(
+                &workspace,
+                set.clone(),
+                Some(pod.clone()),
+                1,
+                false,
+                unavailable,
+            )
+            .await;
+            assert!(matches!(result, Err(ReconcileError::SshPublicationPending)));
+        }
+    }
+
+    #[tokio::test]
     async fn internal_jump_restart_still_works_before_discovery_rbac_upgrade() {
         let (mut workspace, set, pod) = ready_pod_fixture();
         workspace.state = WorkspaceState::Restarting;
