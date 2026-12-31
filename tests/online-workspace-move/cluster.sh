@@ -64,10 +64,13 @@ for ((n=1; n<=${#workers[@]}; n++)); do
   fi
   for role in home scratch; do
     disk=$dir/$n-$role.raw
-    # Startup places eight 2 GiB shared PVCs per worker on Home alone.
+    # At 4x thin provisioning the native ramp needs 40 GiB of advertised Home.
     # Keep the original two pools for the two-volume move scenario.
     pool_gib=3
-    if [[ ${MWC_CI_STARTUP:-false} == true && $role == home ]]; then pool_gib=6; fi
+    if [[ ${MWC_CI_STARTUP:-false} == true && $role == home ]]; then
+      pool_gib=6
+      if [[ ${MWC_CI_STARTUP_WAVE:-} == ramp ]]; then pool_gib=12; fi
+    fi
     truncate -s "$((pool_gib + 1))G" "$disk"
     device=$(sudo losetup --find --show "$disk")
     sudo vgcreate "mwc-ci-$n-$role" "$device"

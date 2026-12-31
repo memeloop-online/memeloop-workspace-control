@@ -167,7 +167,7 @@ benchmark_node_workers() {
     wave=8-$arm
     worker_switch "$arm"
     run_startup_wave "$warmup" 1
-    wave8_capacity "$warmup"
+    node_wave_capacity "$warmup" "$worker_node" 8 8
     worker_snapshot "$arm" before || true
     worker_since=$(date -u '+%Y-%m-%dT%H:%M:%SZ')
     run_startup_wave "$wave" 8 "$arm"
