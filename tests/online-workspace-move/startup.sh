@@ -315,7 +315,7 @@ sample() {
   local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
   local ssh_started ssh_finished ssh_status ssh_result
   local ssh_details ssh_stage k_poll_started k_poll_finished k_decode_finished snapshot_ms
-  local k_poll_count=0
+  local k_poll_count=0 timeout_state
   local -a ssh_debug=()
   if wide_wave "$wave"; then ssh_debug=(-v); fi
   local -A seen=()
@@ -520,6 +520,13 @@ sample() {
   done
   if [[ -n $last_not_ready_finished ]]; then
     mark mwc_last_not_ready_get "$last_not_ready_finished" "{\"request_started_ms\":$((last_not_ready_started - start))}"
+  fi
+  # Reuse the last poll only on timeout. Never pass the raw Pod to mark or the artifact.
+  if [[ -z $failure && -n $pod_uid ]] && timeout_state=$(
+    jq -ce --arg uid "$pod_uid" --argjson ms "$((k_poll_finished - start))" --argjson state "$state" \
+      -f tests/online-workspace-move/startup-pod-timeout.jq <<< "$resources" 2>/dev/null
+  ); then
+    state=$timeout_state
   fi
   if [[ -n $state ]]; then mark observed_objects "$(now_ms)" "$state"; fi
   if wide_wave "$wave"; then mark startup_probe_count "$(now_ms)" "{\"object_reads\":$k_poll_count}"; fi
