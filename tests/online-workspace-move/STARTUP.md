@@ -43,7 +43,7 @@ jq 'select(.event=="startup_sample" and (.success==false or .cleanup!="deleted_p
   Missing spans are null, not zero. Check `failed` and `cleanup_unconfirmed`
   alongside the percentiles; small samples do not establish tail performance.
 - `queue` measures the first reconcile INSERT to its first running UPDATE
-  via two triggers in **only** the disposable SQLite DB. This includes time
+  via triggers in the disposable SQLite or PostgreSQL database. This includes time
   before commit and adds instrumentation cost. `node_publish` measures a
   single ordered CSI NodePublishVolume log pair joined by volume and Pod UID;
   PVC binding (`home_bound`) is a separate milestone.
@@ -62,8 +62,14 @@ the private `startup/` directory. A failed wave stops further creates after
 attempting cleanup and verifying Pod, claims and PV disappearance. Forced
 runner termination may interrupt cleanup or final reporting.
 
-Independent CI regression step (Python 3.11+, standard library, no cluster):
+Independent CI regression step (Python 3.11+, jq, no cluster):
 
 ```bash
-python3 tests/online-workspace-move/test_startup_report.py
+python3 -m unittest discover -s tests/online-workspace-move -p 'test_startup*.py'
 ```
+
+If a Pod misses the startup deadline, check `observed_objects.details.pod_timeout`
+for the last observed container waiting reasons and restart counts. Match the Pod UID
+to `scheduler-*.jsonl` to distinguish, for example, a sandbox `sysfs_mount` failure
+from an image pull error. A missing observation is not evidence that a container
+started. Only fixed categories are exported, not raw event messages.
