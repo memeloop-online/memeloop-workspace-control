@@ -631,7 +631,7 @@ async fn new_workload_prepares_volumes_before_files_but_approval_waits_for_every
 }
 
 #[tokio::test]
-async fn restricted_ssh_keeps_probe_delays_and_init_cpu_until_restart() {
+async fn restricted_ssh_keeps_legacy_pid_probes_delays_and_init_cpu_until_restart() {
     let mut workspace = workspace(workspace_id());
     workspace.template.restricted_ssh = true;
     workspace.state = WorkspaceState::Provisioning;
@@ -639,6 +639,15 @@ async fn restricted_ssh_keeps_probe_delays_and_init_cpu_until_restart() {
     let coordinator = coordinator(mock.clone());
     let workload = || mock.object("/statefulsets/w-8000000000000001").unwrap();
     coordinator.reconcile(&workspace).await.unwrap();
+    let new_probe =
+        workload()["spec"]["template"]["spec"]["containers"][0]["readinessProbe"].clone();
+    assert!(new_probe["initialDelaySeconds"].is_null());
+    assert!(
+        new_probe["exec"]["command"][2]
+            .as_str()
+            .unwrap()
+            .contains("read -r")
+    );
     {
         let mut objects = mock.objects.lock().unwrap();
         let (_, existing) = objects
@@ -651,6 +660,8 @@ async fn restricted_ssh_keeps_probe_delays_and_init_cpu_until_restart() {
         for name in ["workspace", "ssh-gateway"] {
             let container = containers.iter_mut().find(|c| c["name"] == name).unwrap();
             container["readinessProbe"]["initialDelaySeconds"] = 1.into();
+            container["readinessProbe"]["exec"]["command"][2] =
+                r#"test -s /run/mwc-ssh/sshd.pid && kill -0 "$(cat /run/mwc-ssh/sshd.pid)""#.into();
         }
     }
     let first = workload();
@@ -671,7 +682,7 @@ async fn restricted_ssh_keeps_probe_delays_and_init_cpu_until_restart() {
     let containers = pod["containers"].as_array().unwrap();
     for name in ["workspace", "ssh-gateway"] {
         let container = containers.iter().find(|c| c["name"] == name).unwrap();
-        assert!(container["readinessProbe"]["initialDelaySeconds"].is_null());
+        assert_eq!(container["readinessProbe"], new_probe);
     }
 }
 

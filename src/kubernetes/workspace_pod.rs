@@ -45,6 +45,39 @@ const INTERNAL_PLATFORM_ENVIRONMENT: [&str; 11] = [
     "MWC_PORT_MAPPINGS_FILE",
     "MWC_PORT_MAPPINGS_JSON",
 ];
+
+fn pid_probe(desktop: bool) -> ExecAction {
+    let check = |name| {
+        let file = format!("/run/mwc-ssh/{name}.pid");
+        format!(r#"test -s {file} && IFS= read -r pid < {file} && kill -0 "$pid""#)
+    };
+    let mut script = check("sshd");
+    if desktop {
+        script.push_str(" && ");
+        script.push_str(&check("desktop"));
+    }
+    ExecAction {
+        command: Some(vec!["sh".to_owned(), "-c".to_owned(), script]),
+    }
+}
+
+pub(super) fn preserve_legacy_pid_probe(previous: &Probe, desired: &mut Probe) {
+    const SSHD: &str = r#"test -s /run/mwc-ssh/sshd.pid && kill -0 "$(cat /run/mwc-ssh/sshd.pid)""#;
+    const DESKTOP: &str =
+        r#" && test -s /run/mwc-ssh/desktop.pid && kill -0 "$(cat /run/mwc-ssh/desktop.pid)""#;
+    let Some([sh, flag, script]) = previous.exec.as_ref().and_then(|e| e.command.as_deref()) else {
+        return;
+    };
+    let desktop = match script.strip_prefix(SSHD) {
+        Some("") => false,
+        Some(DESKTOP) => true,
+        _ => return,
+    };
+    if sh == "sh" && flag == "-c" && desired.exec == Some(pid_probe(desktop)) {
+        desired.exec.clone_from(&previous.exec);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct WorkspacePod<'a> {
     pub login_user: &'a str,
@@ -234,13 +267,7 @@ impl<'a> WorkspacePod<'a> {
             args: Some(vec!["serve".to_owned()]),
             ports: Some(ports),
             readiness_probe: Some(Probe {
-                exec: Some(ExecAction {
-                    command: Some(vec![
-                        "sh".to_owned(),
-                        "-c".to_owned(),
-                        self.readiness_check(),
-                    ]),
-                }),
+                exec: Some(pid_probe(self.template.desktop.is_some())),
                 // Let kubelet probe as soon as the process is running. The PID
                 // checks still gate traffic while SSH or the desktop starts.
                 period_seconds: Some(2),
@@ -288,17 +315,6 @@ impl<'a> WorkspacePod<'a> {
 
     fn secondary_home(&self) -> Option<&str> {
         None
-    }
-
-    fn readiness_check(&self) -> String {
-        let sshd = "test -s /run/mwc-ssh/sshd.pid && kill -0 \"$(cat /run/mwc-ssh/sshd.pid)\"";
-        if self.template.desktop.is_some() {
-            format!(
-                "{sshd} && test -s /run/mwc-ssh/desktop.pid && kill -0 \"$(cat /run/mwc-ssh/desktop.pid)\""
-            )
-        } else {
-            sshd.to_owned()
-        }
     }
 
     fn platform_env(&self) -> Vec<EnvVar> {
