@@ -74,7 +74,7 @@ async fn jump_startup_retries_publication_from_checkpoint_before_committing_read
     );
     let Err(JobHandlerError::PendingWithCheckpoint {
         payload,
-        short_retry: false,
+        retry_after_seconds: None,
         ..
     }) = handler.handle(&job).await
     else {
@@ -82,28 +82,32 @@ async fn jump_startup_retries_publication_from_checkpoint_before_committing_read
     };
     job.payload = payload;
     let writes = http.mock.writes.lock().unwrap().len();
-    let gets = http.verbs()["GET"];
-    http.ssh_unpublished.store(true, Ordering::SeqCst);
+    let mut gets = http.verbs()["GET"];
     http.ready(1);
-    let Err(JobHandlerError::PendingWithCheckpoint {
-        payload,
-        short_retry: true,
-        ..
-    }) = handler.handle(&job).await
-    else {
-        panic!("a Ready Pod without an SSH endpoint needs a short retry");
-    };
-    assert_eq!(http.verbs()["GET"], gets + 3);
-    assert_eq!(payload, job.payload);
-    assert_eq!(
-        database.get_workspace(id).await.unwrap().state,
-        WorkspaceState::Provisioning
-    );
+    let [throttled, unavailable] = busy_discovery_responses();
+    for (response, delay) in [(ssh_slices(None), 1), (throttled, 5), (unavailable, 5)] {
+        *http.next_ssh_slices.lock().unwrap() = Some(response);
+        let Err(JobHandlerError::PendingWithCheckpoint {
+            payload,
+            retry_after_seconds,
+            ..
+        }) = handler.handle(&job).await
+        else {
+            panic!("a Ready Pod without confirmed SSH publication must stay pending");
+        };
+        assert_eq!(retry_after_seconds, Some(delay));
+        gets += 3;
+        assert_eq!(http.verbs()["GET"], gets);
+        assert_eq!(payload, job.payload);
+        assert_eq!(
+            database.get_workspace(id).await.unwrap().state,
+            WorkspaceState::Provisioning
+        );
+        job.payload = payload;
+    }
 
-    job.payload = payload;
-    http.ssh_unpublished.store(false, Ordering::SeqCst);
     handler.handle(&job).await.unwrap();
-    assert_eq!(http.verbs()["GET"], gets + 6);
+    assert_eq!(http.verbs()["GET"], gets + 3);
     assert_eq!(http.mock.writes.lock().unwrap().len(), writes);
     assert_eq!(
         database.get_workspace(id).await.unwrap().state,
@@ -436,7 +440,7 @@ struct HttpState {
     lists: AtomicUsize,
     pod_watches: AtomicUsize,
     set_watches: AtomicUsize,
-    ssh_unpublished: AtomicBool,
+    next_ssh_slices: Mutex<Option<Response<Body>>>,
     release_ready: Arc<Notify>,
     write_delay_ms: u64,
 }
@@ -448,7 +452,7 @@ impl Default for HttpState {
             lists: AtomicUsize::new(0),
             pod_watches: AtomicUsize::new(0),
             set_watches: AtomicUsize::new(0),
-            ssh_unpublished: AtomicBool::new(false),
+            next_ssh_slices: Mutex::default(),
             release_ready: Arc::new(Notify::new()),
             write_delay_ms: 0,
         }
@@ -505,7 +509,12 @@ impl HttpState {
                     .mock
                     .object(&format!("/pods/{service}-0"))
                     .expect("current Ready Pod");
-                return ssh_slices((!self.ssh_unpublished.load(Ordering::SeqCst)).then_some(&pod));
+                return self
+                    .next_ssh_slices
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .unwrap_or_else(|| ssh_slices(Some(&pod)));
             }
             assert_eq!(
                 query["labelSelector"],

@@ -45,7 +45,7 @@ impl WorkspaceReconcileHandler {
         Err(JobHandlerError::PendingWithCheckpoint {
             message: "resuming the transfer with the existing destination".into(),
             payload,
-            short_retry: true,
+            retry_after_seconds: Some(PENDING_JOB_DELAY_SECONDS),
         })
     }
 

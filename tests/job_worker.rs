@@ -461,23 +461,33 @@ async fn cutover_rechecks_in_one_second_without_extending_checkpoint_repair() {
     }
 }
 
-struct CheckpointHandler;
+struct CheckpointHandler(Option<i64>);
 
 impl JobHandler for CheckpointHandler {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         assert_eq!(job.payload["generation"], 17);
         if job.payload["reconciled_generation"] == 17 {
             assert_eq!(job.attempts, 1);
+            if self.0.is_some() {
+                assert!(job.payload.get("runtime_wait").is_none());
+            } else {
+                assert_eq!(job.payload["runtime_wait"]["until"], 160);
+            }
             return Ok(());
         }
         let mut payload = job.payload.clone();
         payload["reconciled_generation"] = 17.into();
         payload["reconciled_at"] = 100.into();
         Err(JobHandlerError::PendingWithCheckpoint {
-            short_retry: false,
+            retry_after_seconds: self.0,
             message: "waiting for readiness".to_owned(),
             payload,
         })
+    }
+
+    async fn on_checkpoint_deferred(&self, _: uuid::Uuid, _: i64) -> Result<(), StorageError> {
+        assert!(self.0.is_none(), "timed retries must not register a watch");
+        Ok(())
     }
 }
 
@@ -486,7 +496,7 @@ struct UnchangedCheckpointHandler;
 impl JobHandler for UnchangedCheckpointHandler {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         Err(JobHandlerError::PendingWithCheckpoint {
-            short_retry: false,
+            retry_after_seconds: None,
             message: "waiting for readiness".to_owned(),
             payload: job.payload.clone(),
         })
@@ -606,7 +616,13 @@ async fn checkpoint_parks_atomically_without_sliding_its_apply_deadline() {
 }
 
 #[tokio::test]
-async fn readiness_checkpoint_survives_worker_restart_until_repair_deadline() {
+async fn readiness_checkpoint_survives_worker_restart_until_retry_or_repair() {
+    for (retry_after_seconds, next) in [(Some(1), 101), (Some(5), 105), (None, 160)] {
+        assert_checkpoint_restart(retry_after_seconds, next).await;
+    }
+}
+
+async fn assert_checkpoint_restart(retry_after_seconds: Option<i64>, next: i64) {
     let database = database().await;
     let Database::Sqlite { pool, .. } = &database else {
         unreachable!()
@@ -630,19 +646,18 @@ async fn readiness_checkpoint_survives_worker_restart_until_repair_deadline() {
         .unwrap();
     let worker = JobWorker::new(
         database.clone(),
-        Arc::new(CheckpointHandler),
+        Arc::new(CheckpointHandler(retry_after_seconds)),
         "owner-a".to_owned(),
     );
     assert!(worker.run_once(100).await.unwrap());
-    assert!(!worker.run_once(100).await.unwrap());
     let restarted = JobWorker::new(
         database.clone(),
-        Arc::new(CheckpointHandler),
+        Arc::new(CheckpointHandler(retry_after_seconds)),
         "owner-b".to_owned(),
     );
-    assert!(!restarted.run_once(159).await.unwrap());
-    assert!(restarted.run_once(160).await.unwrap());
-    assert!(!restarted.run_once(161).await.unwrap());
+    assert!(!restarted.run_once(next - 1).await.unwrap());
+    assert!(restarted.run_once(next).await.unwrap());
+    assert!(!restarted.run_once(next + 1).await.unwrap());
     let writes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM checkpoint_writes")
         .fetch_one(pool)
         .await
@@ -704,7 +719,7 @@ impl JobHandler for PostParkHandler {
         // Keep this synthetic job parked during the real-clock pool test.
         payload["reconciled_at"] = 4_000_000_000_i64.into();
         Err(JobHandlerError::PendingWithCheckpoint {
-            short_retry: false,
+            retry_after_seconds: None,
             message: "waiting".to_owned(),
             payload,
         })
@@ -808,7 +823,7 @@ impl JobHandler for HangingCheckpointHook {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         if job.kind == "park" {
             Err(JobHandlerError::PendingWithCheckpoint {
-                short_retry: false,
+                retry_after_seconds: None,
                 message: "waiting".to_owned(),
                 payload: json!({"reconciled_at": 100}),
             })
@@ -946,7 +961,7 @@ impl JobHandler for CheckpointRecoveryHandler {
     async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
         match self.0.fetch_add(1, Ordering::SeqCst) {
             0 => Err(JobHandlerError::PendingWithCheckpoint {
-                short_retry: false,
+                retry_after_seconds: None,
                 message: "waiting".to_owned(),
                 payload: json!({"generation": 17, "reconciled_at": 100}),
             }),
@@ -1210,7 +1225,7 @@ impl JobHandler for SlowHandler {
             SlowOutcome::Retry => Err(JobHandlerError::Failed("transient".to_owned())),
             SlowOutcome::Pending => Err(JobHandlerError::Pending("waiting".to_owned())),
             SlowOutcome::Checkpoint => Err(JobHandlerError::PendingWithCheckpoint {
-                short_retry: false,
+                retry_after_seconds: None,
                 message: "applied".to_owned(),
                 payload: json!({"stage":"applied"}),
             }),
