@@ -15,10 +15,22 @@ sed -e 's/^ListenAddress .*/ListenAddress 127.0.0.1\nListenAddress ::1/' \
 /usr/sbin/sshd -e -f /run/test-sshd
 socat TCP4-LISTEN:4222,bind=127.0.0.1,reuseaddr,fork EXEC:/bin/cat &
 
+# Use the same whole-second boundaries as drain.sh.
+check_drain_time() {
+  local minimum=$1 start end elapsed status=0
+  shift
+  read -r start _ < /proc/uptime
+  "$@" || status=$?
+  read -r end _ < /proc/uptime
+  elapsed=$((${end%.*} - ${start%.*}))
+  if (( status != 0 || elapsed < minimum )); then
+    printf 'SSH drain: elapsed=%ds, minimum=%ds, exit=%d\n' "$elapsed" "$minimum" "$status" >&2
+    return "$((status ? status : 1))"
+  fi
+}
+
 # Listeners alone must not consume the full budget.
-SECONDS=0
-timeout 12 "$drain" 30
-(( SECONDS >= 5 ))
+check_drain_time 5 timeout 12 "$drain" 30
 
 client=(ssh -F /dev/null -S /run/master-%h -i /run/client -p 2222 -l forwarder
         -o BatchMode=yes -o StrictHostKeyChecking=accept-new -o UserKnownHostsFile=/run/known
@@ -49,9 +61,7 @@ wait "$hook"
 # IPv6 connection held beyond the budget: the hook must return on its own.
 forward ::1
 check_forward before-timeout
-SECONDS=0
-timeout 15 "$drain" 8
-(( SECONDS >= 8 ))
+check_drain_time 8 timeout 15 "$drain" 8
 check_forward after-timeout
 exec 3>&-
 "${client[@]}" -O exit ::1
