@@ -66,6 +66,23 @@ Successful samples use nearest-rank ms from each POST (`post_response`,
 create, no kubectl/jq runs on the hot path. Compare controller phases under
 `<wave>-c<cycle>-<action>`; the initial `queue` only measures creation.
 
+For successful starts, align `hot_sample.post_wall_ms` (runner Unix epoch
+milliseconds at POST) with `hot_sample.pod` from the verified post-SSH
+snapshot. As in `observed_objects.details.pod`, `created_at`, `init_finished`,
+`container_started` (workspace and ssh-gateway) and `conditions` (status
+`True`, including `PodScheduled`, `PodReadyToStartContainers` and `Ready`)
+use raw Kubernetes UTC timestamps. Missing observations are absent or null.
+These second-resolution times are for coarse alignment, not millisecond
+durations or a replacement for the monotonic `ms` measurements.
+
+Each start batch also records one `runner_psi` in `hot-<wave>.jsonl` (four
+per cycle across the ramp). Match by wave, cycle and `action=start`. The
+runner VM's CPU and I/O counters cover barrier release through completion
+of all start probes, excluding stop, verification snapshots, CSI log reads
+and cleanup. Create PSI stays in `node-phases-<wave>.jsonl`. For either
+window, `delta_us.cpu.some / (10 * duration_ms)` gives CPU stall percent;
+use `io.some` for I/O. Missing or reset counters have no delta, not zero.
+
 ## Compare MWC job workers with the same jump host
 
 Use `mode=startup`, `startup_wave=jump-worker-abba` (32/4/4/32) or

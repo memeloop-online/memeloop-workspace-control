@@ -1,6 +1,7 @@
 """Stop/start the successful native jump wave in place, before startup.sh cleans it up."""
 
 import json
+import re
 import subprocess
 import sys
 import time
@@ -10,7 +11,7 @@ from http.client import HTTPConnection
 from pathlib import Path
 from threading import Barrier
 
-from startup_report import distribution, publish_ms, records
+from startup_report import distribution, publish_ms, records, span
 
 
 class Failure(Exception):
@@ -54,6 +55,27 @@ def snapshot(address, auth, ns, owner, org):
     return {(r["kind"], r["metadata"]["name"]): r for r in json.loads(raw)["items"]}
 
 
+def pod_times(pod):
+    # Match observed_objects.details.pod without converting second-resolution UTC to durations.
+    status = pod.get("status") or {}
+
+    def timestamp(container, state, field):
+        current = (container.get("state") or {}).get(state) or {}
+        return dict(name=container.get("name"), at=current.get(field))
+
+    return dict(
+        created_at=pod["metadata"].get("creationTimestamp"),
+        init_finished=[timestamp(c, "terminated", "finishedAt")
+                       for c in status.get("initContainerStatuses") or []],
+        container_started=[timestamp(c, "running", "startedAt")
+                           for c in status.get("containerStatuses") or []
+                           if c.get("name") in ("workspace", "ssh-gateway")],
+        conditions=[dict(type=c.get("type"), at=c.get("lastTransitionTime"))
+                    for c in status.get("conditions") or []
+                    if c.get("status") == "True"],
+    )
+
+
 class Sample:
     def __init__(self, data, evidence, wave, index, owner, org):
         self.index = index
@@ -93,7 +115,10 @@ class Sample:
                    if "persistentVolumeClaim" in v] == [self.home], "pod_storage")
             seen.add(uid)
             self.uid = uid
-        return {"pod_uid": self.uid if pod else None, "pvc_uid": self.claim, "pv_uid": self.volume_uid}
+        result = {"pod_uid": self.uid if pod else None, "pvc_uid": self.claim, "pv_uid": self.volume_uid}
+        if action == "start":
+            result["pod"] = pod_times(pod)
+        return result
 
     def measure(self, address, auth, wave, cycle, action, barrier):
         ms = {}
@@ -141,6 +166,7 @@ class Sample:
                     check(result.stdout.strip() == b"1000", "wrong_uid")
                     ms["first_strict_ssh"] = finished
                     ms["ready_to_ssh"] = finished - ms["ready"]
+                    row["post_wall_ms"] = wall
         except Exception as exc:
             row["failure"] = reason(exc)
         if wall is not None:
@@ -177,6 +203,34 @@ def summarize(rows, count):
                 ms={k: distribution(r["ms"].get(k) for r in successful) for k in metrics})
 
 
+def psi_snapshot():
+    ms = time.monotonic_ns() // 1_000_000
+    wall = time.time()
+    totals = {}
+    for resource in ("cpu", "io"):
+        try:
+            text = Path("/proc/pressure", resource).read_text()
+            totals[resource] = {mode: int(total) for mode, total in
+                                re.findall(r"^(some|full) .* total=([0-9]+)$", text, re.MULTILINE)}
+        except (OSError, ValueError):
+            continue
+    return dict(ms=ms, wall=wall, totals=totals)
+
+
+def runner_psi(start, end):
+    # Match the cold runner_psi projection; missing or reset counters have no delta.
+    delta = {}
+    for resource, modes in end["totals"].items():
+        for mode, total in modes.items():
+            change = span(start["totals"].get(resource, {}).get(mode), total)
+            if change is not None:
+                delta.setdefault(resource, {})[mode] = change
+    return dict(event="runner_psi", scope="runner_vm", start_monotonic_ms=start["ms"],
+                end_monotonic_ms=end["ms"], duration_ms=end["ms"] - start["ms"],
+                start_wall_epoch_s=start["wall"], end_wall_epoch_s=end["wall"],
+                before_total_us=start["totals"], after_total_us=end["totals"], delta_us=delta)
+
+
 def run(data, evidence, address, ns, wave, count, cycles, owner, org):
     print(json.dumps(dict(event="hot_plan", wave=wave, expected=count, cycles=cycles)), flush=True)
     auth = (data / "member.header").read_text().strip().removeprefix("Authorization: ")
@@ -191,11 +245,15 @@ def run(data, evidence, address, ns, wave, count, cycles, owner, org):
             for action in ("stop", "start"):
                 batch = dict(wave=wave, cycle=cycle, action=action)
                 print(json.dumps(dict(event="hot_begin", expected=count, **batch)), flush=True)
-                barrier = Barrier(count)
+                before = {}
+                on_release = (lambda: before.update(psi_snapshot())) if action == "start" else None
+                barrier = Barrier(count, action=on_release)
                 since = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
                 tasks = [pool.submit(s.measure, address, auth, wave, cycle, action, barrier)
                          for s in samples]
                 rows = [task.result() for task in tasks]
+                if before:
+                    print(json.dumps(dict(**batch, **runner_psi(before, psi_snapshot()))))
                 try:
                     objects = snapshot(address, auth, ns, owner, org)
                     for s, row in zip(samples, rows):
