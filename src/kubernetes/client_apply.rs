@@ -18,7 +18,9 @@ use super::super::{
     DesiredResources, InjectionMaterialization,
     bootstrap_refresh::{RESTRICTED_SSH, WORKSPACE_BOOTSTRAP},
     shared_home_scratch_claim,
-    workspace_pod::{RESTRICTED_SSH_CPU_LIMIT, SCRATCH_INIT, SCRATCH_INIT_CPU_LIMIT},
+    workspace_pod::{
+        RESTRICTED_SSH_CPU_LIMIT, SCRATCH_INIT, SCRATCH_INIT_CPU_LIMIT, preserve_legacy_pid_probe,
+    },
 };
 use super::{
     FIELD_MANAGER, KubernetesCoordinator, ReconcileError, ScratchFallbackStart,
@@ -1184,23 +1186,25 @@ fn preserve_rollout_defaults(generation: u64, desired: &mut StatefulSet, existin
     {
         cpu.clone_from(previous);
     }
-    // Keep the previous one-second delay until the next rollout. Do not copy
-    // the probe command or thresholds: those follow the desired template.
+    // Keep only matching stock PID commands and the old one-second delay until
+    // the next rollout. Custom commands and thresholds follow the desired probe.
     for name in ["workspace", "ssh-gateway"] {
-        let delay = current
+        let previous = current
             .containers
             .iter()
             .find(|c| c.name == name)
-            .and_then(|c| c.readiness_probe.as_ref())
-            .and_then(|p| p.initial_delay_seconds);
-        if delay == Some(1)
+            .and_then(|c| c.readiness_probe.as_ref());
+        if let Some(previous) = previous
             && let Some(probe) = next
                 .containers
                 .iter_mut()
                 .find(|c| c.name == name)
                 .and_then(|c| c.readiness_probe.as_mut())
         {
-            probe.initial_delay_seconds = delay;
+            if previous.initial_delay_seconds == Some(1) {
+                probe.initial_delay_seconds = Some(1);
+            }
+            preserve_legacy_pid_probe(previous, probe);
         }
     }
     if let Some(image) = current

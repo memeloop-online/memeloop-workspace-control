@@ -1724,7 +1724,7 @@ fn node_template_reuses_the_existing_image_with_platform_bootstrap() {
             [
                 "sh".to_owned(),
                 "-c".to_owned(),
-                "test -s /run/mwc-ssh/sshd.pid && kill -0 \"$(cat /run/mwc-ssh/sshd.pid)\""
+                r#"test -s /run/mwc-ssh/sshd.pid && IFS= read -r pid < /run/mwc-ssh/sshd.pid && kill -0 "$pid""#
                     .to_owned()
             ]
             .as_slice()

@@ -233,6 +233,67 @@ fn home_disk_margin_uses_the_fixed_platform_algorithm() {
 }
 
 #[test]
+fn pid_probes_use_only_shell_builtins_and_require_each_process() {
+    let dir = tempfile::tempdir().unwrap();
+    let ready = |desktop| {
+        let command = pid_probe(desktop).command.unwrap();
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(command[2].replace("/run/mwc-ssh/", "./"))
+            .current_dir(dir.path())
+            .env("PATH", "")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let live = format!("{}\n", std::process::id());
+    let dead = "2147483647\n"; // Above Linux PID_MAX_LIMIT.
+    let sshd = dir.path().join("sshd.pid");
+    let desktop = dir.path().join("desktop.pid");
+    assert!(!ready(false));
+    std::fs::write(&sshd, "").unwrap();
+    assert!(!ready(false));
+    std::fs::write(&sshd, dead).unwrap();
+    assert!(!ready(false));
+    std::fs::write(&sshd, &live).unwrap();
+    assert!(ready(false));
+    assert!(!ready(true));
+    std::fs::write(&desktop, dead).unwrap();
+    assert!(!ready(true));
+    std::fs::write(&desktop, live).unwrap();
+    assert!(ready(true));
+    std::fs::write(&sshd, dead).unwrap();
+    assert!(!ready(true));
+}
+
+#[test]
+fn desktop_probe_only_keeps_the_exact_legacy_pair() {
+    let sshd = r#"test -s /run/mwc-ssh/sshd.pid && kill -0 "$(cat /run/mwc-ssh/sshd.pid)""#;
+    let desktop =
+        r#"test -s /run/mwc-ssh/desktop.pid && kill -0 "$(cat /run/mwc-ssh/desktop.pid)""#;
+    let pair = format!("{sshd} && {desktop}");
+    for script in [sshd, &pair, &format!("{pair} && false")] {
+        let previous = Probe {
+            exec: Some(ExecAction {
+                command: Some(vec!["sh".into(), "-c".into(), script.into()]),
+            }),
+            ..Probe::default()
+        };
+        let mut desired = Probe {
+            exec: Some(pid_probe(true)),
+            ..Probe::default()
+        };
+        preserve_legacy_pid_probe(&previous, &mut desired);
+        if script == pair {
+            assert_eq!(desired.exec, previous.exec);
+        } else {
+            assert_eq!(desired.exec, Some(pid_probe(true)));
+        }
+    }
+}
+
+#[test]
 fn desktop_template_injects_immutable_desktop_contract_and_declares_its_port() {
     let mut template = template();
     template.desktop = Some(crate::templates::DesktopEndpoint {
