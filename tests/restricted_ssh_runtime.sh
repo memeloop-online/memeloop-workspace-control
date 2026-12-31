@@ -24,7 +24,9 @@ ns=$(jq -er '.metadata.namespace' "$fixture")
 pod=
 forward_pid=
 server_pid=
-k() { sudo "$k3s" kubectl --kubeconfig "$kubeconfig" --namespace "$ns" "$@"; }
+cluster() { sudo "$k3s" kubectl --kubeconfig "$kubeconfig" "$@"; }
+k() { cluster --namespace "$ns" "$@"; }
+source tests/jump_publication_runtime.sh
 close_forward() {
   if [[ -n $forward_pid ]]; then
     kill "$forward_pid" 2>/dev/null || true
@@ -35,12 +37,17 @@ close_forward() {
 cleanup() {
   local code=$?
   close_forward
+  cleanup_jump
   if [[ -n $server_pid ]]; then kill "$server_pid" 2>/dev/null || true; fi
   if ((code != 0)); then
     sudo journalctl -q -u "$unit" -n 45 --no-pager || true
     k get pods,pvc,events --request-timeout=5s || true
     if [[ -n $pod ]]; then k logs "$pod" --all-containers --request-timeout=5s || true; fi
-    if [[ -f $dir/mwc.log ]]; then tail -n 60 "$dir/mwc.log"; fi
+    if [[ -f $dir/mwc.log ]]; then
+      tail -n 60 "$dir/mwc.log" | jq -Rc 'fromjson? | .fields |
+        {phase,success,error_kind,error_api_code,generation,state,elapsed_ms,wake_at,repair_at} |
+        with_entries(select(.value != null)) | select(length > 0)'
+    fi
   fi
   sudo systemctl stop "$unit" || true
 }
@@ -82,13 +89,16 @@ fi
 
 # Install the chart's real controller identity and grants, without rewriting rules.
 controller="mwc-$installation"
-"$helm" template "$installation" deploy/helm/memeloop-workspace-control \
-  --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
-  --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
-  --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false' \
-  --set 'workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path' \
-  --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' |
-  k create -f -
+render() {
+  "$helm" template "$installation" deploy/helm/memeloop-workspace-control \
+    --namespace "$ns" --show-only "templates/$1.yaml" \
+    --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
+    --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false' \
+    --set 'workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path' \
+    --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.hostKeySecretName=jump-host,jumpHost.replicas=1' \
+    --set 'jumpHost.image.repository=mwc-ssh-jump-ci,jumpHost.image.tag=latest,jumpHost.image.pullPolicy=Never'
+}
+render serviceaccount-rbac | k create -f -
 k create token "$controller" --duration=20m > "$dir/controller.token"
 k config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$dir/controller.token" '
@@ -100,6 +110,7 @@ rm "$dir/controller.token"
 as_controller() { sudo "$k3s" kubectl --kubeconfig "$dir/controller.kubeconfig" "$@"; }
 as_controller get "namespace/$ns" -o name
 as_controller get storageclass/local-path -o name
+as_controller get endpointslices.discovery.k8s.io -o name
 for check in 'get clusterrolebindings' 'create clusterrolebindings' 'bind clusterrole/cluster-admin' \
   "patch namespace/$ns" 'get namespace/default' 'get storageclass/unrelated' \
   'get secret/unrelated -n default' 'patch statefulsets.apps -n default' \
@@ -114,13 +125,14 @@ done
 
 export MWC_INSTALLATION_ID=$installation MWC_INSTANCE_ID=$installation
 export MWC_DATABASE_URL="sqlite://$dir/control-plane.sqlite?mode=rwc"
-export MWC_LISTEN_ADDRESS=127.0.0.1:0 MWC_INTERNAL_LISTEN_ADDRESS=127.0.0.1:0
+export MWC_LISTEN_ADDRESS=127.0.0.1:0
 export KUBECONFIG="$dir/controller.kubeconfig"
 export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false
 export MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
 export MWC_STORAGE_CLASS_NAME=local-path MWC_SCRATCH_STORAGE_CLASS_NAME=local-path
 MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
 MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
+prepare_jump
 export MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 api_token=$(openssl rand -hex 32)
 printf 'Authorization: Bearer %s\n' "$api_token" > "$dir/api.header"
@@ -130,6 +142,7 @@ MWC_ADMIN_TOKEN="$api_token" "$binary" admin create-user \
 unset api_token
 RUST_LOG=info "$binary" > "$dir/mwc.log" 2>&1 &
 server_pid=$!
+unset MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 # Read this process's bound listener so a previous CI service cannot satisfy readiness.
 address=
 for _ in {1..60}; do
@@ -140,6 +153,7 @@ for _ in {1..60}; do
 done
 base="http://${address:?MWC did not report its bound listener}"
 curl --fail --silent --show-error --max-time 2 "$base/readyz" >/dev/null
+start_jump
 
 api() {
   local path=$1 status
@@ -163,12 +177,17 @@ template=$(api templates -H 'Idempotency-Key: restricted-ci-template' --data \
       resources:{cpu_millis:2000,memory_mib:4096,gpu_count:0,disk_gib:20},
       pod_requests:{cpu_millis:1000,memory_mib:1024},
       storage_policy:{temporary_storage_gib:10}}} | tojson)}')" | jq -er '.id')
-for key in client wrong; do
+for key in client wrong jump-client; do
   ssh-keygen -q -t ed25519 -N '' -f "$dir/$key"
 done
+# The jump authenticates a user key; only the original inline key goes into the workspace.
+jq -n --rawfile key "$dir/jump-client.pub" '
+  {key:"ci-jump",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
+   value:{encoding:"utf8",value:$key},sensitive:false,locked:false,version:1}' |
+  api "injections/user/$owner/ci-jump" -X PUT -H 'Idempotency-Key: restricted-ci-jump' --data-binary @- >/dev/null
 jq -n --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile key "$dir/client.pub" '
   {organization_id:$org,owner_id:$owner,template_id:$template,name:"restricted-ssh-ci",
-   temporary_storage_gib:10,
+   temporary_storage_gib:10,user_injection_refs:[],
    inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",
      target:"/workspace/.ssh/authorized_keys",value:{encoding:"utf8",value:$key},
      sensitive:false,locked:false,version:1}]}
@@ -192,7 +211,7 @@ home_claim=workspace-data-$pod
 tmp_claim=$prefix-scratch
 
 await_state() {
-  local state=$1 deadline=$((SECONDS + 180))
+  local state=$1 deadline=$((SECONDS + ${2:-180}))
   while ((SECONDS < deadline)); do
     api "workspaces/$id" > "$dir/state.json"
     if jq -e --arg state "$state" '.workspace.state == $state' "$dir/state.json" >/dev/null; then return; fi
@@ -221,6 +240,9 @@ jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" > "$dir/known_hosts
 alias=$(jq -er '.ssh_connection.alias' "$dir/state.json")
 jq -er '.ssh_connection.config' "$dir/state.json" > "$dir/workspace-ssh-config"
 ssh -G -T -F "$dir/workspace-ssh-config" "$alias" | grep -Fx "hostkeyalias $alias" > /dev/null
+pin_jump
+first_jump create
+service_before=$(workspace_service)
 login="$(jq -er '.ssh_connection.user' "$dir/state.json")@127.0.0.1"
 remote_port=$(jq -er '.ssh_connection.port | numbers' "$dir/state.json")
 printf '%s %s\n' "$alias" "$(cat "$dir/wrong.pub")" > "$dir/wrong_hosts"
@@ -366,12 +388,16 @@ api "workspaces/$id/image" -X PUT -H 'Idempotency-Key: restricted-ci-codex-socke
   | jq -e '.workspace.state == "stopped" and .workspace.codex_daemon_uid == 1000' >/dev/null
 test -z "$(k get "pod/$pod" "pvc/$tmp_claim" --ignore-not-found -o name)"
 
+block_pod_creation
 request_at=$(date -u +%FT%T.%3NZ)
 intent_ms=$(now_ms)
 action start
 ack_ms=$(now_ms)
-await_state ready
+delay_publication
+await_state ready 15
 api_ready_ms=$(now_ms)
+first_jump start
+check_publication
 jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" | cmp "$dir/known_hosts" -
 observe_connection start
 pod_after=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')

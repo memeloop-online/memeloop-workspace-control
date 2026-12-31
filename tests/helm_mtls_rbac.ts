@@ -98,6 +98,22 @@ for (const rendered of [noMappings, namespaced]) {
   assert.doesNotMatch(JSON.stringify(rendered), /MWC_WORKSPACE_PORT_API|workspace-ports|\b8082\b|tokenreviews/);
 }
 
+for (const rendered of [withSnat, namespaced]) {
+  const name = `${controller}-workspace-resize`;
+  const grants = rendered.filter((doc) => ["Role", "ClusterRole"].includes(doc.kind))
+    .flatMap((doc) => doc.rules.filter((rule) =>
+      rule.apiGroups?.some((group) => ["discovery.k8s.io", "*"].includes(group))
+      && rule.resources?.some((resource) => ["endpointslices", "*"].includes(resource)))
+      .map((rule) => ({ kind: doc.kind, name: doc.metadata.name, namespace: doc.metadata.namespace, rule })));
+  assert.deepEqual(grants, [{
+    kind: "Role", name, namespace,
+    rule: { apiGroups: ["discovery.k8s.io"], resources: ["endpointslices"], verbs: ["list"] },
+  }]);
+  const bindings = rendered.filter((doc) => doc.kind === "RoleBinding" && doc.roleRef.name === name);
+  assert.deepEqual(bindings.map((doc) => [doc.metadata.namespace, doc.roleRef.kind, doc.subjects]),
+    [[namespace, "Role", [{ kind: "ServiceAccount", name: controller, namespace }]]]);
+}
+
 const fallback = "workspace.scratchFallback.storageClassName=alternate,workspace.scratchFallback.capacityNamespace=topolvm-system";
 const helper = `workspace.storageShrink.helperImage=helper@sha256:${"a".repeat(64)},workspace.storageShrink.xattrPolicy=posix-user`;
 const helperWithSnat = `${helper},workspace.storageShrink.sourceNodeSnat=true`;

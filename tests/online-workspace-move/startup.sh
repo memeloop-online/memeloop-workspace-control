@@ -41,8 +41,13 @@ now_ms() {
 not_started() {
   jq -nc --arg reason "$1" '{event:"startup_not_run",reason:$reason}' >> "$evidence/profile.jsonl"
 }
-wide_profile=false
-wide_wave() { [[ $1 == 16 || $1 == 16-* ]]; }
+startup_wave=${MWC_CI_STARTUP_WAVE:-baseline}
+poll_pair() {
+  case $startup_wave in
+    *-ab) waves+=("$1-per-sample" "$1-shared") ;;
+    *-ba) waves+=("$1-shared" "$1-per-sample") ;;
+  esac
+}
 reporter=tests/online-workspace-move/startup_report.py
 rounds=${MWC_CI_STARTUP_ROUNDS:-1}
 if [[ ! $rounds =~ ^[1-9][0-9]*$ ]]; then not_started invalid_startup_rounds; exit 1; fi
@@ -50,24 +55,20 @@ if [[ ! $rounds =~ ^[1-9][0-9]*$ ]]; then not_started invalid_startup_rounds; ex
 source tests/online-workspace-move/startup-node-phases.sh
 # shellcheck source=tests/online-workspace-move/startup-scheduler-phases.sh
 source tests/online-workspace-move/startup-scheduler-phases.sh
-case ${MWC_CI_STARTUP_WAVE:-baseline} in
+# shellcheck source=tests/online-workspace-move/startup-ssh-phases.sh
+source tests/online-workspace-move/startup-ssh-phases.sh
+# shellcheck source=tests/online-workspace-move/startup-object-snapshot.sh
+source tests/online-workspace-move/startup-object-snapshot.sh
+case $startup_wave in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
   ramp) waves=(warmup 5 10 20); max_wave=20 ;;
+  native-poll-ab|native-poll-ba) waves=(warmup); max_wave=20; poll_pair "$max_wave" ;;
   16|poll-ab|poll-ba)
-    wide_profile=true
     waves=(warmup-1 warmup-2)
-    case $MWC_CI_STARTUP_WAVE in
-      16) waves+=(16) ;;
-      poll-ab) waves+=(16-per-sample 16-shared) ;;
-      poll-ba) waves+=(16-shared 16-per-sample) ;;
-    esac
+    if [[ $startup_wave == 16 ]]; then waves+=(16); else poll_pair 16; fi
     max_wave=8
     nodes+=(move-worker2)
-    # shellcheck source=tests/online-workspace-move/startup-ssh-phases.sh
-    source tests/online-workspace-move/startup-ssh-phases.sh
-    # shellcheck source=tests/online-workspace-move/startup-object-snapshot.sh
-    source tests/online-workspace-move/startup-object-snapshot.sh
     ;;
   node-workers-ab)
     # shellcheck source=tests/online-workspace-move/benchmark-node-workers.sh
@@ -76,7 +77,7 @@ case ${MWC_CI_STARTUP_WAVE:-baseline} in
     ;;
   *) not_started unknown_startup_wave; exit 1 ;;
 esac
-if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
+if [[ $startup_wave == node-workers-ab ]]; then
   if [[ $rounds != 1 ]]; then not_started use_fixed_worker_abba_plan; exit 1; fi
   run_plan=$(jq -nc '$ARGS.positional|map({arm:.,workers:(.[:1]|tonumber),waves:["warmup",8]})' --args "${worker_arms[@]}")
 else
@@ -124,7 +125,7 @@ jq -se --arg home "$home_class" --argjson count "$max_wave" "$quantity"'
 }
 if [[ ${MWC_CI_PUBLISH_PHASES:-false} == true ]]; then
   startup_publish_driver
-elif [[ ${MWC_CI_STARTUP_WAVE:-baseline} != node-workers-ab ]]; then
+elif [[ $startup_wave != node-workers-ab ]]; then
   startup_node_logging || printf '%s\n' '{"event":"node_debug_unavailable"}' >> "$evidence/profile.jsonl"
 fi
 k create namespace "$ns"
@@ -147,7 +148,7 @@ fi
   --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' \
   --set "workspace.storageClassName=$home_class,workspace.scratchStorageClassName=$tmp_class" | k create -f -
 token_duration=30m
-if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then token_duration=55m; fi
+if [[ $startup_wave == node-workers-ab ]]; then token_duration=55m; fi
 k create token "mwc-$installation" --duration="$token_duration" > "$data/controller.token"
 k config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$data/controller.token" '
@@ -307,7 +308,7 @@ observe_queue ||
   printf '%s\n' '{"event":"queue_observation_unavailable"}' >> "$evidence/profile.jsonl"
 
 sample() {
-  local wave=$1 index=$2 barrier=$3 target=$4 barrier_ms post_details
+  local wave=$1 index=$2 barrier=$3 target=$4 snapshot=$5 barrier_ms post_details
   local name="startup-$wave-$index" sample_dir="$data/$wave-$index" log="$evidence/$wave-$index.jsonl"
   local start deadline status id pod home tmp resources observed state='' port failure='' shell_result
   local pod_uid='' observed_uid phase_state condition pin_port host_alias login pv claim role scheduled_node
@@ -315,9 +316,12 @@ sample() {
   local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
   local ssh_started ssh_finished ssh_status ssh_result
   local ssh_details ssh_stage k_poll_started k_poll_finished k_decode_finished snapshot_ms
-  local k_poll_count=0 timeout_state
+  local k_poll_count=0 timeout_state probe=false
   local -a ssh_debug=()
-  if wide_wave "$wave"; then ssh_debug=(-v); fi
+  if [[ $wave != warmup* && ( $startup_wave == 16 || $startup_wave == *poll-* ) ]]; then
+    probe=true
+    ssh_debug=(-v)
+  fi
   local -A seen=()
   forward=''
   mark() {
@@ -371,12 +375,12 @@ sample() {
     "$sample_dir/accepted.json" >/dev/null; then mark unexpected_storage; return 1; fi
 
   while ((SECONDS < deadline)); do
-    if wide_wave "$wave"; then
+    if "$probe"; then
       k_poll_started=$(now_ms)
       k_poll_count=$((k_poll_count + 1))
     fi
-    if [[ $wave == 16-shared* ]]; then
-      if ! resources=$(startup_snapshot_read "$data/$wave.snapshot" "$pod" "$home" "$tmp"); then
+    if [[ -n $snapshot ]]; then
+      if ! resources=$(startup_snapshot_read "$snapshot" "$pod" "$home" "$tmp"); then
         failure=snapshot_unavailable
         break
       fi
@@ -401,7 +405,7 @@ sample() {
         {role:(if .metadata.name==$home then "home" else "tmp" end),size:.spec.resources.requests.storage,
         phase:.status.phase,class:.spec.storageClassName,uid:.metadata.uid,created_at:.metadata.creationTimestamp,pv:.spec.volumeName}]}
     ' <<< "$resources")
-    if wide_wave "$wave"; then k_decode_finished=$(now_ms); fi
+    if "$probe"; then k_decode_finished=$(now_ms); fi
     observed_uid=$(jq -r '.pod.uid//empty' <<< "$state")
     if [[ -n $observed_uid ]]; then
       if [[ -n $pod_uid && $pod_uid != "$observed_uid" ]]; then failure=pod_replaced; break; fi
@@ -489,11 +493,11 @@ sample() {
           first strict_ssh "$ssh_finished"
         fi
         ssh_details="\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status,\"forward_attempt\":$forward_attempt,\"forward_listening_ms\":$((forward_listened - start))"
-        if wide_wave "$wave"; then
+        if "$probe"; then
           ssh_stage=$(startup_ssh_stage "$sample_dir/ssh.err" "$ssh_result")
           ssh_details+=",\"ssh_stage\":\"$ssh_stage\",\"k_poll_started_ms\":$((k_poll_started - start)),\"k_poll_finished_ms\":$((k_poll_finished - start)),\"k_decode_finished_ms\":$((k_decode_finished - start))"
         fi
-        if [[ $wave == 16-shared* ]]; then
+        if [[ -n $snapshot ]]; then
           snapshot_ms=$(jq -er .snapshot_ms <<< "$resources")
           ssh_details+=",\"k_snapshot_age_ms\":$((k_poll_finished - snapshot_ms))"
         fi
@@ -512,7 +516,7 @@ sample() {
         break
       fi
       mark observed_objects "$(now_ms)" "$state"
-      if wide_wave "$wave"; then mark startup_probe_count "$(now_ms)" "{\"object_reads\":$k_poll_count}"; fi
+      if "$probe"; then mark startup_probe_count "$(now_ms)" "{\"object_reads\":$k_poll_count}"; fi
       mark startup_succeeded
       return 0
     fi
@@ -529,7 +533,7 @@ sample() {
     state=$timeout_state
   fi
   if [[ -n $state ]]; then mark observed_objects "$(now_ms)" "$state"; fi
-  if wide_wave "$wave"; then mark startup_probe_count "$(now_ms)" "{\"object_reads\":$k_poll_count}"; fi
+  if "$probe"; then mark startup_probe_count "$(now_ms)" "{\"object_reads\":$k_poll_count}"; fi
   mark startup_failed "$(now_ms)" "$(jq -nc --arg reason "${failure:-deadline}" --argjson seen "$(jq -cs '[.[].phase]' "$log")" '{reason:$reason,last_phases:$seen}')"
   return 1
 }
@@ -612,7 +616,7 @@ node_wave_capacity() {
   local warmup=$1 target=$2 wave=$3 per_node=$4 fit
   if ! fit=$(jq -nce --slurpfile profile "$evidence/profile.jsonl" --slurpfile warmup_rows "$evidence/$warmup-1.jsonl" \
     --slurpfile accepted "$data/$warmup-1/accepted.json" --arg warmup_name "$warmup" --arg node "$target" \
-    --argjson wave "$wave" --argjson per_node "$per_node" "$quantity"'
+    --arg wave "$wave" --argjson per_node "$per_node" "$quantity"'
     ($warmup_rows[]|select(.phase=="observed_objects")|.details.pod.requests) as $containers |
     def effective($key; parse):
       [([$containers[]|select(.init|not)|(.requests[$key]//"0"|parse)]|add//0),
@@ -621,7 +625,8 @@ node_wave_capacity() {
     {cpu_millis:effective("cpu";cpu_millis),memory_bytes:effective("memory";bytes),
       ephemeral_bytes:effective("ephemeral-storage";bytes),pods:1} as $pod |
     ($pod|map_values(. * $per_node)) as $need |
-    {event:"wave_capacity",wave:$wave,node:$node,expected_on_node:$per_node,cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
+    {event:"wave_capacity",wave:(try ($wave|tonumber) catch $wave),node:$node,expected_on_node:$per_node,
+      cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
       effective_request_per_pod:$pod,total_requested:$need,
       fits_node_allocatable:(($alloc.cpu|cpu_millis)>=$need.cpu_millis and ($alloc.memory|bytes)>=$need.memory_bytes and
         ($alloc["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($alloc.pods|tonumber)>=$need.pods)}
@@ -707,8 +712,10 @@ startup_metrics() {
 
 run_startup_wave() {
   local wave=$1 count=$2 arm=${3:-} target barrier barrier_deadline i pid failed cache all_warm=true
-  local -a pids targets=("${4:-$node}")
-  if wide_wave "$wave"; then targets=("${nodes[@]}"); fi
+  local snapshot=''
+  local -a pids targets=("${nodes[@]}")
+  if [[ -n ${4:-} ]]; then targets=("$4"); fi
+  if [[ $wave == *-shared* ]]; then snapshot=$data/$wave.snapshot; fi
   for target in "${targets[@]}"; do
     cache=$(image_cache "$target") || cache=unknown
     jq -nc --arg wave "$wave" --arg node "$target" --arg cache "$cache" \
@@ -723,7 +730,7 @@ run_startup_wave() {
   pids=()
   for ((i=1; i<=count; i++)); do
     target=${targets[$(( (i - 1) * ${#targets[@]} / count ))]}
-    sample "$wave" "$i" "$barrier" "$target" & pids+=("$!")
+    sample "$wave" "$i" "$barrier" "$target" "$snapshot" & pids+=("$!")
   done
   barrier_deadline=$((SECONDS + 15))
   for ((i=1; i<=count; i++)); do
@@ -735,11 +742,11 @@ run_startup_wave() {
       exit 1
     fi
   done
-  if [[ $wave == 16-shared* ]]; then
-    startup_snapshot_loop "$data/$wave.snapshot" "$evidence/snapshot-polling.jsonl" "$wave" &
+  if [[ -n $snapshot ]]; then
+    startup_snapshot_loop "$snapshot" "$evidence/snapshot-polling.jsonl" "$wave" &
     startup_snapshot_pid=$!
     barrier_deadline=$((SECONDS + 15))
-    until [[ -s $data/$wave.snapshot ]]; do
+    until [[ -s $snapshot ]]; do
       if ((SECONDS >= barrier_deadline)) || ! kill -0 "$startup_snapshot_pid" 2>/dev/null; then
         kill "${pids[@]}" 2>/dev/null || true
         stop_snapshot
@@ -766,7 +773,7 @@ run_startup_wave() {
   startup_metrics "$wave" after || true
   if [[ -n $arm ]]; then worker_wave_evidence "$arm" "$wave" "$count" || true; fi
   startup_node_phase_finish "$wave" "$count" || jq -nc --arg wave "$wave" '{event:"node_phases_unavailable",wave:$wave,point:"after_wave"}' >> "$evidence/profile.jsonl"
-  if wide_wave "$wave"; then
+  if ((${#targets[@]} > 1)); then
     runner_resources before_cleanup "$wave" || jq -nc --arg wave "$wave" '{event:"runner_resources_unavailable",wave:$wave,point:"before_cleanup"}' >> "$evidence/profile.jsonl"
   fi
   startup_scheduler_phase_finish "$wave" "$count" 2>/dev/null ||
@@ -779,9 +786,9 @@ run_startup_wave() {
   ((failed==0))
 }
 
-if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
+if [[ $startup_wave == node-workers-ab ]]; then
   benchmark_node_workers "$node" "$evidence"
-elif "$wide_profile"; then
+elif ((${#nodes[@]} > 1)); then
   run_startup_wave warmup-1 1 '' "${nodes[0]}"
   run_startup_wave warmup-2 1 '' "${nodes[1]}"
   node_wave_capacity warmup-1 "${nodes[0]}" 16 8
@@ -793,8 +800,8 @@ elif "$wide_profile"; then
 else
   for wave in "${waves[@]}"; do
     count=${wave%%-*}; if [[ $wave == warmup ]]; then count=1; fi
-    if [[ $wave == "$count" && $max_wave -gt 4 ]]; then
-      node_wave_capacity warmup "$node" "$count" "$count"
+    if [[ $wave != warmup && $max_wave -gt 4 ]]; then
+      node_wave_capacity warmup "$node" "$wave" "$count"
     fi
     run_startup_wave "$wave" "$count"
   done

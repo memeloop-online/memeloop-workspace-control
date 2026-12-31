@@ -27,6 +27,8 @@ mod apply;
 mod delete;
 #[path = "client_home_volume.rs"]
 mod home_volume;
+#[path = "client_jump_publication.rs"]
+mod jump_publication;
 #[path = "client_memory_resize.rs"]
 mod memory_resize;
 #[path = "client_scratch_fallback.rs"]
@@ -289,7 +291,7 @@ impl KubernetesCoordinator {
         };
         self.builder
             .verify_delete_ownership(&pod.metadata, workspace.id)?;
-        Ok(expected == 1
+        let ready = expected == 1
             && (!super::workload::shared_home_scratch_claim(workspace)
                 || (pod.spec.as_ref().and_then(|spec| spec.host_users) == Some(false)
                     && stateful_set
@@ -305,7 +307,12 @@ impl KubernetesCoordinator {
                 &names.resources.stateful_set,
                 retained_revision,
             )
-            && workspace_connection_ready(&pod))
+            && workspace_connection_ready(&pod);
+        if ready {
+            self.check_jump_publication(workspace, &names.resources.service, &pod)
+                .await?;
+        }
+        Ok(ready)
     }
 }
 
@@ -636,6 +643,8 @@ pub enum ReconcileError {
     WebShellIngressTerminating,
     #[error("waiting for an immutable workspace StatefulSet to be recreated")]
     StatefulSetRecreationPending,
+    #[error("waiting for the workspace SSH Service to publish the current Pod")]
+    SshPublicationPending,
     #[error("product namespace ownership conflict: {0}")]
     ProductNamespaceOwnership(#[source] OwnershipError),
     #[error("waiting for the product namespace to finish terminating")]

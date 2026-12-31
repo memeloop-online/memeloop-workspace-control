@@ -10,7 +10,10 @@ use crate::templates::RESTRICTED_SSH_UID;
 use super::{
     super::{
         bootstrap_refresh::RESTRICTED_SSH,
-        workspace_pod::{CODEX_DAEMON_VOLUME, WorkspacePod, codex_daemon_mount, quantities},
+        workspace_pod::{
+            CODEX_DAEMON_VOLUME, RESTRICTED_SSH_CPU_LIMIT, WorkspacePod, codex_daemon_mount,
+            quantities,
+        },
     },
     bounded_empty_dir, mount,
 };
@@ -118,7 +121,7 @@ pub(super) fn configure(spec: &mut PodSpec, pod: WorkspacePod<'_>, image: &str) 
                 None,
             )),
             // Allow a CPU burst for both SSH handshakes: incoming and backend.
-            limits: Some(quantities("500m", "64Mi", None)),
+            limits: Some(quantities(RESTRICTED_SSH_CPU_LIMIT, "64Mi", None)),
             ..ResourceRequirements::default()
         }),
         volume_mounts: Some(vec![

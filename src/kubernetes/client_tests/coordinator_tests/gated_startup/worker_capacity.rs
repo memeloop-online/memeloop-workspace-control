@@ -45,6 +45,73 @@ async fn sqlite_workers_park_and_shared_relist_completes_all_before_repair() {
 }
 
 #[tokio::test]
+async fn jump_startup_retries_publication_from_checkpoint_before_committing_ready() {
+    let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
+        .await
+        .unwrap();
+    database.migrate().await.unwrap();
+    seed(&database, 1).await;
+    let mut job = database
+        .claim_job("jump", now(), Duration::from_secs(60))
+        .await
+        .unwrap()
+        .unwrap();
+    let id = job.workspace_id.unwrap();
+    let http = Arc::new(HttpState::default());
+    let service = service_fn({
+        let http = http.clone();
+        move |request: Request<kube::client::Body>| {
+            let http = http.clone();
+            async move { Ok::<_, Infallible>(http.respond(request.map(Body::new)).await) }
+        }
+    });
+    let builder = coordinator(Arc::new(GateMock::default())).builder;
+    let handler = WorkspaceReconcileHandler::new(
+        database.clone(),
+        EnvelopeCipher::from_base64(&EnvelopeCipher::generate_base64_key().unwrap()).unwrap(),
+        builder.clone(),
+        KubernetesCoordinator::new(kube::Client::new(service, "default"), builder),
+    );
+    let Err(JobHandlerError::PendingWithCheckpoint {
+        payload,
+        short_retry: false,
+        ..
+    }) = handler.handle(&job).await
+    else {
+        panic!("initial apply must wait for the Pod");
+    };
+    job.payload = payload;
+    let writes = http.mock.writes.lock().unwrap().len();
+    let gets = http.verbs()["GET"];
+    http.ssh_unpublished.store(true, Ordering::SeqCst);
+    http.ready(1);
+    let Err(JobHandlerError::PendingWithCheckpoint {
+        payload,
+        short_retry: true,
+        ..
+    }) = handler.handle(&job).await
+    else {
+        panic!("a Ready Pod without an SSH endpoint needs a short retry");
+    };
+    assert_eq!(http.verbs()["GET"], gets + 3);
+    assert_eq!(payload, job.payload);
+    assert_eq!(
+        database.get_workspace(id).await.unwrap().state,
+        WorkspaceState::Provisioning
+    );
+
+    job.payload = payload;
+    http.ssh_unpublished.store(false, Ordering::SeqCst);
+    handler.handle(&job).await.unwrap();
+    assert_eq!(http.verbs()["GET"], gets + 6);
+    assert_eq!(http.mock.writes.lock().unwrap().len(), writes);
+    assert_eq!(
+        database.get_workspace(id).await.unwrap().state,
+        WorkspaceState::Ready
+    );
+}
+
+#[tokio::test]
 async fn foreign_namespace_rejects_create_and_a_later_standalone_mapping_job_without_writes() {
     let database = Database::connect("sqlite::memory:", "public-a".parse().unwrap())
         .await
@@ -369,6 +436,7 @@ struct HttpState {
     lists: AtomicUsize,
     pod_watches: AtomicUsize,
     set_watches: AtomicUsize,
+    ssh_unpublished: AtomicBool,
     release_ready: Arc<Notify>,
     write_delay_ms: u64,
 }
@@ -380,6 +448,7 @@ impl Default for HttpState {
             lists: AtomicUsize::new(0),
             pod_watches: AtomicUsize::new(0),
             set_watches: AtomicUsize::new(0),
+            ssh_unpublished: AtomicBool::new(false),
             release_ready: Arc::new(Notify::new()),
             write_delay_ms: 0,
         }
@@ -415,11 +484,29 @@ impl HttpState {
                 ))
                 .unwrap();
         }
-        if method == Method::GET && (path.ends_with("/pods") || path.ends_with("/statefulsets")) {
+        if method == Method::GET
+            && ["/pods", "/statefulsets", "/endpointslices"]
+                .into_iter()
+                .any(|collection| path.ends_with(collection))
+        {
             let query: BTreeMap<_, _> =
                 url::form_urlencoded::parse(request.uri().query().unwrap_or("").as_bytes())
                     .into_owned()
                     .collect();
+            if path.ends_with("/endpointslices") {
+                assert_eq!(
+                    path,
+                    "/apis/discovery.k8s.io/v1/namespaces/memeloop-workspace-control/endpointslices"
+                );
+                let service = query["labelSelector"]
+                    .strip_prefix("kubernetes.io/service-name=")
+                    .unwrap();
+                let pod = self
+                    .mock
+                    .object(&format!("/pods/{service}-0"))
+                    .expect("current Ready Pod");
+                return ssh_slices((!self.ssh_unpublished.load(Ordering::SeqCst)).then_some(&pod));
+            }
             assert_eq!(
                 query["labelSelector"],
                 format!("{OWNER_INSTALLATION_LABEL}=public-a")

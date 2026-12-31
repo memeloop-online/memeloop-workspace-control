@@ -256,6 +256,10 @@ impl WorkspaceObservation {
 }
 
 impl AccessMode {
+    pub(crate) fn ssh_via_jump(self, internal_ssh_via_jump: bool) -> bool {
+        internal_ssh_via_jump || self == Self::Public
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Internal => "internal",
