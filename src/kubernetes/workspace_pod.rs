@@ -21,6 +21,9 @@ pub(super) use support::quantities;
 use support::{env, injection_env_from, root_security_context, sshd_argument};
 
 const BOOTSTRAP: &str = "/etc/workspace-platform/mwc-workspace-bootstrap";
+pub(super) const SCRATCH_INIT: &str = "workspace-scratch-init";
+pub(super) const SCRATCH_INIT_CPU_LIMIT: &str = "100m";
+pub(super) const RESTRICTED_SSH_CPU_LIMIT: &str = "500m";
 const SCRATCH_ROOT: &str = "/var/lib/mwc/workspace-scratch";
 const WORKSPACE_CACHE_SUB_PATH: &str = "workspace-cache";
 const CODEX_SESSION_SUB_PATH: &str = "codex-session-scratch";
@@ -164,8 +167,14 @@ impl<'a> WorkspacePod<'a> {
     }
 
     pub fn workspace_scratch_init_container(&self, image: &str) -> Container {
+        // Key generation runs before the gateway, so it can use the same CPU burst.
+        let cpu_limit = if self.restricted_ssh() {
+            RESTRICTED_SSH_CPU_LIMIT
+        } else {
+            SCRATCH_INIT_CPU_LIMIT
+        };
         self.scratch_runtime_container(Container {
-            name: "workspace-scratch-init".to_owned(),
+            name: SCRATCH_INIT.to_owned(),
             image: Some(image.to_owned()),
             command: Some(vec!["sh".to_owned(), "-c".to_owned()]),
             args: Some(vec![
@@ -189,7 +198,7 @@ impl<'a> WorkspacePod<'a> {
                     "16Mi",
                     None,
                 )),
-                limits: Some(quantities("100m", "64Mi", None)),
+                limits: Some(quantities(cpu_limit, "64Mi", None)),
                 ..ResourceRequirements::default()
             }),
             security_context: Some(root_security_context(true)),
