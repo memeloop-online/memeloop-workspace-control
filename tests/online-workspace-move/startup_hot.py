@@ -67,9 +67,9 @@ def pod_times(pod):
         created_at=pod["metadata"].get("creationTimestamp"),
         init_finished=[timestamp(c, "terminated", "finishedAt")
                        for c in status.get("initContainerStatuses") or []],
-        container_started=[timestamp(c, "running", "startedAt")
+        container_started=[dict(timestamp(c, "running", "startedAt"), image_id=c.get("imageID"))
                            for c in status.get("containerStatuses") or []
-                           if c.get("name") in ("workspace", "ssh-gateway")],
+                           if c.get("name") in ("workspace", "ssh-gateway", "ttyd")],
         conditions=[dict(type=c.get("type"), at=c.get("lastTransitionTime"))
                     for c in status.get("conditions") or []
                     if c.get("status") == "True"],
@@ -77,8 +77,9 @@ def pod_times(pod):
 
 
 class Sample:
-    def __init__(self, data, evidence, wave, index, owner, org):
+    def __init__(self, data, evidence, wave, index, owner, org, standard_images=None):
         self.index = index
+        self.standard_images = standard_images
         self.path = data / f"{wave}-{index}"
         self.id, self.pod, self.home, self.tmp = (self.path / "owned").read_text().splitlines()
         self.identity = self.id, owner, org
@@ -113,6 +114,10 @@ class Sample:
             check(spec["hostUsers"] is False and spec["nodeName"] == self.node and
                   [v["persistentVolumeClaim"]["claimName"] for v in spec["volumes"]
                    if "persistentVolumeClaim" in v] == [self.home], "pod_storage")
+            if self.standard_images:
+                check(not spec.get("initContainers") and
+                      {c["name"]: c["image"] for c in spec["containers"]} == self.standard_images,
+                      "standard_profile")
             seen.add(uid)
             self.uid = uid
         result = {"pod_uid": self.uid if pod else None, "pvc_uid": self.claim, "pv_uid": self.volume_uid}
@@ -234,7 +239,10 @@ def runner_psi(start, end):
 def run(data, evidence, address, ns, wave, count, cycles, owner, org):
     print(json.dumps(dict(event="hot_plan", wave=wave, expected=count, cycles=cycles)), flush=True)
     auth = (data / "member.header").read_text().strip().removeprefix("Authorization: ")
-    samples = [Sample(data, evidence, wave, i, owner, org) for i in range(1, count + 1)]
+    profile = next(r for r in records(evidence / "profile.jsonl") if r["event"] == "profile")
+    standard_images = None if profile["restricted_ssh"] else {
+        "workspace": profile["image"], "ttyd": profile["ttyd_image"]}
+    samples = [Sample(data, evidence, wave, i, owner, org, standard_images) for i in range(1, count + 1)]
     check(len({s.id for s in samples}) == count, "duplicate_workspace")
     seen = set()
     objects = snapshot(address, auth, ns, owner, org)

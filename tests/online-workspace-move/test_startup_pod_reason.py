@@ -57,6 +57,7 @@ class StartupPodReason(unittest.TestCase):
                 "initContainerStatuses": [{"name": "workspace-scratch-init", "restartCount": 2,
                     "state": {"waiting": {"reason": reason, "message": PRIVATE}}}],
                 "containerStatuses": [{"name": PRIVATE, "state": {"waiting": {"reason": PRIVATE}}},
+                                      {"name": "ttyd", "state": {"waiting": {"reason": "ErrImagePull", "message": PRIVATE}}},
                                       {"name": "workspace", "state": {"running": {}}}],
             }}
 
@@ -69,6 +70,7 @@ class StartupPodReason(unittest.TestCase):
                 {"init": True, "container": "workspace-scratch-init",
                  "reason": "ImagePullBackOff", "restart_count": 2},
                 {"init": False, "container": "other", "reason": "other", "restart_count": None},
+                {"init": False, "container": "ttyd", "reason": "ErrImagePull", "restart_count": None},
             ],
         })
         self.assertIsNone(snapshot([replaced])["pod_timeout"]["waiting"])

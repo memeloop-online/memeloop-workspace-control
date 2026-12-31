@@ -9,7 +9,7 @@ def waiting($init):
   select(.state.waiting != null) |
   {
     init: $init,
-    container: (.name | allowed(["workspace-scratch-init", "workspace", "ssh-gateway"])),
+    container: (.name | allowed(["workspace-scratch-init", "workspace", "ssh-gateway", "ttyd"])),
     reason: (.state.waiting.reason | allowed([
       "PodInitializing", "ContainerCreating", "CrashLoopBackOff", "CreateContainerConfigError",
       "CreateContainerError", "RunContainerError", "ErrImagePull", "ImagePullBackOff",

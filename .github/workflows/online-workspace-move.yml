@@ -11,10 +11,10 @@ on:
       startup_wave:
         description: Startup only — native K3s for baseline, 8, ramp, jump-* and native-poll-*; jump-worker compares 32 vs 4 MWC workers
         type: choice
-        options: [baseline, '8', ramp, jump-ramp, jump-hot, jump-worker-abba, jump-worker-baab, native-poll-ab, native-poll-ba, '16', poll-ab, poll-ba, node-workers-ab]
+        options: [baseline, '8', ramp, jump-ramp, jump-hot, jump-hot-standard, jump-worker-abba, jump-worker-baab, native-poll-ab, native-poll-ba, '16', poll-ab, poll-ba, node-workers-ab]
         default: baseline
       startup_rounds:
-        description: Measured rounds (jump-hot repeats stop/start on each batch; leave worker comparisons at 1)
+        description: Measured rounds (both jump-hot modes repeat stop/start on each batch; leave worker comparisons at 1)
         type: number
         default: 1
       startup_database:
