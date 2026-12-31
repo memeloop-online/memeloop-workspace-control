@@ -12,6 +12,7 @@ from pathlib import Path
 from threading import Barrier
 
 from startup_report import distribution, publish_ms, records, span
+from startup_ssh import ssh_error_kind
 
 
 class Failure(Exception):
@@ -25,22 +26,6 @@ def check(ok, reason):
 
 def reason(exc):
     return str(exc) if isinstance(exc, Failure) else type(exc).__name__
-
-
-def ssh_error_kind(stderr):
-    # Both hops share stderr. Only the channel open error identifies a forward.
-    text = stderr.lower()
-    if b"open failed: connect failed: connection refused" in text:
-        return "forward_connection_refused"
-    if b"connection refused" in text:
-        return "connection_refused"
-    if b"host key verification failed" in text or b"remote host identification has changed" in text:
-        return "host_pin"
-    if b"permission denied (" in text or b"too many authentication failures" in text:
-        return "auth"
-    if b"timed out" in text or b"timeout" in text:
-        return "timeout"
-    return "other"
 
 
 def request(conn, auth, path, key=None):

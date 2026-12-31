@@ -373,7 +373,7 @@ sample() {
   local pod_uid='' observed_uid phase_state condition pin_port host_alias login pv claim role scheduled_node
   local wall_us wall_ms read_started api_state last_not_ready_started last_not_ready_finished=''
   local forward_attempt=0 forward_file forward_started forward_listened forward_seen listener_pattern
-  local ssh_started ssh_finished ssh_status ssh_result
+  local ssh_started ssh_finished ssh_status ssh_result ssh_kind
   local ssh_details ssh_stage k_poll_started k_poll_finished k_decode_finished snapshot_ms
   local k_poll_count=0 timeout_state probe=false
   local -a ssh_debug=() ssh_command=()
@@ -574,6 +574,11 @@ sample() {
         ssh_result=success
       fi
       ssh_details="\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status"
+      if [[ $ssh_result == ssh_error ]]; then
+        ssh_kind=$(python3 tests/online-workspace-move/startup_ssh.py "$ssh_status" \
+          2>/dev/null < "$sample_dir/ssh.err") || ssh_kind=other
+        ssh_details+=",\"ssh_error_kind\":\"$ssh_kind\""
+      fi
       if "$via_jump"; then
         ssh_details+=',"route":"proxyjump"'
       else
