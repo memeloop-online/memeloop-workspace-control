@@ -1,19 +1,19 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { WorkspaceResponse, WorkspaceState } from "../types.ts";
-import { isOwnStartup, updateWorkspaceRow } from "./useWorkspaceStartupRefresh.ts";
+import { isOwnTransition, updateWorkspaceRow } from "./useWorkspaceTransitionRefresh.ts";
 
 function row(state: WorkspaceState, generation = 3) {
   return { workspace: { id: "w", owner_id: "me", generation, state } } as WorkspaceResponse;
 }
 
-test("only the owner's pending startups need fast detail reads", () => {
-  for (const state of ["provisioning", "starting", "restarting"] as const) {
-    assert.equal(isOwnStartup(row(state).workspace, "me"), true);
-    assert.equal(isOwnStartup(row(state).workspace, "someone-else"), false);
+test("only the owner's pending startup and stop transitions need fast detail reads", () => {
+  for (const state of ["provisioning", "starting", "restarting", "stopping"] as const) {
+    assert.equal(isOwnTransition(row(state).workspace, "me"), true);
+    assert.equal(isOwnTransition(row(state).workspace, "someone-else"), false);
   }
-  for (const state of ["ready", "failed", "stopping", "stopped", "deleting", "deleted"] as const) {
-    assert.equal(isOwnStartup(row(state).workspace, "me"), false);
+  for (const state of ["ready", "failed", "stopped", "deleting", "deleted"] as const) {
+    assert.equal(isOwnTransition(row(state).workspace, "me"), false);
   }
 });
 

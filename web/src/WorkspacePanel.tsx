@@ -8,7 +8,7 @@ import { canManageSystem, canShrinkWorkspaceStorage, hasApiKeyScope } from "./pe
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { WorkspaceCard } from "./WorkspaceCard";
 import { WorkspaceSettingsDialog } from "./workspaces/WorkspaceSettingsDialog";
-import { updateWorkspaceRow, useWorkspaceStartupRefresh } from "./workspaces/useWorkspaceStartupRefresh";
+import { updateWorkspaceRow, useWorkspaceTransitionRefresh } from "./workspaces/useWorkspaceTransitionRefresh";
 import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { aggregateRuntimeUsage } from "./workspaceMetrics";
@@ -452,7 +452,7 @@ export function WorkspacePanel(props: Props) {
   useEffect(() => setOnlyIssues(false), [scope, page]);
   useEffect(() => { if (!affected.length) setOnlyIssues(false); }, [affected.length]);
   const visibleItems = onlyIssues && affected.length ? affected : workspaces;
-  useWorkspaceStartupRefresh(props.api, props.principal.user_id, visibleItems, applyWorkspaceUpdate);
+  useWorkspaceTransitionRefresh(props.api, props.principal.user_id, visibleItems, applyWorkspaceUpdate);
   const actionDescription = pendingAction?.action === "delete"
     ? t("deleteWorkspaceConfirm")
     : pendingAction?.action === "stop"

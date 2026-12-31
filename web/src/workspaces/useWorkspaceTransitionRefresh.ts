@@ -2,9 +2,10 @@ import { useEffect, useEffectEvent, useRef } from "react";
 import type { ApiClient } from "../api";
 import type { Workspace, WorkspaceResponse } from "../types";
 
-export function isOwnStartup(workspace: Workspace, userId: string): boolean {
+export function isOwnTransition(workspace: Workspace, userId: string): boolean {
   return workspace.owner_id === userId && (
-    workspace.state === "provisioning" || workspace.state === "starting" || workspace.state === "restarting"
+    workspace.state === "provisioning" || workspace.state === "starting" ||
+    workspace.state === "restarting" || workspace.state === "stopping"
   );
 }
 
@@ -17,18 +18,18 @@ export function updateWorkspaceRow(item: WorkspaceResponse, updated: WorkspaceRe
   return previous ? { ...updated, storage_move: item.storage_move } : updated;
 }
 
-export function useWorkspaceStartupRefresh(
+export function useWorkspaceTransitionRefresh(
   api: ApiClient,
   userId: string,
   visibleItems: WorkspaceResponse[],
   onChange: (updated: WorkspaceResponse, previous: WorkspaceResponse) => void,
 ) {
-  const pending = visibleItems.filter(({ workspace }) => isOwnStartup(workspace, userId));
+  const pending = visibleItems.filter(({ workspace }) => isOwnTransition(workspace, userId));
   const tracking = pending.length > 0;
   const reading = useRef(new Set<string>());
 
   // Use the current rows on every tick without restarting the timer on renders.
-  const currentStarts = useEffectEvent(() => pending);
+  const currentRows = useEffectEvent(() => pending);
   const publish = useEffectEvent(onChange);
   useEffect(() => {
     if (!tracking) return;
@@ -39,7 +40,7 @@ export function useWorkspaceStartupRefresh(
       reading.current.add(id);
       try {
         const updated = await api.workspaceDetail(id);
-        if (active && updated.workspace.state !== item.workspace.state && currentStarts().includes(item)) {
+        if (active && updated.workspace.state !== item.workspace.state && currentRows().includes(item)) {
           publish(updated, item);
         }
       } catch {
@@ -49,7 +50,7 @@ export function useWorkspaceStartupRefresh(
       }
     };
     const timer = window.setInterval(() => {
-      if (document.visibilityState === "visible") currentStarts().forEach((item) => void refresh(item));
+      if (document.visibilityState === "visible") currentRows().forEach((item) => void refresh(item));
     }, 1_000);
     return () => { active = false; window.clearInterval(timer); };
   }, [api, userId, tracking]);
