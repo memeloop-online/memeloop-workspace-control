@@ -39,7 +39,12 @@ also checks that each workspace Service disappears.
 
 After one warmup, `5-jump-shared`, `10-jump-shared` and `20-jump-shared`
 each use one shared Pod/PVC snapshot loop (`snapshot-polling.jsonl`).
-On failure `ssh_stage` can reflect either hop, not necessarily the workspace.
+On create, `ssh_attempt.details` keeps `result=ssh_error` and `exit_code`
+for nonzero exits and adds the same `ssh_error_kind` labels as hot starts
+below (wrapper exit 124 means `timeout`). When present, `ssh_stage` is the
+furthest milestone on either hop: `remote_protocol_seen` alone cannot
+identify a failed hop or distinguish a forwarding refusal from other errors.
+
 `ramp` retains per-sample polling and retrying port-forwards, so differences
 are not just jump latency. Check for 36 samples at one round and no failures:
 

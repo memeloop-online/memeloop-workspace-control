@@ -2,13 +2,15 @@
 
 import json
 import subprocess
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import patch
 
-from startup_hot import Failure, Sample, pod_times, psi_snapshot, runner_psi, ssh_error_kind, summarize
+from startup_hot import Failure, Sample, pod_times, psi_snapshot, runner_psi, summarize
+from startup_ssh import ssh_error_kind
 
 
 class JumpHot(unittest.TestCase):
@@ -122,6 +124,20 @@ class JumpHot(unittest.TestCase):
             (b"", "other"),
         ]:
             self.assertEqual(ssh_error_kind(stderr), kind)
+
+    def test_create_ssh_error_projection(self):
+        banner = b"debug1: Remote protocol version 2.0, remote software version private-host\r\n"
+        for status, stderr, kind in [
+            (255, banner + b"\xffprivate", b"other"),
+            (255, banner + b"Connection refused", b"connection_refused"),
+            (255, banner + b"channel 0: open failed: connect failed: Connection refused\r\n"
+                           b"stdio forwarding failed", b"forward_connection_refused"),
+            (124, b"", b"timeout"),
+        ]:
+            result = subprocess.run(
+                [sys.executable, Path(__file__).with_name("startup_ssh.py"), str(status)],
+                input=stderr, capture_output=True, check=True)
+            self.assertEqual((result.stdout, result.stderr), (kind + b"\n", b""))
 
     def test_no_repin_or_ssh_retry(self):
         for cycle, (workspace, jump, failure, kind) in enumerate([
