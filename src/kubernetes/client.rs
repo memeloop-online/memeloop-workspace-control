@@ -51,7 +51,18 @@ pub struct KubernetesCoordinator {
     pub(super) workspace_cluster_access: bool,
     storage_move_source_node_snat: bool,
     shared_storage_class_by_node_pool: BTreeMap<String, String>,
+    longhorn_storage_class_by_node_pool: BTreeMap<String, String>,
     scratch_fallback: Option<scratch_fallback::ScratchFallback>,
+}
+
+fn local_shared_class<'a>(
+    classes: &'a BTreeMap<String, String>,
+    pool: &str,
+    node_name: Option<&str>,
+) -> Option<&'a String> {
+    node_name
+        .and_then(|host| classes.get(&format!("{pool}/{host}")))
+        .or_else(|| classes.get(pool))
 }
 
 impl KubernetesCoordinator {
@@ -76,6 +87,7 @@ impl KubernetesCoordinator {
             workspace_cluster_access: true,
             storage_move_source_node_snat: false,
             shared_storage_class_by_node_pool: BTreeMap::new(),
+            longhorn_storage_class_by_node_pool: BTreeMap::new(),
             scratch_fallback: None,
         }
     }
@@ -105,6 +117,14 @@ impl KubernetesCoordinator {
         classes: BTreeMap<String, String>,
     ) -> Self {
         self.shared_storage_class_by_node_pool = classes;
+        self
+    }
+
+    pub fn with_longhorn_storage_class_by_node_pool(
+        mut self,
+        classes: BTreeMap<String, String>,
+    ) -> Self {
+        self.longhorn_storage_class_by_node_pool = classes;
         self
     }
 

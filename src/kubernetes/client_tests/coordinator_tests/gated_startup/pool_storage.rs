@@ -3,10 +3,16 @@ use super::*;
 const WORKLOAD: &str = "/statefulsets/w-8000000000000001";
 
 fn pool_coordinator(mock: &Arc<GateMock>, class: &str) -> KubernetesCoordinator {
-    coordinator(mock.clone()).with_shared_storage_class_by_node_pool(BTreeMap::from([(
-        "compute".to_owned(),
-        class.to_owned(),
-    )]))
+    coordinator(mock.clone())
+        .with_shared_storage_class_by_node_pool(BTreeMap::from([
+            ("compute".into(), class.into()),
+            ("compute/worker-1".into(), "fast".into()),
+            ("local-only".into(), class.into()),
+        ]))
+        .with_longhorn_storage_class_by_node_pool(BTreeMap::from([(
+            "compute".into(),
+            "replicated".into(),
+        )]))
 }
 
 fn shared_workspace() -> Workspace {
@@ -18,15 +24,21 @@ fn shared_workspace() -> Workspace {
 }
 
 #[tokio::test]
-async fn only_new_local_shared_claims_in_a_mapped_pool_use_the_override() {
-    for (pool, temporary, longhorn, expected) in [
-        ("compute", 0, false, "project-quota"),
-        ("other", 0, false, "installation-default"),
-        ("compute", 5, false, "installation-default"),
-        ("compute", 0, true, "longhorn"),
+async fn new_shared_claims_use_the_selected_backend_pool_and_explicit_host() {
+    for (pool, host, temporary, longhorn, expected) in [
+        ("compute", None, 0, false, "project-quota"),
+        ("compute", Some("worker-1"), 0, false, "fast"),
+        ("compute", Some("worker-2"), 0, false, "project-quota"),
+        ("other", Some("worker-1"), 0, false, "installation-default"),
+        ("compute", None, 5, false, "installation-default"),
+        ("compute", Some("worker-1"), 0, true, "replicated"),
+        ("compute", None, 0, true, "replicated"),
+        ("local-only", None, 0, true, "longhorn"),
+        ("compute", None, 5, true, "longhorn"),
     ] {
         let mut ws = shared_workspace();
         ws.node_pool = pool.to_owned();
+        ws.node_name = host.map(str::to_owned);
         ws.template.storage_policy.temporary_storage_gib = temporary;
         ws.template.storage_policy.use_longhorn = longhorn;
         let mock = Arc::new(GateMock::default());
@@ -43,9 +55,15 @@ async fn only_new_local_shared_claims_in_a_mapped_pool_use_the_override() {
 
 #[tokio::test]
 async fn no_override_by_default_or_when_recreating_a_missing_workload_on_start() {
-    for state in [WorkspaceState::Provisioning, WorkspaceState::Starting] {
+    for (state, longhorn, expected) in [
+        (WorkspaceState::Provisioning, false, None),
+        (WorkspaceState::Provisioning, true, Some("longhorn")),
+        (WorkspaceState::Starting, false, None),
+        (WorkspaceState::Starting, true, Some("longhorn")),
+    ] {
         let mut ws = shared_workspace();
         ws.state = state;
+        ws.template.storage_policy.use_longhorn = longhorn;
         let mock = Arc::new(GateMock::default());
         let client = if state == WorkspaceState::Provisioning {
             coordinator(mock.clone())
@@ -55,7 +73,10 @@ async fn no_override_by_default_or_when_recreating_a_missing_workload_on_start()
         client.reconcile(&ws).await.unwrap();
         let workload = mock.object(WORKLOAD).unwrap();
         let spec = &workload["spec"]["volumeClaimTemplates"][0]["spec"];
-        assert!(spec.get("storageClassName").is_none());
+        assert_eq!(
+            spec.get("storageClassName"),
+            expected.map(Value::from).as_ref()
+        );
     }
 }
 
@@ -82,12 +103,15 @@ async fn changed_pool_mapping_does_not_change_an_existing_template_on_update_or_
 
 #[tokio::test]
 async fn retained_claim_wins_when_the_stateful_set_is_missing() {
-    for (state, phase) in [
-        (WorkspaceState::Provisioning, "Pending"),
-        (WorkspaceState::Starting, "Bound"),
+    for (state, phase, longhorn) in [
+        (WorkspaceState::Provisioning, "Pending", false),
+        (WorkspaceState::Starting, "Bound", false),
+        (WorkspaceState::Provisioning, "Pending", true),
+        (WorkspaceState::Starting, "Bound", true),
     ] {
         let mut ws = shared_workspace();
         ws.state = state;
+        ws.template.storage_policy.use_longhorn = longhorn;
         let mock = Arc::new(GateMock::default());
         let coordinator = pool_coordinator(&mock, "replacement");
         let desired = coordinator.builder.build(&ws).unwrap().stateful_set;
