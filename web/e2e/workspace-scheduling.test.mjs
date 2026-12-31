@@ -83,6 +83,8 @@ function fixture(path, nativeSshHealth = "unavailable") {
   if (path === "/api/v1/me/profile") return { display_name: "Scheduling fixture", avatar_url: null };
   if (path === "/api/v1/organizations") return { items: [{ id: organizationId, name: "Scheduling fixture", created_at: 1_700_000_000 }], next_cursor: null };
   if (path === "/api/v1/workspaces") return { items: workspaces, next_cursor: null, summary };
+  const detail = workspaces.find(({ workspace }) => path === `/api/v1/workspaces/${workspace.id}`);
+  if (detail) return detail;
   if (path === "/api/v1/workspace-runtimes") return runtimes.map(({ workspace_id, runtime: { events, ...status } }) => ({
     workspace_id, runtime: workspace_id === "scheduling-3" ? { ...status, ...health } : status,
   }));
@@ -204,6 +206,8 @@ test("workspace event log preserves native identity and distinguishes local limi
       const errors = [];
       const firstHistory = Promise.withResolvers();
       let firstHistoryRequests = 0;
+      const releaseDetail = Promise.withResolvers();
+      let listRequests = 0;
       let nativeSshHealth = "unavailable";
       await context.addInitScript(({ locale, organizationId }) => {
         sessionStorage.setItem("mwc.api-token", "scheduling-fixture-token");
@@ -217,6 +221,14 @@ test("workspace event log preserves native identity and distinguishes local limi
         if (url.origin !== new URL(baseUrl).origin) { unexpected.push("external request"); return route.abort(); }
         if (!url.pathname.startsWith("/api/")) return route.continue();
         if (request.method() === "GET" && url.pathname === "/api/v1/auth/oidc/status") return route.fulfill({ json: { enabled: false, signed_in: false } });
+        if (request.method() === "GET" && url.pathname === "/api/v1/workspaces") listRequests++;
+        if (locale === "en" && request.method() === "GET" && url.pathname === "/api/v1/workspaces/scheduling-1") {
+          await releaseDetail.promise;
+          return route.fulfill({ json: {
+            ...workspaces[1], workspace: { ...workspaces[1].workspace, state: "ready" },
+            ssh_connection: { ...nativeSshConnection, display_name: names[1] },
+          } });
+        }
         const body = request.method() === "GET" ? fixture(url.pathname, nativeSshHealth) : undefined;
         if (body === undefined) unexpected.push(`${request.method()} ${url.pathname}`);
         if (url.pathname === "/api/v1/workspaces/scheduling-0/runtime") {
@@ -228,6 +240,21 @@ test("workspace event log preserves native identity and distinguishes local limi
       const page = await context.newPage();
       page.on("pageerror", (error) => errors.push(error.message));
       await page.goto(baseUrl, { waitUntil: "domcontentloaded" });
+      if (locale === "en") {
+        // The list stays at starting. Only the single-workspace GET can unlock SSH.
+        const card = page.getByRole("group", { name: names[1], exact: true });
+        const connect = card.getByRole("button", { name: messages.openSshConnection, exact: true });
+        let initialLists;
+        try {
+          await card.getByText(messages.stateStarting, { exact: true }).waitFor();
+          assert.equal(await connect.count(), 0);
+          initialLists = listRequests;
+        } finally {
+          releaseDetail.resolve();
+        }
+        await connect.waitFor({ timeout: 5_000 });
+        assert.equal(listRequests, initialLists, "startup detail must not refetch the workspace list");
+      }
       for (const [index, name] of names.slice(0, 3).entries()) {
         const card = page.getByRole("group", { name, exact: true });
         const eventButton = card.getByRole("button", { name: messages.eventLog, exact: true });
@@ -972,6 +999,8 @@ test("workspace sorting defaults to newest, resets paging on change, and ignores
         if (request.method() === "GET" && url.pathname === "/api/v1/workspace-runtimes") {
           return route.fulfill({ status: 200, contentType: "application/json", body: "[]" });
         }
+        const detail = sortable.find(({ workspace }) => url.pathname === `/api/v1/workspaces/${workspace.id}`);
+        if (request.method() === "GET" && detail) return route.fulfill({ json: detail });
         const body = request.method() === "GET" ? fixture(url.pathname) : undefined;
         if (body === undefined) unexpected.push(`${request.method()} ${url.pathname}`);
         await route.fulfill({ status: body === undefined ? 501 : 200, contentType: "application/json", body: JSON.stringify(body ?? null) });

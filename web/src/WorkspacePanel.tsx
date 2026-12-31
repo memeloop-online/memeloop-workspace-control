@@ -8,6 +8,7 @@ import { canManageSystem, canShrinkWorkspaceStorage, hasApiKeyScope } from "./pe
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { WorkspaceCard } from "./WorkspaceCard";
 import { WorkspaceSettingsDialog } from "./workspaces/WorkspaceSettingsDialog";
+import { updateWorkspaceRow, useWorkspaceStartupRefresh } from "./workspaces/useWorkspaceStartupRefresh";
 import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { aggregateRuntimeUsage } from "./workspaceMetrics";
@@ -371,13 +372,16 @@ export function WorkspacePanel(props: Props) {
   // without a global refresh, and supersede any in-flight poll so its stale
   // snapshot cannot overwrite the mutation result. A different organization or
   // scope that became current while the save was in flight is left untouched.
-  function applyWorkspaceUpdate(updated: WorkspaceResponse) {
+  function applyWorkspaceUpdate(updated: WorkspaceResponse, previous?: WorkspaceResponse) {
     if (organizationRef.current !== updated.workspace.organization_id) return;
     if (scopeRef.current !== scope) return;
-    ++generation.current; requestActive.current = null; setLoading(false);
-    setItems((current) => current.map((item) =>
-      item.workspace.id === updated.workspace.id && updated.workspace.generation >= item.workspace.generation ? updated : item,
-    ));
+    if (previous) {
+      // Background details must not cancel navigation or a regular page refresh.
+      if (requestActive.current) return;
+    } else {
+      ++generation.current; requestActive.current = null; setLoading(false);
+    }
+    setItems((current) => current.map((item) => updateWorkspaceRow(item, updated, previous)));
   }
 
   async function refreshCurrentPage() {
@@ -448,6 +452,7 @@ export function WorkspacePanel(props: Props) {
   useEffect(() => setOnlyIssues(false), [scope, page]);
   useEffect(() => { if (!affected.length) setOnlyIssues(false); }, [affected.length]);
   const visibleItems = onlyIssues && affected.length ? affected : workspaces;
+  useWorkspaceStartupRefresh(props.api, props.principal.user_id, visibleItems, applyWorkspaceUpdate);
   const actionDescription = pendingAction?.action === "delete"
     ? t("deleteWorkspaceConfirm")
     : pendingAction?.action === "stop"
