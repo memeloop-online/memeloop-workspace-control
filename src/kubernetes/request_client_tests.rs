@@ -82,6 +82,33 @@ async fn retry_after_errors_surface_once_without_becoming_missing_objects() {
 }
 
 #[tokio::test]
+async fn direct_requests_preserve_kube_base_path_namespace_and_credentials() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut config = Config::new(format!("http://{address}/cluster").parse().unwrap());
+    config.default_namespace = "test-ns".into();
+    config.auth_info.token = Some("test-token".to_owned().into());
+    config.auth_info.impersonate = Some("test-user".into());
+    config
+        .headers
+        .push(("x-test".parse().unwrap(), "extra-header".parse().unwrap()));
+    let api = Api::<ConfigMap>::default_namespaced(request_client(config).unwrap());
+    let router = Router::new().route(
+        "/cluster/api/v1/namespaces/test-ns/configmaps/probe",
+        axum::routing::get(|headers: axum::http::HeaderMap| async move {
+            assert_eq!(headers["authorization"], "Bearer test-token");
+            assert_eq!(headers["impersonate-user"], "test-user");
+            assert_eq!(headers["x-test"], "extra-header");
+            Json(serde_json::json!({"metadata":{"name":"probe"}}))
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let result = api.get("probe").await;
+    server.abort();
+    assert_eq!(result.unwrap().metadata.name.as_deref(), Some("probe"));
+}
+
+#[tokio::test]
 async fn reused_connection_gives_each_get_a_fresh_read_timeout() {
     // Both waits fit individually (10s < 15s), but not together (20s > 15s).
     let delay = super::READ_TIMEOUT * 2 / 3;
