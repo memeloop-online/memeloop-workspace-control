@@ -15,10 +15,10 @@ pub struct InjectionSelection<'a> {
     pub access_mode: AccessMode,
 }
 
-pub fn select_injections(
-    items: &[InjectionItem],
+pub fn select_injections<V: Clone>(
+    items: &[InjectionItem<V>],
     selection: InjectionSelection<'_>,
-) -> Vec<InjectionItem> {
+) -> Vec<InjectionItem<V>> {
     items
         .iter()
         .filter(|item| injection_matches(item, selection))
@@ -26,11 +26,11 @@ pub fn select_injections(
         .collect()
 }
 
-pub fn filter_injection_refs(
-    items: &[InjectionItem],
+pub fn filter_injection_refs<V: Clone>(
+    items: &[InjectionItem<V>],
     refs: Option<&[String]>,
     include_locked: bool,
-) -> Vec<InjectionItem> {
+) -> Vec<InjectionItem<V>> {
     let Some(refs) = refs else {
         return items.to_vec();
     };
@@ -42,7 +42,7 @@ pub fn filter_injection_refs(
         .collect()
 }
 
-fn injection_matches(item: &InjectionItem, selection: InjectionSelection<'_>) -> bool {
+fn injection_matches<V>(item: &InjectionItem<V>, selection: InjectionSelection<'_>) -> bool {
     let template_matches = item.template_selector.as_deref().is_none_or(|selector| {
         selector == "*"
             || selection

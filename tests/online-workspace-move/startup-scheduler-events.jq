@@ -1,5 +1,7 @@
 # Project only the selected objects and fixed diagnostic values. Event messages
 # are used for classification and never become part of the output.
+include "startup-mount";
+
 def utc:
   strings | select(test("\\A[1-9][0-9]{3}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9](\\.[0-9]{1,9})?Z\\z"));
 
@@ -89,4 +91,5 @@ select($match != null) |
   blocker: (if $failed then blocker($reason; $match.timeout) else null end)
 } + (if $match.timeout then
        {pod_uid: .involvedObject.uid, cause: (if $failed then cause else null end)}
+       + (if $failed then .message | mount_detail else {} end)
      else {} end)

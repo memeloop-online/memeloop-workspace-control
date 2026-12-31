@@ -26,6 +26,7 @@ forward_pid=
 server_pid=
 cluster() { sudo "$k3s" kubectl --kubeconfig "$kubeconfig" "$@"; }
 k() { cluster --namespace "$ns" "$@"; }
+source tests/jump_runtime.sh
 source tests/jump_publication_runtime.sh
 close_forward() {
   if [[ -n $forward_pid ]]; then
@@ -89,16 +90,8 @@ fi
 
 # Install the chart's real controller identity and grants, without rewriting rules.
 controller="mwc-$installation"
-render() {
-  "$helm" template "$installation" deploy/helm/memeloop-workspace-control \
-    --namespace "$ns" --show-only "templates/$1.yaml" \
-    --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
-    --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false' \
-    --set 'workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path' \
-    --set 'workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.hostKeySecretName=jump-host,jumpHost.replicas=1' \
-    --set 'jumpHost.image.repository=mwc-ssh-jump-ci,jumpHost.image.tag=latest,jumpHost.image.pullPolicy=Never'
-}
-render serviceaccount-rbac | k create -f -
+home_class=local-path tmp_class=local-path
+fixture_chart serviceaccount-rbac | k create -f -
 k create token "$controller" --duration=20m > "$dir/controller.token"
 k config view --raw --minify --flatten -o json |
   jq --arg ns "$ns" --rawfile token "$dir/controller.token" '
@@ -132,7 +125,8 @@ export MWC_TTYD_IMAGE=unused.invalid/ttyd:ci
 export MWC_STORAGE_CLASS_NAME=local-path MWC_SCRATCH_STORAGE_CLASS_NAME=local-path
 MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
 MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
-prepare_jump
+prepare_jump "$dir" "$k3s" "$dir/data"
+export MWC_SSH_PUBLIC_HOST=127.0.0.1:22222
 export MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 api_token=$(openssl rand -hex 32)
 printf 'Authorization: Bearer %s\n' "$api_token" > "$dir/api.header"
@@ -153,7 +147,8 @@ for _ in {1..60}; do
 done
 base="http://${address:?MWC did not report its bound listener}"
 curl --fail --silent --show-error --max-time 2 "$base/readyz" >/dev/null
-start_jump
+start_jump "$dir/mwc.log"
+forward_jump
 
 api() {
   local path=$1 status
@@ -177,14 +172,10 @@ template=$(api templates -H 'Idempotency-Key: restricted-ci-template' --data \
       resources:{cpu_millis:2000,memory_mib:4096,gpu_count:0,disk_gib:20},
       pod_requests:{cpu_millis:1000,memory_mib:1024},
       storage_policy:{temporary_storage_gib:10}}} | tojson)}')" | jq -er '.id')
-for key in client wrong jump-client; do
+for key in client wrong; do
   ssh-keygen -q -t ed25519 -N '' -f "$dir/$key"
 done
-# The jump authenticates a user key; only the original inline key goes into the workspace.
-jq -n --rawfile key "$dir/jump-client.pub" '
-  {key:"ci-jump",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
-   value:{encoding:"utf8",value:$key},sensitive:false,locked:false,version:1}' |
-  api "injections/user/$owner/ci-jump" -X PUT -H 'Idempotency-Key: restricted-ci-jump' --data-binary @- >/dev/null
+register_jump_key "$dir"
 jq -n --arg org "$org" --arg owner "$owner" --arg template "$template" --rawfile key "$dir/client.pub" '
   {organization_id:$org,owner_id:$owner,template_id:$template,name:"restricted-ssh-ci",
    temporary_storage_gib:10,user_injection_refs:[],
@@ -238,9 +229,8 @@ await_state ready
 api_ready_ms=$(now_ms)
 jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" > "$dir/known_hosts"
 alias=$(jq -er '.ssh_connection.alias' "$dir/state.json")
-jq -er '.ssh_connection.config' "$dir/state.json" > "$dir/workspace-ssh-config"
+pin_jump "$dir" "$dir" "$dir/state.json" "$prefix" "$alias"
 ssh -G -T -F "$dir/workspace-ssh-config" "$alias" | grep -Fx "hostkeyalias $alias" > /dev/null
-pin_jump
 first_jump create
 service_before=$(workspace_service)
 login="$(jq -er '.ssh_connection.user' "$dir/state.json")@127.0.0.1"

@@ -70,6 +70,10 @@ impl<H: JobHandler> JobWorker<H> {
     }
 
     pub async fn run_once(&self, now: i64) -> Result<bool, JobWorkerError> {
+        self.run_once_at(now, Duration::ZERO).await
+    }
+
+    async fn run_once_at(&self, now: i64, fraction: Duration) -> Result<bool, JobWorkerError> {
         let started = std::time::Instant::now();
         let Some(job) = self
             .database
@@ -78,7 +82,7 @@ impl<H: JobHandler> JobWorker<H> {
         else {
             return Ok(false);
         };
-        self.execute_claimed(job, now, started).await?;
+        self.execute_claimed(job, now, fraction, started).await?;
         Ok(true)
     }
 
@@ -86,6 +90,7 @@ impl<H: JobHandler> JobWorker<H> {
         &self,
         job: ClaimedJob,
         now: i64,
+        fraction: Duration,
         started: std::time::Instant,
     ) -> Result<(), JobWorkerError> {
         if let Some(workspace_id) = job.workspace_id
@@ -99,7 +104,7 @@ impl<H: JobHandler> JobWorker<H> {
                 )
                 .await?
         {
-            let finished_at = execution_finished_at(now, started.elapsed());
+            let finished_at = execution_finished_at(now, fraction, started.elapsed());
             self.database
                 .defer_job_without_attempt(
                     job.id,
@@ -119,11 +124,11 @@ impl<H: JobHandler> JobWorker<H> {
         // Slow external calls must not consume the following retry/readiness delay.
         // Anchor elapsed monotonic time to the caller's clock, including synthetic
         // clocks used by deterministic queue callers.
-        let finished_at = execution_finished_at(now, started.elapsed());
+        let finished_at = execution_finished_at(now, fraction, started.elapsed());
         let watch_checkpoint = matches!(
             &result,
             Err(JobHandlerError::PendingWithCheckpoint {
-                short_retry: false,
+                retry_after_seconds: None,
                 ..
             })
         );
@@ -174,9 +179,10 @@ impl<H: JobHandler> JobWorker<H> {
             Err(JobHandlerError::PendingWithCheckpoint {
                 message,
                 payload,
-                short_retry,
+                retry_after_seconds,
             }) => {
-                self.persist_checkpoint_pending(job, message, payload, short_retry, now)
+                tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
+                self.park_workspace_for_readiness(job, payload, retry_after_seconds, now)
                     .await
             }
             Err(JobHandlerError::Pending(error)) => self.persist_pending_job(job, error, now).await,
@@ -189,20 +195,6 @@ impl<H: JobHandler> JobWorker<H> {
             }
             Err(error) => self.persist_failed_job(job, error, now).await,
         }
-    }
-
-    async fn persist_checkpoint_pending(
-        &self,
-        job: &ClaimedJob,
-        message: String,
-        payload: serde_json::Value,
-        short_retry: bool,
-        now: i64,
-    ) -> Result<(), StorageError> {
-        tracing::debug!(job_id = %job.id, error = %message, "job is waiting after applying resources");
-        let retry_delay = short_retry.then_some(PENDING_JOB_DELAY_SECONDS);
-        self.park_workspace_for_readiness(job, &payload, retry_delay, now)
-            .await
     }
 
     async fn persist_pending_job(
@@ -235,7 +227,7 @@ impl<H: JobHandler> JobWorker<H> {
             "online move cutover job is waiting for external readiness"
         );
         if let Some(payload) = checkpoint {
-            self.park_workspace_for_readiness(job, &payload, Some(ONLINE_MOVE_RETRY_SECONDS), now)
+            self.park_workspace_for_readiness(job, payload, Some(ONLINE_MOVE_RETRY_SECONDS), now)
                 .await
         } else {
             self.defer_job_without_attempt(job, ONLINE_MOVE_RETRY_SECONDS, now)
@@ -257,8 +249,8 @@ impl<H: JobHandler> JobWorker<H> {
     async fn park_workspace_for_readiness(
         &self,
         job: &ClaimedJob,
-        payload: &serde_json::Value,
-        retry_delay: Option<i64>,
+        mut payload: serde_json::Value,
+        retry_after_seconds: Option<i64>,
         now: i64,
     ) -> Result<(), StorageError> {
         // Repeated readiness checks share the original apply deadline.
@@ -268,12 +260,22 @@ impl<H: JobHandler> JobWorker<H> {
             .and_then(serde_json::Value::as_i64)
             .unwrap_or(now)
             .saturating_add(CHECKPOINT_REPAIR_SECONDS);
-        let until = retry_delay
-            .map(|delay| repair_at.min(now.saturating_add(delay)))
-            .unwrap_or(repair_at);
-        self.database
-            .park_workspace_job(job.id, &self.lease_owner, payload, until, now)
-            .await?;
+        let until = if let Some(delay) = retry_after_seconds {
+            // A timer supersedes any prior Pod watch, including after a worker restart.
+            if let Some(fields) = payload.as_object_mut() {
+                fields.remove("runtime_wait");
+            }
+            let until = repair_at.min(now.saturating_add(delay));
+            self.database
+                .defer_workspace_checkpoint(job.id, &self.lease_owner, &payload, until, now)
+                .await?;
+            until
+        } else {
+            self.database
+                .park_workspace_job(job.id, &self.lease_owner, &payload, repair_at, now)
+                .await?;
+            repair_at
+        };
         tracing::info!(job_id = %job.id, workspace_id = ?job.workspace_id,
             repair_at, wake_at = until, "workspace readiness job parked");
         Ok(())
@@ -318,7 +320,7 @@ impl<H: JobHandler> JobWorker<H> {
             tokio::select! {
                 result = &mut handler => return Ok(result),
                 _ = heartbeat.tick() => {
-                    let now = unix_timestamp()?;
+                    let (now, _) = unix_time()?;
                     self.database
                         .renew_job_lease(job.id, &self.lease_owner, now, self.job_lease_duration)
                         .await?;
@@ -380,7 +382,7 @@ impl<H: JobHandler> JobWorker<H> {
                     }
                 }
                 () = std::future::ready(()), if may_have_jobs && tasks.len() < concurrency => {
-                    let now = match unix_timestamp() {
+                    let (now, fraction) = match unix_time() {
                         Ok(now) => now,
                         Err(error) => break Err(error),
                     };
@@ -398,7 +400,7 @@ impl<H: JobHandler> JobWorker<H> {
                                 workspace_lease_duration: self.workspace_lease_duration,
                                 job_wakeup: self.job_wakeup.clone(),
                             };
-                            tasks.spawn(async move { worker.execute_claimed(job, now, started).await });
+                            tasks.spawn(async move { worker.execute_claimed(job, now, fraction, started).await });
                         }
                         Ok(None) => may_have_jobs = false,
                         Err(error) => break Err(error.into()),
@@ -434,7 +436,8 @@ impl<H: JobHandler> JobWorker<H> {
             let notified = self.job_wakeup.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.run_once(unix_timestamp()?).await? {
+            let (now, fraction) = unix_time()?;
+            if self.run_once_at(now, fraction).await? {
                 continue;
             }
             tokio::select! {
@@ -453,8 +456,10 @@ impl<H: JobHandler> JobWorker<H> {
 #[cfg(test)]
 mod wakeup_tests;
 
-fn execution_finished_at(started_at: i64, elapsed: Duration) -> i64 {
-    started_at.saturating_add(i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX))
+fn execution_finished_at(started_at: i64, fraction: Duration, elapsed: Duration) -> i64 {
+    // Floor only after adding elapsed time: 100.9s + 0.2s must schedule from 101s.
+    let seconds = fraction.saturating_add(elapsed).as_secs();
+    started_at.saturating_add(i64::try_from(seconds).unwrap_or(i64::MAX))
 }
 
 fn retry_delay(attempts: i64) -> i64 {
@@ -462,12 +467,12 @@ fn retry_delay(attempts: i64) -> i64 {
     2_i64.pow(exponent).min(300)
 }
 
-fn unix_timestamp() -> Result<i64, JobWorkerError> {
-    let seconds = std::time::SystemTime::now()
+fn unix_time() -> Result<(i64, Duration), JobWorkerError> {
+    let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| JobWorkerError::Clock)?
-        .as_secs();
-    i64::try_from(seconds).map_err(|_| JobWorkerError::Clock)
+        .map_err(|_| JobWorkerError::Clock)?;
+    let seconds = i64::try_from(now.as_secs()).map_err(|_| JobWorkerError::Clock)?;
+    Ok((seconds, Duration::from_nanos(u64::from(now.subsec_nanos()))))
 }
 
 #[derive(Debug, Error)]
@@ -478,13 +483,17 @@ pub enum JobHandlerError {
     Rejected(String),
     #[error("{0}")]
     Pending(String),
-    #[error("{0}")]
-    PendingUnwatched(String),
+    #[error("{message}")]
+    PendingUnwatched {
+        message: String,
+        retry_after_seconds: i64,
+    },
     #[error("{message}")]
     PendingWithCheckpoint {
         message: String,
         payload: serde_json::Value,
-        short_retry: bool,
+        // None uses Pod/StatefulSet notifications until the normal repair deadline.
+        retry_after_seconds: Option<i64>,
     },
     #[error("{message}")]
     PendingCutover {

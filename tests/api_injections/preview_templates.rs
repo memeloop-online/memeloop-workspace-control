@@ -1,8 +1,12 @@
 use super::*;
 use memeloop_workspace_control::{
+    crypto::CryptoError,
     injections::{InjectionItem, InjectionScope},
     quota::Resources,
-    storage::{CreateOrganization, CreateWorkspaceTemplate, InjectionScopeRef, WorkspaceTemplate},
+    storage::{
+        CreateOrganization, CreateWorkspaceTemplate, InjectionScopeRef, StorageError,
+        WorkspaceTemplate,
+    },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::AccessMode,
 };
@@ -59,7 +63,7 @@ async fn seed_profiles(
     organization: Uuid,
     templates: &[WorkspaceTemplate; 2],
 ) {
-    let cipher = EnvelopeCipher::from_base64(&STANDARD.encode([9_u8; 32])).unwrap();
+    let cipher = test_cipher();
     let mut items = Vec::new();
     for (index, template) in templates.iter().enumerate() {
         items.push((
@@ -106,6 +110,85 @@ async fn seed_profiles(
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn workspace_detail_and_list_resolve_injection_sources_without_decryption() {
+    let (app, database, user, organization, [template, _]) = fixture().await;
+    database
+        .upsert_image_policy(&template.template.image, true, 5)
+        .await
+        .unwrap();
+    let create = request(
+        Method::POST,
+        "/api/v1/workspaces",
+        Some("metadata-only"),
+        Some(json!({
+            "organization_id": organization, "owner_id": user, "template_id": template.id,
+            "name": "metadata-only", "organization_injection_refs": [], "user_injection_refs": ["image-0"],
+            "inline_workspace_injections": [{
+                "key": "inline", "kind": "environment_variable", "target": "WORKSPACE_ONLY",
+                "value": {"encoding": "utf8", "value": "fixture-only"},
+                "sensitive": true, "locked": false, "version": 0
+            }]
+        })),
+    );
+    let created = expect_json(&app, create, StatusCode::CREATED).await;
+    let workspace: Uuid = serde_json::from_value(created["workspace"]["id"].clone()).unwrap();
+    let sources = created["injection_sources"].as_array().unwrap();
+    // Empty organization refs retain the locked item; user refs exclude shell-skill.
+    assert_eq!(sources.len(), 3);
+    let Database::Sqlite {
+        pool,
+        installation_id,
+    } = &database
+    else {
+        unreachable!()
+    };
+    let cipher = test_cipher();
+    for (scope, scope_id, key, locked) in [
+        (InjectionScope::Organization, organization, "docker-0", true),
+        (InjectionScope::User, user, "image-0", false),
+        (InjectionScope::Workspace, workspace, "inline", false),
+    ] {
+        let item = sources.iter().find(|item| item["key"] == key).unwrap();
+        assert_eq!(item["source"], scope.as_str());
+        assert_eq!(item["locked"], locked);
+        assert_eq!(item["sensitive"], true);
+        assert!(item.get("value").is_none());
+
+        // Valid base64, but too short to contain an authentication tag.
+        let changed = sqlx::query(
+            "UPDATE injection_items SET ciphertext = 'AA==' \
+             WHERE installation_id = ?1 AND scope = ?2 AND scope_id = ?3 AND key = ?4",
+        )
+        .bind(installation_id.as_str())
+        .bind(scope.as_str())
+        .bind(scope_id.to_string())
+        .bind(key)
+        .execute(pool)
+        .await
+        .unwrap();
+        assert_eq!(changed.rows_affected(), 1);
+        assert!(matches!(
+            database
+                .load_injections(&cipher, InjectionScopeRef { scope, scope_id })
+                .await,
+            Err(StorageError::Crypto(CryptoError::Decryption))
+        ));
+    }
+
+    let get = |uri: &str| expect_json(&app, request(Method::GET, uri, None, None), StatusCode::OK);
+    let detail = get(&format!("/api/v1/workspaces/{workspace}")).await;
+    let page = get(&format!(
+        "/api/v1/workspaces?organization_id={organization}"
+    ))
+    .await;
+    assert_eq!(detail["injection_sources"], created["injection_sources"]);
+    assert_eq!(
+        page["items"][0]["injection_sources"],
+        created["injection_sources"]
+    );
 }
 
 #[tokio::test]

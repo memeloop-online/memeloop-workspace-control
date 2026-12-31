@@ -5,7 +5,7 @@ use std::{
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
-use sqlx::Row;
+use sqlx::{Row, postgres::PgRow, sqlite::SqliteRow};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
@@ -22,7 +22,7 @@ mod write;
 
 use persistence::{
     decode_summary_postgres, decode_summary_sqlite, decrypt_postgres, decrypt_sqlite,
-    encrypted_sql, readable_item_sql, ssh_public_keys_sql, summary, summary_sql,
+    encrypted_sql, metadata_item, readable_item_sql, ssh_public_keys_sql, summary, summary_sql,
     workspace_scopes_sql,
 };
 pub(super) use write::{
@@ -125,7 +125,7 @@ impl Database {
                 transaction.commit().await?;
             }
         }
-        Ok(summary(scope_ref, &item, now))
+        Ok(summary(scope_ref, item, now, Some))
     }
 
     pub async fn list_injection_summaries(
@@ -288,16 +288,54 @@ impl Database {
         user_id: Uuid,
         workspace_id: Option<Uuid>,
     ) -> Result<[Vec<InjectionItem>; 3], StorageError> {
+        self.read_workspace_scopes(
+            organization_id,
+            user_id,
+            workspace_id,
+            true,
+            |installation, scope, row| decrypt_sqlite(cipher, installation, scope, row),
+            |installation, scope, row| decrypt_postgres(cipher, installation, scope, row),
+        )
+        .await
+    }
+
+    /// A response needs the same selection and precedence rules, but never the values.
+    pub(crate) async fn workspace_injection_metadata(
+        &self,
+        organization_id: Uuid,
+        user_id: Uuid,
+        workspace_id: Uuid,
+    ) -> Result<[Vec<InjectionItem<()>>; 3], StorageError> {
+        self.read_workspace_scopes(
+            organization_id,
+            user_id,
+            Some(workspace_id),
+            false,
+            |_, _, row| metadata_item(&row),
+            |_, _, row| metadata_item(&row),
+        )
+        .await
+    }
+
+    async fn read_workspace_scopes<V>(
+        &self,
+        organization_id: Uuid,
+        user_id: Uuid,
+        workspace_id: Option<Uuid>,
+        include_values: bool,
+        sqlite: impl Fn(&str, InjectionScopeRef, SqliteRow) -> Result<InjectionItem<V>, StorageError>,
+        postgres: impl Fn(&str, InjectionScopeRef, PgRow) -> Result<InjectionItem<V>, StorageError>,
+    ) -> Result<[Vec<InjectionItem<V>>; 3], StorageError> {
         let started = Instant::now();
         let (mut acquire, mut query, mut decode) = (Duration::ZERO, Duration::ZERO, Duration::ZERO);
         macro_rules! load {
-            ($pool:expr, $installation:expr, $decrypt:ident, $params:expr) => {{
+            ($pool:expr, $installation:expr, $decode:ident, $params:expr) => {{
                 let acquire_started = Instant::now();
                 let acquired = $pool.acquire().await;
                 acquire = acquire_started.elapsed();
                 let mut connection = acquired?;
                 let query_started = Instant::now();
-                let fetched = sqlx::query(&workspace_scopes_sql($params))
+                let fetched = sqlx::query(&workspace_scopes_sql($params, include_values))
                     .bind($installation.as_str())
                     .bind(organization_id.to_string())
                     .bind(user_id.to_string())
@@ -321,8 +359,7 @@ impl Database {
                         };
                         let scope_id: String = row.try_get("scope_id")?;
                         let scope_id = Uuid::parse_str(&scope_id)?;
-                        items[slot].push($decrypt(
-                            cipher,
+                        items[slot].push($decode(
                             $installation.as_str(),
                             InjectionScopeRef { scope, scope_id },
                             row,
@@ -340,23 +377,13 @@ impl Database {
                     pool,
                     installation_id,
                 } => {
-                    load!(
-                        pool,
-                        installation_id,
-                        decrypt_sqlite,
-                        ["?1", "?2", "?3", "?4"]
-                    )
+                    load!(pool, installation_id, sqlite, ["?1", "?2", "?3", "?4"])
                 }
                 Self::Postgres {
                     pool,
                     installation_id,
                 } => {
-                    load!(
-                        pool,
-                        installation_id,
-                        decrypt_postgres,
-                        ["$1", "$2", "$3", "$4"]
-                    )
+                    load!(pool, installation_id, postgres, ["$1", "$2", "$3", "$4"])
                 }
             }
         }

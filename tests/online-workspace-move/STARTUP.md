@@ -1,7 +1,7 @@
 # Hosted workspace startup
 
 Use **Two-node online workspace move → Run workflow → mode: startup**.
-`baseline` (1, 2, 4 concurrent creates), `8`, `ramp` (5, 10, 20) and
+`baseline` (1, 2, 4 concurrent creates), `8`, `ramp` / `jump-ramp` (5, 10, 20) and
 `native-poll-ab` / `native-poll-ba` (20 each) use native K3s. `16`, `poll-ab`
 and `poll-ba` use two kind workers (8 creates per worker).
 `startup_storage_controller` still selects `released` or `upstream`.
@@ -23,6 +23,29 @@ requests at each concurrency level. Its 12 GiB test pool advertises up to
 This measures startup of empty workspaces, not sustained write capacity.
 Use `wave_summary` to compare batches. The 16-workspace kind run uses a
 different topology and is not an intermediate point on this curve.
+
+## Shared OpenSSH jump host
+
+Set `startup_wave=jump-ramp` in the command above. The job builds the jump
+image locally and runs one Helm-configured jump host behind a K3s ClusterIP.
+One ordinary Member creates and reads all workspaces and registers one user
+key for dynamic jump authorization. A separate inline key authenticates to
+the workspaces. Each sample uses the MWC alias and SSH config, pins both
+hosts and runs one fresh OpenSSH command at the first observed MWC Ready.
+There is no port-forward, preflight connection or retry. A failed connection
+fails the wave. The fixture admin deletes only identified samples; cleanup
+also checks that each workspace Service disappears.
+
+After one warmup, `5-jump-shared`, `10-jump-shared` and `20-jump-shared`
+each use one shared Pod/PVC snapshot loop (`snapshot-polling.jsonl`).
+On failure `ssh_stage` can reflect either hop, not necessarily the workspace.
+`ramp` retains per-sample polling and retrying port-forwards, so differences
+are not just jump latency. Check for 36 samples at one round and no failures:
+
+```bash
+jq -s 'map(select(.event=="startup_sample")) |
+  {count:length, problems:map(select(.ssh_attempts!=1 or .success!=true or .cleanup!="deleted_pod_claims_and_pvs"))}' summary.jsonl
+```
 
 ## Compare polling overhead on one native K3s runner
 
@@ -101,8 +124,8 @@ jq 'select(.event=="startup_sample" and (.success==false or .cleanup!="deleted_p
   Poll observations are upper bounds; `pod_to_scheduled_observed` is the
   difference of two observations, not scheduler CPU time. SSH requires
   pinned host verification and a real `id -u` returning 1000 via loopback
-  port-forward. `ready_committed` uses controller wall time; `cleanup` is
-  a separate duration.
+  port-forward or, for `jump-ramp`, ProxyJump. `ready_committed` uses
+  controller wall time; `cleanup` is a separate duration.
 
 `profile.jsonl` includes wave outcomes, image probes and available internal
 job gauges before/after each wave. Controller, scheduler, runner PSI and
@@ -115,7 +138,7 @@ runner termination may interrupt cleanup or final reporting.
 
 Dispatch `mode=startup`, `startup_wave=baseline`, `startup_publish_phases=true`
 to diagnose fresh Home volume publication. The same switch works for `ramp`,
-`8`, `16` and both kind and native polling pairs. The separate `node-workers-ab` comparison
+`jump-ramp`, `8`, `16` and both kind and native polling pairs. The separate `node-workers-ab` comparison
 owns its driver and ignores this switch. It is off by default and has no
 effect on pull requests or moves.
 
@@ -161,4 +184,8 @@ If a Pod misses the startup deadline, check `observed_objects.details.pod_timeou
 for the last observed container waiting reasons and restart counts. Match the Pod UID
 to `scheduler-*.jsonl` to distinguish, for example, a sandbox `sysfs_mount` failure
 from an image pull error. A missing observation is not evidence that a container
-started. Only fixed categories are exported, not raw event messages.
+started. On timeout, mount-related waiting messages and failure events also
+report `mount.target`, `mount.source` and `mount.operation`. For example,
+`kind_product_hook` with `exec` points to the kind hook, not the scratch PVC.
+These are message clues, not syscall traces. Unknowns are `other`; no raw
+messages, mount paths or options are exported.

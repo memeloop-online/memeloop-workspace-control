@@ -116,6 +116,7 @@ jobs:
         timeout-minutes: 5
         run: |
           shellcheck images/ssh-jump/drain.sh tests/ssh_jump_drain.sh
+          shellcheck -xa tests/restricted_ssh_runtime.sh tests/online-workspace-move/startup.sh
           docker build --tag mwc-ssh-jump-ci images/ssh-jump
           docker build --tag mwc-ssh-jump-test - <<'EOF'
           FROM mwc-ssh-jump-ci
@@ -656,7 +657,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime
         timeout-minutes: 15
         run: |
-          shellcheck -xa images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
+          shellcheck images/workspace-base/mwc-restricted-ssh
           bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh" linux-amd64/helm
 
   publish-images:

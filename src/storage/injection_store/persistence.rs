@@ -12,26 +12,31 @@ use super::{
 };
 use crate::storage::{StorageError, ssh_access::eligible_ssh_users_sql};
 
-const ENCRYPTED_COLUMNS: &str = "scope, scope_id, key, kind, target, value_encoding, ciphertext, value_nonce, wrapped_data_key, key_nonce, sensitive, locked, version, file_mode, owner_name, group_name, template_selector, labels_json, updated_at";
+const METADATA: &str = "scope, scope_id, key, kind, target, sensitive, locked, version, file_mode, owner_name, group_name, template_selector, labels_json, updated_at";
+const VALUES: &str = ", value_encoding, ciphertext, value_nonce, wrapped_data_key, key_nonce";
 
 pub(super) fn encrypted_sql(i: &str, s: &str, id: &str) -> String {
     format!(
-        "SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} ORDER BY key"
+        "SELECT {METADATA}{VALUES} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} ORDER BY key"
     )
 }
 
 pub(super) fn ssh_public_keys_sql(install: &str, org: &str) -> String {
     let eligible = eligible_ssh_users_sql(install, org);
     format!(
-        "SELECT {ENCRYPTED_COLUMNS} FROM injection_items \
+        "SELECT {METADATA}{VALUES} FROM injection_items \
          WHERE installation_id = {install} AND scope = 'user' AND kind = 'ssh_public_key' \
          AND scope_id IN ({eligible}) ORDER BY scope_id, key"
     )
 }
 
-pub(super) fn workspace_scopes_sql([i, org, user, workspace]: [&str; 4]) -> String {
+pub(super) fn workspace_scopes_sql(
+    [i, org, user, workspace]: [&str; 4],
+    include_values: bool,
+) -> String {
+    let values = if include_values { VALUES } else { "" };
     let select =
-        format!("SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i}");
+        format!("SELECT {METADATA}{values} FROM injection_items WHERE installation_id = {i}");
     format!(
         "{select} AND scope = 'organization' AND scope_id = {org}
          UNION ALL {select} AND scope = 'user' AND scope_id = {user}
@@ -42,12 +47,14 @@ pub(super) fn workspace_scopes_sql([i, org, user, workspace]: [&str; 4]) -> Stri
 
 pub(super) fn readable_item_sql(i: &str, s: &str, id: &str, key: &str) -> String {
     format!(
-        "SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} AND key = {key} AND sensitive = 0 AND kind <> 'secret_file'"
+        "SELECT {METADATA}{VALUES} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} AND key = {key} AND sensitive = 0 AND kind <> 'secret_file'"
     )
 }
 
 pub(super) fn summary_sql(i: &str, s: &str, id: &str) -> String {
-    encrypted_sql(i, s, id)
+    format!(
+        "SELECT {METADATA} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} ORDER BY key"
+    )
 }
 
 pub(super) fn decode_summary_sqlite(
@@ -68,30 +75,17 @@ where
 {
     let scope: String = row.try_get("scope")?;
     let scope_id: String = row.try_get("scope_id")?;
-    let kind: String = row.try_get("kind")?;
-    let kind =
-        InjectionKind::from_database(&kind).ok_or(StorageError::UnknownInjectionKind(kind))?;
-    Ok(StoredInjectionSummary {
-        key: row.try_get("key")?,
-        kind,
-        target: row.try_get("target")?,
+    let scope = InjectionScopeRef {
         scope: InjectionScope::from_database(&scope)
             .ok_or(StorageError::UnknownInjectionScope(scope))?,
         scope_id: Uuid::parse_str(&scope_id)?,
-        sensitive: row.try_get::<i64, _>("sensitive")? != 0 || kind == InjectionKind::SecretFile,
-        locked: row.try_get::<i64, _>("locked")? != 0,
-        version: as_u64(row.try_get("version")?)?,
-        file_mode: row
-            .try_get::<Option<i64>, _>("file_mode")?
-            .map(as_u32)
-            .transpose()?,
-        owner: row.try_get("owner_name")?,
-        group: row.try_get("group_name")?,
-        template_selector: row.try_get("template_selector")?,
-        labels: serde_json::from_str(&row.try_get::<String, _>("labels_json")?)?,
-        updated_at: row.try_get("updated_at")?,
-        value: None,
-    })
+    };
+    Ok(summary(
+        scope,
+        metadata_item(row)?,
+        row.try_get("updated_at")?,
+        |()| None,
+    ))
 }
 
 pub(super) fn decrypt_sqlite(
@@ -141,6 +135,34 @@ where
         "base64" => InjectionValue::Base64(STANDARD.encode(plaintext.as_slice())),
         _ => return Err(StorageError::InvalidEncryptedInjection),
     };
+    decode_item(row, key, version, value)
+}
+
+pub(super) fn metadata_item<R: Row>(row: &R) -> Result<InjectionItem<()>, StorageError>
+where
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    String: for<'d> sqlx::Decode<'d, R::Database> + sqlx::Type<R::Database>,
+    i64: for<'d> sqlx::Decode<'d, R::Database> + sqlx::Type<R::Database>,
+{
+    decode_item(
+        row,
+        row.try_get("key")?,
+        as_u64(row.try_get("version")?)?,
+        (),
+    )
+}
+
+fn decode_item<R: Row, V>(
+    row: &R,
+    key: String,
+    version: u64,
+    value: V,
+) -> Result<InjectionItem<V>, StorageError>
+where
+    for<'a> &'a str: sqlx::ColumnIndex<R>,
+    String: for<'d> sqlx::Decode<'d, R::Database> + sqlx::Type<R::Database>,
+    i64: for<'d> sqlx::Decode<'d, R::Database> + sqlx::Type<R::Database>,
+{
     let kind: String = row.try_get("kind")?;
     let kind =
         InjectionKind::from_database(&kind).ok_or(StorageError::UnknownInjectionKind(kind))?;
@@ -187,27 +209,28 @@ pub(super) async fn audit_postgres(
     Ok(())
 }
 
-pub(super) fn summary(
+pub(super) fn summary<V>(
     scope: InjectionScopeRef,
-    item: &InjectionItem,
+    item: InjectionItem<V>,
     now: i64,
+    value: impl FnOnce(V) -> Option<InjectionValue>,
 ) -> StoredInjectionSummary {
+    let redact = item.sensitive || item.kind == InjectionKind::SecretFile;
     StoredInjectionSummary {
-        key: item.key.clone(),
+        key: item.key,
         kind: item.kind,
-        target: item.target.clone(),
+        target: item.target,
         scope: scope.scope,
         scope_id: scope.scope_id,
         sensitive: item.sensitive,
         locked: item.locked,
         version: item.version,
         file_mode: item.file_mode,
-        owner: item.owner.clone(),
-        group: item.group.clone(),
-        template_selector: item.template_selector.clone(),
-        labels: item.labels.clone(),
+        owner: item.owner,
+        group: item.group,
+        template_selector: item.template_selector,
+        labels: item.labels,
         updated_at: now,
-        value: (!item.sensitive && item.kind != InjectionKind::SecretFile)
-            .then(|| item.value.clone()),
+        value: if redact { None } else { value(item.value) },
     }
 }

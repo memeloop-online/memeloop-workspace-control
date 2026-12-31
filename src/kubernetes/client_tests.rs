@@ -396,22 +396,26 @@ mod coordinator_tests {
         }
     }
 
-    #[tokio::test]
-    async fn busy_discovery_api_keeps_jump_start_pending() {
-        let (mut workspace, set, pod) = ready_pod_fixture();
-        workspace.state = WorkspaceState::Starting;
-        workspace.template.access_mode = AccessMode::Public;
-        for status in [
-            StatusCode::TOO_MANY_REQUESTS,
-            StatusCode::SERVICE_UNAVAILABLE,
-        ] {
-            let unavailable = json_response(
+    fn busy_discovery_responses() -> [Response<Body>; 2] {
+        [
+            (StatusCode::TOO_MANY_REQUESTS, "TooManyRequests"),
+            (StatusCode::SERVICE_UNAVAILABLE, "ServiceUnavailable"),
+        ]
+        .map(|(status, reason)| {
+            json_response(
                 status,
                 serde_json::json!({
                     "apiVersion":"v1","kind":"Status","status":"Failure","code":status.as_u16(),
-                    "reason":"ServiceUnavailable","message":"temporarily busy"
+                    "reason":reason,"message":"temporarily busy"
                 }),
-            );
+            )
+        })
+    }
+
+    #[tokio::test]
+    async fn busy_discovery_api_keeps_jump_start_pending() {
+        let (workspace, set, pod) = ready_pod_fixture();
+        for unavailable in busy_discovery_responses() {
             let (result, _) = observe_with_slices(
                 &workspace,
                 set.clone(),
@@ -421,7 +425,10 @@ mod coordinator_tests {
                 unavailable,
             )
             .await;
-            assert!(matches!(result, Err(ReconcileError::SshPublicationPending)));
+            assert!(matches!(
+                result,
+                Err(ReconcileError::SshDiscoveryUnavailable)
+            ));
         }
     }
 

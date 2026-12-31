@@ -28,11 +28,11 @@ pub enum InjectionValue {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
-pub struct InjectionItem {
+pub struct InjectionItem<V = InjectionValue> {
     pub key: String,
     pub kind: InjectionKind,
     pub target: String,
-    pub value: InjectionValue,
+    pub value: V,
     pub sensitive: bool,
     pub locked: bool,
     pub version: u64,
@@ -67,12 +67,12 @@ pub struct ResolvedInjectionSummary {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ResolvedInjection {
+pub struct ResolvedInjection<V = InjectionValue> {
     pub source: InjectionScope,
-    pub item: InjectionItem,
+    pub item: InjectionItem<V>,
 }
 
-impl ResolvedInjection {
+impl<V> ResolvedInjection<V> {
     pub fn summary(&self) -> ResolvedInjectionSummary {
         ResolvedInjectionSummary {
             key: self.item.key.clone(),

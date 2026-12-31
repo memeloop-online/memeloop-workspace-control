@@ -8,12 +8,12 @@ enum InjectionDestinationKind {
     File,
 }
 
-pub fn resolve_injections(
-    organization: &[InjectionItem],
-    user: &[InjectionItem],
-    workspace: &[InjectionItem],
-) -> Result<Vec<ResolvedInjection>, InjectionError> {
-    let mut resolved = BTreeMap::<(InjectionDestinationKind, String), ResolvedInjection>::new();
+pub fn resolve_injections<V: Clone>(
+    organization: &[InjectionItem<V>],
+    user: &[InjectionItem<V>],
+    workspace: &[InjectionItem<V>],
+) -> Result<Vec<ResolvedInjection<V>>, InjectionError> {
+    let mut resolved = BTreeMap::new();
 
     apply_scope(&mut resolved, InjectionScope::Organization, organization)?;
     apply_scope(&mut resolved, InjectionScope::User, user)?;
@@ -22,10 +22,10 @@ pub fn resolve_injections(
     Ok(resolved.into_values().collect())
 }
 
-fn apply_scope(
-    resolved: &mut BTreeMap<(InjectionDestinationKind, String), ResolvedInjection>,
+fn apply_scope<V: Clone>(
+    resolved: &mut BTreeMap<(InjectionDestinationKind, String), ResolvedInjection<V>>,
     scope: InjectionScope,
-    items: &[InjectionItem],
+    items: &[InjectionItem<V>],
 ) -> Result<(), InjectionError> {
     let mut seen_keys = BTreeSet::<&str>::new();
     let mut seen_destinations = BTreeSet::<(InjectionDestinationKind, &str)>::new();

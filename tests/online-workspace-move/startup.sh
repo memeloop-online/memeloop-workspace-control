@@ -31,7 +31,9 @@ image=ghcr.io/memeloop-online/memeloop-workspace-control-workspace-rust@sha256:b
 home_class=mwc-ci-home
 tmp_class=mwc-ci-scratch
 bin=$RUNNER_TEMP/online-move-bin/memeloop-workspace-control
+cluster() { kubectl --kubeconfig="$lab/kubeconfig" "$@"; }
 k() { kubectl --request-timeout=6s -n "$ns" "$@"; }
+source tests/jump_runtime.sh
 now_ms() {
   # /proc/uptime is a runner-local monotonic clock with 10 ms resolution.
   local ticks _
@@ -42,6 +44,8 @@ not_started() {
   jq -nc --arg reason "$1" '{event:"startup_not_run",reason:$reason}' >> "$evidence/profile.jsonl"
 }
 startup_wave=${MWC_CI_STARTUP_WAVE:-baseline}
+via_jump=false
+ssh_route='loopback kubectl port-forward'
 poll_pair() {
   case $startup_wave in
     *-ab) waves+=("$1-per-sample" "$1-shared") ;;
@@ -63,6 +67,12 @@ case $startup_wave in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
   ramp) waves=(warmup 5 10 20); max_wave=20 ;;
+  jump-ramp)
+    via_jump=true
+    ssh_route=proxyjump
+    waves=(warmup 5-jump-shared 10-jump-shared 20-jump-shared)
+    max_wave=20
+    ;;
   native-poll-ab|native-poll-ba) waves=(warmup); max_wave=20; poll_pair "$max_wave" ;;
   16|poll-ab|poll-ba)
     waves=(warmup-1 warmup-2)
@@ -93,8 +103,8 @@ fi
 
 pool_hosts=$(jq -nc '$ARGS.positional' --args "${nodes[@]}")
 jq -nc --arg sha "$GITHUB_SHA" --arg image "$image" --arg node "$node" --argjson nodes "$pool_hosts" --argjson plan "$run_plan" --arg runner "$runner" \
-  --arg database "$database" \
-  '{event:"profile",database:$database,source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:"loopback kubectl port-forward",clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
+  --arg database "$database" --arg ssh_route "$ssh_route" \
+  '{event:"profile",database:$database,source_sha:$sha,image:$image,node:$node,nodes:$nodes,runner:$runner,ssh_route:$ssh_route,clock:"client monotonic, 10 ms resolution; observed phase times are upper bounds",controller_clock:"wall clock relative to POST; Kubernetes condition times have second precision",storage:"XFS TopoLVM WaitForFirstConsumer",home_gib:2,tmp_gib:0,buildkit:false,request_scope:"template before CPU overcommit",requests:{cpu_millis:500,memory_mib:256},limits:{cpu_millis:2000,memory_mib:2048},run_plan:$plan}' \
   > "$evidence/profile.jsonl"
 for target in "${nodes[@]}"; do
   k get node "$target" -o json | jq -c '{event:"node_allocatable",node:.metadata.name,allocatable:.status.allocatable}'
@@ -142,11 +152,8 @@ if ! curl -fsSL --connect-timeout 10 --max-time 30 --retry 2 --retry-max-time 60
   not_started verified_helm_unavailable
   exit 1
 fi
-"$data/linux-amd64/helm" template "$installation" deploy/helm/memeloop-workspace-control \
-  --namespace "$ns" --show-only templates/serviceaccount-rbac.yaml \
-  --set "installationId=$installation,secrets.encryptionSecretName=enc,secrets.internalAuthSecretName=auth" \
-  --set 'serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,workspace.ttydImage=unused.invalid/ttyd:ci,jumpHost.enabled=false' \
-  --set "workspace.storageClassName=$home_class,workspace.scratchStorageClassName=$tmp_class" | k create -f -
+helm=$data/linux-amd64/helm
+fixture_chart serviceaccount-rbac "$via_jump" | k create -f -
 token_duration=30m
 if [[ $startup_wave == node-workers-ab ]]; then token_duration=55m; fi
 k create token "mwc-$installation" --duration="$token_duration" > "$data/controller.token"
@@ -189,6 +196,9 @@ export MWC_KUBERNETES_ENABLED=true MWC_WORKSPACE_CLUSTER_ACCESS=false MWC_TTYD_I
 export MWC_STORAGE_CLASS_NAME=$home_class MWC_SCRATCH_STORAGE_CLASS_NAME=$tmp_class
 MWC_ENCRYPTION_KEY=$(openssl rand -base64 32)
 MWC_INTERNAL_AUTH_TOKEN=$(openssl rand -hex 32)
+if "$via_jump"; then
+  prepare_jump "$data" "$lab/k3s" "$lab/k3s-data"
+fi
 export MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 token=$(openssl rand -hex 32)
 printf 'Authorization: Bearer %s\n' "$token" > "$data/api.header"
@@ -198,6 +208,7 @@ unset token
 controller_log_level=info,memeloop_workspace_control::kubernetes::client::apply=debug
 KUBECONFIG="$data/controller.kubeconfig" RUST_LOG="$controller_log_level" "$bin" > "$data/controller.log" 2>&1 &
 controller=$!
+unset MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 startup_snapshot_pid=''
 active_wave=''
 active_pids=()
@@ -258,9 +269,10 @@ for _ in {1..60}; do
 done
 if [[ $address != 127.0.0.1:* ]]; then not_started controller_listener_timeout; exit 1; fi
 if ! curl -fsS --noproxy '*' --max-time 5 "http://$address/readyz" >/dev/null; then not_started controller_readiness_failed; exit 1; fi
+api_header=$data/api.header
 api() {
   local path=$1; shift
-  curl -sS --noproxy '*' --max-time 10 -H "@$data/api.header" -H 'Content-Type: application/json' \
+  curl -sS --noproxy '*' --max-time 10 -H "@$api_header" -H 'Content-Type: application/json' \
     "http://$address/api/v1/$path" "$@"
 }
 owner=$(api me --fail | jq -er '.user_id')
@@ -275,6 +287,20 @@ template=$(api templates --fail -H 'Idempotency-Key: startup-template' -d \
     workspace_user:"workspace",workspace_home:"/workspace",resources:{cpu_millis:2000,memory_mib:2048,gpu_count:0,disk_gib:2},
     pod_requests:{cpu_millis:500,memory_mib:256},storage_policy:{temporary_storage_gib:0}}}|tojson)}')" | jq -er '.id')
 ssh-keygen -q -t ed25519 -N '' -f "$data/client"
+if "$via_jump"; then
+  start_jump "$data/controller.log"
+  # Use a single ordinary member for every POST, status read and SSH login.
+  token=$(openssl rand -hex 32)
+  printf 'Authorization: Bearer %s\n' "$token" > "$data/member.header"
+  printf '%s' "$token" | jq -Rs --arg org "$org" '
+    {display_name:"Hosted jump member",token:.,organization_id:$org,organization_role:"member"}' |
+    api admin/users --fail -H 'Idempotency-Key: startup-member' --data-binary @- >/dev/null
+  unset token
+  api_header=$data/member.header
+  owner=$(api me --fail | jq -er --arg org "$org" '
+    select(.system_admin==false and any(.memberships[]; .organization_id==$org and .role=="member")) | .user_id')
+  register_jump_key "$data"
+fi
 mkdir "$data/created"
 pg_sql() { docker exec -i "$pg" psql -XqAt -v ON_ERROR_STOP=1 -U postgres -d mwc_test; }
 observe_queue() {
@@ -317,8 +343,8 @@ sample() {
   local ssh_started ssh_finished ssh_status ssh_result
   local ssh_details ssh_stage k_poll_started k_poll_finished k_decode_finished snapshot_ms
   local k_poll_count=0 timeout_state probe=false
-  local -a ssh_debug=()
-  if [[ $wave != warmup* && ( $startup_wave == 16 || $startup_wave == *poll-* ) ]]; then
+  local -a ssh_debug=() ssh_command=()
+  if [[ $wave != warmup* && ( $startup_wave == 16 || $startup_wave == *poll-* || -n $snapshot ) ]]; then
     probe=true
     ssh_debug=(-v)
   fi
@@ -335,11 +361,12 @@ sample() {
   }
   trap 'if [[ -n $forward ]]; then kill "$forward" 2>/dev/null || true; wait "$forward" 2>/dev/null || true; fi' EXIT
   mkdir -p "$sample_dir"
-  jq -nc --arg name "$name" --arg org "$org" --arg owner "$owner" --arg template "$template" \
+  jq -nc --arg name "$name" --arg org "$org" --arg owner "$owner" --arg template "$template" --argjson jump "$via_jump" \
     --arg node "$target" --rawfile pub "$data/client.pub" '
     {organization_id:$org,owner_id:$owner,template_id:$template,name:$name,node_pool:"default",node_name:$node,
       inline_workspace_injections:[{key:"ci-ssh-key",kind:"ssh_public_key",target:"/workspace/.ssh/authorized_keys",
         value:{encoding:"utf8",value:$pub},sensitive:false,locked:false,version:1}]}
+    + (if $jump then {user_injection_refs:[]} else {} end)
   ' > "$sample_dir/request.json"
   touch "$sample_dir/armed"
   until [[ -f $barrier ]]; do sleep 0.03; done
@@ -361,7 +388,14 @@ sample() {
     return 1
   fi
   if [[ $status != 201 ]]; then mark post_rejected; return 1; fi
-  id=$(jq -er '.workspace.id' "$sample_dir/accepted.json")
+  if "$via_jump"; then
+    # Cleanup uses a different, privileged caller for the member's workspaces.
+    id=$(jq -er --slurpfile request "$sample_dir/request.json" '
+      def identity: {name,organization_id,owner_id,template_id};
+      .workspace | select(identity == ($request[0]|identity)) | .id' "$sample_dir/accepted.json")
+  else
+    id=$(jq -er '.workspace.id' "$sample_dir/accepted.json")
+  fi
   pod=w-$(jq -er '.workspace.short_id' "$sample_dir/accepted.json")-0
   # Reserve each returned workspace once across concurrent samples and rounds.
   if ! mkdir "$data/created/$id" 2>/dev/null; then mark duplicate_workspace; return 1; fi
@@ -455,7 +489,18 @@ sample() {
     fi
     scheduled_node=$(jq -r '.pod.node//empty' <<< "$state")
     if [[ -n $scheduled_node && $scheduled_node != "$target" ]]; then failure=wrong_node; break; fi
-    if [[ -n $scheduled_node && -s $sample_dir/known_hosts && ! ${seen[strict_ssh]+x} ]]; then
+    ssh_command=()
+    if "$via_jump"; then
+      # Do not wait for a later Pod snapshot, preflight the route or retry a failed command.
+      if [[ ${seen[mwc_ready]+x} && ! ${seen[strict_ssh]+x} ]]; then
+        if ! host_alias=$(jq -er '.ssh_connection.alias' "$sample_dir/status.json") ||
+          ! pin_jump "$sample_dir" "$data" "$sample_dir/status.json" "${pod%-0}" "$host_alias"; then
+          failure=jump_config
+          break
+        fi
+        ssh_command=(timeout 15 ssh "${ssh_debug[@]}" -T -F "$sample_dir/workspace-ssh-config" "$host_alias")
+      fi
+    elif [[ -n $scheduled_node && -s $sample_dir/known_hosts && ! ${seen[strict_ssh]+x} ]]; then
       pin_port=$(jq -er '.ssh_connection.port|numbers' "$sample_dir/status.json")
       host_alias=$(jq -er '.ssh_connection.host_key_alias' "$sample_dir/status.json")
       login=$(jq -er '.ssh_connection.user' "$sample_dir/status.json")
@@ -476,33 +521,42 @@ sample() {
       fi
       if [[ -s $forward_file ]] && read -r port forward_listened < "$forward_file"; then
         forward_seen=$(now_ms)
-        ssh_started=$(now_ms)
-        ssh_status=0
-        shell_result=$(timeout 5 ssh "${ssh_debug[@]}" -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o IdentitiesOnly=yes \
-          -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$sample_dir/known_hosts" \
-          -o "HostKeyAlias=$host_alias" -i "$data/client" -p "$port" "$login@127.0.0.1" 'id -u' 2> "$sample_dir/ssh.err") || ssh_status=$?
-        ssh_finished=$(now_ms)
+        ssh_command=(timeout 5 ssh "${ssh_debug[@]}" -T -F /dev/null -o BatchMode=yes -o ConnectTimeout=2 -o IdentitiesOnly=yes
+          -o StrictHostKeyChecking=yes -o GlobalKnownHostsFile=/dev/null -o "UserKnownHostsFile=$sample_dir/known_hosts"
+          -o "HostKeyAlias=$host_alias" -i "$data/client" -p "$port" "$login@127.0.0.1")
+      fi
+    fi
+    if ((${#ssh_command[@]})); then
+      ssh_started=$(now_ms)
+      ssh_status=0
+      shell_result=$("${ssh_command[@]}" 'id -u' 2> "$sample_dir/ssh.err") || ssh_status=$?
+      ssh_finished=$(now_ms)
+      if ((ssh_status != 0)); then
+        ssh_result=ssh_error
+      elif [[ $shell_result != 1000 ]]; then
+        ssh_result=wrong_uid
+      else
+        ssh_result=success
+      fi
+      ssh_details="\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status"
+      if "$via_jump"; then
+        ssh_details+=',"route":"proxyjump"'
+      else
         first ssh_forward_listening "$forward_listened" "{\"forward_attempt\":$forward_attempt}"
         first ssh_forward "$forward_seen"
-        if ((ssh_status != 0)); then
-          ssh_result=ssh_error
-        elif [[ $shell_result != 1000 ]]; then
-          ssh_result=wrong_uid
-        else
-          ssh_result=success
-          first strict_ssh "$ssh_finished"
-        fi
-        ssh_details="\"started_ms\":$((ssh_started - start)),\"result\":\"$ssh_result\",\"exit_code\":$ssh_status,\"forward_attempt\":$forward_attempt,\"forward_listening_ms\":$((forward_listened - start))"
-        if "$probe"; then
-          ssh_stage=$(startup_ssh_stage "$sample_dir/ssh.err" "$ssh_result")
-          ssh_details+=",\"ssh_stage\":\"$ssh_stage\",\"k_poll_started_ms\":$((k_poll_started - start)),\"k_poll_finished_ms\":$((k_poll_finished - start)),\"k_decode_finished_ms\":$((k_decode_finished - start))"
-        fi
-        if [[ -n $snapshot ]]; then
-          snapshot_ms=$(jq -er .snapshot_ms <<< "$resources")
-          ssh_details+=",\"k_snapshot_age_ms\":$((k_poll_finished - snapshot_ms))"
-        fi
-        mark ssh_attempt "$ssh_finished" "{$ssh_details}"
+        ssh_details+=",\"forward_attempt\":$forward_attempt,\"forward_listening_ms\":$((forward_listened - start))"
       fi
+      if "$probe"; then
+        ssh_stage=$(startup_ssh_stage "$sample_dir/ssh.err" "$ssh_result")
+        ssh_details+=",\"ssh_stage\":\"$ssh_stage\",\"k_poll_started_ms\":$((k_poll_started - start)),\"k_poll_finished_ms\":$((k_poll_finished - start)),\"k_decode_finished_ms\":$((k_decode_finished - start))"
+      fi
+      if [[ -n $snapshot ]]; then
+        snapshot_ms=$(jq -er .snapshot_ms <<< "$resources")
+        ssh_details+=",\"k_snapshot_age_ms\":$((k_poll_finished - snapshot_ms))"
+      fi
+      if [[ $ssh_result == success ]]; then first strict_ssh "$ssh_finished"; fi
+      mark ssh_attempt "$ssh_finished" "{$ssh_details}"
+      if "$via_jump" && [[ $ssh_result != success ]]; then failure=$ssh_result; break; fi
     fi
     if [[ ${seen[strict_ssh]+x} && ${seen[mwc_ready]+x} && ${seen[PodScheduled]+x} && ${seen[PodReadyToStartContainers]+x} &&
       ${seen[Initialized]+x} && ${seen[Ready]+x} && ${seen[home_bound]+x} ]]; then
@@ -527,7 +581,7 @@ sample() {
   fi
   # Reuse the last poll only on timeout. Never pass the raw Pod to mark or the artifact.
   if [[ -z $failure && -n $pod_uid ]] && timeout_state=$(
-    jq -ce --arg uid "$pod_uid" --argjson ms "$((k_poll_finished - start))" --argjson state "$state" \
+    jq -ce -L tests/online-workspace-move --arg uid "$pod_uid" --argjson ms "$((k_poll_finished - start))" --argjson state "$state" \
       -f tests/online-workspace-move/startup-pod-timeout.jq <<< "$resources" 2>/dev/null
   ); then
     state=$timeout_state
@@ -541,7 +595,7 @@ sample() {
 cleanup_sample() {
   local wave=$1 index=$2 sample_dir="$data/$1-$2" log="$evidence/$1-$2.jsonl"
   local id pod home tmp status resources pvs deadline=$((SECONDS + 120)) start
-  local -a owned
+  local -a owned objects
   start=$(now_ms)
   cleaned() {
     jq -nc --arg status "$1" --argjson elapsed "$(( $(now_ms) - start ))" \
@@ -557,12 +611,16 @@ cleanup_sample() {
   fi
   mapfile -t owned < "$sample_dir/owned"
   id=${owned[0]} pod=${owned[1]} home=${owned[2]} tmp=${owned[3]}
-  if ! status=$(api "workspaces/$id/actions/delete" -X POST -H "Idempotency-Key: delete-startup-$wave-$index" -o /dev/null -w '%{http_code}'); then cleaned delete_transport_failure; return 1; fi
+  objects=("pod/$pod" "pvc/$home" "pvc/$tmp")
+  if "$via_jump"; then objects+=("service/${pod%-0}"); fi
+  # Members cannot delete. Only the exact accepted/recovered request above gets an admin DELETE action.
+  if ! status=$(api_header="$data/api.header" api "workspaces/$id/actions/delete" -X POST \
+    -H "Idempotency-Key: delete-startup-$wave-$index" -o /dev/null -w '%{http_code}'); then cleaned delete_transport_failure; return 1; fi
   if [[ $status != 202 ]]; then cleaned delete_rejected; return 1; fi
   while ((SECONDS < deadline)); do
     if ! status=$(api "workspaces/$id" -o "$sample_dir/deleted.json" -w '%{http_code}'); then cleaned api_read_failed; return 1; fi
     if [[ $status == 404 ]] || { [[ $status == 200 ]] && jq -e '.workspace.state=="deleted"' "$sample_dir/deleted.json" >/dev/null; }; then
-      if ! resources=$(k get "pod/$pod" "pvc/$home" "pvc/$tmp" --ignore-not-found -o name); then cleaned kube_read_failed; return 1; fi
+      if ! resources=$(k get "${objects[@]}" --ignore-not-found -o name); then cleaned kube_read_failed; return 1; fi
       if [[ -z $resources ]]; then
         if ! pvs=$(k get pv -o json); then cleaned pv_read_failed; return 1; fi
         if jq -e --arg ns "$ns" --arg home "$home" --arg tmp "$tmp" '
@@ -702,7 +760,7 @@ image_cache() {
 startup_metrics() {
   local internal
   internal=$(jq -Rr 'fromjson?|.fields|select(.message=="internal authorization listener started")|.actual_address' "$data/controller.log") || return 1
-  [[ $internal == 127.0.0.1:* ]] || return 1
+  [[ $internal == "${MWC_INTERNAL_LISTEN_ADDRESS%:*}:"* ]] || return 1
   curl -fsS --noproxy '*' --max-time 3 "http://$internal/metrics" |
     jq -Rsc --arg wave "$1" --arg point "$2" '
       [split("\n")[]|capture("^(?<key>mwc_jobs_(?:pending|oldest_pending_age_seconds|max_active_attempts)) (?<value>[0-9]+)$") |

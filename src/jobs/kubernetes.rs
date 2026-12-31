@@ -9,7 +9,7 @@ use crate::{
         InjectionScope, InjectionSelection, filter_injection_refs, resolve_injections,
         select_injections,
     },
-    jobs::{JobHandler, JobHandlerError},
+    jobs::{JobHandler, JobHandlerError, PENDING_JOB_DELAY_SECONDS},
     kubernetes::{
         DeleteProgress, InjectionMaterialization, KubernetesCoordinator, MemoryResize,
         ReconcileError, ResourceBuilder, ScratchFallbackPlan, ScratchFallbackStart,
@@ -27,6 +27,7 @@ mod storage_growth;
 mod storage_shrink;
 
 const MEMORY_RESIZE_DEADLINE_SECONDS: i64 = 180;
+const SSH_PUBLICATION_RETRY_SECONDS: i64 = 1;
 
 pub struct WorkspaceReconcileHandler {
     database: Database,
@@ -276,7 +277,7 @@ impl WorkspaceReconcileHandler {
                 Err(JobHandlerError::PendingWithCheckpoint {
                     message: "temporary storage fallback selected".to_owned(),
                     payload,
-                    short_retry: true,
+                    retry_after_seconds: Some(PENDING_JOB_DELAY_SECONDS),
                 })
             }
             ScratchFallbackStep::Wait => Err(scratch_fallback_pending()),
@@ -478,7 +479,16 @@ impl WorkspaceReconcileHandler {
                     .await
                     .map_err(|error| match error {
                         ReconcileError::SshPublicationPending => {
-                            JobHandlerError::PendingUnwatched(error.to_string())
+                            JobHandlerError::PendingUnwatched {
+                                message: error.to_string(),
+                                retry_after_seconds: SSH_PUBLICATION_RETRY_SECONDS,
+                            }
+                        }
+                        ReconcileError::SshDiscoveryUnavailable => {
+                            JobHandlerError::PendingUnwatched {
+                                message: error.to_string(),
+                                retry_after_seconds: PENDING_JOB_DELAY_SECONDS,
+                            }
                         }
                         ReconcileError::Kubernetes(error)
                             if job.kind == "workspace_storage_shrink"
@@ -534,9 +544,10 @@ impl WorkspaceReconcileHandler {
                     .await
                     .map_err(job_error)?
                 {
-                    return Err(JobHandlerError::PendingUnwatched(
-                        "waiting for temporary scratch PVC removal".to_owned(),
-                    ));
+                    return Err(JobHandlerError::PendingUnwatched {
+                        message: "waiting for temporary scratch PVC removal".to_owned(),
+                        retry_after_seconds: PENDING_JOB_DELAY_SECONDS,
+                    });
                 }
                 self.record_observation(workspace, WorkspaceObservation::Stopped)
                     .await?;
@@ -820,16 +831,16 @@ fn checkpoint_error(
     workspace: &Workspace,
     reconciled_at: Option<i64>,
 ) -> JobHandlerError {
-    let (message, short_retry) = match error {
-        JobHandlerError::Pending(message) => (message, false),
+    let (message, retry_after_seconds) = match error {
+        JobHandlerError::Pending(message) => (message, None),
         // Pod/StatefulSet watches cannot report claim deletion or endpoint publication.
-        JobHandlerError::PendingUnwatched(message) => (message, true),
+        JobHandlerError::PendingUnwatched {
+            message,
+            retry_after_seconds,
+        } => (message, Some(retry_after_seconds)),
         error => return error,
     };
     let mut payload = job.payload.clone();
-    if let Some(object) = payload.as_object_mut() {
-        object.remove("runtime_wait");
-    }
     if let Some(at) = reconciled_at {
         payload["reconciled_generation"] = workspace.generation.into();
         payload["reconciled_at"] = at.into();
@@ -837,7 +848,7 @@ fn checkpoint_error(
     JobHandlerError::PendingWithCheckpoint {
         message,
         payload,
-        short_retry,
+        retry_after_seconds,
     }
 }
 

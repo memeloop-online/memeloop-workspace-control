@@ -70,7 +70,7 @@ for ((n=1; n<=${#workers[@]}; n++)); do
     if [[ ${MWC_CI_STARTUP:-false} == true && $role == home ]]; then
       pool_gib=6
       case ${MWC_CI_STARTUP_WAVE:-} in
-        ramp|native-poll-*) pool_gib=12 ;;
+        ramp|jump-ramp|native-poll-*) pool_gib=12 ;;
       esac
     fi
     truncate -s "$((pool_gib + 1))G" "$disk"
@@ -112,6 +112,18 @@ else
   socket=/tmp/topolvm/lvmd.sock
   for node in "${workers[@]}"; do
     docker exec "$node" test -S "$socket"
+    if [[ ${MWC_CI_STARTUP:-false} == true ]]; then
+      # https://github.com/kubernetes-sigs/kind/issues/3436
+      # kind masks DMI files under /sys. For hostUsers:false the kernel needs
+      # a fully visible sysfs to allow the sandbox's read-only sysfs mount.
+      # Keep it under a root-only parent in the disposable worker's mount namespace.
+      docker exec "$node" mkdir -m 700 /run/mwc-startup /run/mwc-startup/sysfs
+      docker exec "$node" mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /run/mwc-startup/sysfs
+      # https://github.com/kubernetes-sigs/kind/pull/4179
+      # The pinned node image already makes bin/mount-product-files.sh executable.
+      # The user-namespaced createContainer hook also needs to traverse /kind.
+      docker exec "$node" chmod 0755 /kind
+    fi
   done
 fi
 kubectl wait --for=condition=Ready node --all --timeout=5m

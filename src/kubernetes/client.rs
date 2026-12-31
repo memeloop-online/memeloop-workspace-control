@@ -645,6 +645,8 @@ pub enum ReconcileError {
     StatefulSetRecreationPending,
     #[error("waiting for the workspace SSH Service to publish the current Pod")]
     SshPublicationPending,
+    #[error("waiting for Kubernetes SSH endpoint discovery to recover")]
+    SshDiscoveryUnavailable,
     #[error("product namespace ownership conflict: {0}")]
     ProductNamespaceOwnership(#[source] OwnershipError),
     #[error("waiting for the product namespace to finish terminating")]

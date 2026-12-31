@@ -1,14 +1,15 @@
 #[path = "runtime_job_parking/bulk_wake.rs"]
 mod bulk_wake;
 
-use std::time::Duration;
+use std::{sync::Arc, time::Duration};
 
 use memeloop_workspace_control::{
     config::InstallationId,
+    jobs::{JobHandler, JobHandlerError, JobWorker},
     quota::Resources,
     storage::{
-        CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, NewJob,
-        StorageError,
+        ClaimedJob, CreateOrganization, CreateWorkspace, CreateWorkspaceTemplate, Database, NewJob,
+        ParkedWorkspaceJob, StorageError,
     },
     templates::{WorkspaceTemplateDocument, WorkspaceTemplateSpec},
     workspaces::{AccessMode, Workspace},
@@ -199,8 +200,66 @@ async fn set_state(database: &Database, workspace: &Workspace, state: &str, gene
     }
 }
 
+struct TimedRetry;
+
+impl JobHandler for TimedRetry {
+    async fn handle(&self, job: &ClaimedJob) -> Result<(), JobHandlerError> {
+        assert!(job.payload["runtime_wait"]["nonce"].is_string());
+        Err(JobHandlerError::PendingWithCheckpoint {
+            message: "waiting for discovery".into(),
+            payload: job.payload.clone(),
+            retry_after_seconds: Some(5),
+        })
+    }
+}
+
+async fn assert_not_wakeable(observer: &Database, old: &ParkedWorkspaceJob, now: i64) {
+    let job = observer
+        .get_parked_workspace_job(old.id, now)
+        .await
+        .unwrap();
+    let page = observer
+        .list_parked_workspace_jobs(None, 10, now)
+        .await
+        .unwrap();
+    assert!(job.is_none());
+    assert!(page.jobs.is_empty());
+    assert!(!observer.wake_parked_workspace_job(old, now).await.unwrap());
+}
+
+async fn timed_retry_after_watch_wake(database: &Database, workspace: &Workspace) {
+    let payload = checkpoint(workspace);
+    let id = enqueue(database, workspace, payload.clone(), 100).await;
+    claim(database, id, "first", 100).await;
+    database
+        .park_workspace_job(id, "first", &payload, 160, 101)
+        .await
+        .unwrap();
+    let old = database
+        .get_parked_workspace_job(id, 102)
+        .await
+        .unwrap()
+        .unwrap();
+    // Keep the same deadline so the old wake cannot fail just because the time changed.
+    assert!(database.wake_parked_workspace_job(&old, 155).await.unwrap());
+    let worker = JobWorker::new(database.clone(), Arc::new(TimedRetry), "retry".into());
+    assert!(worker.run_once(155).await.unwrap());
+
+    let row = snapshot(database, id).await;
+    assert_eq!(row["available_at"], 160);
+    assert_eq!(row["attempts"], 0);
+    assert_eq!(
+        serde_json::from_str::<Value>(row["payload_json"].as_str().unwrap()).unwrap(),
+        payload
+    );
+    assert_not_wakeable(database, &old, 159).await;
+    claim(database, id, "next", 160).await;
+}
+
 async fn exercise(database: &Database, url: &str) {
     let workspace = seed(database).await;
+    timed_retry_after_watch_wake(database, &workspace).await;
+    clear_jobs(database).await;
     let id = enqueue(database, &workspace, checkpoint(&workspace), 100).await;
     claim(database, id, "worker-a", 100).await;
     let before = snapshot(database, id).await;
@@ -400,22 +459,7 @@ async fn exercise(database: &Database, url: &str) {
         assert_eq!(payload, checkpoint(&workspace));
         assert_eq!(after["attempts"], if refund { 0 } else { 1 });
         assert_eq!(after["available_at"], 160);
-        assert!(
-            observer
-                .get_parked_workspace_job(id, 106)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            observer
-                .list_parked_workspace_jobs(None, 10, 106)
-                .await
-                .unwrap()
-                .jobs
-                .is_empty()
-        );
-        assert!(!observer.wake_parked_workspace_job(&old, 106).await.unwrap());
+        assert_not_wakeable(&observer, &old, 106).await;
         assert_eq!(snapshot(database, id).await, after);
         if !refund {
             claim(database, id, "worker-c", 160).await;

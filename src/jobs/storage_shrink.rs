@@ -1,5 +1,5 @@
 use crate::{
-    jobs::JobHandlerError,
+    jobs::{JobHandlerError, PENDING_JOB_DELAY_SECONDS},
     kubernetes::{MoveError, ShrinkPodProof, ShrinkPodStage},
     storage::{
         ClaimedJob, NewJob, ShrinkWorkspaceUpdate, StorageError, StorageShrinkOperation,
@@ -46,7 +46,7 @@ fn delta_reset_checkpoint(payload: &serde_json::Value, message: String) -> JobHa
     JobHandlerError::PendingWithCheckpoint {
         message,
         payload,
-        short_retry: true,
+        retry_after_seconds: Some(PENDING_JOB_DELAY_SECONDS),
     }
 }
 

@@ -24,6 +24,10 @@ use uuid::Uuid;
 
 const TOKEN: &str = "injection-user-00000000000000000000000000";
 
+fn test_cipher() -> EnvelopeCipher {
+    EnvelopeCipher::from_base64(&STANDARD.encode([9_u8; 32])).unwrap()
+}
+
 async fn app(with_cipher: bool) -> (Router, Database, Uuid) {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -60,11 +64,7 @@ async fn app(with_cipher: bool) -> (Router, Database, Uuid) {
         plugin_dir: None,
     };
     let state = if with_cipher {
-        AppState::with_cipher(
-            config,
-            database.clone(),
-            EnvelopeCipher::from_base64(&STANDARD.encode([9_u8; 32])).unwrap(),
-        )
+        AppState::with_cipher(config, database.clone(), test_cipher())
     } else {
         AppState::new(config, database.clone())
     };
@@ -103,6 +103,25 @@ async fn response_body(response: axum::response::Response) -> (StatusCode, Vec<u
     let status = response.status();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     (status, bytes.to_vec())
+}
+
+async fn expect_json(app: &Router, req: Request<Body>, expected: StatusCode) -> Value {
+    let (status, bytes) = response_body(app.clone().oneshot(req).await.unwrap()).await;
+    assert_eq!(status, expected);
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+#[tokio::test]
+async fn public_openapi_keeps_the_injection_value_schema() {
+    let (app, _, _) = app(false).await;
+    let req = Request::get("/api/v1/openapi.json")
+        .body(Body::empty())
+        .unwrap();
+    let schema = expect_json(&app, req, StatusCode::OK).await;
+    assert_eq!(
+        schema["components"]["schemas"]["InjectionItem"]["properties"]["value"]["$ref"],
+        "#/components/schemas/InjectionValue"
+    );
 }
 
 #[tokio::test]

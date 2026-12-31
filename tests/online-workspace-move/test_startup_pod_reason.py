@@ -15,7 +15,7 @@ PRIVATE = "must-not-appear"
 
 def snapshot(items):
     result = subprocess.run(
-        ["jq", "-ce", "--arg", "uid", "original", "--argjson", "ms", "1250",
+        ["jq", "-ce", "-L", str(HERE), "--arg", "uid", "original", "--argjson", "ms", "1250",
          "--argjson", "state", '{"pod":{"uid":null},"claims":[]}',
          "-f", str(HERE / "startup-pod-timeout.jq")],
         input=json.dumps({"items": items}), text=True, capture_output=True, check=True,
@@ -110,6 +110,39 @@ class StartupPodReason(unittest.TestCase):
             for reason, message, _ in examples
         ])
         self.assertEqual([r["blocker"] for r in rows], [e[2] for e in examples])
+
+    def test_timeout_mount_details_are_fixed_categories_only(self):
+        pod = f"/var/lib/kubelet/pods/{PRIVATE}"
+        scratch = (f'error mounting "{pod}/volume-subpaths/{PRIVATE}/workspace-scratch-init/0" '
+                   'to rootfs at "/var/lib/mwc/workspace-scratch": '
+                   f'move_mount src={PRIVATE}, srcType=open_tree, dst=/var/lib/mwc/workspace-scratch: permission denied')
+        detail = snapshot([{"kind": "Pod", "metadata": {"uid": "original"}, "status": {
+            "initContainerStatuses": [{"name": "workspace-scratch-init", "state": {
+                "waiting": {"reason": "RunContainerError", "message": scratch}}}]}}])
+        examples = [
+            (scratch, "scratch", "volume_subpath", "move_mount"),
+            (f'error mounting "{pod}/volumes/kubernetes.io~configmap/{PRIVATE}" to rootfs at '
+             '"/etc/workspace-platform": make mountpoint: permission denied',
+             "platform_config", "config_map", "create_mountpoint"),
+            (f'mount src={pod}/volumes/kubernetes.io~empty-dir/{PRIVATE}, dst=/run/mwc-ssh-peers, '
+             'flags=MS_BIND|MS_REC: permission denied', "ssh_peers", "empty_dir", "bind_mount"),
+            (f"failed to set MOUNT_ATTR_IDMAP on {pod}/volumes/kubernetes.io~csi/{PRIVATE}/mount: "
+             "permission denied", "other", "csi", "mount_setattr"),
+            ("error running createContainer hook #0: fork/exec /kind/bin/mount-product-files.sh: "
+             "permission denied", "kind_product_hook", "kind", "exec"),
+            (f'error mounting "{PRIVATE}" to rootfs at "/{PRIVATE}": permission denied', "other", "other", "mount"),
+        ]
+        base = {"involvedObject": {"kind": "Pod", "uid": "original"}, "reason": "Failed",
+                "firstTimestamp": AT}
+        rows = events(detail, [dict(base, message=m) for m, *_ in examples] + [
+            dict(base, involvedObject={"kind": "Pod", "uid": "replacement"}, message=scratch)])
+        self.assertNotIn(PRIVATE, json.dumps([detail, rows]))
+        self.assertEqual([r["mount"] for r in rows], [
+            {"target": t, "source": s, "operation": op} for _, t, s, op in examples])
+        self.assertEqual(detail["pod_timeout"]["waiting"][0]["mount"], rows[0]["mount"])
+        normal = events({"pod": {"uid": "original"}, "claims": []},
+                        [dict(base, reason="FailedMount", message=scratch)])
+        self.assertNotIn("mount", normal[0])
 
     def test_missing_event_source_is_best_effort(self):
         self.assertEqual(events(snapshot([]), None),
