@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 from unittest.mock import patch
 
-from startup_hot import Failure, Sample, pod_times, psi_snapshot, runner_psi, summarize
+from startup_hot import Failure, Sample, pod_times, psi_snapshot, runner_psi, ssh_error_kind, summarize
 
 
 class JumpHot(unittest.TestCase):
@@ -84,10 +84,22 @@ class JumpHot(unittest.TestCase):
         self.assertEqual(second["duration_ms"], 3)
         self.assertEqual(second["delta_us"], {"cpu": {"some": 1, "full": 0}})
 
+    def test_ssh_error_kinds(self):
+        for stderr, kind in [
+            (b"ssh: connect to host private port 22: Connection refused", "connection_refused"),
+            (b"private@host: Permission denied (publickey).", "auth"),
+            (b"Host key verification failed.", "host_pin"),
+            (b"Connection timed out during banner exchange", "timeout"),
+            (b"\xffprivate: stdio forwarding failed", "other"),
+            (b"", "other"),
+        ]:
+            self.assertEqual(ssh_error_kind(stderr), kind)
+
     def test_no_repin_or_ssh_retry(self):
-        for cycle, (workspace, jump, failure) in enumerate([
-            ("new", "jump", "pin_changed"), ("pin", "new", "pin_changed"),
-            ("pin", "jump", "ssh_error"), ("pin", "jump", None),
+        for cycle, (workspace, jump, failure, kind) in enumerate([
+            ("new", "jump", "pin_changed", None), ("pin", "new", "pin_changed", None),
+            ("pin", "jump", "ssh_error", "forward_connection_refused"),
+            ("pin", "jump", "TimeoutExpired", "timeout"), ("pin", "jump", None, None),
         ], 1):
             self.reply["workspace"]["generation"] += 1
             self.reply["ssh_connection"]["known_hosts_entry"] = workspace
@@ -95,16 +107,24 @@ class JumpHot(unittest.TestCase):
             with patch("startup_hot.request", return_value=self.reply) as api, \
                     patch("startup_hot.time.time_ns", return_value=123_456_789), \
                     patch("startup_hot.subprocess.run") as ssh:
+                stderr = b"channel 0: open failed: connect failed: Connection refused\r\nprivate-host\xff"
+                if failure == "TimeoutExpired":
+                    ssh.side_effect = subprocess.TimeoutExpired("private-command", 15, stderr=stderr)
                 ssh.return_value.returncode = 255 if failure else 0
+                ssh.return_value.stderr = stderr
                 ssh.return_value.stdout = b"1000\n"
                 row = self.sample.measure("localhost", "member", "wave", cycle, "start", Barrier(1))
                 self.assertEqual(api.call_count, 2)
                 self.assertEqual(row["failure"], failure)
+                self.assertEqual(row.get("ssh_error_kind"), kind)
+                self.assertNotIn("private", json.dumps(row))
+                if failure == "ssh_error":
+                    self.assertEqual(row["ssh_exit"], 255)
                 self.assertEqual(ssh.call_count, int(failure != "pin_changed"))
                 if ssh.called:
                     self.assertIn(self.sample.path / "workspace-ssh-config", ssh.call_args.args[0])
                 self.assertEqual("first_strict_ssh" in row["ms"], failure is None)
-                self.assertEqual(row.get("post_wall_ms"), 123 if failure is None else None)
+                self.assertEqual(row["post_wall_ms"], 123)
         with self.assertRaisesRegex(Failure, "duplicate_batch"):
             summarize([row, row], 2)
 

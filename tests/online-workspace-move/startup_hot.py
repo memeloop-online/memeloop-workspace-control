@@ -27,6 +27,22 @@ def reason(exc):
     return str(exc) if isinstance(exc, Failure) else type(exc).__name__
 
 
+def ssh_error_kind(stderr):
+    # Both hops share stderr. Only the channel open error identifies a forward.
+    text = stderr.lower()
+    if b"open failed: connect failed: connection refused" in text:
+        return "forward_connection_refused"
+    if b"connection refused" in text:
+        return "connection_refused"
+    if b"host key verification failed" in text or b"remote host identification has changed" in text:
+        return "host_pin"
+    if b"permission denied (" in text or b"too many authentication failures" in text:
+        return "auth"
+    if b"timed out" in text or b"timeout" in text:
+        return "timeout"
+    return "other"
+
+
 def request(conn, auth, path, key=None):
     headers = {"Authorization": auth}
     if key:
@@ -162,14 +178,19 @@ class Sample:
                         capture_output=True, timeout=15)
                     finished = elapsed()
                     row["ssh_exit"] = result.returncode
-                    check(result.returncode == 0, "ssh_error")
+                    if result.returncode != 0:
+                        row["ssh_error_kind"] = ssh_error_kind(result.stderr)
+                        raise Failure("ssh_error")
                     check(result.stdout.strip() == b"1000", "wrong_uid")
                     ms["first_strict_ssh"] = finished
                     ms["ready_to_ssh"] = finished - ms["ready"]
-                    row["post_wall_ms"] = wall
         except Exception as exc:
             row["failure"] = reason(exc)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                row["ssh_error_kind"] = "timeout"
         if wall is not None:
+            if action == "start":
+                row["post_wall_ms"] = wall
             with (self.path / "observation-clock").open("a") as clock:
                 print(self.id, f"{wave}-c{cycle}-{action}", self.index, wall, sep="\t", file=clock)
         return row
