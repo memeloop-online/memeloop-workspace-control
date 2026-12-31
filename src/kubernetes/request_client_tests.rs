@@ -1,12 +1,13 @@
 use std::{
+    net::SocketAddr,
     sync::{
-        Arc,
+        Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use axum::{Json, Router, http::StatusCode, response::IntoResponse};
+use axum::{Json, Router, extract::ConnectInfo, http::StatusCode, response::IntoResponse};
 use k8s_openapi::api::core::v1::ConfigMap;
 use kube::{Api, Config};
 use tokio::{net::TcpListener, sync::Notify, task::JoinHandle};
@@ -25,7 +26,8 @@ impl Server {
         let config = Config::new(format!("http://{address}").parse().unwrap());
         let api = Api::namespaced(request_client(config).unwrap(), "default");
         let task = tokio::spawn(async move {
-            axum::serve(listener, router).await.unwrap();
+            let service = router.into_make_service_with_connect_info::<SocketAddr>();
+            axum::serve(listener, service).await.unwrap();
         });
         Self { api, task }
     }
@@ -77,6 +79,47 @@ async fn retry_after_errors_surface_once_without_becoming_missing_objects() {
         assert!(matches!(result, Err(kube::Error::Api(error)) if error.code == status.as_u16()));
         assert_eq!(attempts.load(Ordering::SeqCst), 1);
     }
+}
+
+#[tokio::test]
+async fn reused_connection_gives_each_get_a_fresh_read_timeout() {
+    // Both waits fit individually (10s < 15s), but not together (20s > 15s).
+    let delay = super::READ_TIMEOUT * 2 / 3;
+    let peers = Arc::new(Mutex::new(Vec::new()));
+    let observed = peers.clone();
+    let server = Server::start(Router::new().fallback(
+        move |ConnectInfo(peer): ConnectInfo<SocketAddr>| {
+            let mut requests = observed.lock().unwrap();
+            requests.push(peer);
+            let delayed = requests.len() > 1;
+            async move {
+                if delayed {
+                    tokio::time::sleep(delay).await;
+                }
+                Json(serde_json::json!({
+                    "apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "probe"}
+                }))
+            }
+        },
+    ))
+    .await;
+
+    server.api.get("probe").await.unwrap();
+    tokio::time::sleep(delay).await;
+    let started = tokio::time::Instant::now();
+    let second = server.api.get("probe").await;
+
+    let peers = peers.lock().unwrap();
+    assert_eq!(peers.len(), 2, "expected exactly two GETs without retries");
+    assert_eq!(
+        peers[0], peers[1],
+        "the second GET must reuse the same TCP connection"
+    );
+    assert!(
+        second.is_ok(),
+        "GET after {delay:?} idle failed after {:?} (response delay {delay:?}): {second:?}",
+        started.elapsed()
+    );
 }
 
 #[tokio::test]
