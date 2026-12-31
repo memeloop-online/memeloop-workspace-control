@@ -741,16 +741,20 @@ impl KubernetesCoordinator {
         template_name: &str,
         pvc_name: &str,
     ) -> Result<(), ReconcileError> {
-        if workspace.home_volume_binding.is_some()
-            || !shared_home_scratch_claim(workspace)
-            || workspace.template.storage_policy.use_longhorn
-        {
+        if workspace.home_volume_binding.is_some() || !shared_home_scratch_claim(workspace) {
             return Ok(());
         }
-        let Some(class) = self
-            .shared_storage_class_by_node_pool
-            .get(&workspace.node_pool)
-        else {
+        let class = if workspace.template.storage_policy.use_longhorn {
+            self.longhorn_storage_class_by_node_pool
+                .get(&workspace.node_pool)
+        } else {
+            super::local_shared_class(
+                &self.shared_storage_class_by_node_pool,
+                &workspace.node_pool,
+                workspace.node_name.as_deref(),
+            )
+        };
+        let Some(class) = class else {
             return Ok(());
         };
         // A retained ordinal-zero PVC can outlive its StatefulSet. Its class wins

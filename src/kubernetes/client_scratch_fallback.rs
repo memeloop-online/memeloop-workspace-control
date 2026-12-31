@@ -63,12 +63,14 @@ impl WorkspaceCapacitySource {
             tokio::try_join!(nodes.list_metadata(&node_params), capacities.list(&params),)?;
         let mut result = Vec::new();
         for pool in pools {
-            // Resolve the class before matching reports. An override without
-            // CSI data (e.g. project quotas) must not inherit the default's bytes.
-            let Some(class) = self.by_pool.get(&pool.name).or(self.default_class.as_ref()) else {
-                continue;
-            };
             for host in pool.nodes {
+                // A host override without CSI data must not inherit another class's bytes.
+                let Some(class) =
+                    super::local_shared_class(&self.by_pool, &pool.name, Some(&host.name))
+                        .or(self.default_class.as_ref())
+                else {
+                    continue;
+                };
                 let mut matching = nodes
                     .items
                     .iter()

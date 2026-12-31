@@ -181,7 +181,28 @@ the admission policy and binding for the lifetime of the grant.
 
 ## Storage
 
-`workspace.storageClassName` stores durable workspace home volumes.
+New workspaces use one PVC for Home and temporary data. To select an existing
+StorageClass at first provisioning, configure either or both maps:
+
+```yaml
+workspace:
+  storageClassName: local-home
+  sharedStorageClassByNodePool:
+    compute: local-pool
+    "compute/worker-1": local-fast
+  longhornStorageClassByNodePool:
+    compute: replicated-home
+```
+
+For local storage, an explicit `node_name` selects `pool/hostname` first,
+then the pool, then `workspace.storageClassName` (cluster default if unset).
+Automatic placement skips the hostname key. With `use_longhorn: true`, only
+the Longhorn pool map applies; unmapped pools use `longhorn`. The chart passes
+these maps as `MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON` and
+`MWC_LONGHORN_STORAGE_CLASS_BY_NODE_POOL_JSON`. Changing them does not migrate
+existing volumes or replace retained claims.
+
+For workspaces with separate volumes,
 `workspace.scratchStorageClassName` defaults to `mwc-local-scratch` and selects a CSI class for
 regenerable build and cache data, separate from Home. To allow a same-node TopoLVM
 fallback, set `workspace.scratchFallback.storageClassName` to the permitted
@@ -192,8 +213,9 @@ holds Home lacks default capacity and the alternative has room. Bound or
 user-selected storage is retained. This option is off by default and requires
 cluster RBAC. Enabling fallback grants the controller `get` and `list` on Nodes,
 even without the storage move helper. It lists `CSIStorageCapacity` only in
-`capacityNamespace`. Creation hints match node labels to reports for the node
-pool's default single-volume class. Missing data never blocks creation.
+`capacityNamespace`. Creation hints match each explicit hostname to CSI reports
+for its selected local class only. Missing data is unknown, not capacity from
+another class, and never blocks creation. Longhorn has no local capacity hint.
 
 SQLite uses the `sqlite.size` and `sqlite.storageClassName` settings. Set
 `sqlite.existingClaim` on a fresh installation to mount a pre-created claim;
