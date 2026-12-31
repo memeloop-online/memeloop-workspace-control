@@ -119,6 +119,10 @@ else
       # Keep it under a root-only parent in the disposable worker's mount namespace.
       docker exec "$node" mkdir -m 700 /run/mwc-startup /run/mwc-startup/sysfs
       docker exec "$node" mount -t sysfs -o ro,nosuid,nodev,noexec sysfs /run/mwc-startup/sysfs
+      # https://github.com/kubernetes-sigs/kind/pull/4179
+      # The pinned node image already makes bin/mount-product-files.sh executable.
+      # The user-namespaced createContainer hook also needs to traverse /kind.
+      docker exec "$node" chmod 0755 /kind
     fi
   done
 fi
