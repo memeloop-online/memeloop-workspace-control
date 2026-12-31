@@ -1,0 +1,95 @@
+diff --git a/internal/driver/node.go b/internal/driver/node.go
+--- a/internal/driver/node.go
++++ b/internal/driver/node.go
+@@ -10 +10,2 @@
+-	"strings"
++	"strings"
++	"time"
+@@ -128,2 +129,14 @@
+-func (s *nodeServerNoLocked) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+-	volumeContext := req.GetVolumeContext()
++// Per call, never shared across concurrent publications. Both readings retain
++// Go's monotonic clock. An absent key means that the phase did not run.
++type publishTimer struct {
++	last time.Time
++	us   map[string]int64
++}
++
++func (p *publishTimer) mark(phase string) {
++	now := time.Now()
++	p.us[phase] = now.Sub(p.last).Microseconds()
++	p.last = now
++}
++
++func (s *nodeServerNoLocked) NodePublishVolume(ctx context.Context, req *csi.NodePublishVolumeRequest) (*csi.NodePublishVolumeResponse, error) {
+@@ -134,6 +147 @@
+-		"publish_context", req.GetPublishContext(),
+-		"target_path", req.GetTargetPath(),
+-		"volume_capability", req.GetVolumeCapability(),
+-		"read_only", req.GetReadonly(),
+-		"num_secrets", len(req.GetSecrets()),
+-		"volume_context", volumeContext)
++		"target_path", req.GetTargetPath())
+@@ -167 +175,3 @@
+-	lvr, err := s.k8sLVService.GetVolume(ctx, volumeID)
++	timer := &publishTimer{last: time.Now(), us: make(map[string]int64)}
++	lvr, err := s.k8sLVService.GetVolume(ctx, volumeID)
++	timer.mark("get_volume")
+@@ -171 +181,2 @@
+-	lv, err = s.getLvFromContext(ctx, lvr.Spec.DeviceClass, volumeID)
++	lv, err = s.getLvFromContext(ctx, lvr.Spec.DeviceClass, volumeID)
++	timer.mark("get_lv_list")
+@@ -182 +193 @@
+-		err = s.nodePublishFilesystemVolume(req, lv)
++		err = s.nodePublishFilesystemVolume(req, lv, timer)
+@@ -213 +224 @@
+-func (s *nodeServerNoLocked) nodePublishFilesystemVolume(req *csi.NodePublishVolumeRequest, lv *proto.LogicalVolume) error {
++func (s *nodeServerNoLocked) nodePublishFilesystemVolume(req *csi.NodePublishVolumeRequest, lv *proto.LogicalVolume, timer *publishTimer) error {
+@@ -229 +240,3 @@
+-	fsType, err := filesystem.DetectFilesystem(lv.GetPath())
++	timer.mark("prepare_target")
++	fsType, err := filesystem.DetectFilesystem(lv.GetPath())
++	timer.mark("detect_filesystem")
+@@ -238 +251,2 @@
+-	mounted, err := s.mounter.IsMountPoint(req.GetTargetPath())
++	mounted, err := s.mounter.IsMountPoint(req.GetTargetPath())
++	timer.mark("check_mount")
+@@ -244 +258,2 @@
+-		mountFunc := s.mounter.Mount
++		mountFunc := s.mounter.Mount
++		mountPhase := "mount"
+@@ -256,4 +271,3 @@
+-			nodeLogger.Info("wipefs succeeded",
+-				"volume", req.GetVolumeId(),
+-				"output", string(out))
+-			mountFunc = s.mounter.FormatAndMount
++			timer.mark("wipefs")
++			mountFunc = s.mounter.FormatAndMount
++			mountPhase = "format_and_mount"
+@@ -262,2 +276,3 @@
+-			return status.Errorf(codes.Internal, "mount failed: volume=%s, error=%v", req.GetVolumeId(), err)
+-		}
++			return status.Errorf(codes.Internal, "mount failed: volume=%s, error=%v", req.GetVolumeId(), err)
++		}
++		timer.mark(mountPhase)
+@@ -271,2 +286,3 @@
+-			return status.Errorf(codes.Internal, "chmod 2777 failed: target=%s, error=%v", req.GetTargetPath(), err)
+-		}
++			return status.Errorf(codes.Internal, "chmod 2777 failed: target=%s, error=%v", req.GetTargetPath(), err)
++		}
++		timer.mark("chmod")
+@@ -276 +292,3 @@
+-	if resize, err := r.NeedResize(lv.GetPath(), req.GetTargetPath()); resize {
++	resize, err := r.NeedResize(lv.GetPath(), req.GetTargetPath())
++	timer.mark("need_resize")
++	if resize {
+@@ -278,2 +296,3 @@
+-			return status.Errorf(codes.Internal, "failed to resize filesystem %s (mounted at: %s): %v", req.VolumeId, req.GetTargetPath(), err)
+-		}
++			return status.Errorf(codes.Internal, "failed to resize filesystem %s (mounted at: %s): %v", req.VolumeId, req.GetTargetPath(), err)
++		}
++		timer.mark("resize")
+@@ -285 +304,2 @@
+-		"volume_id", req.GetVolumeId(),
++		"publish_us", timer.us,
++		"volume_id", req.GetVolumeId(),

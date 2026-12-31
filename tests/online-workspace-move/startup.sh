@@ -122,7 +122,9 @@ jq -se --arg home "$home_class" --argjson count "$max_wave" "$quantity"'
   not_started "insufficient_allocatable_or_advertised_capacity_for_wave_of_$max_wave"
   exit 1
 }
-if [[ ${MWC_CI_STARTUP_WAVE:-baseline} != node-workers-ab ]]; then
+if [[ ${MWC_CI_PUBLISH_PHASES:-false} == true ]]; then
+  startup_publish_driver
+elif [[ ${MWC_CI_STARTUP_WAVE:-baseline} != node-workers-ab ]]; then
   startup_node_logging || printf '%s\n' '{"event":"node_debug_unavailable"}' >> "$evidence/profile.jsonl"
 fi
 k create namespace "$ns"
