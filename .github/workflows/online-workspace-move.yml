@@ -9,12 +9,12 @@ on:
         options: [move, move-with-timeout, startup]
         default: move
       startup_wave:
-        description: Startup only — native K3s for baseline, 8, ramp, jump-ramp and native-poll (20); two-worker kind otherwise
+        description: Startup only — native K3s for baseline, 8, ramp, jump-* and native-poll-*; jump-worker compares 32 vs 4 MWC workers
         type: choice
-        options: [baseline, '8', ramp, jump-ramp, native-poll-ab, native-poll-ba, '16', poll-ab, poll-ba, node-workers-ab]
+        options: [baseline, '8', ramp, jump-ramp, jump-worker-abba, jump-worker-baab, native-poll-ab, native-poll-ba, '16', poll-ab, poll-ba, node-workers-ab]
         default: baseline
       startup_rounds:
-        description: Measured rounds per startup scenario (worker comparison uses its fixed ABBA plan)
+        description: Measured rounds per startup scenario (worker comparisons use a fixed four-wave plan; leave at 1)
         type: number
         default: 1
       startup_database:
@@ -73,7 +73,7 @@ jobs:
       MWC_CI_STARTUP_K3S: >-
         ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' &&
             (inputs.startup_wave == 'baseline' || inputs.startup_wave == '8' ||
-             inputs.startup_wave == 'ramp' || inputs.startup_wave == 'jump-ramp' ||
+             inputs.startup_wave == 'ramp' || startsWith(inputs.startup_wave, 'jump-') ||
              startsWith(inputs.startup_wave, 'native-poll-')) }}
       MWC_CI_PUBLISH_PHASES: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && inputs.startup_publish_phases && inputs.startup_wave != 'node-workers-ab' }}
     steps:
@@ -111,7 +111,7 @@ jobs:
             -o "$out/topolvm-node" ./cmd/topolvm-node
           docker build -f "$driver/Dockerfile" -t localhost/mwc-topolvm-node:publish-phases "$out"
       - name: Build the shared OpenSSH jump host for this K3s run
-        if: env.MWC_CI_STARTUP_K3S == 'true' && inputs.startup_wave == 'jump-ramp'
+        if: env.MWC_CI_STARTUP_K3S == 'true' && startsWith(inputs.startup_wave, 'jump-')
         run: docker build --tag mwc-ssh-jump-ci images/ssh-jump
       - name: Prepare the ephemeral runner
         run: |

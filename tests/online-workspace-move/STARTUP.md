@@ -1,8 +1,8 @@
 # Hosted workspace startup
 
 Use **Two-node online workspace move → Run workflow → mode: startup**.
-`baseline` (1, 2, 4 concurrent creates), `8`, `ramp` / `jump-ramp` (5, 10, 20) and
-`native-poll-ab` / `native-poll-ba` (20 each) use native K3s. `16`, `poll-ab`
+`baseline` (1, 2, 4 concurrent creates), `8`, `ramp` / `jump-ramp` (5, 10, 20),
+`jump-worker-*` and `native-poll-*` (20 each) use native K3s. `16`, `poll-ab`
 and `poll-ba` use two kind workers (8 creates per worker).
 `startup_storage_controller` still selects `released` or `upstream`.
 These are disposable GitHub-hosted fixtures, not commands for Stage.
@@ -47,6 +47,32 @@ jq -s 'map(select(.event=="startup_sample")) |
   {count:length, problems:map(select(.ssh_attempts!=1 or .success!=true or .cleanup!="deleted_pod_claims_and_pvs"))}' summary.jsonl
 ```
 
+## Compare MWC job workers with the same jump host
+
+Use `mode=startup`, `startup_wave=jump-worker-abba` (32/4/4/32) or
+`jump-worker-baab` (4/32/32/4), `startup_rounds=1`. After one warmup at
+the original setting, each wave starts 20 fresh workspaces together on the
+same runner. Both arms use the same Member, shared snapshot, one-shot
+ProxyJump and full cleanup as above. Expect 81 samples including warmup.
+The setting limits concurrent MWC jobs, not Pods: readiness jobs can park.
+
+Before timing each wave the fixture admin changes only `job_worker_concurrency`
+via `/api/v1/admin/scaling`, waits two seconds for the one-second pool refresh
+and verifies the setting by GET. `jump_worker_config` records the original,
+requested, PUT and GET values, not live thread occupancy. Check all four
+records and `restore` on exit (including failures). A failed restore fails
+the run; forced runner termination can interrupt the exit handler.
+
+```bash
+jq 'select(.event=="jump_worker_baseline" or .event=="jump_worker_config")' profile.jsonl
+jq 'select(.event=="wave_summary" or .event=="scenario_summary")' summary.jsonl
+```
+
+Compare `20-jump-32-shared` and `20-jump-4-shared` (second appearances
+use `-r2`). Check queue, runner PSI, storage and Ready timings alongside
+first command latency: a shorter downstream wait may just shift time into
+the queue. Cleanup is measured separately under the current arm.
+
 ## Compare polling overhead on one native K3s runner
 
 ```bash
@@ -88,9 +114,9 @@ This creates one warmup and **24 independent workspaces**, in batches `8`,
 `8-r2`, `8-r3`. Each sample has a new name and idempotency key, posts once
 and keeps its workspace alive until all probes in that batch finish.
 `poll-ab` repeats per-sample then shared reads; `poll-ba` reverses that order.
-The separate `node-workers-ab` benchmark keeps its fixed ABBA plan (one round).
+Both `jump-worker-*` and `node-workers-ab` use fixed plans (one round).
 Budget for the workflow's 22-minute startup timeout and 30-minute controller
-credential; the worker comparison has separate limits.
+credential; only `node-workers-ab` has separate limits.
 
 Download `hosted-topolvm-startup-*` and inspect `summary.jsonl`:
 
@@ -124,7 +150,7 @@ jq 'select(.event=="startup_sample" and (.success==false or .cleanup!="deleted_p
   Poll observations are upper bounds; `pod_to_scheduled_observed` is the
   difference of two observations, not scheduler CPU time. SSH requires
   pinned host verification and a real `id -u` returning 1000 via loopback
-  port-forward or, for `jump-ramp`, ProxyJump. `ready_committed` uses
+  port-forward or, for `jump-*`, ProxyJump. `ready_committed` uses
   controller wall time; `cleanup` is a separate duration.
 
 `profile.jsonl` includes wave outcomes, image probes and available internal
@@ -138,7 +164,7 @@ runner termination may interrupt cleanup or final reporting.
 
 Dispatch `mode=startup`, `startup_wave=baseline`, `startup_publish_phases=true`
 to diagnose fresh Home volume publication. The same switch works for `ramp`,
-`jump-ramp`, `8`, `16` and both kind and native polling pairs. The separate `node-workers-ab` comparison
+`jump-*`, `8`, `16` and both kind and native polling pairs. The separate `node-workers-ab` comparison
 owns its driver and ignores this switch. It is off by default and has no
 effect on pull requests or moves.
 

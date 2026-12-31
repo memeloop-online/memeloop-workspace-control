@@ -67,11 +67,20 @@ case $startup_wave in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
   ramp) waves=(warmup 5 10 20); max_wave=20 ;;
-  jump-ramp)
+  jump-ramp|jump-worker-abba|jump-worker-baab)
     via_jump=true
     ssh_route=proxyjump
-    waves=(warmup 5-jump-shared 10-jump-shared 20-jump-shared)
     max_wave=20
+    if [[ $startup_wave == jump-ramp ]]; then
+      waves=(warmup 5-jump-shared 10-jump-shared 20-jump-shared)
+    else
+      if [[ $rounds != 1 ]]; then not_started use_fixed_jump_worker_plan; exit 1; fi
+      arm_a=20-jump-32-shared arm_b=20-jump-4-shared
+      case $startup_wave in
+        jump-worker-abba) waves=(warmup "$arm_a" "$arm_b" "$arm_b-r2" "$arm_a-r2") ;;
+        jump-worker-baab) waves=(warmup "$arm_b" "$arm_a" "$arm_a-r2" "$arm_b-r2") ;;
+      esac
+    fi
     ;;
   native-poll-ab|native-poll-ba) waves=(warmup); max_wave=20; poll_pair "$max_wave" ;;
   16|poll-ab|poll-ba)
@@ -212,6 +221,7 @@ unset MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 startup_snapshot_pid=''
 active_wave=''
 active_pids=()
+original_workers=''
 stop_snapshot() {
   if [[ -n $startup_snapshot_pid ]]; then
     kill "$startup_snapshot_pid" 2>/dev/null || true
@@ -220,8 +230,13 @@ stop_snapshot() {
   fi
 }
 finish_controller() {
-  local clock_file pid
+  local clock_file pid restore_failed=0
   stop_snapshot
+  # Restore before a possibly slow interrupted-wave cleanup, while MWC is still up.
+  if [[ -n $original_workers ]] && ! set_jump_workers restore "$original_workers"; then
+    printf '%s\n' '{"event":"jump_worker_restore_failed"}' >> "$evidence/profile.jsonl"
+    restore_failed=1
+  fi
   if [[ -n $active_wave ]]; then
     for pid in "${active_pids[@]}"; do kill "$pid" 2>/dev/null || true; done
     for pid in "${active_pids[@]}"; do wait "$pid" || true; done
@@ -247,6 +262,7 @@ finish_controller() {
     printf '%s\n' '{"event":"startup_summary_failed"}' >> "$evidence/profile.jsonl"
     return 1
   }
+  if ((restore_failed)); then exit 1; fi
 }
 trap finish_controller EXIT
 trap 'exit 143' TERM
@@ -768,6 +784,24 @@ startup_metrics() {
     ' >> "$evidence/profile.jsonl"
 }
 
+# Keep the admin header local to scaling calls. All measured requests use the Member.
+jump_workers() {
+  api_header="$data/api.header" api admin/scaling --fail "$@" | jq -er '.job_worker_concurrency | numbers'
+}
+
+set_jump_workers() {
+  local wave=$1 requested=$2 applied readback
+  applied=$(jump_workers -X PUT -d "{\"job_worker_concurrency\":$requested}") || return 1
+  # The worker pool polls settings every second. Keep the refresh outside wave timing.
+  if [[ $wave != restore ]]; then sleep 2; fi
+  readback=$(jump_workers) || return 1
+  jq -nc --arg wave "$wave" --argjson original "$original_workers" --argjson requested "$requested" \
+    --argjson applied "$applied" --argjson readback "$readback" \
+    '{event:"jump_worker_config",wave:$wave,original:$original,requested:$requested,applied:$applied,readback:$readback}' \
+    >> "$evidence/profile.jsonl" || return 1
+  [[ $applied == "$requested" && $readback == "$requested" ]]
+}
+
 run_startup_wave() {
   local wave=$1 count=$2 arm=${3:-} target barrier barrier_deadline i pid failed cache all_warm=true
   local snapshot=''
@@ -856,10 +890,21 @@ elif ((${#nodes[@]} > 1)); then
     run_startup_wave "$wave" 16
   done
 else
+  if [[ $startup_wave == jump-worker-* ]]; then
+    worker_baseline=$(jump_workers) || { not_started jump_worker_baseline_unavailable; exit 1; }
+    jq -nc --argjson workers "$worker_baseline" \
+      '{event:"jump_worker_baseline",wave:"warmup",job_worker_concurrency:$workers}' >> "$evidence/profile.jsonl"
+  fi
   for wave in "${waves[@]}"; do
     count=${wave%%-*}; if [[ $wave == warmup ]]; then count=1; fi
     if [[ $wave != warmup && $max_wave -gt 4 ]]; then
       node_wave_capacity warmup "$node" "$wave" "$count"
+    fi
+    if [[ $startup_wave == jump-worker-* && $wave != warmup ]]; then
+      # Arm the EXIT handler before PUT, including a lost update response.
+      original_workers=$worker_baseline
+      workers=${wave#20-jump-}
+      set_jump_workers "$wave" "${workers%%-*}" || { not_started "worker_config_failed_$wave"; exit 1; }
     fi
     run_startup_wave "$wave" "$count"
   done
