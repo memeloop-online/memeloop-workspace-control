@@ -1,8 +1,9 @@
 # Hosted workspace startup
 
 Use **Two-node online workspace move → Run workflow → mode: startup**.
-`baseline` (1, 2, 4 concurrent creates), `8` and `ramp` (5, 10, 20) use native K3s; `16`,
-`poll-ab` and `poll-ba` use two kind workers (8 creates per worker).
+`baseline` (1, 2, 4 concurrent creates), `8`, `ramp` (5, 10, 20) and
+`native-poll-ab` / `native-poll-ba` (20 each) use native K3s. `16`, `poll-ab`
+and `poll-ba` use two kind workers (8 creates per worker).
 `startup_storage_controller` still selects `released` or `upstream`.
 These are disposable GitHub-hosted fixtures, not commands for Stage.
 
@@ -22,6 +23,34 @@ requests at each concurrency level. Its 12 GiB test pool advertises up to
 This measures startup of empty workspaces, not sustained write capacity.
 Use `wave_summary` to compare batches. The 16-workspace kind run uses a
 different topology and is not an intermediate point on this curve.
+
+## Compare polling overhead on one native K3s runner
+
+```bash
+gh workflow run online-workspace-move.yml --ref main \
+  -f mode=startup -f startup_wave=native-poll-ab -f startup_rounds=1 \
+  -f startup_database=sqlite -f startup_storage_controller=released
+```
+
+One warmup precedes all rounds. Each round runs `20-per-sample` (A) then
+`20-shared` (B); choose `native-poll-ba` to reverse the order. Round 2 adds
+`-r2` to both wave names. Each batch uses the ramp's single worker, 12 GiB
+Home pool and admitted warmup Pod capacity check. The two batches never
+overlap: each creates 20 new workspaces with independent MWC reads, pinned
+SSH commands and cleanup. Only Pod/PVC polling differs.
+
+- A runs `kubectl get` for each sample's named objects. B polls `pods,pvc`
+  once per shared iteration and filters a private snapshot for each sample.
+  `snapshot-polling.jsonl` records `list_iterations` (combined kubectl calls,
+  not individual HTTP requests), `published_snapshots` and `list_elapsed_ms`.
+- In `<wave>-<sample>.jsonl`, `startup_probe_count.details.object_reads`
+  counts poll attempts (local snapshot reads in B). `ssh_attempt.details`
+  records poll/decode times and, in B, `k_snapshot_age_ms`.
+- Match `runner_psi` in `node-phases-<wave>.jsonl` to `wave_summary` by the
+  full wave name. Compare `ready_committed`, `mwc_ready` and `first_strict_ssh`:
+  polling can affect both runner load and when readiness is observed.
+
+## Rounds and results
 
 The existing `bash tests/online-workspace-move/startup.sh` invocation runs
 one round. To repeat measured waves, set `startup_rounds` on dispatch or
@@ -59,9 +88,12 @@ jq 'select(.event=="startup_sample" and (.success==false or .cleanup!="deleted_p
   Only unique creates contribute, including completed stages of later failures.
   Missing spans are null, not zero. Check `failed` and `cleanup_unconfirmed`
   alongside the percentiles; small samples do not establish tail performance.
-- `queue` measures the first reconcile INSERT to its first running UPDATE
-  via triggers in the disposable SQLite or PostgreSQL database. This includes time
-  before commit and adds instrumentation cost. `node_publish` measures a
+- `queue` measures the time from the first pending reconcile INSERT to that
+  job's first running UPDATE. Both SQLite and PostgreSQL record these timestamps
+  with triggers in the active database. For PostgreSQL, `project_postgres`
+  copies the timestamps into a private SQLite database for reporting only.
+  The interval includes time before commit, and the triggers add instrumentation
+  cost. `node_publish` measures a
   single ordered CSI NodePublishVolume log pair joined by volume and Pod UID;
   PVC binding (`home_bound`) is a separate milestone.
 - `scheduled`, `home_bound`, `pod_ready`, `mwc_ready`, `first_strict_ssh`
@@ -83,7 +115,7 @@ runner termination may interrupt cleanup or final reporting.
 
 Dispatch `mode=startup`, `startup_wave=baseline`, `startup_publish_phases=true`
 to diagnose fresh Home volume publication. The same switch works for `ramp`,
-`8`, `16`, `poll-ab` and `poll-ba`. The separate `node-workers-ab` comparison
+`8`, `16` and both kind and native polling pairs. The separate `node-workers-ab` comparison
 owns its driver and ignores this switch. It is off by default and has no
 effect on pull requests or moves.
 
