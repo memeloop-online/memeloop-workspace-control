@@ -2,7 +2,7 @@
 
 Use **Two-node online workspace move → Run workflow → mode: startup**.
 `baseline` (1, 2, 4 concurrent creates), `8`, `ramp` / `jump-ramp` (5, 10, 20),
-`jump-worker-*` and `native-poll-*` (20 each) use native K3s. `16`, `poll-ab`
+`jump-hot` (2, 5, 10, 20), `jump-worker-*` and `native-poll-*` (20 each) use native K3s. `16`, `poll-ab`
 and `poll-ba` use two kind workers (8 creates per worker).
 `startup_storage_controller` still selects `released` or `upstream`.
 These are disposable GitHub-hosted fixtures, not commands for Stage.
@@ -46,6 +46,25 @@ are not just jump latency. Check for 36 samples at one round and no failures:
 jq -s 'map(select(.event=="startup_sample")) |
   {count:length, problems:map(select(.ssh_attempts!=1 or .success!=true or .cleanup!="deleted_pod_claims_and_pvs"))}' summary.jsonl
 ```
+
+## Stop/start the same jump workspaces
+
+Set `startup_wave=jump-hot` and `startup_rounds=2` in the example above for
+two stop/start cycles per batch, **not** two sets of creates. After one warmup,
+each of 2/5/10/20 creates once, then the same Member stops the whole batch,
+waits for Stopped and Pod removal, and starts it together. Each action gets
+one POST. At the first observed Ready, run `id -u` once with the original
+two-hop pins and config. Shared boundary snapshots verify membership, new
+Pod UIDs and unchanged Home PVC/PV UIDs. Failure stops the ramp and uses
+the original cleanup; check `wave_finished.passed` and `summary.jsonl` cleanup.
+
+Each `hot-<wave>.jsonl` has `hot_begin`, `hot_sample` and `hot_summary` per
+cycle/action. Expect 37 stops and 37 starts per cycle, excluding warmup.
+Successful samples use nearest-rank ms from each POST (`post_response`,
+`stopped` or `ready`, `first_strict_ssh`); `ready_to_ssh` and optional
+`node_publish` are durations. API reads sleep 500 ms between polls; unlike
+create, no kubectl/jq runs on the hot path. Compare controller phases under
+`<wave>-c<cycle>-<action>`; the initial `queue` only measures creation.
 
 ## Compare MWC job workers with the same jump host
 
