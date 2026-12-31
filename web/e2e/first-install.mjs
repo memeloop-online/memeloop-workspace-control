@@ -1,5 +1,5 @@
 // Standalone CI acceptance, not part of the mocked *.test.mjs suite.
-import { chromium } from "playwright-core";
+import { chromium, errors } from "playwright-core";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, X509Certificate } from "node:crypto";
 import { once } from "node:events";
@@ -39,10 +39,33 @@ function certificates() {
   return { cert: readFileSync(join(dir, "tls.pem")), key: readFileSync(join(dir, "tls.key")) };
 }
 
+// Only record known drill steps, never URLs, credentials or response bodies.
+const oidcSteps = new Map([
+  ["/.well-known/openid-configuration", "discovery"], ["/keys", "JWKS"],
+  ["/authorize", "authorize"], ["/token", "token"], ["/api/v1/me", "me"],
+  ["/api/v1/auth/oidc/status", "status"], ["/api/v1/auth/oidc/start", "start"],
+  ["/api/v1/auth/oidc/callback", "callback"], ["/api/v1/auth/oidc/confirm", "confirm"],
+  ["/api/v1/auth/oidc/logout", "logout"],
+]);
+const oidcTrace = [];
+function traceOidc(req, res) {
+  const [path, query] = req.url.split("?", 2);
+  let step = oidcSteps.get(path);
+  if (path === "/") {
+    const result = new URLSearchParams(query).get("oidc");
+    step = ["unbound", "failed", "bind"].includes(result) ? `landing-${result}` : "console";
+  }
+  if (!step) return;
+  const entry = { step, status: "pending" };
+  oidcTrace.push(entry);
+  res.once("close", () => { entry.status = res.writableFinished ? res.statusCode : "closed"; });
+}
+
 const { privateKey, publicKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
 const codes = new Map();
 let issuer, origin, backend;
 async function provider(req, res) {
+  traceOidc(req, res);
   const { pathname, searchParams: p } = new URL(req.url, issuer);
   const json = (obj) => res.writeHead(200, { "Content-Type": "application/json" }).end(JSON.stringify(obj));
   const callback = `${origin}/api/v1/auth/oidc/callback`;
@@ -111,7 +134,10 @@ async function start(extra) {
       : fields?.message === "control plane listening" ? fields.address : null;
     if (address) {
       backend = `http://${address}`;
-      check((await fetch(`${backend}/readyz`)).ok);
+      stage += ": /readyz";
+      const ready = await fetch(`${backend}/readyz`);
+      stage += ` (HTTP ${ready.status})`;
+      check(ready.ok);
       return;
     }
   }
@@ -127,6 +153,7 @@ async function stop() {
 }
 
 function proxy(req, res) {
+  traceOidc(req, res);
   const upstream = http.request(backend + req.url, { method: req.method, headers: req.headers },
     (reply) => reply.pipe(res.writeHead(reply.statusCode, reply.headers)));
   upstream.on("error", () => res.destroy());
@@ -165,7 +192,7 @@ try {
   await local.close();
   await stop();
 
-  stage = "OIDC discovery and unlinked callback";
+  stage = "OIDC issuer and gateway startup";
   idp = https.createServer(tls, (req, res) => provider(req, res).catch(() => res.writeHead(400).end()));
   gateway = https.createServer(tls, proxy);
   idp.listen(0, issuerHost);
@@ -177,10 +204,11 @@ try {
   if (helm) {
     stage = "Helm OIDC upgrade and rollout";
     await enableHelmOidc();
-    stage = "OIDC discovery and unlinked callback";
   }
+  stage = helm ? "OIDC port-forward startup" : "OIDC binary startup";
   await start({ SSL_CERT_FILE: join(dir, "ca.pem"), MWC_OIDC_ISSUER: issuer, MWC_OIDC_ORIGIN: origin,
     MWC_OIDC_CLIENT_ID: "drill", MWC_OIDC_CLIENT_SECRET: clientSecret });
+  stage = "OIDC console navigation";
   const page = await browser.newPage({ locale: "en-US" });
   const button = (name) => page.getByRole("button", { name: messages[name], exact: true });
   const menu = page.getByRole("button", { name: /Administrator/ });
@@ -189,8 +217,11 @@ try {
     return reply.ok ? (await reply.json()).user_id : reply.status;
   });
   await page.goto(origin);
+  stage = "OIDC anonymous /me (expected 401)";
   check(await who() === 401);
+  stage = "OIDC first sign-in click";
   await button("ssoSignIn").click();
+  stage = "OIDC unlinked account notice";
   await page.getByText(messages.ssoAccountNotLinked).waitFor();
   stage = "fresh authentication and key confirmation";
   await button("ssoBind").click();
@@ -215,9 +246,11 @@ try {
   await page.context().addCookies([session]);
   check(await who() === 401);
   console.log(`${helm ? "Helm" : "Binary"}: anonymous entry, first key, OIDC binding, same-account reload and logout verified`);
-} catch {
+} catch (error) {
   // Browser exceptions may contain bearer values or callback URLs.
-  console.error(`${helm ? "Helm" : "Binary"} first install failed at: ${stage}`);
+  const reason = error instanceof errors.TimeoutError ? " (Playwright timeout)" : "";
+  console.error(`${helm ? "Helm" : "Binary"} first install failed at: ${stage}${reason}`);
+  if (oidcTrace.length) console.error("OIDC requests:", oidcTrace.map(({ step, status }) => `${step}=${status}`).join(" "));
   process.exitCode = 1;
 } finally {
   await browser?.close();
