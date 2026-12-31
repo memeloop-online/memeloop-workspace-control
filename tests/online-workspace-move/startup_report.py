@@ -9,6 +9,12 @@ from datetime import datetime
 from pathlib import Path
 
 
+PUBLISH_PHASES = (
+    "get_volume", "get_lv_list", "prepare_target", "detect_filesystem", "check_mount",
+    "wipefs", "format_and_mount", "mount", "chmod", "need_resize", "resize",
+)
+
+
 def database(data, mode="ro"):
     return sqlite3.connect(f"file:{data}/ci.sqlite?mode={mode}", uri=True)
 
@@ -157,13 +163,15 @@ def summary(rows):
         "succeeded": sum(r["success"] for r in rows),
         "failed": sum(not r["success"] for r in rows),
         "cleanup_unconfirmed": sum(r["cleanup"] != "deleted_pod_claims_and_pvs" for r in rows),
-        "ms": {name: distribution(r["ms"][name] for r in rows if r["created"])
-               for name in rows[0]["ms"]},
+        **{unit: {name: distribution(r[unit][name] for r in rows if r["created"])
+                  for name in rows[0][unit]}
+           for unit in ("ms", "publish_us") if unit in rows[0]},
     }
 
 
 def report(data, evidence):
     profile = records(evidence / "profile.jsonl")
+    diagnostic = any(r["event"] == "publish_driver" for r in profile)
     cache = {(r["wave"], r["node"]): r["cache"] for r in profile if r["event"] == "image_cache"}
     controller = {}
     for row in records(evidence / "controller-phases.jsonl"):
@@ -193,6 +201,13 @@ def report(data, evidence):
             rows = []
             for i in range(1, event["expected"] + 1):
                 row = sample_row(data, evidence, wave, i, cache, queue, storage[i], controller, seen)
+                if diagnostic:
+                    # Never combine stages from retries or a truncated log pair.
+                    times = {}
+                    if row["ms"]["node_publish"] is not None:
+                        times = next(e.get("publish_us", {}) for e in storage[i]
+                                     if e["phase"] == "node_publish_succeeded")
+                    row["publish_us"] = {name: times.get(name) for name in PUBLISH_PHASES}
                 print(json.dumps(row), file=output)
                 rows.append(row)
                 groups[re.sub(r"-r\d+$", "", wave), row["cache"]].append(row)
