@@ -69,7 +69,7 @@ export function WorkspaceCreationForm(props: Props) {
     </Field>
     {selectedTemplate && <TemplateSummary template={selectedTemplate} />}
     {selectedTemplate && <div className={styles.formWide}>
-      <WorkspaceLocationPicker key={selectedTemplate.id} pools={props.nodePools} status={props.nodePoolsStatus} placement={selectedTemplate.placement} value={props.location} onChange={props.onLocationChange} onRetry={props.onNodePoolsRetry} />
+      <WorkspaceLocationPicker key={selectedTemplate.id} flattenSingleManual pools={props.nodePools} status={props.nodePoolsStatus} placement={selectedTemplate.placement} value={props.location} onChange={props.onLocationChange} onRetry={props.onNodePoolsRetry} />
     </div>}
     {selectedTemplate && props.resourceDraft && <ResourceEditor template={selectedTemplate} resources={props.resourceDraft} onChange={props.onResourceChange} />}
     {selectedTemplate && props.resourceDraft && <StorageEditor total={props.storageTotalGiB} availableBytes={availableBytes} onTotalChange={props.onStorageTotalChange} />}
