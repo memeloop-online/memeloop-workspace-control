@@ -386,8 +386,13 @@ ack_ms=$(now_ms)
 delay_publication
 await_state ready 15
 api_ready_ms=$(now_ms)
-first_jump start
-check_publication
+if [[ ${MWC_CI_JUMP_FORWARD_GAP:-disabled} == disabled ]]; then
+  first_jump start
+  check_publication
+else
+  check_publication
+  jump_forward_gap "$MWC_CI_JUMP_FORWARD_GAP"
+fi
 jq -er '.ssh_connection.known_hosts_entry' "$dir/state.json" | cmp "$dir/known_hosts" -
 observe_connection start
 pod_after=$(k get "pod/$pod" -o jsonpath='{.metadata.uid}')
