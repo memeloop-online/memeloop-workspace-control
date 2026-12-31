@@ -70,7 +70,7 @@ for ((n=1; n<=${#workers[@]}; n++)); do
     if [[ ${MWC_CI_STARTUP:-false} == true && $role == home ]]; then
       pool_gib=6
       case ${MWC_CI_STARTUP_WAVE:-} in
-        ramp|jump-ramp|native-poll-*) pool_gib=12 ;;
+        ramp|jump-*|native-poll-*) pool_gib=12 ;;
       esac
     fi
     truncate -s "$((pool_gib + 1))G" "$disk"
