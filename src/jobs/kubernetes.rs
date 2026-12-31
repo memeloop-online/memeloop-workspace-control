@@ -477,6 +477,9 @@ impl WorkspaceReconcileHandler {
                     .has_workspace_connection(workspace, runtime_observation)
                     .await
                     .map_err(|error| match error {
+                        ReconcileError::SshPublicationPending => {
+                            JobHandlerError::PendingUnwatched(error.to_string())
+                        }
                         ReconcileError::Kubernetes(error)
                             if job.kind == "workspace_storage_shrink"
                                 && workspace.state == WorkspaceState::Starting =>
@@ -531,7 +534,9 @@ impl WorkspaceReconcileHandler {
                     .await
                     .map_err(job_error)?
                 {
-                    return Err(JobHandlerError::PendingScratchRemoval);
+                    return Err(JobHandlerError::PendingUnwatched(
+                        "waiting for temporary scratch PVC removal".to_owned(),
+                    ));
                 }
                 self.record_observation(workspace, WorkspaceObservation::Stopped)
                     .await?;
@@ -817,8 +822,8 @@ fn checkpoint_error(
 ) -> JobHandlerError {
     let (message, short_retry) = match error {
         JobHandlerError::Pending(message) => (message, false),
-        // Once scaled down, Pod/StatefulSet watches cannot report deletion of the claim.
-        JobHandlerError::PendingScratchRemoval => (error.to_string(), true),
+        // Pod/StatefulSet watches cannot report claim deletion or endpoint publication.
+        JobHandlerError::PendingUnwatched(message) => (message, true),
         error => return error,
     };
     let mut payload = job.payload.clone();

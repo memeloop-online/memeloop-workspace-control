@@ -32,6 +32,18 @@ sidebar_position: 5
 可用 `ssh_public_key` 类型的注入项向工作区注入额外公钥（见
 [凭据与文件](./credentials-and-files.md)）。
 
+### 跳板连接何时可用
+
+跳板机通过 Kubernetes Service 连接工作区。创建、启动或重启工作区时，
+Pod 可能已经就绪，Service 却还没发布新地址。MWC 会等到当前 Pod 的
+TCP 2222 端点就绪，再将工作区标为就绪。例如，重启前后的 Pod 都叫
+`w-example-0`，但 UID 不同，旧 Pod 的端点不会被当成新 Pod 的端点。
+
+升级控制面时一并更新 Helm Chart。它会在工作区所在的命名空间中授予
+`endpointslices.discovery.k8s.io` 的 `list` 权限。若集群没有提供此 API
+或拒绝访问，MWC 沿用原有的 Pod 就绪检查。端点发布后，各节点更新转发规则
+还需要一点时间。
+
 ## 网页终端
 
 部署配置了网页终端入口且模板启用此访问方式时，控制台会显示基于 ttyd 的

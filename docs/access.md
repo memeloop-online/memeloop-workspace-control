@@ -37,6 +37,19 @@ while clients switch by retaining `workspace.internalSshHost`.
 Inject additional public keys into the workspace with `ssh_public_key`
 injection items (see [Credentials and files](./credentials-and-files.md)).
 
+### When a jump connection becomes available
+
+The jump host connects to the workspace's Kubernetes Service. On creation,
+start or restart, the Pod can be ready before the Service routes connections
+to it. MWC waits for a ready TCP port 2222 endpoint for the current Pod before
+marking the workspace ready. For example, an endpoint left over from the
+previous `w-example-0` Pod has a different UID and does not count.
+
+Upgrade the Helm chart with the controller. Its namespace Role grants
+`list` on `endpointslices.discovery.k8s.io`. If the API is absent or access
+is forbidden, MWC uses the previous Pod readiness check. Endpoint publication
+does not measure how quickly individual nodes update their forwarding rules.
+
 ### SSH during jump host upgrades
 
 During a normal rolling replacement, new connections go to ready jump Pods.

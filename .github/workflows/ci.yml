@@ -648,7 +648,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && inputs.restricted_ssh_runtime
         timeout-minutes: 15
         run: |
-          shellcheck images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
+          shellcheck -xa images/workspace-base/mwc-restricted-ssh tests/restricted_ssh_runtime.sh
           bash tests/restricted_ssh_runtime.sh "$RUNNER_TEMP/restricted-ssh" linux-amd64/helm
 
   publish-images:
