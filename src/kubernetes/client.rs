@@ -160,13 +160,21 @@ impl KubernetesCoordinator {
         use kube::api::{DeleteParams, Preconditions};
 
         let pods = Api::<Pod>::namespaced(self.client.clone(), workspace.runtime.namespace());
-        let Some(pod) = pods.get_opt(name).await? else {
+        let Some(pod) = apply::observe_request(
+            workspace.id,
+            "Pod",
+            name,
+            "get_metadata",
+            pods.get_metadata_opt(name),
+        )
+        .await?
+        else {
             return Ok(());
         };
         self.builder
             .verify_delete_ownership(&pod.metadata, workspace.id)?;
         if pod.metadata.deletion_timestamp.is_some()
-            || !restart_generation_is_stale(&pod, workspace.generation)
+            || !restart_generation_is_stale(&pod.metadata, workspace.generation)
         {
             return Ok(());
         }
@@ -177,7 +185,15 @@ impl KubernetesCoordinator {
             uid: Some(uid),
             resource_version: Some(version),
         });
-        match pods.delete(name, &params).await {
+        match apply::observe_request(
+            workspace.id,
+            "Pod",
+            name,
+            "delete",
+            pods.delete(name, &params),
+        )
+        .await
+        {
             Ok(_) => Ok(()),
             // The StatefulSet may already have replaced this ordinal. Let readiness observe it.
             Err(kube::Error::Api(error)) if matches!(error.code, 404 | 409) => Ok(()),
@@ -543,8 +559,8 @@ pub(super) fn node_port_from_service(service: &Service) -> Option<u16> {
         .and_then(|port| u16::try_from(port).ok())
 }
 
-pub(super) fn restart_generation_is_stale(pod: &Pod, expected: u64) -> bool {
-    workspace_generation(&pod.metadata).is_none_or(|generation| generation < expected)
+pub(super) fn restart_generation_is_stale(metadata: &kube::api::ObjectMeta, expected: u64) -> bool {
+    workspace_generation(metadata).is_none_or(|generation| generation < expected)
 }
 
 async fn verify_existing<K>(
