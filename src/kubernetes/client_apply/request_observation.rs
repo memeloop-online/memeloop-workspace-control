@@ -87,7 +87,7 @@ impl ErrorSummary {
 /// Keep fast operations in the existing aggregate phase logs. Emit one additional
 /// record only when an individual request is slow or fails, identifying the exact
 /// verb and object without exposing headers, query parameters or payload values.
-pub(super) async fn observe_request<T>(
+pub(in super::super) async fn observe_request<T>(
     workspace_id: Uuid,
     resource_kind: &'static str,
     object_name: &str,

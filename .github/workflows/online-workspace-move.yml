@@ -27,6 +27,10 @@ on:
         type: choice
         options: [released, upstream]
         default: released
+      startup_publish_phases:
+        description: Startup only — time CSI publish stages on the disposable node driver (except node-workers-ab)
+        type: boolean
+        default: false
   pull_request:
     paths:
       - '.github/workflows/online-workspace-move.yml'
@@ -47,7 +51,7 @@ jobs:
         with:
           persist-credentials: false
       - name: Check startup measurement and recovery
-        run: python3 -m unittest discover -s tests/online-workspace-move -p test_startup_report.py
+        run: python3 -m unittest discover -s tests/online-workspace-move -p 'test_startup*.py'
       - uses: dtolnay/rust-toolchain@1.98.0
       - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
@@ -67,6 +71,7 @@ jobs:
     env:
       MWC_CI_STARTUP_DATABASE: ${{ inputs.startup_database }}
       MWC_CI_STARTUP_K3S: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && (inputs.startup_wave == 'baseline' || inputs.startup_wave == '8' || inputs.startup_wave == 'ramp') }}
+      MWC_CI_PUBLISH_PHASES: ${{ github.event_name == 'workflow_dispatch' && inputs.mode == 'startup' && inputs.startup_publish_phases && inputs.startup_wave != 'node-workers-ab' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -75,6 +80,32 @@ jobs:
         with:
           name: online-move-controller
           path: ${{ runner.temp }}/online-move-bin
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        if: env.MWC_CI_PUBLISH_PHASES == 'true'
+        with:
+          repository: topolvm/topolvm
+          ref: 2d0c5174afb93856d9fc5105e7c04ed50b65628f
+          path: topolvm-source
+          persist-credentials: false
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5
+        if: env.MWC_CI_PUBLISH_PHASES == 'true'
+        with:
+          go-version-file: topolvm-source/go.mod
+          cache: false
+      - name: Build a local-only NodePublishVolume diagnostic image
+        if: env.MWC_CI_PUBLISH_PHASES == 'true'
+        working-directory: topolvm-source
+        run: |
+          driver="$GITHUB_WORKSPACE/images/topolvm-node"
+          git apply "$driver/independent-operations.patch"
+          git apply --unidiff-zero "$GITHUB_WORKSPACE/tests/online-workspace-move/publish-phases.patch"
+          test -z "$(gofmt -l internal/driver/node.go)"
+          out="$RUNNER_TEMP/publish-phases"
+          mkdir "$out"
+          CGO_ENABLED=0 go build -buildvcs=false -trimpath \
+            -ldflags '-w -s -X github.com/topolvm/topolvm.Version=0.41.1-mwc-publish-phases' \
+            -o "$out/topolvm-node" ./cmd/topolvm-node
+          docker build -f "$driver/Dockerfile" -t localhost/mwc-topolvm-node:publish-phases "$out"
       - name: Prepare the ephemeral runner
         run: |
           sudo apt-get update

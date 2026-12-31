@@ -49,7 +49,7 @@ mod coordinator_tests {
         body::Body,
         http::{Method, Request, Response, StatusCode, Uri},
     };
-    use k8s_openapi::{api::core::v1::Pod, apimachinery::pkg::apis::meta::v1::ObjectMeta};
+    use k8s_openapi::apimachinery::pkg::apis::meta::v1::ObjectMeta;
     use tower::service_fn;
     use uuid::Uuid;
 
@@ -645,17 +645,14 @@ mod coordinator_tests {
 
     #[test]
     fn restart_deletes_only_a_pod_from_an_older_generation() {
-        let pod = |generation: Option<&str>| Pod {
-            metadata: ObjectMeta {
-                annotations: generation.map(|value| {
-                    BTreeMap::from([(
-                        "workspace.memeloop.dev/generation".to_owned(),
-                        value.to_owned(),
-                    )])
-                }),
-                ..ObjectMeta::default()
-            },
-            ..Pod::default()
+        let pod = |generation: Option<&str>| ObjectMeta {
+            annotations: generation.map(|value| {
+                BTreeMap::from([(
+                    "workspace.memeloop.dev/generation".to_owned(),
+                    value.to_owned(),
+                )])
+            }),
+            ..ObjectMeta::default()
         };
 
         assert!(restart_generation_is_stale(&pod(None), 2));

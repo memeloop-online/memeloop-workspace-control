@@ -11,7 +11,8 @@ startup_scheduler_phase_finish() {
   if ((${#samples[@]} == 0)); then return; fi
   if ! jq -c 'select(.phase=="observed_objects") | .details as $sample |
     {sample:(input_filename|capture("-(?<index>[0-9]+)\\.jsonl$").index|tonumber),
-      pod_uid:$sample.pod.uid, home_uid:[$sample.claims[] | select(.role=="home").uid][0],
+      pod_uid:($sample.pod_timeout.uid // $sample.pod.uid), timeout:($sample.pod_timeout != null),
+      home_uid:[$sample.claims[] | select(.role=="home").uid][0],
       tmp_uid:[$sample.claims[] | select(.role=="tmp").uid][0]}
   ' "${samples[@]}" > "$owned"; then
     jq -nc --arg wave "$wave" '{event:"scheduler_owner_projection_unavailable",wave:$wave}' >> "$out"

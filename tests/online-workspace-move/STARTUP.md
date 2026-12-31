@@ -60,7 +60,7 @@ jq 'select(.event=="startup_sample" and (.success==false or .cleanup!="deleted_p
   Missing spans are null, not zero. Check `failed` and `cleanup_unconfirmed`
   alongside the percentiles; small samples do not establish tail performance.
 - `queue` measures the first reconcile INSERT to its first running UPDATE
-  via two triggers in **only** the disposable SQLite DB. This includes time
+  via triggers in the disposable SQLite or PostgreSQL database. This includes time
   before commit and adds instrumentation cost. `node_publish` measures a
   single ordered CSI NodePublishVolume log pair joined by volume and Pod UID;
   PVC binding (`home_bound`) is a separate milestone.
@@ -79,8 +79,54 @@ the private `startup/` directory. A failed wave stops further creates after
 attempting cleanup and verifying Pod, claims and PV disappearance. Forced
 runner termination may interrupt cleanup or final reporting.
 
-Independent CI regression step (Python 3.11+, standard library, no cluster):
+## Optional publish timings
+
+Dispatch `mode=startup`, `startup_wave=baseline`, `startup_publish_phases=true`
+to diagnose fresh Home volume publication. The same switch works for `ramp`,
+`8`, `16`, `poll-ab` and `poll-ba`. The separate `node-workers-ab` comparison
+owns its driver and ignores this switch. It is off by default and has no
+effect on pull requests or moves.
+
+The hosted job checks out the same pinned TopoLVM revision as the node build,
+applies `independent-operations.patch` and then the fixture-only
+`publish-phases.patch`. It uses the existing Dockerfile without publishing
+the image. Only `topolvm-node` switches to the runner-local image; the
+controller selection (default `released`), lvmd and sidecars are unchanged.
+`storage-controller.jsonl` describes cluster setup; look for `publish_driver`
+in `profile.jsonl` for the verified override used for measurement. This is
+not a timing-only comparison against the stock upstream node driver.
 
 ```bash
-python3 tests/online-workspace-move/test_startup_report.py
+jq 'select(.event=="startup_sample") | {wave,sample,outer_ms:.ms.node_publish,publish_us}' summary.jsonl
+jq 'select(.event=="scenario_summary") | {scenario,cache,publish_us}' summary.jsonl
 ```
+
+`publish_us` uses integer microseconds between successive Go monotonic
+timestamps, after the volume/path lock and request validation:
+
+- `get_volume` (indexed lookup with API fallback), `get_lv_list` (lvmd and
+  selection), `prepare_target`, `detect_filesystem` (blkid), `check_mount`.
+- `wipefs` and `format_and_mount` for an unformatted device **or** `mount`
+  for a formatted one. Already mounted volumes skip both paths.
+- `chmod` after mounting, `need_resize` and, only if needed, `resize`.
+
+These are consecutive stages, not individual syscall durations. Sum neither
+the outer log interval nor its percentiles into the per-stage values. New
+workspaces are not a hot-remount benchmark. Only the successful filesystem
+record supplies timings; missing, ambiguous or reversed pairs do not count.
+Skipped or missing stages are `null` (`n: 0` without observations); a measured
+zero is valid. The log projection joins node, PV/claim, handle and Pod UID
+before cleanup and exports only fixed timing keys alongside the existing
+sample metadata. It never exports raw driver logs.
+
+Independent CI regression step (Python 3.11+, standard library and jq, no cluster):
+
+```bash
+python3 -m unittest discover -s tests/online-workspace-move -p 'test_startup*.py'
+```
+
+If a Pod misses the startup deadline, check `observed_objects.details.pod_timeout`
+for the last observed container waiting reasons and restart counts. Match the Pod UID
+to `scheduler-*.jsonl` to distinguish, for example, a sandbox `sysfs_mount` failure
+from an image pull error. A missing observation is not evidence that a container
+started. Only fixed categories are exported, not raw event messages.
