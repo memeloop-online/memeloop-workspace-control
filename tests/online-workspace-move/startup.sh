@@ -235,6 +235,7 @@ KUBECONFIG="$data/controller.kubeconfig" RUST_LOG="$controller_log_level" "$bin"
 controller=$!
 unset MWC_ENCRYPTION_KEY MWC_INTERNAL_AUTH_TOKEN
 startup_snapshot_pid=''
+startup_observer_pid=''
 active_wave=''
 active_pids=()
 original_workers=''
@@ -243,6 +244,12 @@ stop_snapshot() {
     kill "$startup_snapshot_pid" 2>/dev/null || true
     wait "$startup_snapshot_pid" 2>/dev/null || true
     startup_snapshot_pid=''
+  fi
+  if [[ -n $startup_observer_pid ]]; then
+    if ! wait "$startup_observer_pid"; then
+      printf '%s\n' '{"event":"jump_observer_unavailable"}' >> "$startup_observer_log" || true
+    fi
+    startup_observer_pid=''
   fi
 }
 finish_controller() {
@@ -875,6 +882,15 @@ run_startup_wave() {
       fi
       sleep 0.03
     done
+    if [[ ${GITHUB_EVENT_NAME:-} == workflow_dispatch && ${MWC_CI_JUMP_OBSERVE:-false} == true &&
+          ${MWC_CI_STARTUP_K3S:-false} == true &&
+          $via_jump == true && ( $count == 2 || $count == 5 ) ]]; then
+      startup_observer_log=$evidence/jump-path-$wave.jsonl
+      sudo -n python3 -I tests/online-workspace-move/startup_jump_observe.py \
+        "$lab" "$ns" "$wave" "$count" "$startup_snapshot_pid" \
+        > "$startup_observer_log" 2>/dev/null &
+      startup_observer_pid=$!
+    fi
   fi
   startup_node_phase_begin || printf '%s\n' '{"event":"node_phases_unavailable","point":"before_wave"}' >> "$evidence/profile.jsonl"
   jq -nc --arg wave "$wave" --argjson count "$count" \
