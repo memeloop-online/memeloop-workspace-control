@@ -683,21 +683,39 @@ impl KubernetesCoordinator {
         )
         .await?;
         self.verify_scratch_start(scratch_start, workspace).await?;
-        let stateful_set_result = observe_apply_stage(
-            workspace,
-            "stateful_set",
-            stateful_sets.patch(&names.stateful_set, &apply, &Patch::Apply(&stateful_set)),
-        )
-        .await;
-        if let Err(error) = stateful_set_result {
-            if immutable_stateful_set_update(&error) && scratch_start.is_none() {
+        let patch = Patch::Apply(&stateful_set);
+        let apply_set = || {
+            observe_apply_stage(
+                workspace,
+                "stateful_set",
+                stateful_sets.patch(&names.stateful_set, &apply, &patch),
+            )
+        };
+        if let Err(error) = apply_set().await {
+            if existing.is_none()
+                && workspace.state == WorkspaceState::Provisioning
+                && resource_quota_conflict(&error)
+            {
+                let delay_ms = 25 + workspace_id.as_u64_pair().1 % 51;
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                // A concurrent creator must go through the normal existing-workload checks.
+                if stateful_sets
+                    .get_metadata_opt(&names.stateful_set)
+                    .await?
+                    .is_some()
+                {
+                    return Err(error.into());
+                }
+                apply_set().await?;
+            } else if immutable_stateful_set_update(&error) && scratch_start.is_none() {
                 self.verify_home_volume_binding(workspace).await?;
                 stateful_sets
                     .delete(&names.stateful_set, &DeleteParams::default())
                     .await?;
                 return Err(ReconcileError::StatefulSetRecreationPending);
+            } else {
+                return Err(error.into());
             }
-            return Err(error.into());
         }
         self.sync_home_claim_labels(workspace, desired, &persistent_volume_claims, &pvc_name)
             .await?;
@@ -1184,6 +1202,18 @@ fn preserve_claim_storage_classes(desired: &mut StatefulSet, existing: &Stateful
                 .and_then(|spec| spec.storage_class_name.clone());
         }
     }
+}
+
+fn resource_quota_conflict(error: &kube::Error) -> bool {
+    let kube::Error::Api(status) = error else {
+        return false;
+    };
+    status.code == 409
+        && status.reason == "Conflict"
+        && status
+            .details
+            .as_ref()
+            .is_some_and(|details| details.kind == "resourcequotas")
 }
 
 fn immutable_stateful_set_update(error: &kube::Error) -> bool {

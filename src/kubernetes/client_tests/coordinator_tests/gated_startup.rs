@@ -1,7 +1,7 @@
 use super::*;
 use http_body_util::BodyExt;
 use serde_json::{Value, json};
-use std::{sync::atomic::AtomicUsize, time::Duration};
+use std::{collections::VecDeque, sync::atomic::AtomicUsize, time::Duration};
 use tokio::sync::{Notify, Semaphore};
 
 mod approval_create;
@@ -30,6 +30,7 @@ struct GateMock {
     file_input_versions: Option<(&'static str, &'static str)>,
     workload_applied: Notify,
     workload_reads: AtomicUsize,
+    workload_responses: Mutex<VecDeque<Response<Body>>>,
     approval_reads: AtomicUsize,
     fail_suffix: Mutex<Option<String>>,
     fail_request: Mutex<Option<(Method, String)>>,
@@ -55,6 +56,7 @@ impl Default for GateMock {
             file_input_versions: None,
             workload_applied: Notify::new(),
             workload_reads: AtomicUsize::new(0),
+            workload_responses: Mutex::default(),
             approval_reads: AtomicUsize::new(0),
             fail_suffix: Mutex::default(),
             fail_request: Mutex::default(),
@@ -178,6 +180,9 @@ impl GateMock {
             }
             if path.contains("/statefulsets/") {
                 self.workload_reads.fetch_add(1, Ordering::SeqCst);
+                if let Some(response) = self.workload_responses.lock().unwrap().pop_front() {
+                    return response;
+                }
             }
             if path.ends_with("/pods")
                 || path.ends_with("/services")
@@ -289,6 +294,11 @@ impl GateMock {
             .lock()
             .unwrap()
             .push((path.clone(), body.clone()));
+        if path.contains("/statefulsets/")
+            && let Some(response) = self.workload_responses.lock().unwrap().pop_front()
+        {
+            return response;
+        }
         self.writes
             .lock()
             .unwrap()
@@ -400,6 +410,130 @@ async fn wait_for_workload(mock: &GateMock) {
     tokio::time::timeout(Duration::from_secs(3), mock.workload_applied.notified())
         .await
         .expect("gated workload must be applied while files are still pending");
+}
+
+fn workload_error(code: u16, reason: &str, kind: &str) -> Response<Body> {
+    json_response(
+        StatusCode::from_u16(code).unwrap(),
+        json!({"apiVersion":"v1", "kind":"Status", "status":"Failure",
+            "code":code, "reason":reason, "details":{"kind":kind}}),
+    )
+}
+
+fn quota_conflict() -> Response<Body> {
+    workload_error(409, "Conflict", "resourcequotas")
+}
+
+fn workload_requests(mock: &GateMock) -> Vec<String> {
+    mock.events
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(method, path)| {
+            method != "APPLIED" && path.ends_with("/statefulsets/w-8000000000000001")
+        })
+        .map(|(method, _)| method.clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn new_workload_rechecks_absence_and_retries_the_same_apply_once_on_quota_conflict() {
+    let mut workspace = workspace(workspace_id());
+    workspace.state = WorkspaceState::Provisioning;
+    for fails_again in [false, true] {
+        let mock = Arc::new(GateMock::default());
+        let mut responses = VecDeque::from([not_found(), quota_conflict()]);
+        if fails_again {
+            responses.extend([not_found(), quota_conflict()]);
+        }
+        *mock.workload_responses.lock().unwrap() = responses;
+        let result = coordinator(mock.clone()).reconcile(&workspace).await;
+        if fails_again {
+            assert!(matches!(result,
+                Err(ReconcileError::Kubernetes(kube::Error::Api(status))) if status.code == 409));
+        } else {
+            result.unwrap();
+        }
+        assert_eq!(mock.object("-startup-gate").is_none(), fails_again);
+        assert_eq!(workload_requests(&mock), ["GET", "PATCH", "GET", "PATCH"]);
+        let patches = mock.patches.lock().unwrap();
+        let attempts = patches
+            .iter()
+            .filter(|(path, _)| path.contains("/statefulsets/"))
+            .collect::<Vec<_>>();
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0], attempts[1]);
+    }
+}
+
+#[tokio::test]
+async fn quota_conflict_never_reapplies_if_the_workload_appeared_or_the_recheck_failed() {
+    let mut workspace = workspace(workspace_id());
+    workspace.state = WorkspaceState::Provisioning;
+    let appeared = json_response(
+        StatusCode::OK,
+        json!({"apiVersion":"meta.k8s.io/v1", "kind":"PartialObjectMetadata",
+            "metadata":{"name":"w-8000000000000001", "uid":"other"}}),
+    );
+    for (recheck, code) in [
+        (appeared, 409),
+        (workload_error(403, "Forbidden", "statefulsets"), 403),
+    ] {
+        let mock = Arc::new(GateMock::default());
+        mock.workload_responses
+            .lock()
+            .unwrap()
+            .extend([not_found(), quota_conflict(), recheck]);
+        let result = coordinator(mock.clone()).reconcile(&workspace).await;
+        assert!(matches!(result,
+            Err(ReconcileError::Kubernetes(kube::Error::Api(status))) if status.code == code));
+        assert_eq!(workload_requests(&mock), ["GET", "PATCH", "GET"]);
+        assert!(mock.object("-startup-gate").is_none());
+    }
+}
+
+#[tokio::test]
+async fn other_workload_apply_errors_and_updates_skip_the_quota_retry() {
+    use WorkspaceState::{Provisioning, Starting};
+
+    let mut workspace = workspace(workspace_id());
+    workspace.state = Provisioning;
+    let builder = coordinator(Arc::new(GateMock::default())).builder;
+    let existing = json_response(
+        StatusCode::OK,
+        json!(builder.build(&workspace).unwrap().stateful_set),
+    );
+    let message_only = json_response(
+        StatusCode::CONFLICT,
+        json!({"apiVersion":"v1", "kind":"Status", "status":"Failure",
+            "code":409, "reason":"Conflict", "message":"Operation cannot be fulfilled on resourcequotas"}),
+    );
+    let conflict = workload_error(409, "Conflict", "statefulsets");
+    let duplicate = workload_error(409, "AlreadyExists", "resourcequotas");
+    let forbidden = workload_error(403, "Forbidden", "resourcequotas");
+    let throttled = workload_error(429, "TooManyRequests", "resourcequotas");
+    for (state, initial, failure) in [
+        (Provisioning, not_found(), message_only),
+        (Provisioning, not_found(), conflict),
+        (Provisioning, not_found(), duplicate),
+        (Provisioning, not_found(), forbidden),
+        (Provisioning, not_found(), throttled),
+        (Provisioning, existing, quota_conflict()),
+        (Starting, not_found(), quota_conflict()),
+    ] {
+        workspace.state = state;
+        let code = failure.status().as_u16();
+        let mock = Arc::new(GateMock::default());
+        mock.workload_responses
+            .lock()
+            .unwrap()
+            .extend([initial, failure]);
+        let result = coordinator(mock.clone()).reconcile(&workspace).await;
+        assert!(matches!(result,
+            Err(ReconcileError::Kubernetes(kube::Error::Api(status))) if status.code == code));
+        assert_eq!(workload_requests(&mock), ["GET", "PATCH"]);
+        assert!(mock.object("-startup-gate").is_none());
+    }
 }
 
 #[tokio::test]
