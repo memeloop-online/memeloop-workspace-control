@@ -88,6 +88,41 @@ fn projection_layout_pairs_independent_mounts_without_exposing_secret_values() {
 }
 
 #[test]
+fn ssh_index_preserves_only_generated_key_slots_and_fits_the_projection() {
+    let file = |kind, target: &str, sensitive| {
+        let mut entry =
+            resolved_environment(InjectionValue::Utf8("key data".to_owned()), sensitive);
+        entry.item.kind = kind;
+        entry.item.target = target.to_owned();
+        entry
+    };
+    let mut items = [
+        resolved_environment(InjectionValue::Utf8("env".to_owned()), false),
+        file(InjectionKind::SshPublicKey, "/workspace/first", true),
+        file(InjectionKind::ConfigFile, "/workspace/other", false),
+        file(InjectionKind::SshPublicKey, "/workspace/last", false),
+    ];
+    let config = |items: &[ResolvedInjection]| {
+        build(&runtime(), &BTreeMap::new(), items)
+            .unwrap()
+            .file_config_map
+            .data
+            .unwrap()
+    };
+    let mut data = config(&items);
+    assert_eq!(
+        data.remove("ssh-key-slots").unwrap(),
+        "secret\tfile-0001\nconfig_map\tfile-0003\n"
+    );
+
+    // Leave exactly enough room for the original files, but not the optional index.
+    data.remove("file-0002");
+    let available = 1024 * 1024 - data.values().map(String::len).sum::<usize>();
+    items[2].item.value = InjectionValue::Utf8("x".repeat(available));
+    assert!(!config(&items).contains_key("ssh-key-slots"));
+}
+
+#[test]
 fn rustup_home_injections_do_not_override_the_image_environment() {
     for sensitive in [false, true] {
         let excluded_value = "excluded-image-toolchain-home";

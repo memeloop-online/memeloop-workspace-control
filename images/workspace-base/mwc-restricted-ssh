@@ -38,7 +38,9 @@ case "$1" in
         exec /usr/sbin/sshd -D -e -f "$platform/restricted_gateway_sshd"
         ;;
     workspace-keys)
-        cat "$peers/workspace_client.pub"
+        # init generates exactly one OpenSSH public key for this Pod.
+        IFS= read -r key < "$peers/workspace_client.pub" || [ -n "$key" ]
+        printf '%s\n' "$key"
         ;;
     gateway-keys)
         # The same materialization as the regular SSH profile supplies keys.
@@ -48,15 +50,22 @@ case "$1" in
         config="$config/$config_epoch"
         secret="$secret/$secret_epoch"
         cmp -s "$config/injection-layout" "$secret/injection-layout"
-        jq -r '.files[] | select(.kind == "ssh_public_key") | [.object, .data_key] | @tsv' \
-            "$config/workspace-files.json" |
-        while IFS="$(printf '\t')" read -r object key; do
-            case "$object" in
-                config_map) cat "$config/$key" ;;
-                secret) cat "$secret/$key" ;;
-            esac
-            printf '\n'
-        done
+        emit_keys() {
+            while read -r object key; do
+                case "$object" in
+                    config_map) cat "$config/$key" ;;
+                    secret) cat "$secret/$key" ;;
+                esac
+                printf '\n'
+            done
+        }
+        if [ -f "$config/ssh-key-slots" ]; then
+            emit_keys < "$config/ssh-key-slots"
+        else
+            # Existing projections can predate the optional index.
+            jq -r '.files[] | select(.kind == "ssh_public_key") | [.object, .data_key] | @tsv' \
+                "$config/workspace-files.json" | emit_keys
+        fi
         ;;
     relay)
         tty=-T
