@@ -95,24 +95,43 @@ impl Database {
         &self,
         organization_id: Uuid,
     ) -> Result<Vec<SshAccessCandidate>, StorageError> {
-        let rows = match self {
+        let sql = |install: &str, org: &str| {
+            format!("{} ORDER BY u.id", eligible_ssh_users_sql(install, org))
+        };
+        match self {
             Self::Sqlite {
                 pool,
                 installation_id,
-            } => {
-                return sqlx::query("SELECT DISTINCT u.id FROM users u LEFT JOIN organization_memberships m ON m.installation_id = u.installation_id AND m.user_id = u.id AND m.organization_id = ?2 WHERE u.installation_id = ?1 AND u.disabled = 0 AND (u.system_admin <> 0 OR m.user_id IS NOT NULL) ORDER BY u.id")
-                    .bind(installation_id.as_str()).bind(organization_id.to_string())
-                    .fetch_all(pool).await?.into_iter().map(decode_candidate).collect();
-            }
+            } => sqlx::query(&sql("?1", "?2"))
+                .bind(installation_id.as_str())
+                .bind(organization_id.to_string())
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(decode_candidate)
+                .collect(),
             Self::Postgres {
                 pool,
                 installation_id,
-            } => sqlx::query("SELECT DISTINCT u.id FROM users u LEFT JOIN organization_memberships m ON m.installation_id = u.installation_id AND m.user_id = u.id AND m.organization_id = $2 WHERE u.installation_id = $1 AND u.disabled = 0 AND (u.system_admin <> 0 OR m.user_id IS NOT NULL) ORDER BY u.id")
-                .bind(installation_id.as_str()).bind(organization_id.to_string())
-                .fetch_all(pool).await?,
-        };
-        rows.into_iter().map(decode_candidate).collect()
+            } => sqlx::query(&sql("$1", "$2"))
+                .bind(installation_id.as_str())
+                .bind(organization_id.to_string())
+                .fetch_all(pool)
+                .await?
+                .into_iter()
+                .map(decode_candidate)
+                .collect(),
+        }
     }
+}
+
+pub(super) fn eligible_ssh_users_sql(install: &str, org: &str) -> String {
+    format!(
+        "SELECT DISTINCT u.id FROM users u LEFT JOIN organization_memberships m \
+         ON m.installation_id = u.installation_id AND m.user_id = u.id AND m.organization_id = {org} \
+         WHERE u.installation_id = {install} AND u.disabled = 0 \
+         AND (u.system_admin <> 0 OR m.user_id IS NOT NULL)"
+    )
 }
 
 fn decode_login<R: Row>(row: R) -> Result<String, StorageError>

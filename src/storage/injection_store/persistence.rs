@@ -10,13 +10,22 @@ use crate::{
 use super::{
     InjectionScopeRef, StoredInjectionSummary, aad, as_u32, as_u64, decode_array, decode_b64,
 };
-use crate::storage::StorageError;
+use crate::storage::{StorageError, ssh_access::eligible_ssh_users_sql};
 
 const ENCRYPTED_COLUMNS: &str = "scope, scope_id, key, kind, target, value_encoding, ciphertext, value_nonce, wrapped_data_key, key_nonce, sensitive, locked, version, file_mode, owner_name, group_name, template_selector, labels_json, updated_at";
 
 pub(super) fn encrypted_sql(i: &str, s: &str, id: &str) -> String {
     format!(
         "SELECT {ENCRYPTED_COLUMNS} FROM injection_items WHERE installation_id = {i} AND scope = {s} AND scope_id = {id} ORDER BY key"
+    )
+}
+
+pub(super) fn ssh_public_keys_sql(install: &str, org: &str) -> String {
+    let eligible = eligible_ssh_users_sql(install, org);
+    format!(
+        "SELECT {ENCRYPTED_COLUMNS} FROM injection_items \
+         WHERE installation_id = {install} AND scope = 'user' AND kind = 'ssh_public_key' \
+         AND scope_id IN ({eligible}) ORDER BY scope_id, key"
     )
 }
 

@@ -10,8 +10,7 @@ use serde::Deserialize;
 use utoipa::IntoParams;
 
 use crate::{
-    injections::{InjectionKind, InjectionScope, InjectionValue},
-    storage::InjectionScopeRef,
+    injections::{InjectionKind, InjectionValue},
     workspace_runtime::WorkspaceRuntimeNames,
     workspaces::WorkspaceState,
 };
@@ -69,28 +68,13 @@ pub(super) async fn authorized_key(
         .cipher
         .as_ref()
         .ok_or(ApiError::EncryptionUnavailable)?;
-    let mut authorized_user = None;
-    for candidate in state
+    let user_id = state
         .database
-        .ssh_access_candidates(workspace.organization_id)
+        .matching_ssh_user(cipher, workspace.organization_id, |item| {
+            public_key_matches(item, &query)
+        })
         .await?
-    {
-        let keys = state
-            .database
-            .load_injections(
-                cipher,
-                InjectionScopeRef {
-                    scope: InjectionScope::User,
-                    scope_id: candidate.user_id,
-                },
-            )
-            .await?;
-        if keys.iter().any(|item| public_key_matches(item, &query)) {
-            authorized_user = Some(candidate.user_id);
-            break;
-        }
-    }
-    let user_id = authorized_user.ok_or(ApiError::Unauthorized)?;
+        .ok_or(ApiError::Unauthorized)?;
     let names = WorkspaceRuntimeNames::for_workspace(
         &state.config.installation_id,
         &workspace.runtime,

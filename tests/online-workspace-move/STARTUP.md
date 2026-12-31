@@ -1,10 +1,27 @@
 # Hosted workspace startup
 
 Use **Two-node online workspace move → Run workflow → mode: startup**.
-`baseline` (1, 2, 4 concurrent creates) and `8` use native K3s; `16`,
+`baseline` (1, 2, 4 concurrent creates), `8` and `ramp` (5, 10, 20) use native K3s; `16`,
 `poll-ab` and `poll-ba` use two kind workers (8 creates per worker).
 `startup_storage_controller` still selects `released` or `upstream`.
 These are disposable GitHub-hosted fixtures, not commands for Stage.
+
+To compare three concurrency levels on the same K3s runner:
+
+```bash
+gh workflow run online-workspace-move.yml --ref main \
+  -f mode=startup -f startup_wave=ramp -f startup_rounds=1 \
+  -f startup_database=sqlite -f startup_storage_controller=released
+```
+
+The ramp warms one worker once, then creates 5, 10 and 20 workspaces in
+separate batches. Each batch must finish and release its claims and volumes
+before the next one starts. The fixture checks the admitted warmup Pod's
+requests at each concurrency level. Its 12 GiB test pool advertises up to
+48 GiB at 4× thin provisioning; the 20 claims request 40 GiB in total.
+This measures startup of empty workspaces, not sustained write capacity.
+Use `wave_summary` to compare batches. The 16-workspace kind run uses a
+different topology and is not an intermediate point on this curve.
 
 The existing `bash tests/online-workspace-move/startup.sh` invocation runs
 one round. To repeat measured waves, set `startup_rounds` on dispatch or
@@ -65,8 +82,8 @@ runner termination may interrupt cleanup or final reporting.
 ## Optional publish timings
 
 Dispatch `mode=startup`, `startup_wave=baseline`, `startup_publish_phases=true`
-to diagnose fresh Home volume publication. The same switch works for `8`,
-`16`, `poll-ab` and `poll-ba`. The separate `node-workers-ab` comparison
+to diagnose fresh Home volume publication. The same switch works for `ramp`,
+`8`, `16`, `poll-ab` and `poll-ba`. The separate `node-workers-ab` comparison
 owns its driver and ignores this switch. It is off by default and has no
 effect on pull requests or moves.
 

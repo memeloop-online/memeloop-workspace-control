@@ -53,6 +53,7 @@ source tests/online-workspace-move/startup-scheduler-phases.sh
 case ${MWC_CI_STARTUP_WAVE:-baseline} in
   baseline) waves=(warmup 1 2 4); max_wave=4 ;;
   8) waves=(warmup 8); max_wave=8 ;;
+  ramp) waves=(warmup 5 10 20); max_wave=20 ;;
   16|poll-ab|poll-ba)
     wide_profile=true
     waves=(warmup-1 warmup-2)
@@ -600,10 +601,11 @@ cleanup_wave() {
   return "$failed"
 }
 
-wave8_capacity() {
-  local warmup=$1 target=${2:-$node} wave=${3:-8} fit
+node_wave_capacity() {
+  local warmup=$1 target=$2 wave=$3 per_node=$4 fit
   if ! fit=$(jq -nce --slurpfile profile "$evidence/profile.jsonl" --slurpfile warmup_rows "$evidence/$warmup-1.jsonl" \
-    --slurpfile accepted "$data/$warmup-1/accepted.json" --arg warmup_name "$warmup" --arg node "$target" --argjson wave "$wave" "$quantity"'
+    --slurpfile accepted "$data/$warmup-1/accepted.json" --arg warmup_name "$warmup" --arg node "$target" \
+    --argjson wave "$wave" --argjson per_node "$per_node" "$quantity"'
     ($warmup_rows[]|select(.phase=="observed_objects")|.details.pod.requests) as $containers |
     def effective($key; parse):
       [([$containers[]|select(.init|not)|(.requests[$key]//"0"|parse)]|add//0),
@@ -611,19 +613,19 @@ wave8_capacity() {
     ($profile[]|select(.event=="node_allocatable" and .node==$node)|.allocatable) as $alloc |
     {cpu_millis:effective("cpu";cpu_millis),memory_bytes:effective("memory";bytes),
       ephemeral_bytes:effective("ephemeral-storage";bytes),pods:1} as $pod |
-    ($pod|map_values(. * 8)) as $need |
-    {event:"wave_capacity",wave:$wave,node:$node,expected_on_node:8,cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
+    ($pod|map_values(. * $per_node)) as $need |
+    {event:"wave_capacity",wave:$wave,node:$node,expected_on_node:$per_node,cpu_overcommit_ratio:$accepted[0].workspace.cpu_overcommit_ratio,
       effective_request_per_pod:$pod,total_requested:$need,
       fits_node_allocatable:(($alloc.cpu|cpu_millis)>=$need.cpu_millis and ($alloc.memory|bytes)>=$need.memory_bytes and
         ($alloc["ephemeral-storage"]|bytes)>=$need.ephemeral_bytes and ($alloc.pods|tonumber)>=$need.pods)}
     + (if $warmup_name=="warmup" then {} else {warmup:$warmup_name} end)
   '); then
-    not_started wave_8_capacity_evidence_unavailable
+    not_started "wave_${per_node}_capacity_evidence_unavailable"
     return 1
   fi
   printf '%s\n' "$fit" >> "$evidence/profile.jsonl"
   if ! jq -e '.fits_node_allocatable' <<< "$fit" >/dev/null; then
-    not_started wave_8_exceeds_node_allocatable
+    not_started "wave_${per_node}_exceeds_node_allocatable"
     return 1
   fi
 }
@@ -775,8 +777,8 @@ if [[ ${MWC_CI_STARTUP_WAVE:-baseline} == node-workers-ab ]]; then
 elif "$wide_profile"; then
   run_startup_wave warmup-1 1 '' "${nodes[0]}"
   run_startup_wave warmup-2 1 '' "${nodes[1]}"
-  wave8_capacity warmup-1 "${nodes[0]}" 16
-  wave8_capacity warmup-2 "${nodes[1]}" 16
+  node_wave_capacity warmup-1 "${nodes[0]}" 16 8
+  node_wave_capacity warmup-2 "${nodes[1]}" 16 8
   for wave in "${waves[@]:2}"; do
     wave16_runner_capacity "$wave"
     run_startup_wave "$wave" 16
@@ -784,7 +786,9 @@ elif "$wide_profile"; then
 else
   for wave in "${waves[@]}"; do
     count=${wave%%-*}; if [[ $wave == warmup ]]; then count=1; fi
-    if [[ $wave == 8 ]]; then wave8_capacity warmup; fi
+    if [[ $wave == "$count" && $max_wave -gt 4 ]]; then
+      node_wave_capacity warmup "$node" "$count" "$count"
+    fi
     run_startup_wave "$wave" "$count"
   done
 fi

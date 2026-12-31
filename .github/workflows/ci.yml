@@ -46,6 +46,7 @@ jobs:
         run: |
           python3 scripts/release/artifacts.py version
           python3 -m unittest discover -s scripts/release
+          python3 -m unittest discover -s tests/online-workspace-move -p 'test_*report.py'
       - uses: dtolnay/rust-toolchain@1.98.0
         with:
           components: rustfmt, clippy
