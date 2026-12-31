@@ -478,8 +478,8 @@ pub enum JobHandlerError {
     Rejected(String),
     #[error("{0}")]
     Pending(String),
-    #[error("waiting for temporary scratch PVC removal")]
-    PendingScratchRemoval,
+    #[error("{0}")]
+    PendingUnwatched(String),
     #[error("{message}")]
     PendingWithCheckpoint {
         message: String,

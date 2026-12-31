@@ -277,15 +277,45 @@ mod coordinator_tests {
         (workspace, stateful_set, pod)
     }
 
+    fn ssh_slices(pod: Option<&serde_json::Value>) -> Response<Body> {
+        let slice = pod.map(|pod| serde_json::json!({
+            "apiVersion":"discovery.k8s.io/v1", "kind":"EndpointSlice",
+            "metadata":{"name":"workspace-ssh"}, "addressType":"IPv4",
+            "ports":[{"name":"ssh","protocol":"TCP","port":2222}],
+            "endpoints":[{"addresses":["10.0.0.1"],"conditions":{"ready":true},
+                "targetRef":{"kind":"Pod","name":pod["metadata"]["name"],"uid":pod["metadata"]["uid"]}}]
+        }));
+        json_response(
+            StatusCode::OK,
+            serde_json::json!({
+                "apiVersion":"discovery.k8s.io/v1","kind":"EndpointSliceList","metadata":{},"items":slice.as_slice()
+            }),
+        )
+    }
+
     async fn observe_ready_fixture(
         workspace: &Workspace,
         stateful_set: serde_json::Value,
         pod: Option<serde_json::Value>,
         expected: i32,
     ) -> (Result<bool, ReconcileError>, Vec<String>) {
-        let builder =
+        let slices = ssh_slices(pod.as_ref());
+        observe_with_slices(workspace, stateful_set, pod, expected, false, slices).await
+    }
+
+    async fn observe_with_slices(
+        workspace: &Workspace,
+        stateful_set: serde_json::Value,
+        pod: Option<serde_json::Value>,
+        expected: i32,
+        internal_jump: bool,
+        slices: Response<Body>,
+    ) -> (Result<bool, ReconcileError>, Vec<String>) {
+        let mut builder =
             workspace_coordinator(Arc::new(WorkspaceDeleteMock::new("public-a", workspace.id)))
                 .builder;
+        builder.internal_ssh_via_jump = internal_jump;
+        let mut slices = Some(slices);
         let paths = Arc::new(Mutex::new(Vec::new()));
         let service = service_fn({
             let paths = paths.clone();
@@ -295,6 +325,10 @@ mod coordinator_tests {
                 paths.lock().unwrap().push(path.clone());
                 let response = if path.contains("/statefulsets/") {
                     json_response(StatusCode::OK, stateful_set.clone())
+                } else if path.ends_with("/endpointslices") {
+                    slices
+                        .take()
+                        .expect("only one EndpointSlice list per observation")
                 } else {
                     assert!(path.contains("/pods/"));
                     pod.clone()
@@ -342,7 +376,52 @@ mod coordinator_tests {
         let (result, requests) =
             observe_ready_fixture(&workspace, stateful_set, Some(pod), 1).await;
         assert!(result.unwrap());
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
+        assert!(requests[2].ends_with("/endpointslices"));
+    }
+
+    #[tokio::test]
+    async fn running_or_direct_ssh_skips_endpoint_discovery() {
+        let (mut workspace, set, pod) = ready_pod_fixture();
+        for (state, access) in [
+            (WorkspaceState::Ready, AccessMode::Public),
+            (WorkspaceState::Starting, AccessMode::Internal),
+        ] {
+            workspace.state = state;
+            workspace.template.access_mode = access;
+            let (ready, requests) =
+                observe_ready_fixture(&workspace, set.clone(), Some(pod.clone()), 1).await;
+            assert!(ready.unwrap());
+            assert_eq!(requests.len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_jump_restart_still_works_before_discovery_rbac_upgrade() {
+        let (mut workspace, set, pod) = ready_pod_fixture();
+        workspace.state = WorkspaceState::Restarting;
+        workspace.template.access_mode = AccessMode::Internal;
+        let forbidden = json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({
+                "apiVersion":"v1","kind":"Status","status":"Failure","code":403,
+                "reason":"Forbidden","message":"EndpointSlice list forbidden"
+            }),
+        );
+        for response in [forbidden, not_found()] {
+            let (ready, requests) = observe_with_slices(
+                &workspace,
+                set.clone(),
+                Some(pod.clone()),
+                1,
+                true,
+                response,
+            )
+            .await;
+            assert!(ready.unwrap());
+            assert_eq!(requests.len(), 3);
+            assert!(requests[2].ends_with("/endpointslices"));
+        }
     }
 
     #[tokio::test]
@@ -368,7 +447,7 @@ mod coordinator_tests {
         let (ready, requests) =
             observe_ready_fixture(&workspace, set.clone(), Some(pod.clone()), 1).await;
         assert!(ready.unwrap());
-        assert_eq!(requests.len(), 2);
+        assert_eq!(requests.len(), 3);
         for (path, value) in [
             ("/status/containerStatuses/0/ready", json!(false)),
             ("/status/containerStatuses/1/ready", json!(false)),
@@ -404,14 +483,15 @@ mod coordinator_tests {
                 let pod = pod.clone();
                 let both_requested = both_requested.clone();
                 let is_stateful_set = path.contains("/statefulsets/");
-                if !is_stateful_set {
-                    assert!(path.contains("/pods/"));
-                }
+                let is_slice = path.ends_with("/endpointslices");
+                assert!(is_stateful_set || is_slice || path.contains("/pods/"));
                 requests.lock().unwrap().push(path);
                 async move {
                     if is_stateful_set {
                         both_requested.notified().await;
                         Ok::<_, Infallible>(json_response(StatusCode::OK, stateful_set))
+                    } else if is_slice {
+                        Ok(ssh_slices(Some(&pod)))
                     } else {
                         both_requested.notify_one();
                         Ok(json_response(StatusCode::OK, pod))
@@ -429,7 +509,7 @@ mod coordinator_tests {
         .expect("Pod GET must start before the StatefulSet response is released")
         .unwrap();
         assert!(ready);
-        assert_eq!(requests.lock().unwrap().len(), 2);
+        assert_eq!(requests.lock().unwrap().len(), 3);
     }
 
     #[tokio::test]
@@ -592,7 +672,7 @@ mod coordinator_tests {
             let (result, requests) =
                 observe_ready_fixture(&workspace, stateful_set.clone(), Some(pod), expected).await;
             assert!(result.unwrap());
-            assert_eq!(requests.len(), if expected == 0 { 1 } else { 2 });
+            assert_eq!(requests.len(), if expected == 0 { 1 } else { 3 });
 
             // A previous startup may still be fully Ready (or scaled to zero) when
             // a later action has advanced the desired workspace generation.

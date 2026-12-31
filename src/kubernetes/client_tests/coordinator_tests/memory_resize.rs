@@ -149,14 +149,14 @@ async fn resize_revision_keeps_runtime_ready_without_satisfying_start_or_restart
         workspace_coordinator(Arc::new(WorkspaceDeleteMock::new("public-a", workspace.id))).builder;
     let service = service_fn(move |request: Request<kube::client::Body>| {
         assert_eq!(request.method(), Method::GET);
-        let response = json_response(
-            StatusCode::OK,
-            if request.uri().path().contains("/pods/") {
-                pod.clone()
-            } else {
-                set.clone()
-            },
-        );
+        let path = request.uri().path();
+        let response = if path.ends_with("/endpointslices") {
+            ssh_slices(Some(&pod))
+        } else if path.contains("/pods/") {
+            json_response(StatusCode::OK, pod.clone())
+        } else {
+            json_response(StatusCode::OK, set.clone())
+        };
         async move { Ok::<_, Infallible>(response) }
     });
     let coordinator = KubernetesCoordinator::new(kube::Client::new(service, "default"), builder);

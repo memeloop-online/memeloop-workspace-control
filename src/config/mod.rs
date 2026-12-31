@@ -65,7 +65,7 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn ssh_via_jump(&self, mode: crate::workspaces::AccessMode) -> bool {
-        self.internal_ssh_via_jump || mode == crate::workspaces::AccessMode::Public
+        mode.ssh_via_jump(self.internal_ssh_via_jump)
     }
 
     pub fn validate(&self) -> Result<(), ConfigError> {
