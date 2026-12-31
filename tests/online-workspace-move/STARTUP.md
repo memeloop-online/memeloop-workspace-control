@@ -129,4 +129,8 @@ If a Pod misses the startup deadline, check `observed_objects.details.pod_timeou
 for the last observed container waiting reasons and restart counts. Match the Pod UID
 to `scheduler-*.jsonl` to distinguish, for example, a sandbox `sysfs_mount` failure
 from an image pull error. A missing observation is not evidence that a container
-started. Only fixed categories are exported, not raw event messages.
+started. On timeout, mount-related waiting messages and failure events also
+report `mount.target`, `mount.source` and `mount.operation`. For example,
+`kind_product_hook` with `exec` points to the kind hook, not the scratch PVC.
+These are message clues, not syscall traces. Unknowns are `other`; no raw
+messages, mount paths or options are exported.

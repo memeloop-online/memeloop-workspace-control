@@ -523,7 +523,7 @@ sample() {
   fi
   # Reuse the last poll only on timeout. Never pass the raw Pod to mark or the artifact.
   if [[ -z $failure && -n $pod_uid ]] && timeout_state=$(
-    jq -ce --arg uid "$pod_uid" --argjson ms "$((k_poll_finished - start))" --argjson state "$state" \
+    jq -ce -L tests/online-workspace-move --arg uid "$pod_uid" --argjson ms "$((k_poll_finished - start))" --argjson state "$state" \
       -f tests/online-workspace-move/startup-pod-timeout.jq <<< "$resources" 2>/dev/null
   ); then
     state=$timeout_state
