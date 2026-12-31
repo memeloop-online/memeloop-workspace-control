@@ -138,7 +138,7 @@ Templates define a class of workspaces. Key fields of `spec`:
 | `resources` / `pod_requests` | CPU, memory, GPU, and disk allocation. |
 | `workspace_user` / `workspace_home` | In-container user and home path. |
 | `codex_daemon_uid` | Optional numeric UID of `workspace_user` in the image. Gives Codex a private 1 MiB socket mount independent of ordinary temporary storage. For Restricted SSH use its fixed UID `1000`. |
-| `prepull_image` | System administrators only. When enabled, only nodes eligible for automatic scheduling in allowed pools pre-pull the template image and automatically pull updates. |
+| `prepull_image` | System administrators only. Pre-pull the template image and its updates in allowed pools, including pools explicitly limited to manual-only nodes. |
 | `buildkit` | Enable an in-workspace BuildKit daemon for image builds. It starts alongside SSH and reports its own health. |
 | `storage_policy.temporary_storage_gib` | Extra GiB from older clients, included in the total disk size at creation. For new templates set it to `0` and put the total in `resources.disk_gib`. |
 | `cluster_access` | Whether the workspace receives Kubernetes API credentials. |
@@ -149,10 +149,20 @@ Templates define a class of workspaces. Key fields of `spec`:
 
 Update a template with `PUT /api/v1/templates/{template_id}`. Delete it when no workspace references it.
 
-Enable image pre-pulling in the template editor to warm automatically selectable
-nodes in the allowed pools. Manual-only nodes can still be selected explicitly
-when creating a workspace. MWC follows template image and placement changes and removes obsolete
-pre-pull jobs. Images shared by other enabled templates stay in the plan.
+Enable image pre-pulling in the template editor to cache the workspace image,
+ttyd and, when enabled, BuildKit. In each allowed pool, MWC excludes manual-only
+nodes unless the pool explicitly selects only those nodes by hostname or required
+host list. A hostname must also match the required list if one is set.
+
+For example, a general pool contains automatic node A and manual-only node B.
+Only A pre-pulls images. If the template also allows a dedicated pool containing
+only B, both nodes pre-pull images. Users still select B manually at creation.
+
+After an upgrade, existing templates with pre-pulling enabled also warm these
+explicitly targeted pools without a template edit. MWC follows changes to the
+template's image reference and placement, not overwrites of the same registry tag.
+Use a new tag or digest for each update. MWC removes obsolete pre-pull jobs and
+keeps images shared by other enabled templates in the plan.
 
 Change **Build service → Image building** in workspace settings. While running,
 the selection applies the next time you stop and start the workspace. SSH and

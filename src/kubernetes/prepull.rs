@@ -52,13 +52,12 @@ fn plan(
     for pool in pools.iter().filter(|p| p.enabled) {
         let selector = &pool.placement.selector;
         let hosts = &pool.placement.required_hosts;
-        if selector
-            .get(HOSTNAME)
-            .is_some_and(|host| manual_only_nodes.contains(host))
-            || (!hosts.is_empty() && hosts.iter().all(|host| manual_only_nodes.contains(host)))
-        {
-            continue;
-        }
+        // A hostname selector narrows required_hosts to one host or an empty intersection.
+        let manual_pool = match selector.get(HOSTNAME) {
+            Some(host) if !hosts.is_empty() && !hosts.contains(host) => continue,
+            Some(host) => manual_only_nodes.contains(host),
+            None => !hosts.is_empty() && hosts.iter().all(|host| manual_only_nodes.contains(host)),
+        };
         let mut terms: Vec<_> = selector
             .iter()
             .map(|(k, v)| json!({"key":k,"operator":"In","values":[v]}))
@@ -69,8 +68,8 @@ fn plan(
         if terms.is_empty() {
             terms.push(json!({"key":"kubernetes.io/os","operator":"In","values":["linux"]}));
         }
-        // Pool terms are ORed, so each must enforce automatic placement independently.
-        if !manual_only_nodes.is_empty() {
+        // Pool terms are ORed. Only a pool pinned entirely to manual hosts opts them in.
+        if !manual_pool && !manual_only_nodes.is_empty() {
             terms.push(json!({"key":HOSTNAME,"operator":"NotIn","values":manual_only_nodes}));
         }
         let term = json!({"matchExpressions":terms});
@@ -253,7 +252,7 @@ mod tests {
     }
 
     #[test]
-    fn every_pool_term_excludes_manual_nodes_for_all_images() {
+    fn open_and_mixed_pools_exclude_manual_nodes_for_all_images() {
         let (mut template, pool) = fixture();
         template.prepull_image = true;
         template.buildkit = true;
@@ -266,7 +265,10 @@ mod tests {
             .push(mixed.name.clone());
 
         let manual = ["manual".into()];
-        let images = plan(&[template], &[pool, mixed], "tty", "kit", &manual);
+        let mut unlisted = pool.clone();
+        unlisted.name = "unlisted".into();
+        unlisted.placement.required_hosts = manual.to_vec();
+        let images = plan(&[template], &[pool, mixed, unlisted], "tty", "kit", &manual);
         let exclude =
             json!({"key":"kubernetes.io/hostname","operator":"NotIn","values":["manual"]});
         let expected = vec![
@@ -283,9 +285,10 @@ mod tests {
     }
 
     #[test]
-    fn pools_with_only_manual_hosts_produce_no_prepull_tasks() {
+    fn allowed_manual_pools_prepull_the_same_images_as_automatic_pools() {
         let (mut template, mut pool) = fixture();
         template.prepull_image = true;
+        template.buildkit = true;
         let mut pinned = pool.clone();
         pinned.name = "pinned".into();
         pinned
@@ -303,6 +306,30 @@ mod tests {
         let manual = ["a".into(), "b".into()];
         let unrestricted = plan(&templates, &pools, "tty", "kit", &[]);
         assert_eq!(unrestricted["repo:v1"].len(), 2);
+        assert_eq!(
+            plan(&templates, &pools, "tty", "kit", &manual),
+            unrestricted
+        );
+    }
+
+    #[test]
+    fn pinned_host_must_intersect_required_hosts() {
+        let (mut template, mut pool) = fixture();
+        template.prepull_image = true;
+        pool.placement.selector.insert(HOSTNAME.into(), "a".into());
+        pool.placement.required_hosts = vec!["a".into(), "auto".into()];
+        let templates = [template];
+        let mut pools = [pool];
+        let manual = ["a".into()];
+        let images = plan(&templates, &pools, "tty", "kit", &manual);
+        assert_eq!(
+            images["repo:v1"],
+            vec![json!({"matchExpressions":[
+                {"key":HOSTNAME,"operator":"In","values":["a"]},
+                {"key":HOSTNAME,"operator":"In","values":["a","auto"]}
+            ]})]
+        );
+        pools[0].placement.required_hosts = vec!["auto".into()];
         assert!(plan(&templates, &pools, "tty", "kit", &manual).is_empty());
     }
 }
