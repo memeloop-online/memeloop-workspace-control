@@ -119,6 +119,83 @@ async fn retained_claim_wins_when_the_stateful_set_is_missing() {
 }
 
 #[tokio::test]
+async fn restart_uses_metadata_to_repair_home_labels_then_delete_the_stale_pod() {
+    let (mut ws, workload, mut previous) = ready_pod_fixture();
+    ws.state = WorkspaceState::Restarting;
+    ws.generation += 1;
+    previous["metadata"]["resourceVersion"] = json!("42");
+    let mock = Arc::new(GateMock::default());
+    let builder = coordinator(mock.clone()).builder;
+    let names = builder.runtime_names(&ws).unwrap().resources;
+    let ns = ws.runtime.namespace();
+    let set = format!("/apis/apps/v1/namespaces/{ns}{WORKLOAD}");
+    let base = format!("/api/v1/namespaces/{ns}");
+    let claim = format!(
+        "{base}/persistentvolumeclaims/{}",
+        names.data_pvc_ordinal_zero()
+    );
+    let pod = format!("{base}/pods/{}", names.pod_ordinal_zero());
+    let partial = |metadata: Value| {
+        json!({
+            "apiVersion":"meta.k8s.io/v1","kind":"PartialObjectMetadata","metadata":metadata
+        })
+    };
+    mock.objects.lock().unwrap().extend([
+        (set.clone(), workload),
+        (
+            claim.clone(),
+            partial(json!({"labels":ownership_labels("public-a", ws.id)})),
+        ),
+        (pod.clone(), partial(previous["metadata"].take())),
+    ]);
+    let service = service_fn({
+        let mock = mock.clone();
+        let claim = claim.clone();
+        let pod = pod.clone();
+        move |request: Request<kube::client::Body>| {
+            let path = request.uri().path();
+            if path == claim || (path == pod && request.method() == Method::GET) {
+                assert_eq!(
+                    request.headers()["accept"],
+                    "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+                );
+                if request.method() == Method::PATCH {
+                    assert_eq!(
+                        request.headers()["content-type"],
+                        "application/merge-patch+json"
+                    );
+                }
+            }
+            let mock = mock.clone();
+            async move { Ok::<_, Infallible>(mock.respond(request).await) }
+        }
+    });
+    KubernetesCoordinator::new(kube::Client::new(service, "default"), builder)
+        .reconcile(&ws)
+        .await
+        .unwrap();
+    let events = mock.events.lock().unwrap();
+    let calls: Vec<_> = events
+        .iter()
+        .filter(|(method, path)| {
+            method != "APPLIED"
+                && (path == &claim || path == &pod || (path == &set && method == "PATCH"))
+        })
+        .map(|(method, path)| (method.as_str(), path.as_str()))
+        .collect();
+    assert_eq!(
+        calls,
+        [
+            ("PATCH", set.as_str()),
+            ("GET", claim.as_str()),
+            ("PATCH", claim.as_str()),
+            ("GET", pod.as_str()),
+            ("DELETE", pod.as_str()),
+        ]
+    );
+}
+
+#[tokio::test]
 async fn explicitly_bound_shared_home_never_gets_a_claim_template() {
     let mut ws = shared_workspace();
     bind_home(&mut ws, "bound-home");
