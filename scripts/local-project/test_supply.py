@@ -34,13 +34,18 @@ class QuotaCommandTest(unittest.TestCase):
 
 class ReclaimTest(unittest.TestCase):
     def test_static_requires_original_classless_binding(self):
+        for fs in ("ext4", "xfs"):
+            with self.subTest(fs=fs):
+                self.check_static_binding(fs)
+
+    def check_static_binding(self, fs):
         workspace = UUID("4975e189-4555-4732-b765-8c57324a9a8b")
-        args = SimpleNamespace(workspace=workspace, static=True, storage_class="", node="worker",
+        args = SimpleNamespace(workspace=workspace, static=True, storage_class="", node="worker", fs_type=fs,
                                namespace="mwc", claim_uid=UUID(int=1), pv_uid=UUID(int=2))
         volume = Path("/srv/projects/.mwc-projects") / str(workspace) / "volume"
         ref = {"name": f"mwc-project-{workspace}", "namespace": "mwc", "uid": str(args.claim_uid)}
         pv = reclaim.provision.volume_manifest(
-            "worker", f"mwc-project-pv-{workspace}", "", {"storage": "1Gi"}, ref, str(volume))
+            "worker", f"mwc-project-pv-{workspace}", "", {"storage": "1Gi"}, ref, str(volume), fs)
         pv["metadata"]["uid"] = str(args.pv_uid)
         pv["status"] = {"phase": "Released"}
         del pv["spec"]["storageClassName"]  # Kubernetes can omit the empty class.
@@ -50,6 +55,7 @@ class ReclaimTest(unittest.TestCase):
         with patch.object(reclaim.provision, "kube", lambda verb, kind, *rest: objects[kind]):
             self.assertEqual(reclaim.check_cluster(args, entry, volume), pv["metadata"])
             for obj, key, value in ((ref, "name", "workspace-data-w-b7658c57324a9a8b-0"),
+                                    (pv["spec"]["local"], "fsType", "ext4" if fs == "xfs" else "xfs"),
                                     (ref, "namespace", "other"), (ref, "uid", str(UUID(int=3))),
                                     (pv["spec"], "storageClassName", "mwc-local-project")):
                 with self.subTest(key=key), patch.dict(obj, {key: value}):
@@ -152,6 +158,11 @@ class SupplyTest(unittest.TestCase):
         self.scan().assert_not_called()
 
     def test_provision_parallel_reads_and_fresh_binding_checks(self):
+        for fs in ("ext4", "xfs"):
+            with self.subTest(fs=fs):
+                self.check_provision(fs)
+
+    def check_provision(self, fs):
         meta = self.pvc["metadata"]
         args = ["provision.py", "--node", "worker", "--namespace", "mwc",
                 "--mount", self.args.mount, "--filesystem-uuid", self.args.filesystem_uuid,
@@ -174,7 +185,7 @@ class SupplyTest(unittest.TestCase):
                                    {"addr_info": [{"local": "10.1.1.1", "scope": "global"}]}])
             self.assertEqual((phase, cmd[3]), (0, "allocate"))
             phase = 1
-            return json.dumps({"relativePath": "slot/volume"})
+            return json.dumps({"relativePath": "slot/volume", "fsType": fs})
 
         def kube(verb, kind, *rest, manifest=None):
             nonlocal phase
@@ -186,6 +197,7 @@ class SupplyTest(unittest.TestCase):
             self.assertEqual((verb, phase, change), ("create", 1, None))
             phase = 2
             pv = deepcopy(manifest)
+            self.assertEqual(pv["spec"]["local"]["fsType"], fs)
             pv["metadata"]["uid"] = "bound-pv"
             pv["status"] = {"phase": "Bound"}
             pvc = deepcopy(self.pvc)

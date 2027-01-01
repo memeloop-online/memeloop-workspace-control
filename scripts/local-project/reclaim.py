@@ -60,7 +60,7 @@ def check_cluster(a, entry, volume):
     require(kib > 0 and kib % 1048576 == 0, "unexpected project capacity")
     desired = provision.volume_manifest(
         a.node, name, a.storage_class, provision.capacity_gib(kib // 1048576),
-        {"namespace": a.namespace, "name": claim, "uid": str(a.claim_uid)}, str(volume))
+        {"namespace": a.namespace, "name": claim, "uid": str(a.claim_uid)}, str(volume), a.fs_type)
     require(provision.check(target, desired, released=True) == str(a.pv_uid), "PV UID mismatch")
     return target["metadata"]
 
@@ -237,7 +237,7 @@ def main():
     workspace = str(a.workspace)
     with project.directory_fd(a.mount) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        fs = project.filesystem(a.mount)
+        fs, a.fs_type = project.filesystem(a.mount)
         require(fs == str(a.filesystem_uuid), "unexpected filesystem UUID")
         entries, _ = project.allocation_records(root, os.fstat(fd).st_dev,
                                                 {"filesystem": fs, "range": a.range},

@@ -5,8 +5,12 @@ export LC_ALL=C
 dir=$(sudo mktemp -d /run/mwc-project.XXXXXXXX)
 mount=$dir/parent/disk
 sudo mkdir -p "$mount"
-sudo truncate -s 256M "$dir/image"
-sudo mkfs.ext4 -q -O project,quota -E quotatype=prjquota "$dir/image"
+sudo truncate -s 512M "$dir/image"
+case "${1:-ext4}" in
+  ext4) sudo mkfs.ext4 -q -O project,quota -E quotatype=prjquota "$dir/image" ;;
+  xfs) sudo mkfs.xfs -q "$dir/image" ;;
+  *) exit 2 ;;
+esac
 sudo mount -o loop "$dir/image" "$mount"
 trap 'sudo umount "$mount"' EXIT
 
@@ -53,7 +57,8 @@ sudo mkdir "$mount/foreign"
 sudo chattr -p 20000 +P "$mount/foreign"
 sudo setquota -P 20001 0 1024 0 8 "$mount"
 identity=$(project apply "$a" 8192 16)
-jq -e --arg a "$a" --arg mount "$mount" '
+jq -e --arg a "$a" --arg mount "$mount" --arg fs "${1:-ext4}" '
+  .fsType == $fs and
   .projectID == 20002 and .workspaceUUID == $a and
   .requiredPodSpec.hostUsers == false and
   .relativePath == (".mwc-projects/" + $a + "/volume") and
@@ -215,15 +220,17 @@ done
 
 # shellcheck disable=SC2016 # Expand in the tenant shell.
 tenant "$a" '
+  full="quota exceeded"
+  if [[ $(stat -f -c %T home) == xfs ]]; then full="No space left on device"; fi
   chattr -P home || echo "inheritance change denied"
   chattr -p 0 temporary || echo "project change denied"
   dd if=/dev/zero of=home/data bs=1M count=5 conv=fsync status=none
   if err=$(dd if=/dev/zero of=temporary/fill bs=1M count=5 conv=fsync 2>&1); then exit 1; fi
-  grep -qi "quota exceeded" <<<"$err"
+  grep -qi "$full" <<<"$err"
   rm temporary/fill
   touch temporary/{1..12}
   if err=$(touch home/extra 2>&1); then exit 1; fi
-  grep -qi "quota exceeded" <<<"$err"
+  grep -qi "$full" <<<"$err"
 '
 tenant "$b" 'echo neighbor > temporary/check'
 # A migrated Home can inherit the source root's metadata on the original inode.

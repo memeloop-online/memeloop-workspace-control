@@ -8,7 +8,10 @@ on:
 permissions:
   contents: read
 jobs:
-  ext4:
+  project-quota:
+    strategy:
+      matrix:
+        filesystem: [ext4, xfs]
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -21,5 +24,5 @@ jobs:
           python3 -m unittest test_supply
           shellcheck integration.sh
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends quota
-          bash integration.sh
+          sudo apt-get install -y --no-install-recommends quota xfsprogs
+          bash integration.sh "${{ matrix.filesystem }}"

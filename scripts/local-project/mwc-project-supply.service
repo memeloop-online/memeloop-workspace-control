@@ -1,6 +1,6 @@
 # Example only. Install supply.py with the existing-claim versions of provision.py
 # and project.py in a root-owned directory. Replace all site-specific values.
-# Linux root is for ext4 project quotas, NOT a Kubernetes administrator.
+# Linux root is for filesystem project quotas, NOT a Kubernetes administrator.
 # Use a separate, root-only, self-contained kubeconfig per node. Client cert CN:
 # mwc-supply:mwc-dev:memeloop-workspace-control:chenhouse (no privileged groups).
 # Namespace Role: list pods, get/list/watch PVCs, get apps/statefulsets.
@@ -8,7 +8,7 @@
 # per resource); get/create PVs. Also allow selfsubjectreviews and
 # selfsubjectaccessreviews (normally system:basic-user). No update/delete rights.
 # RBAC cannot restrict PV create by fields. Require admission to constrain PVs to
-# this class, node, ext4 path, Retain and claimRef/UID. Restrict workload writes
+# this class, node, filesystem path, Retain and claimRef/UID. Restrict workload writes
 # to trusted controllers and enforce hostUsers:false for ALL writers, even later.
 # Use the existing filesystem's UUID and reserved ID range. Blocks follow the
 # Home request; choose inodes/GiB for this filesystem and keep it stable on retry.

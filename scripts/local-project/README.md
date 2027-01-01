@@ -2,7 +2,7 @@
 
 仅由管理员在目标节点上执行。需要 Python 3.9+、util-linux、e2fsprogs 和支持
 `repquota -P -O csv` 的 quota 工具。挂载点必须是已启用 `prjquota` 的读写
-ext4 文件系统根目录，不能是系统 `/` 或子目录。从 `/` 到挂载点的每一级
+ext4 或 XFS 文件系统根目录，不能是系统 `/` 或子目录。从 `/` 到挂载点的每一级
 都必须为 root 所有、非符号链接、组和其他人不可写（含带 sticky bit 的 `/tmp`）。
 工具不格式化、挂载、修改文件系统特性或访问 Kubernetes。
 
@@ -52,7 +52,7 @@ sudo python3 -I project.py apply  "${args[@]}" --kib 100663296 --inodes 500000
 ## 一条命令预配静态 local PV/PVC
 
 `provision.py` 只由管理员在目标节点上以 root 执行，需要同目录的
-`project.py`、`iproute2` 的 `ip`、`kubectl`、可用的 `KUBECONFIG`，以及已挂载的 ext4 `prjquota`
+`project.py`、`iproute2` 的 `ip`、`kubectl`、可用的 `KUBECONFIG`，以及已挂载的 ext4 或 XFS `prjquota`
 文件系统。它在分配前核对文件系统 UUID，分配时记录 namespace UID，
 发布 PV 前用 `project.py bind` 锁定 PVC UID。即便删除 PV 和 PVC，也不会
 把保留数据自动交给新 PVC。已由旧工具手动创建的目录不自动接管。
@@ -76,7 +76,7 @@ sudo env KUBECONFIG=/etc/rancher/k3s/k3s.yaml \
 和集群级 `mwc-project-pv-<workspace>` 的 PV；`--gib` 同时精确设置项目
 KiB 配额、PV capacity 和 PVC request（`<gib>Gi`）。PV 使用 `Retain`、
 `ReadWriteOnce`、`Filesystem`、`local.path`（项目 `volume` 目录）、
-`local.fsType: ext4`，并以 `kubernetes.io/hostname=<node>` 做节点亲和性。
+`local.fsType` 使用挂载点的实际类型（`ext4` 或 `xfs`），并以 `kubernetes.io/hostname=<node>` 做节点亲和性。
 双向预绑定由 PVC 的 `volumeName` 和 PV 的 `claimRef`（显式
 `namespace`、`name`、真实 PVC `uid`）完成。
 
