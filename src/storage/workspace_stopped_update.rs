@@ -141,6 +141,51 @@ enum Tx {
 }
 
 impl Database {
+    async fn begin_stopped_update(
+        &self,
+        id: &str,
+        update: StoppedUpdate<'_>,
+    ) -> Result<(Tx, Workspace, String), StorageError> {
+        let installation = self.installation_id();
+        let scope = installation.as_str();
+        let changes_capacity = !matches!(update, StoppedUpdate::Cpu(_));
+        let select = select_workspace_sql("$1", "$2");
+        match self {
+            Self::Sqlite { pool, .. } => {
+                let mut tx = pool.begin().await?;
+                let row = sqlx::query(&select)
+                    .bind(scope)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(StorageError::WorkspaceNotFound)?;
+                let yaml: String = row.try_get("template_snapshot_yaml")?;
+                let workspace = decode_sqlite(row, installation)?;
+                workspace_storage_shrink::guard_sqlite(&mut tx, scope, workspace.id).await?;
+                if changes_capacity {
+                    workspace_storage_growth::guard_sqlite(&mut tx, scope, workspace.id).await?;
+                }
+                Ok((Tx::Sqlite(tx), workspace, yaml))
+            }
+            Self::Postgres { pool, .. } => {
+                let mut tx = pool.begin().await?;
+                let row = sqlx::query(&format!("{select} FOR UPDATE"))
+                    .bind(scope)
+                    .bind(id)
+                    .fetch_optional(&mut *tx)
+                    .await?
+                    .ok_or(StorageError::WorkspaceNotFound)?;
+                let yaml: String = row.try_get("template_snapshot_yaml")?;
+                let workspace = decode_postgres(row, installation)?;
+                workspace_storage_shrink::guard_postgres(&mut tx, scope, workspace.id).await?;
+                if changes_capacity {
+                    workspace_storage_growth::guard_postgres(&mut tx, scope, workspace.id).await?;
+                }
+                Ok((Tx::Postgres(tx), workspace, yaml))
+            }
+        }
+    }
+
     pub(super) async fn update_stopped_workspace(
         &self,
         workspace_id: Uuid,
@@ -149,45 +194,9 @@ impl Database {
         actor: Uuid,
         now: i64,
     ) -> Result<Workspace, StorageError> {
-        let installation = self.installation_id();
-        let scope = installation.as_str();
+        let scope = self.installation_id().as_str();
         let id = workspace_id.to_string();
-        let cpu = matches!(update, StoppedUpdate::Cpu(_));
-        let select = select_workspace_sql("$1", "$2");
-        let (mut tx, mut workspace, yaml) = match self {
-            Self::Sqlite { pool, .. } => {
-                let mut tx = pool.begin().await?;
-                let row = sqlx::query(&select)
-                    .bind(scope)
-                    .bind(&id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or(StorageError::WorkspaceNotFound)?;
-                let yaml: String = row.try_get("template_snapshot_yaml")?;
-                let workspace = decode_sqlite(row, installation)?;
-                workspace_storage_shrink::guard_sqlite(&mut tx, scope, workspace.id).await?;
-                if !cpu {
-                    workspace_storage_growth::guard_sqlite(&mut tx, scope, workspace.id).await?;
-                }
-                (Tx::Sqlite(tx), workspace, yaml)
-            }
-            Self::Postgres { pool, .. } => {
-                let mut tx = pool.begin().await?;
-                let row = sqlx::query(&format!("{select} FOR UPDATE"))
-                    .bind(scope)
-                    .bind(&id)
-                    .fetch_optional(&mut *tx)
-                    .await?
-                    .ok_or(StorageError::WorkspaceNotFound)?;
-                let yaml: String = row.try_get("template_snapshot_yaml")?;
-                let workspace = decode_postgres(row, installation)?;
-                workspace_storage_shrink::guard_postgres(&mut tx, scope, workspace.id).await?;
-                if !cpu {
-                    workspace_storage_growth::guard_postgres(&mut tx, scope, workspace.id).await?;
-                }
-                (Tx::Postgres(tx), workspace, yaml)
-            }
-        };
+        let (mut tx, mut workspace, yaml) = self.begin_stopped_update(&id, update).await?;
 
         // Both SQLx drivers accept numbered $N parameters. Infer the driver at execute time.
         macro_rules! execute {
@@ -244,6 +253,7 @@ impl Database {
             .bind(applied.metadata.to_string())
             .bind(now));
 
+        let cpu = matches!(update, StoppedUpdate::Cpu(_));
         match tx {
             Tx::Sqlite(mut tx) => {
                 if cpu {
