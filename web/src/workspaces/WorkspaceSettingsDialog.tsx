@@ -225,14 +225,13 @@ export function WorkspaceSettingsDialog({ api, item, storageOnly, canChangeState
                     ? t("workspaceSettingsMemoryResizePending", { requested: requestedMemory, applied: appliedMemory })
                     : t("workspaceSettingsMemoryApplied", { value: appliedMemory })}
               </Caption1>}
-              <Caption1 className={styles.summaryLabel}>{t("workspaceSettingsComputeHelp", { cpu: workspace.pod_requests.cpu_millis, memory: workspace.pod_requests.memory_mib })}</Caption1>
             </section>
             {!workspace.restricted_ssh && <section className={styles.dialogSection} aria-label={t("workspaceBuildkitSettings")}>
               <Text weight="semibold">{t("workspaceBuildkitSettings")}</Text>
-              <Caption1 className={styles.summaryLabel} aria-live="polite">
+              {workspace.buildkit_on_start != null && <Caption1 className={styles.summaryLabel} aria-live="polite">
                 {t("workspaceBuildkitCurrent", { value: t(workspace.buildkit ? "enabled" : "disabled") })}{" "}
-                {workspace.buildkit_on_start != null && t("workspaceBuildkitScheduled", { value: t(workspace.buildkit_on_start ? "enabled" : "disabled") })}
-              </Caption1>
+                {t("workspaceBuildkitScheduled", { value: t(workspace.buildkit_on_start ? "enabled" : "disabled") })}
+              </Caption1>}
               <Field hint={t("imageBuildServiceHelp")}>
                 <Checkbox checked={selectedBuildkit} disabled={(!stopped && !ready) || !canChangeState || busy}
                   onChange={(_, data) => setDraft((current) => ({ ...current, buildkit: data.checked === savedBuildkit ? null : Boolean(data.checked) }))}

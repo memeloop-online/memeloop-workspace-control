@@ -1118,7 +1118,6 @@
   "workspaceSettingsCpuMin": "The template requires at least {{value}} millicores.",
   "workspaceSettingsMemoryMin": "The template requires at least {{value}} MiB.",
   "workspaceSettingsGpuInvalid": "Enter a whole number of GPUs of 0 or more.",
-  "workspaceSettingsComputeHelp": "Template minimum requests: {{cpu}}m CPU, {{memory}} MiB memory. GPU 0 removes GPU access.",
   "workspaceHomeStorageHelp": "Home is the workspace's own persistent volume; files survive stop/start.",
   "workspaceTemporaryStorageNeedsStop": "Temporary storage can only be changed while the workspace is stopped.",
   "workspaceTemporaryStorageAdminOnly": "Only a system administrator can change temporary storage.",

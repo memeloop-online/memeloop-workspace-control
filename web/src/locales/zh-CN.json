@@ -1118,7 +1118,6 @@
   "workspaceSettingsCpuMin": "模板要求至少 {{value}} 毫核。",
   "workspaceSettingsMemoryMin": "模板要求至少 {{value}} MiB。",
   "workspaceSettingsGpuInvalid": "请输入不小于 0 的整数 GPU 数量。",
-  "workspaceSettingsComputeHelp": "模板最低请求：CPU {{cpu}}m、内存 {{memory}} MiB。GPU 为 0 时不使用 GPU。",
   "workspaceHomeStorageHelp": "Home 是工作区自己的持久卷，停止/启动后文件仍保留。",
   "workspaceTemporaryStorageNeedsStop": "只能在工作区停止时更改临时存储。",
   "workspaceTemporaryStorageAdminOnly": "只有系统管理员可以更改临时存储。",

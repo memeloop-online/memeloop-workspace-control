@@ -1118,7 +1118,6 @@
   "workspaceSettingsCpuMin": "Шаблон требует не менее {{value}} миллиядер.",
   "workspaceSettingsMemoryMin": "Шаблон требует не менее {{value}} МиБ.",
   "workspaceSettingsGpuInvalid": "Введите целое число GPU не меньше 0.",
-  "workspaceSettingsComputeHelp": "Минимальные запросы шаблона: {{cpu}}m CPU, {{memory}} МиБ памяти. GPU 0 отключает GPU.",
   "workspaceHomeStorageHelp": "Home — собственный постоянный том рабочей области; файлы сохраняются между остановками и запусками.",
   "workspaceTemporaryStorageNeedsStop": "Временное хранилище можно изменить только в остановленном рабочем пространстве.",
   "workspaceTemporaryStorageAdminOnly": "Изменять временное хранилище может только системный администратор.",
