@@ -1,5 +1,6 @@
 """One fenced source and one exclusive, seeded destination. Not a cutover API."""
 import asyncio
+from contextlib import asynccontextmanager
 import fcntl
 import hashlib
 import ipaddress
@@ -26,10 +27,22 @@ OPTIONS = ["-aHAXSx", "--numeric-ids", "--protocol=31", "--modify-window=-1",
            "--checksum", "--delete", "--no-whole-file", "--compress"]
 QUICK = os.environ.get("MWC_DELTA_QUICK") == "1"
 SEED = os.environ.get("MWC_MOVE_SEED") == "1"
-RSYNC_OPTIONS = [option for option in OPTIONS if not QUICK or option != "--checksum"]
 INODE = struct.Struct("!IQ")
 PROGRESS_INTERVAL = 10
 FS_IOC_GETVERSION = 0x80087601  # Linux _IOR('v', 1, long), amd64/arm64
+
+
+def seed_mode(root):
+    # The importer owns the exclusive target. Even one hidden or partial
+    # entry means a retry may have a same-size, same-mtime stale basis.
+    with os.scandir(root) as items:
+        return "empty" if next(items, None) is None else "checksum"
+
+
+def rsync_options(mode):
+    if QUICK or mode == "empty":
+        return [option for option in OPTIONS if option != "--checksum"]
+    return OPTIONS
 
 
 def progress_reporter(operation, role, volume):
@@ -81,11 +94,15 @@ async def receive(reader):
     return await reader.readexactly(size)
 
 
-async def prepare_target(reader, writer, root, progress):
+async def prepare_target(reader, writer, root, progress, mode):
     scanned_total = [0]
     next_report = [time.monotonic() + PROGRESS_INTERVAL]
 
     def scanned(count):
+        # The existing hard-link walk counts the root first. Never use an
+        # empty-seed handshake for a target populated between sessions.
+        if mode == "empty" and count > 1:
+            raise ValueError("seed target no longer empty")
         scanned_total[0] = count
         now = time.monotonic()
         if now >= next_report[0]:
@@ -276,8 +293,8 @@ async def bridge(reader, writer, local_in, local_out, receiver=None, digest=None
     return received
 
 
-async def wire(peer, identity, root, operation):
-    # This rsync transport process has no concurrent tasks until the bridge starts.
+@asynccontextmanager
+async def export_session(peer, identity):
     connection = connect_export(str(ipaddress.ip_address(peer)))
     try:
         connection.setblocking(False)
@@ -289,7 +306,25 @@ async def wire(peer, identity, root, operation):
         raise
     try:
         authenticate(writer.get_extra_info("ssl_object"), "import")
-        await send(writer, identity)
+        await send(writer, encoded(identity))
+        yield reader, writer
+    finally:
+        writer.close()
+        await writer.wait_closed()
+
+
+async def negotiate_seed(peer, identity):
+    # rsync chooses its file-list format before invoking the remote shell.
+    # Negotiate first; the wire session must echo the choice in its identity.
+    async with export_session(peer, identity) as (reader, _):
+        mode = await receive(reader)
+        if mode not in (b"empty", b"checksum"):
+            raise ValueError("unexpected seed mode")
+        return mode.decode("ascii")
+
+
+async def wire(peer, identity, root, operation):
+    async with export_session(peer, identity) as (reader, writer):
         await describe_source(reader, writer, root, operation)
         loop = asyncio.get_running_loop()
         local_in = asyncio.StreamReader()
@@ -302,9 +337,6 @@ async def wire(peer, identity, root, operation):
         if QUICK:
             # The parent publishes a valid receipt only after its rsync succeeds.
             TERMINATION.write_text(digest.hexdigest())
-    finally:
-        writer.close()
-        await writer.wait_closed()
 
 
 async def import_volume(identity, root, progress, proof):
@@ -324,20 +356,33 @@ async def import_volume(identity, root, progress, proof):
     address = str(ipaddress.ip_address(os.environ.get("POD_IP", "0.0.0.0")))
     server = await asyncio.start_server(accept, address, PORT, ssl=tls_context("import"),
                                         ssl_handshake_timeout=30)
+    mode = None
     try:
         READY.touch()
         reader, writer = await accepted
+        if SEED:
+            try:
+                if await receive(reader) != encoded(identity):
+                    raise ValueError("unexpected seed identity")
+                mode = seed_mode(root)
+                identity = [*identity, mode]
+                accepted = asyncio.get_running_loop().create_future()
+                await send(writer, mode.encode("ascii"))
+            finally:
+                writer.close()
+                await writer.wait_closed()
+            reader, writer = await accepted
     finally:
         server.close()
     try:
-        if await receive(reader) != identity:
+        if await receive(reader) != encoded(identity):
             raise ValueError("unexpected transfer identity")
         progress("hardlinks")
-        await prepare_target(reader, writer, root, progress)
+        await prepare_target(reader, writer, root, progress, mode)
         # No module, shell, remotely provided argv, or remotely chosen root.
         progress("rsync")
         receiver = await asyncio.create_subprocess_exec(
-            "rsync", "--server", *RSYNC_OPTIONS, ".", root + "/", stdin=subprocess.PIPE,
+            "rsync", "--server", *rsync_options(mode), ".", root + "/", stdin=subprocess.PIPE,
             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
         try:
             digest = hashlib.sha256() if QUICK else None
@@ -363,13 +408,15 @@ def main():
     role, operation, volume, source_uid, target_uid, *extra = sys.argv[1:]
     ids = [str(uuid.UUID(value)) for value in (operation, source_uid, target_uid)]
     if SEED and QUICK:
-        raise ValueError("a seed must use checksum rsync")
+        raise ValueError("a seed cannot use quick cutover")
     protocol = "MWC-DELTA-QUICK-3" if QUICK else "MWC-DELTA-1"
-    identity = encoded(["MWC-DELTA-SEED-1" if SEED else protocol, volume, *ids])
+    identity = ["MWC-DELTA-SEED-2" if SEED else protocol, volume, *ids]
     root = ROOTS[volume]
     if role == "wire":
         # rsync appends its suggested remote command/arguments. Nothing from
         # those arguments is executed or sent to the peer.
+        if SEED:
+            identity.append(extra[1])
         asyncio.run(wire(extra[0], identity, root, operation))
         return
     progress = progress_reporter(ids[0], role, volume)
@@ -381,15 +428,19 @@ def main():
         subprocess.run(["sync", "-f", root], check=True, stderr=subprocess.DEVNULL)
     elif role == "export" and len(extra) == 1:
         peer = str(ipaddress.ip_address(extra[0]))
-        shell = shlex.join([sys.executable, "-I", __file__, "wire", ids[0], volume, *ids[1:], peer])
+        mode = asyncio.run(negotiate_seed(peer, identity)) if SEED else None
+        command = [sys.executable, "-I", __file__, "wire", ids[0], volume, *ids[1:], peer]
+        if SEED:
+            command.append(mode)
+        shell = shlex.join(command)
         progress("rsync")
-        subprocess.run(["rsync", *RSYNC_OPTIONS, "-e", shell, "--", root + "/", "paired:."],
+        subprocess.run(["rsync", *rsync_options(mode), "-e", shell, "--", root + "/", "paired:."],
                        check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     else:
         raise ValueError("unexpected helper arguments")
     progress("proof")
     if SEED:
-        # The clone is immutable. Rely on checksum rsync for payloads, then
+        # The clone is immutable. Rely on rsync transfer checksums for payloads, then
         # independently compare the complete tree's metadata after sync.
         evidence["proof_kind"] = "seed_metadata"
     claim_uid = ids[1 if role == "export" else 2]

@@ -61,8 +61,15 @@ operation, Home or TMP, and the expected source and destination claim UIDs. The
 receiver can only run rsync against that fixed local root. The source must be
 immutable or fenced and mounted read-only, and the seeded destination must be
 exclusive. The helper reconciles stale hard links. For an online project move,
-`storage_delta.py` uses checksum rsync for the snapshot copy, then independently
-compares paths, sizes, metadata and links after the receiver syncs. It does not
+`storage_delta.py` negotiates the snapshot copy mode before starting rsync.
+The importer checks its exclusive root on each attempt. An empty root needs
+no `--checksum` pre-read: every file is transferred and rsync still checks
+transferred data. Any entry (even a hidden file) keeps `--checksum` so retries
+repair stale files with identical sizes and timestamps. The `MWC-DELTA-SEED-2`
+probe and data connections both use mTLS and the same volume and claim identities.
+The data connection must echo the negotiated mode; mixed seed versions fail closed.
+Both sides independently compute proofs of paths, sizes, metadata and links,
+with the receiver syncing before its proof. The helper does not
 reread all file contents to compute a second SHA-256. These `seed_metadata`
 receipts can never authorize cutover. Without `MWC_MOVE_SEED=1`, or with an
 older helper that ignores it, this copy retains the full proof. Both ends must
