@@ -57,7 +57,9 @@ def check_node(name):
     node = kube("get", "node", name)
     addresses = {entry["address"] for entry in node["status"]["addresses"]
                  if entry["type"] == "InternalIP"}
-    local = subprocess.check_output(["hostname", "-I"], text=True).split()
+    interfaces = json.loads(subprocess.check_output(["ip", "-j", "address", "show"], text=True))
+    local = {addr["local"] for interface in interfaces for addr in interface.get("addr_info", [])
+             if addr.get("scope") != "host" and "local" in addr}
     require(node["metadata"]["labels"].get("kubernetes.io/hostname") == name
             and addresses.intersection(local), "target node does not match this host")
 
