@@ -30,6 +30,16 @@ impl Database {
         workspace_id: Uuid,
         update: WorkspacePlacementUpdate<'_>,
     ) -> Result<Workspace, StorageError> {
+        self.update_workspace_placement(workspace_id, update, None)
+            .await
+    }
+
+    pub(crate) async fn update_workspace_placement(
+        &self,
+        workspace_id: Uuid,
+        update: WorkspacePlacementUpdate<'_>,
+        running_node: Option<&BTreeMap<String, String>>,
+    ) -> Result<Workspace, StorageError> {
         match self {
             Self::Sqlite {
                 pool,
@@ -50,6 +60,7 @@ impl Database {
                     &mut workspace,
                     &snapshot_yaml,
                     &update,
+                    running_node,
                 )
                 .await?;
                 transaction.commit().await?;
@@ -74,6 +85,7 @@ impl Database {
                     &mut workspace,
                     &snapshot_yaml,
                     &update,
+                    running_node,
                 )
                 .await?;
                 transaction.commit().await?;
@@ -89,10 +101,18 @@ async fn update_sqlite(
     workspace: &mut Workspace,
     snapshot_yaml: &str,
     update: &WorkspacePlacementUpdate<'_>,
+    running_node: Option<&BTreeMap<String, String>>,
 ) -> Result<(), StorageError> {
     super::workspace_storage_shrink::guard_sqlite(connection, installation_id, workspace.id)
         .await?;
-    ensure_stopped_at_generation(workspace, update.expected_generation)?;
+    ensure_editable(workspace, update, running_node.is_some())?;
+    if running_node.is_some() {
+        super::workspace_storage_growth::guard_sqlite(connection, installation_id, workspace.id)
+            .await?;
+        let jobs = sqlx::query_scalar::<_, String>("SELECT payload_json FROM jobs WHERE installation_id = ?1 AND workspace_id = ?2 AND kind = 'reconcile_workspace' AND status IN ('pending', 'running')")
+            .bind(installation_id).bind(workspace.id.to_string()).fetch_all(&mut *connection).await?;
+        ensure_no_pending_apply(jobs)?;
+    }
     let placement = current_placement_sqlite(connection, installation_id, workspace).await?;
     let choice = WorkspacePlacementChoice {
         node_pool: update.node_pool,
@@ -106,9 +126,14 @@ async fn update_sqlite(
         choice,
     )
     .await?;
-    ensure_storage_can_follow(&pool_placement, choice, update.storage_affinities)?;
+    ensure_compatible(
+        &pool_placement,
+        choice,
+        update.storage_affinities,
+        running_node,
+    )?;
     let snapshot_yaml = apply_placement(workspace, snapshot_yaml, placement, selected, update)?;
-    let affected = sqlx::query("UPDATE workspaces SET node_pool = ?1, node_name = ?2, template_snapshot_yaml = ?3, generation = ?4, updated_at = ?5 WHERE installation_id = ?6 AND id = ?7 AND state = 'stopped' AND generation = ?8")
+    let affected = sqlx::query("UPDATE workspaces SET node_pool = ?1, node_name = ?2, template_snapshot_yaml = ?3, generation = ?4, updated_at = ?5 WHERE installation_id = ?6 AND id = ?7 AND state = ?9 AND generation = ?8")
         .bind(&workspace.node_pool)
         .bind(workspace.node_name.as_deref())
         .bind(snapshot_yaml)
@@ -117,6 +142,7 @@ async fn update_sqlite(
         .bind(installation_id)
         .bind(workspace.id.to_string())
         .bind(as_i64(update.expected_generation)?)
+        .bind(workspace.state.as_str())
         .execute(&mut *connection)
         .await?
         .rows_affected();
@@ -139,10 +165,18 @@ async fn update_postgres(
     workspace: &mut Workspace,
     snapshot_yaml: &str,
     update: &WorkspacePlacementUpdate<'_>,
+    running_node: Option<&BTreeMap<String, String>>,
 ) -> Result<(), StorageError> {
     super::workspace_storage_shrink::guard_postgres(connection, installation_id, workspace.id)
         .await?;
-    ensure_stopped_at_generation(workspace, update.expected_generation)?;
+    ensure_editable(workspace, update, running_node.is_some())?;
+    if running_node.is_some() {
+        super::workspace_storage_growth::guard_postgres(connection, installation_id, workspace.id)
+            .await?;
+        let jobs = sqlx::query_scalar::<_, String>("SELECT payload_json FROM jobs WHERE installation_id = $1 AND workspace_id = $2 AND kind = 'reconcile_workspace' AND status IN ('pending', 'running')")
+            .bind(installation_id).bind(workspace.id.to_string()).fetch_all(&mut *connection).await?;
+        ensure_no_pending_apply(jobs)?;
+    }
     let placement = current_placement_postgres(connection, installation_id, workspace).await?;
     let choice = WorkspacePlacementChoice {
         node_pool: update.node_pool,
@@ -156,9 +190,14 @@ async fn update_postgres(
         choice,
     )
     .await?;
-    ensure_storage_can_follow(&pool_placement, choice, update.storage_affinities)?;
+    ensure_compatible(
+        &pool_placement,
+        choice,
+        update.storage_affinities,
+        running_node,
+    )?;
     let snapshot_yaml = apply_placement(workspace, snapshot_yaml, placement, selected, update)?;
-    let affected = sqlx::query("UPDATE workspaces SET node_pool = $1, node_name = $2, template_snapshot_yaml = $3, generation = $4, updated_at = $5 WHERE installation_id = $6 AND id = $7 AND state = 'stopped' AND generation = $8")
+    let affected = sqlx::query("UPDATE workspaces SET node_pool = $1, node_name = $2, template_snapshot_yaml = $3, generation = $4, updated_at = $5 WHERE installation_id = $6 AND id = $7 AND state = $9 AND generation = $8")
         .bind(&workspace.node_pool)
         .bind(workspace.node_name.as_deref())
         .bind(snapshot_yaml)
@@ -167,6 +206,7 @@ async fn update_postgres(
         .bind(installation_id)
         .bind(workspace.id.to_string())
         .bind(as_i64(update.expected_generation)?)
+        .bind(workspace.state.as_str())
         .execute(&mut *connection)
         .await?
         .rows_affected();
@@ -223,13 +263,59 @@ pub(super) async fn current_placement_postgres(
     .placement)
 }
 
-fn ensure_stopped_at_generation(
+fn ensure_editable(
     workspace: &Workspace,
-    expected_generation: u64,
+    update: &WorkspacePlacementUpdate<'_>,
+    live: bool,
 ) -> Result<(), StorageError> {
-    (workspace.state == WorkspaceState::Stopped && workspace.generation == expected_generation)
+    let permitted = if live {
+        workspace.state == WorkspaceState::Ready
+            && update.node_pool.is_some()
+            && update.node_name == workspace.node_name.as_deref()
+    } else {
+        workspace.state == WorkspaceState::Stopped
+    };
+    (permitted && workspace.generation == update.expected_generation)
         .then_some(())
         .ok_or(StorageError::WorkspacePlacementUpdateConflict)
+}
+
+// A queued full reconcile reads the latest generation and could roll the Pod.
+// Watch observations and injection refreshes never apply the StatefulSet.
+fn ensure_no_pending_apply(jobs: Vec<String>) -> Result<(), StorageError> {
+    for job in jobs {
+        let payload: serde_json::Value = serde_json::from_str(&job)?;
+        if payload["runtime_observation"] != true && payload["reason"] != "injection_changed" {
+            return Err(StorageError::WorkspacePlacementUpdateConflict);
+        }
+    }
+    Ok(())
+}
+
+fn ensure_compatible(
+    placement: &ResolvedPlacement,
+    choice: WorkspacePlacementChoice<'_>,
+    affinities: &[NodeSelector],
+    running_node: Option<&BTreeMap<String, String>>,
+) -> Result<(), StorageError> {
+    let Some(labels) = running_node else {
+        return ensure_storage_can_follow(placement, choice, affinities);
+    };
+    let host = labels
+        .get("kubernetes.io/hostname")
+        .ok_or(StorageError::WorkspacePlacementUpdateConflict)?;
+    let eligible = choice.node_name.map_or_else(
+        || !choice.manual_only_nodes.contains(host),
+        |selected| selected == host,
+    );
+    (eligible
+        && (placement.required_hosts.is_empty() || placement.required_hosts.contains(host))
+        && placement
+            .selector
+            .iter()
+            .all(|(key, value)| labels.get(key) == Some(value)))
+    .then_some(())
+    .ok_or(StorageError::WorkspaceNodeNotAllowed)
 }
 
 fn ensure_storage_can_follow(
@@ -366,7 +452,8 @@ async fn record_side_effects_sqlite(
     actor_user_id: Uuid,
     now: i64,
 ) -> Result<(), StorageError> {
-    sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES (?1, ?2, 'reconcile_workspace', ?3, ?4, 'pending', ?5, NULL, NULL, 0, ?5, ?5)")
+    if workspace.state == WorkspaceState::Stopped {
+        sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES (?1, ?2, 'reconcile_workspace', ?3, ?4, 'pending', ?5, NULL, NULL, 0, ?5, ?5)")
         .bind(Uuid::now_v7().to_string())
         .bind(installation_id)
         .bind(workspace.id.to_string())
@@ -374,6 +461,7 @@ async fn record_side_effects_sqlite(
         .bind(now)
         .execute(&mut *connection)
         .await?;
+    }
     sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES (?1, ?2, ?3, ?4, ?5, 'workspace.placement_updated', ?6, ?7)")
         .bind(Uuid::now_v7().to_string())
         .bind(installation_id)
@@ -400,7 +488,8 @@ async fn record_side_effects_postgres(
     actor_user_id: Uuid,
     now: i64,
 ) -> Result<(), StorageError> {
-    sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1, $2, 'reconcile_workspace', $3, $4, 'pending', $5, NULL, NULL, 0, $5, $5)")
+    if workspace.state == WorkspaceState::Stopped {
+        sqlx::query("INSERT INTO jobs (id, installation_id, kind, workspace_id, payload_json, status, available_at, lease_owner, lease_expires_at, attempts, created_at, updated_at) VALUES ($1, $2, 'reconcile_workspace', $3, $4, 'pending', $5, NULL, NULL, 0, $5, $5)")
         .bind(Uuid::now_v7().to_string())
         .bind(installation_id)
         .bind(workspace.id.to_string())
@@ -408,6 +497,7 @@ async fn record_side_effects_postgres(
         .bind(now)
         .execute(&mut *connection)
         .await?;
+    }
     sqlx::query("INSERT INTO audit_log (id, installation_id, actor_user_id, organization_id, workspace_id, action, metadata_json, created_at) VALUES ($1, $2, $3, $4, $5, 'workspace.placement_updated', $6, $7)")
         .bind(Uuid::now_v7().to_string())
         .bind(installation_id)

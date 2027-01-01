@@ -426,7 +426,7 @@ fn node_pool_storage_response(error: &StorageError) -> Option<ErrorResponse> {
         StorageError::WorkspacePlacementUpdateConflict => response(
             StatusCode::CONFLICT,
             "workspace_placement_update_conflict",
-            "workspace must be stopped and at the expected generation before placement can change",
+            "refresh the workspace and retry after pending changes finish; while ready, specify a pool containing the current node and keep the node selection unchanged",
         ),
         _ => return None,
     })

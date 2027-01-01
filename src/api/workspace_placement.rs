@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{
     Json,
@@ -6,7 +6,9 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
-use k8s_openapi::api::core::v1::{NodeSelector, PersistentVolume, PersistentVolumeClaim};
+use k8s_openapi::api::core::v1::{
+    Node, NodeSelector, PersistentVolume, PersistentVolumeClaim, Pod,
+};
 use kube::Api;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
@@ -30,13 +32,16 @@ use super::{
 #[derive(Debug, Clone, Serialize, Deserialize, ToSchema)]
 #[serde(deny_unknown_fields)]
 pub(super) struct UpdateWorkspacePlacementRequest {
+    /// Required when Ready. The new pool must include the running Pod's node.
     pub node_pool: Option<String>,
-    /// Optional hostname from the explicitly selected node pool.
+    /// When Ready, omit to preserve the existing choice or repeat it unchanged.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub node_name: Option<String>,
     pub expected_generation: u64,
 }
 
+/// Change placement while stopped, or rebind a Ready workspace without rolling
+/// its Pod. The next workload rollout will use the new pool's scheduling rules.
 #[utoipa::path(
     put,
     path = "/api/v1/workspaces/{workspace_id}/placement",
@@ -51,7 +56,8 @@ pub(super) struct UpdateWorkspacePlacementRequest {
         (status = 401, body = super::ErrorEnvelope),
         (status = 403, body = super::ErrorEnvelope),
         (status = 409, body = super::ErrorEnvelope),
-        (status = 422, body = super::ErrorEnvelope)
+        (status = 422, body = super::ErrorEnvelope),
+        (status = 503, body = super::ErrorEnvelope)
     )
 )]
 pub(super) async fn update(
@@ -89,26 +95,43 @@ pub(super) async fn update(
         IdempotencyDecision::Reserved => {}
     }
     let result = async {
-        if existing.state != WorkspaceState::Stopped
-            || existing.generation != request.expected_generation
-        {
+        if existing.generation != request.expected_generation {
             return Err(ApiError::Storage(
                 StorageError::WorkspacePlacementUpdateConflict,
             ));
         }
-        let storage_affinities = bound_storage_affinities(&state, &existing).await?;
+        let (labels, node_name, storage_affinities) = match existing.state {
+            WorkspaceState::Stopped => (
+                None,
+                request.node_name.as_deref(),
+                bound_storage_affinities(&state, &existing).await?,
+            ),
+            WorkspaceState::Ready
+                if request.node_pool.is_some()
+                    && (request.node_name.is_none() || request.node_name == existing.node_name) =>
+            {
+                // Both claims are already mounted on this node. No volume is moving.
+                (
+                    Some(running_node_labels(&state, &existing).await?),
+                    existing.node_name.as_deref(),
+                    Vec::new(),
+                )
+            }
+            _ => return Err(StorageError::WorkspacePlacementUpdateConflict.into()),
+        };
         Ok(state
             .database
-            .update_stopped_workspace_placement(
+            .update_workspace_placement(
                 workspace_id,
                 WorkspacePlacementUpdate {
                     node_pool: request.node_pool.as_deref(),
-                    node_name: request.node_name.as_deref(),
+                    node_name,
                     expected_generation: request.expected_generation,
                     actor_user_id: actor.user_id,
                     now,
                     storage_affinities: &storage_affinities,
                 },
+                labels.as_ref(),
             )
             .await?)
     }
@@ -133,6 +156,44 @@ pub(super) async fn update(
         true,
     )
     .await
+}
+
+async fn running_node_labels(
+    state: &AppState,
+    workspace: &Workspace,
+) -> Result<BTreeMap<String, String>, ApiError> {
+    let client = state
+        .kubernetes_client
+        .clone()
+        .ok_or(ApiError::KubernetesUnavailable)?;
+    let names = WorkspaceRuntimeNames::for_workspace(
+        &state.config.installation_id,
+        &workspace.runtime,
+        &workspace.short_id,
+    )
+    .map_err(|_| StorageError::InvalidWorkspace)?;
+    let pod = Api::<Pod>::namespaced(client.clone(), &names.namespace)
+        .get_opt(&names.resources.pod_ordinal_zero())
+        .await
+        .map_err(ApiError::Kubernetes)?
+        .filter(|pod| {
+            crate::kubernetes::KubernetesCoordinator::owned_workspace_pod_ready(
+                pod,
+                &state.config.installation_id,
+                workspace.id,
+            )
+        })
+        .ok_or(StorageError::WorkspacePlacementUpdateConflict)?;
+    let node = pod
+        .spec
+        .and_then(|spec| spec.node_name)
+        .ok_or(StorageError::WorkspacePlacementUpdateConflict)?;
+    Ok(Api::<Node>::all(client)
+        .get_opt(&node)
+        .await
+        .map_err(ApiError::Kubernetes)?
+        .and_then(|node| node.metadata.labels)
+        .ok_or(StorageError::WorkspacePlacementUpdateConflict)?)
 }
 
 async fn bound_storage_affinities(

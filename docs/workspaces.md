@@ -254,6 +254,15 @@ Administrators can open **Change workspace location** on a stopped workspace or 
 retained temporary volume is tied to a node, the new placement must include
 that node. Changing placement does not move storage.
 
+For a `ready` workspace, a system administrator can use the same API with an
+`Idempotency-Key` and a body such as `{"node_pool":"unified","expected_generation":4}`.
+Omit `node_name` to keep the current selection (automatic or pinned). The enabled
+pool must be allowed by the current template and match the running node, including
+its labels. MWC needs read access to the Pod and Node. The change advances the
+workspace generation without rolling the Pod or touching PVCs. The next MWC
+workload rollout uses the new pool. On 409, refresh and retry after pending changes
+finish; to change nodes, stop the workspace first.
+
 ## Request a GPU
 
 Choose a regular template with the software you need. Select a node pool
