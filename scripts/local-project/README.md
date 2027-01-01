@@ -72,13 +72,19 @@ sudo env KUBECONFIG=/etc/rancher/k3s/k3s.yaml \
   --gib 1 --inodes 10000 --tenant-userns
 ```
 
-工具在指定 namespace 中固定创建名为 `mwc-project-<workspace>` 的 PVC
+工具默认在指定 namespace 中创建名为 `mwc-project-<workspace>` 的 PVC
 和集群级 `mwc-project-pv-<workspace>` 的 PV；`--gib` 同时精确设置项目
 KiB 配额、PV capacity 和 PVC request（`<gib>Gi`）。PV 使用 `Retain`、
 `ReadWriteOnce`、`Filesystem`、`local.path`（项目 `volume` 目录）、
 `local.fsType` 使用挂载点的实际类型（`ext4` 或 `xfs`），并以 `kubernetes.io/hostname=<node>` 做节点亲和性。
 双向预绑定由 PVC 的 `volumeName` 和 PV 的 `claimRef`（显式
 `namespace`、`name`、真实 PVC `uid`）完成。
+
+同一工作区在另一文件系统预配第二套静态卷时，指定目标 `--mount` 和
+`--filesystem-uuid`，并加 `--filesystem-suffix`。PVC 和 PV 默认名后都会
+追加 `.<目标文件系统 UUID 的 32 位小写 hex>`（无连字符），以点号分隔
+两个 DNS 标签。重试时保留该选项，迁移使用输出中的实际名称和 UID。
+该选项不能与 `--existing-claim` 同用，也不会在同一文件系统分配第二个项目。
 
 工具只用 `kubectl create` 创建缺失对象，不 patch/apply Kubernetes 资源。
 已有 PVC/PV 必须逐项匹配当前参数（含真实 UID、namespace、容量、路径、
@@ -191,8 +197,8 @@ workspace, a move, or data that may still need recovery.
    provisioning. Confirm permanent deletion in MWC yourself; the command does
    not query MWC. Wait for the StatefulSet and consumers to disappear. If the
    claim remains, verify its UID and arrange its separately approved deletion.
-   Leave `mwc-project-pv-<workspace UUID>` intact, `Released` and `Retain`,
-   referencing `mwc-project-<workspace UUID>` in the original namespace.
+   Leave the original `pv_name` intact, `Released` and `Retain`, referencing
+   the original `claim_name` in the original namespace.
 2. Use the same exclusive host access, root-managed scripts and administrator
    kubeconfig as above. Static mode needs no StorageClass lookup. The namespace
    must retain its installation owner and recorded UID. Keep the original
@@ -202,12 +208,15 @@ workspace, a move, or data that may still need recovery.
 args=(--static --node "$NODE" --namespace "$NAMESPACE" --installation-id "$INSTALLATION_ID"
       --mount "$MOUNT" --filesystem-uuid "$FS_UUID" --range "$FIRST_ID" "$LAST_ID"
       --deleted-workspace "$WORKSPACE_UUID" --claim-uid "$PVC_UID" --pv-uid "$PV_UID")
+# Only if provisioned with --filesystem-suffix, uncomment for checks, execution and retries:
+# args+=(--filesystem-suffix)
 sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}"
 # Only after reviewing the checked result and confirming irreversible data loss:
 sudo env KUBECONFIG="$KUBECONFIG" python3 -I reclaim.py "${args[@]}" --execute
 ```
 
-Execution records `reclaimPV` and `reclaimStatic` before deleting the PV
+Execution records `reclaimPV`, `reclaimStatic` and, for suffixed names,
+`reclaimFilesystemSuffix` before deleting the PV
 with UID and resource-version preconditions. If interrupted, resolve the error
 and repeat both steps with identical arguments. A missing PV without the
 matching marker is not recoverable this way. The shared checks still guard

@@ -22,7 +22,10 @@ from project import require
 
 def check_cluster(a, entry, volume):
     home = f"workspace-data-w-{a.workspace.hex[-16:]}-0"
-    claim, name = provision.static_names(a.workspace) if a.static else (home, f"pvc-{a.claim_uid}")
+    if a.static:
+        claim, name = provision.static_names(a.workspace, a.filesystem_uuid if a.filesystem_suffix else None)
+    else:
+        claim, name = home, f"pvc-{a.claim_uid}"
     claims = {home, claim}
     ns = ["--namespace", a.namespace]
     require(not provision.kube("get", "statefulset", f"w-{a.workspace.hex[-16:]}",
@@ -159,6 +162,8 @@ def reclaim(a, slot, entry, ns_uid, mount_fd):
         require(entry["reclaimPV"] == str(a.pv_uid), "different reclamation UID")
         # After PV deletion its name and class are unavailable. Older markers are dynamic.
         require(entry.get("reclaimStatic", False) is a.static, "different reclamation mode")
+        require(entry.get("reclaimFilesystemSuffix") == (a.filesystem_uuid.hex if a.filesystem_suffix else None),
+                "different reclamation filesystem suffix")
     volume, home, temporary = project.volume_paths(slot)
     meta = check_cluster(a, entry, volume)
     users = process_inodes(a.mount, volume)
@@ -183,6 +188,8 @@ def reclaim(a, slot, entry, ns_uid, mount_fd):
         entry["reclaimPV"] = str(a.pv_uid)
         if a.static:
             entry["reclaimStatic"] = True
+        if a.filesystem_suffix:
+            entry["reclaimFilesystemSuffix"] = a.filesystem_uuid.hex
         project.save(slot, entry)
         fcntl.flock(mount_fd, fcntl.LOCK_UN)
     if meta:
@@ -219,9 +226,13 @@ def main():
                       help="expect provision.py's pre-bound classless mwc-project PV/PVC")
     parser.add_argument("--mount", type=Path, required=True)
     parser.add_argument("--filesystem-uuid", type=UUID, required=True)
+    parser.add_argument("--filesystem-suffix", action="store_true",
+                        help="expect static names ending in .<filesystem UUID hex>")
     parser.add_argument("--range", nargs=2, type=int, required=True)
     parser.add_argument("--execute", action="store_true", help="irreversibly remove this PV and data")
     a = parser.parse_args()
+    if a.filesystem_suffix and not a.static:
+        parser.error("--filesystem-suffix requires --static")
     require(os.geteuid() == 0 and 0 < a.range[0] <= a.range[1] < 2**32,
             "expected node root and a reserved project range")
     project.trusted_mount(a.mount)
