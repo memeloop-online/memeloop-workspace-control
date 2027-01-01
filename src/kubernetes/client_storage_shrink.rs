@@ -684,6 +684,44 @@ impl KubernetesCoordinator {
             .await
     }
 
+    async fn find_cleanup_destination(
+        &self,
+        workspace: &Workspace,
+        claims: &Api<PersistentVolumeClaim>,
+        operation_id: uuid::Uuid,
+        role: &str,
+        target_gib: u64,
+    ) -> Result<Option<WorkspaceHomeVolumeBinding>, String> {
+        let name = format!("shrink-{}-{role}", operation_id.simple());
+        let Some(claim) = claims.get_opt(&name).await.map_err(safe_error)? else {
+            return Ok(None);
+        };
+        self.shrink_owned(&claim.metadata, workspace)?;
+        let labels = claim
+            .metadata
+            .labels
+            .as_ref()
+            .ok_or("destination labels missing")?;
+        if labels.get(OPERATION_LABEL) != Some(&operation_id.to_string())
+            || labels.get(STORAGE_ROLE_LABEL).map(String::as_str) != Some(role)
+            || claim
+                .metadata
+                .owner_references
+                .as_ref()
+                .is_some_and(|owners| !owners.is_empty())
+        {
+            return Err("unrecorded destination has invalid ownership".to_owned());
+        }
+        let binding = WorkspaceHomeVolumeBinding {
+            namespace: workspace.runtime.namespace().to_owned(),
+            claim_name: name,
+            claim_uid: claim.metadata.uid.ok_or("destination UID is missing")?,
+            capacity_gib: target_gib,
+        };
+        self.shrink_claim(workspace, &binding, false).await?;
+        Ok(Some(binding))
+    }
+
     async fn capture_cleanup_identities(
         &self,
         workspace: &Workspace,
@@ -707,37 +745,9 @@ impl KubernetesCoordinator {
                 && let Some(target_gib) = selected.target_gib
                 && selected.destination.is_none()
             {
-                let name = format!("shrink-{}-{role}", operation.id.simple());
-                if let Some(claim) = claims.get_opt(&name).await.map_err(safe_error)? {
-                    self.shrink_owned(&claim.metadata, workspace)?;
-                    let labels = claim
-                        .metadata
-                        .labels
-                        .as_ref()
-                        .ok_or("destination labels missing")?;
-                    if labels.get(OPERATION_LABEL) != Some(&operation.id.to_string())
-                        || labels.get(STORAGE_ROLE_LABEL).map(String::as_str) != Some(role)
-                        || claim
-                            .metadata
-                            .owner_references
-                            .as_ref()
-                            .is_some_and(|owners| !owners.is_empty())
-                    {
-                        return Err("unrecorded destination has invalid ownership".to_owned());
-                    }
-                    let binding = WorkspaceHomeVolumeBinding {
-                        namespace: workspace.runtime.namespace().to_owned(),
-                        claim_name: name,
-                        claim_uid: claim
-                            .metadata
-                            .uid
-                            .clone()
-                            .ok_or("destination UID is missing")?,
-                        capacity_gib: target_gib,
-                    };
-                    self.shrink_claim(workspace, &binding, false).await?;
-                    selected.destination = Some(binding);
-                }
+                selected.destination = self
+                    .find_cleanup_destination(workspace, &claims, operation.id, role, target_gib)
+                    .await?;
             }
             for (binding, identity, destination) in [
                 (selected.source.as_ref(), &mut selected.source_volume, false),
@@ -1076,6 +1086,15 @@ impl KubernetesCoordinator {
             }
             return Ok(transfer);
         }
+        self.prepare_shrink_scratch(workspace, operation).await?;
+        Ok(transfer)
+    }
+
+    async fn prepare_shrink_scratch(
+        &self,
+        workspace: &Workspace,
+        operation: &mut StorageShrinkOperation,
+    ) -> Result<(), String> {
         if operation.temporary.source.is_none() {
             self.discover_scratch_source(workspace, operation).await?;
         }
@@ -1087,7 +1106,7 @@ impl KubernetesCoordinator {
                 self.shrink_claim(workspace, scratch, true).await?;
             }
             operation.original_temporary_storage_gib = scratch.capacity_gib;
-            if moving {
+            if operation.request.move_to.is_some() {
                 operation.temporary.target_gib = Some(
                     operation
                         .request
@@ -1104,7 +1123,7 @@ impl KubernetesCoordinator {
                 );
             }
         }
-        Ok(transfer)
+        Ok(())
     }
 
     async fn discover_scratch_source(
