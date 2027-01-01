@@ -269,7 +269,7 @@ fn resource_builder(database: &Database) -> ResourceBuilder {
         jump_host_namespace: "access".into(),
         jump_host_pod_labels: BTreeMap::new(),
         storage_class_name: None,
-        scratch_storage_class_name: "scratch".into(),
+        scratch_storage_class_name: Some("scratch".into()),
         web_shell_domain: None,
         port_mapping_domain: Some(DOMAIN.into()),
         higress_gateway_name: "higress".into(),

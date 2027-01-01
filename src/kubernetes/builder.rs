@@ -63,7 +63,7 @@ pub struct ResourceBuilder {
     /// StorageClass for the durable workspace Home PVC.
     pub storage_class_name: Option<String>,
     /// CSI class for workspace-owned temporary scratch PVCs.
-    pub scratch_storage_class_name: String,
+    pub scratch_storage_class_name: Option<String>,
     pub web_shell_domain: Option<String>,
     pub port_mapping_domain: Option<String>,
     pub higress_gateway_name: String,
@@ -90,6 +90,13 @@ pub struct DesiredResources {
 }
 
 impl ResourceBuilder {
+    pub(super) fn scratch_class(&self) -> Result<&str, BuildError> {
+        self.scratch_storage_class_name
+            .as_deref()
+            .filter(|class| !class.trim().is_empty())
+            .ok_or(BuildError::MissingScratchStorageClass)
+    }
+
     pub(super) fn internal_ssh_jump_only(&self) -> bool {
         self.internal_ssh_via_jump && !self.internal_ssh_node_port_enabled
     }
@@ -174,10 +181,19 @@ impl ResourceBuilder {
         let (web_shell_ingress, web_shell_envoy_filter) =
             self.web_shell_resources(&names, &labels, web_shell);
         Ok(DesiredResources {
-            scratch_claim: (replicas > 0
+            scratch_claim: if replicas > 0
                 && workspace.scratch_volume_binding.is_none()
-                && !workload::shared_home_scratch_claim(workspace))
-            .then(|| workload::scratch_claim(self, &names, &stable_labels, workspace)),
+                && !workload::shared_home_scratch_claim(workspace)
+            {
+                Some(workload::scratch_claim(
+                    self.scratch_class()?,
+                    &names,
+                    &stable_labels,
+                    workspace,
+                ))
+            } else {
+                None
+            },
             namespace: Namespace {
                 metadata: ObjectMeta {
                     name: Some(workspace.runtime.namespace().to_owned()),
@@ -448,6 +464,8 @@ impl ResourceBuilder {
 
 #[derive(Debug, Error)]
 pub enum BuildError {
+    #[error("MWC_SCRATCH_STORAGE_CLASS_NAME is required for a separate temporary PVC")]
+    MissingScratchStorageClass,
     #[error("bound Home PVC namespace does not match the workspace runtime namespace")]
     HomeVolumeNamespaceMismatch,
     #[error("bound Home PVC requires a non-empty claim name and UID")]

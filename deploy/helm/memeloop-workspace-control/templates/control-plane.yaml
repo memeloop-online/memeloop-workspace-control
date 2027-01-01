@@ -225,8 +225,10 @@ spec:
             - name: MWC_LONGHORN_STORAGE_CLASS_BY_NODE_POOL_JSON
               value: {{ . | toJson | quote }}
             {{- end }}
+            {{- if .Values.workspace.scratchStorageClassName }}
             - name: MWC_SCRATCH_STORAGE_CLASS_NAME
               value: {{ .Values.workspace.scratchStorageClassName | quote }}
+            {{- end }}
             {{- if .Values.workspace.scratchFallback.storageClassName }}
             - name: MWC_SCRATCH_FALLBACK_STORAGE_CLASS_NAME
               value: {{ .Values.workspace.scratchFallback.storageClassName | quote }}

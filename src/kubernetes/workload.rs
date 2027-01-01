@@ -401,7 +401,7 @@ fn rewrite_shared_claim_mounts(spec: &mut PodSpec, names: &WorkspaceResourceName
 }
 
 pub(super) fn scratch_claim(
-    builder: &ResourceBuilder,
+    storage_class: &str,
     runtime: &WorkspaceRuntimeNames,
     stable_labels: &BTreeMap<String, String>,
     workspace: &Workspace,
@@ -416,7 +416,7 @@ pub(super) fn scratch_claim(
         ),
         spec: Some(PersistentVolumeClaimSpec {
             access_modes: Some(vec!["ReadWriteOnce".to_owned()]),
-            storage_class_name: Some(builder.scratch_storage_class_name.clone()),
+            storage_class_name: Some(storage_class.to_owned()),
             resources: Some(storage_resources(&format!(
                 "{}Gi",
                 workspace.template.storage_policy.temporary_storage_gib

@@ -160,8 +160,11 @@ set the following **before** starting the server:
 export MWC_KUBERNETES_ENABLED=true
 # Publish images/ttyd-ssh to a registry accessible to your nodes first.
 export MWC_TTYD_IMAGE='registry.example.com/mwc/ttyd-ssh:1'
-export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 ```
+
+Shared Home and temporary data need no scratch class. For legacy split volumes,
+keep `MWC_SCRATCH_STORAGE_CLASS_NAME` set to the existing class. MWC will not
+create a separate temporary PVC using Home or the cluster default if it is unset.
 
 ### Create a workspace through the API
 

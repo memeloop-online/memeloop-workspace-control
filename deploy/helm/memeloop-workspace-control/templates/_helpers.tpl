@@ -71,11 +71,10 @@ app.kubernetes.io/instance: {{ include "mwc.name" . }}
 {{- if and .Values.sqlite.existingClaim (or (gt (len .Values.sqlite.existingClaim) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" .Values.sqlite.existingClaim))) -}}
 {{- fail "sqlite.existingClaim must be a lower-case DNS subdomain of at most 253 characters" -}}
 {{- end -}}
-{{- if not .Values.workspace.scratchStorageClassName -}}
-{{- fail "workspace.scratchStorageClassName is required" -}}
-{{- end -}}
+{{- if .Values.workspace.scratchStorageClassName -}}
 {{- if or (gt (len .Values.workspace.scratchStorageClassName) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" .Values.workspace.scratchStorageClassName)) -}}
 {{- fail "workspace.scratchStorageClassName must be a lower-case DNS subdomain of at most 253 characters" -}}
+{{- end -}}
 {{- end -}}
 {{- if and .Values.workspace.storageShrink.helperImage (not (regexMatch "^[^@[:space:]]+@sha256:[0-9a-f]{64}$" .Values.workspace.storageShrink.helperImage)) -}}
 {{- fail "workspace.storageShrink.helperImage must be an administrator-reviewed image pinned by sha256 digest" -}}

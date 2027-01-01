@@ -43,7 +43,7 @@ fn builder() -> ResourceBuilder {
             "mwc-ssh-jump".to_owned(),
         )]),
         storage_class_name: Some("managed-delete".to_owned()),
-        scratch_storage_class_name: "local-nvme-scratch".to_owned(),
+        scratch_storage_class_name: Some("local-nvme-scratch".to_owned()),
         web_shell_domain: Some("shell.example.com".to_owned()),
         port_mapping_domain: Some("ports.example.com".to_owned()),
         higress_gateway_name: "higress-gateway".to_owned(),
@@ -2444,6 +2444,27 @@ fn scratch_claim_is_shared_by_native_sandbox_and_buildkit_and_absent_when_stoppe
 }
 
 #[test]
+fn missing_scratch_class_only_blocks_provisioning_a_separate_claim() {
+    let mut builder = builder();
+    let mut ws = workspace(WorkspaceState::Starting);
+    ws.template.storage_policy.temporary_storage_gib = 26;
+    for (home, scratch) in [
+        (None, None),
+        (Some("home".to_owned()), None),
+        (Some("home".to_owned()), Some("  ".to_owned())),
+    ] {
+        builder.storage_class_name = home;
+        builder.scratch_storage_class_name = scratch;
+        assert!(matches!(
+            builder.build(&ws),
+            Err(BuildError::MissingScratchStorageClass)
+        ));
+    }
+    ws.state = WorkspaceState::Stopped;
+    assert!(builder.build(&ws).unwrap().scratch_claim.is_none());
+}
+
+#[test]
 fn explicitly_bound_scratch_keeps_its_claim_without_allocating_a_default_claim() {
     let mut workspace = workspace(WorkspaceState::Ready);
     workspace.scratch_volume_binding = Some(WorkspaceHomeVolumeBinding {
@@ -2452,7 +2473,9 @@ fn explicitly_bound_scratch_keeps_its_claim_without_allocating_a_default_claim()
         claim_uid: "bound-uid".into(),
         capacity_gib: workspace.template.storage_policy.temporary_storage_gib,
     });
-    let resources = builder().build(&workspace).unwrap();
+    let mut builder = builder();
+    builder.scratch_storage_class_name = None;
+    let resources = builder.build(&workspace).unwrap();
     assert!(resources.scratch_claim.is_none());
     let pod = resources.stateful_set.spec.unwrap().template.spec.unwrap();
     let scratch = pod
@@ -2470,6 +2493,8 @@ fn explicitly_bound_scratch_keeps_its_claim_without_allocating_a_default_claim()
 
 #[test]
 fn zero_extra_storage_uses_one_dynamic_home_claim_across_restarts() {
+    let mut builder = builder();
+    builder.scratch_storage_class_name = None;
     for buildkit in [false, true] {
         let mut ws = workspace(WorkspaceState::Provisioning);
         ws.template.resources.disk_gib = 30;
@@ -2483,7 +2508,7 @@ fn zero_extra_storage_uses_one_dynamic_home_claim_across_restarts() {
         ] {
             ws.state = state;
             ws.generation += 1;
-            let desired = builder().build(&ws).unwrap();
+            let desired = builder.build(&ws).unwrap();
             assert!(desired.scratch_claim.is_none());
             let set = desired.stateful_set.spec.unwrap();
             let claims = set.volume_claim_templates.unwrap();

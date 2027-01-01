@@ -16,8 +16,8 @@ secrets:
 
 workspace:
   storageClassName: managed-delete
-  # Topology-aware local CSI class used by the single Pod-owned temporary-storage claim.
-  scratchStorageClassName: local-nvme-scratch
+  # Uncomment only for workspaces with a separate temporary PVC.
+  # scratchStorageClassName: local-nvme-scratch
   # Reserve nodes for explicit selection by listing their kubernetes.io/hostname labels.
   manualOnlyNodes: []
   # For heterogeneous GPU nodes, replace {} with the hostname map in the chart README.

@@ -155,7 +155,7 @@ impl KubernetesCoordinator {
         names: &WorkspaceRuntimeNames,
     ) -> Result<(), ReconcileError> {
         let desired = super::super::workload::scratch_claim(
-            &self.builder,
+            self.builder.scratch_class()?,
             names,
             &self.builder.labels(workspace.id),
             workspace,
