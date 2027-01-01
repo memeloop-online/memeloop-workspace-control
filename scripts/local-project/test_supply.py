@@ -11,9 +11,25 @@ from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 from uuid import UUID
 
+import project
 import provision
 import reclaim
 import supply
+
+
+class QuotaCommandTest(unittest.TestCase):
+    def test_mount_warning_does_not_replace_the_target_report(self):
+        warning = "Unable to get a filedescriptor from mountpoint: /var/lib/kubelet/pods/other"
+        report = "Project,BlockStatus,FileStatus,\n#0,ok,ok,10,0,0,,2,0,0,\n"
+        with patch.object(subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, report, warning)
+            self.assertEqual(project.quotas("/srv/mwc-projects"), {0: [0, 0, 0, 0, 10, 2]})
+            run.return_value = subprocess.CompletedProcess([], 1, report, warning)
+            with self.assertRaises(SystemExit):
+                project.quotas("/srv/mwc-projects")
+            run.return_value = subprocess.CompletedProcess([], 0, "invalid\n", warning)
+            with self.assertRaises(SystemExit):
+                project.quotas("/srv/mwc-projects")
 
 
 class ReclaimTest(unittest.TestCase):

@@ -21,7 +21,9 @@ def require(ok, message):
 
 def run(*args):
     result = subprocess.run(args, capture_output=True, text=True)
-    require(not result.returncode and not result.stderr, f"{args[0]} failed")
+    # quota-tools can warn about unrelated kubelet submounts even on success.
+    # quotas() parses the target report and inspect() checks the applied limits.
+    require(result.returncode == 0, f"{args[0]} failed")
     return result.stdout.strip()
 
 
