@@ -9,11 +9,11 @@ wasmtime::component::bindgen!({
 });
 
 pub use error::PluginError;
-pub(crate) use manifest::validate_plugin_content;
 pub use manifest::{
     PluginApiMiddleware, PluginApiRoute, PluginAssetDescriptor, PluginConfigurationContribution,
     PluginManifest, PluginRoutePermission, PluginUiPlacement, PluginUiSurface,
 };
+pub(crate) use manifest::{valid_plugin_id, validate_plugin_content};
 pub(crate) use runtime::RuntimePluginView;
 pub use runtime::{
     PluginApiResponse, PluginRequestContext, PluginRuntime, PluginRuntimeMetrics,

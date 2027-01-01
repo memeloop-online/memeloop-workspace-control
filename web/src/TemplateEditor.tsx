@@ -12,6 +12,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent } from "react";
 
 import type { ApiClient } from "./api";
+import { messageFromError } from "./errors";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { useI18n } from "./i18n";
 import { TemplateInjectionsDialog } from "./injections/TemplateInjectionsDialog";
@@ -224,5 +225,5 @@ function errorMessage(error: unknown, t: ReturnType<typeof useI18n>["t"]) {
     if (error.code === "invalid_node_pool_placement") return t("invalidNodePoolPlacement");
     return t("invalidTemplateNumber");
   }
-  return error instanceof Error ? error.message : t("requestFailed");
+  return messageFromError(error, t("requestFailed"));
 }

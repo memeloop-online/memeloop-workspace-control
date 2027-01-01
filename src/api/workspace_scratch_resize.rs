@@ -12,7 +12,7 @@ use uuid::Uuid;
 
 use super::{
     ApiError, AppState,
-    auth::principal,
+    auth::require_system_admin,
     idempotency::{
         IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, replay_response, unix_timestamp,
     },
@@ -50,14 +50,7 @@ pub(super) async fn update(
     Path(workspace_id): Path<Uuid>,
     Json(request): Json<UpdateWorkspaceTemporaryStorageRequest>,
 ) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    let existing = state.database.get_workspace(workspace_id).await?;
-    if !actor.may_manage_system()
-        || actor.has_template_restriction()
-        || !actor.may_access_workspace_template(existing.template_id)
-    {
-        return Err(ApiError::Forbidden);
-    }
+    let actor = require_system_admin(&state, &headers).await?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&serde_json::json!({
         "workspace_id": workspace_id,

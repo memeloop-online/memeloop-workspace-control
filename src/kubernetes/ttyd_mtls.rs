@@ -1,5 +1,7 @@
 use thiserror::Error;
 
+use crate::dns::{valid_dns_label, valid_dns_subdomain};
+
 /// Operator-provisioned mutual TLS material for the ttyd upstream.
 ///
 /// `server_tls_secret_name` is mounted only into ttyd and must provide `tls.crt`
@@ -55,40 +57,4 @@ pub enum TtydMtlsConfigError {
     InvalidSecretReference,
     #[error("ttyd mTLS Higress client Secret namespace must be a lower-case DNS label")]
     InvalidClientSecretNamespace,
-}
-
-pub(super) fn valid_dns_subdomain(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 253
-        && value.split('.').all(|part| {
-            !part.is_empty()
-                && part.len() <= 63
-                && part
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                && part
-                    .bytes()
-                    .next()
-                    .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-                && part
-                    .bytes()
-                    .last()
-                    .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
-        })
-}
-
-pub(crate) fn valid_dns_label(value: &str) -> bool {
-    value.len() <= 63
-        && !value.is_empty()
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'-'
-        })
 }

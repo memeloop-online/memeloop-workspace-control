@@ -10,10 +10,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::{
-    auth::{Permission, Role},
-    storage::MembershipPage,
-};
+use crate::{auth::Role, storage::MembershipPage};
 
 use super::{
     ApiError, AppState, ErrorEnvelope, PageQuery, finish_empty,
@@ -39,8 +36,7 @@ pub(in crate::api) async fn list_members(
     Query(query): Query<PageQuery>,
 ) -> Result<Json<MembershipPage>, ApiError> {
     let actor = principal(&state, &headers).await?;
-    if !actor.allows(Permission::ManageMembers, organization_id) || actor.has_template_restriction()
-    {
+    if !actor.may_manage_members(organization_id) {
         return Err(ApiError::Forbidden);
     }
     Ok(Json(
@@ -64,8 +60,7 @@ pub(in crate::api) async fn upsert_membership(
     Json(request): Json<MembershipRequest>,
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
-    if !actor.allows(Permission::ManageMembers, organization_id) || actor.has_template_restriction()
-    {
+    if !actor.may_manage_members(organization_id) {
         return Err(ApiError::Forbidden);
     }
     if request.role == Role::SystemAdmin {
@@ -128,8 +123,7 @@ pub(in crate::api) async fn remove_membership(
     Path((organization_id, user_id)): Path<(Uuid, Uuid)>,
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
-    if !actor.allows(Permission::ManageMembers, organization_id) || actor.has_template_restriction()
-    {
+    if !actor.may_manage_members(organization_id) {
         return Err(ApiError::Forbidden);
     }
     let key = idempotency_key(&headers)?;
