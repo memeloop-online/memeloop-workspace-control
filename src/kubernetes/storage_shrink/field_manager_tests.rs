@@ -576,6 +576,141 @@ async fn stopped_project_move_requires_an_absent_default_scratch_through_cutover
 }
 
 #[tokio::test]
+async fn stopped_shared_local_source_is_pinned_and_excluded_from_csi_cleanup() {
+    let (base, _, _, _) = mock_coordinator(WorkloadPatch::RetainSources);
+    let (mut workspace, mut op) = super::stopped_home_project();
+    workspace.scratch_volume_binding = workspace.home_volume_binding.clone();
+    op.temporary.source = op.home.source.clone();
+    let target = op
+        .request
+        .move_to
+        .as_mut()
+        .unwrap()
+        .local_project
+        .as_mut()
+        .unwrap();
+    target.source_temporary_uid = Some(target.source_home_uid.clone());
+    op.request.validate(&workspace).unwrap();
+    let ns = workspace.runtime.namespace();
+    let labels = base.builder.labels(workspace.id);
+    let mut objects = BTreeMap::new();
+    for (binding, pv, uid, path, fs) in [
+        (
+            op.home.source.as_ref().unwrap(),
+            "old",
+            "old-uid",
+            "/ext4/volume",
+            "ext4",
+        ),
+        (
+            op.home.destination.as_ref().unwrap(),
+            "local-target",
+            "local-uid",
+            "/projects/a",
+            "xfs",
+        ),
+    ] {
+        let name = &binding.claim_name;
+        let size = format!("{}Gi", binding.capacity_gib);
+        objects.insert(
+            format!("/api/v1/namespaces/{ns}/persistentvolumeclaims/{name}"),
+            json!({
+                "metadata":{"name":name,"namespace":ns,"uid":binding.claim_uid,"labels":labels},
+                "spec":{"volumeName":pv,"resources":{"requests":{"storage":size}}},
+                "status":{"phase":"Bound","capacity":{"storage":size}}
+            }),
+        );
+        objects.insert(
+            format!("/api/v1/persistentvolumes/{pv}"),
+            json!({
+                "metadata":{"name":pv,"uid":uid},"status":{"phase":"Bound"},
+                "spec":{"local":{"path":path,"fsType":fs},"persistentVolumeReclaimPolicy":"Retain",
+                    "capacity":{"storage":size},
+                    "claimRef":{"namespace":ns,"name":name,"uid":binding.claim_uid},
+                    "nodeAffinity":{"required":{"nodeSelectorTerms":[{"matchExpressions":[
+                        {"key":"kubernetes.io/hostname","operator":"In","values":["east"]}
+                    ]}]}}
+                }
+            }),
+        );
+    }
+    objects.insert(
+        format!("/api/v1/namespaces/{ns}/pods"),
+        json!({"items":[],"metadata":{}}),
+    );
+    let objects = std::sync::Arc::new(std::sync::Mutex::new(objects));
+    let service = service_fn({
+        let objects = objects.clone();
+        move |request: Request<kube::client::Body>| {
+            assert_eq!(request.method(), "GET");
+            let body = objects.lock().unwrap()[request.uri().path()].to_string();
+            async move { Ok::<_, Infallible>(Response::new(Body::from(body))) }
+        }
+    });
+    let coordinator =
+        KubernetesCoordinator::new(kube::Client::new(service, "default"), base.builder);
+    let mut online = op.clone();
+    online.resume = true;
+    assert!(
+        coordinator
+            .discover_shrink_sources(&workspace, &mut online)
+            .await
+            .is_err()
+    );
+    coordinator
+        .discover_shrink_sources(&workspace, &mut op)
+        .await
+        .unwrap();
+    assert!(op.home.source_volume.is_none() && op.temporary.source_volume.is_none());
+    assert_eq!(
+        coordinator
+            .storage_move_source_node(&workspace, &op)
+            .await
+            .unwrap(),
+        "east"
+    );
+    coordinator
+        .adopt_project_target(&workspace, &mut op)
+        .await
+        .unwrap();
+    let key = "/api/v1/persistentvolumes/old";
+    let original = objects.lock().unwrap()[key].clone();
+    for (pointer, value) in [
+        ("/metadata/uid", "replacement"),
+        ("/spec/persistentVolumeReclaimPolicy", "Delete"),
+        ("/spec/claimRef/uid", "unrelated"),
+        ("/spec/local/path", "/other"),
+        ("/spec/local/fsType", "xfs"),
+        (
+            "/spec/nodeAffinity/required/nodeSelectorTerms/0/matchExpressions/0/values/0",
+            "west",
+        ),
+    ] {
+        let mut changed = original.clone();
+        *changed.pointer_mut(pointer).unwrap() = json!(value);
+        objects.lock().unwrap().insert(key.into(), changed);
+        assert!(
+            coordinator
+                .storage_move_source_node(&workspace, &op)
+                .await
+                .is_err(),
+            "{pointer}"
+        );
+    }
+    objects.lock().unwrap().clear();
+    coordinator
+        .capture_shrink_cleanup_identities(&workspace, &mut op)
+        .await
+        .unwrap();
+    assert!(
+        coordinator
+            .delete_workspace_shrink_storage(&workspace, &[op])
+            .await
+            .unwrap()
+    );
+}
+
+#[tokio::test]
 async fn project_move_discovers_one_dynamic_claim_or_two_independent_sources() {
     use crate::storage::{LocalProjectTarget, StorageMoveRequest};
     use uuid::Uuid;

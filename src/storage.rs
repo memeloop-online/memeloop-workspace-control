@@ -103,7 +103,7 @@ pub use workspace_injection_refs::WorkspaceInjectionRefs;
 pub use workspace_placement_update::WorkspacePlacementUpdate;
 pub use workspace_storage_shrink::StorageVolumeIdentity;
 pub(crate) use workspace_storage_shrink::{
-    BlockTransfer, ShrinkWorkspaceUpdate, StorageMaintenanceAccess,
+    BlockTransfer, LocalProjectSource, ShrinkWorkspaceUpdate, StorageMaintenanceAccess,
 };
 pub use workspace_storage_shrink::{
     LocalProjectTarget, StorageMoveRequest, StorageShrinkOperation, StorageShrinkPhase,

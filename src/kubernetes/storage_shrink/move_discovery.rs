@@ -7,6 +7,7 @@ use uuid::Uuid;
 use super::{
     Api, KubernetesCoordinator, MoveError, OPERATION_LABEL, PersistentVolume,
     StorageShrinkOperation, StorageVolumeIdentity, Workspace, WorkspaceHomeVolumeBinding,
+    local_project,
     move_manifests::{Side, selected_volumes, side_binding},
     safe_error, validate_pv_identity,
 };
@@ -22,6 +23,15 @@ impl KubernetesCoordinator {
             && operation.request.missing_temporary_source()
         {
             self.require_absent_scratch(workspace).await?;
+        }
+        if let Some(source) = &operation.local_source {
+            let binding = side_binding(Side::Export, &operation.home)?;
+            let claim = self.observe_shrink_claim(workspace, binding, true).await?;
+            let pv = self.bound_volume(&claim).await?;
+            if local_project::source_identity(binding, &claim, &pv)? != *source {
+                return Err("local project source PV identity changed".into());
+            }
+            return Ok(source.node.clone());
         }
         let mut source_node = None;
         for (_, volume) in selected_volumes(operation) {
@@ -149,6 +159,10 @@ pub(super) fn move_target_node(operation: &StorageShrinkOperation) -> Result<&st
 }
 
 pub(in crate::kubernetes::client) fn topolvm_node(pv: &PersistentVolume) -> Option<String> {
+    pinned_node(pv, "topology.topolvm.io/node")
+}
+
+pub(super) fn pinned_node(pv: &PersistentVolume, key: &str) -> Option<String> {
     let terms = &pv
         .spec
         .as_ref()?
@@ -163,7 +177,7 @@ pub(in crate::kubernetes::client) fn topolvm_node(pv: &PersistentVolume) -> Opti
             .match_expressions
             .iter()
             .flatten()
-            .find(|item| item.key == "topology.topolvm.io/node" && item.operator == "In")?;
+            .find(|item| item.key == key && item.operator == "In")?;
         let [selected] = topology.values.as_deref()? else {
             return None;
         };

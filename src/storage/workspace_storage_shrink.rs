@@ -329,6 +329,18 @@ pub struct StorageVolumeIdentity {
     pub longhorn_volume_uid: Option<String>,
 }
 
+// A retained local PV has no CSI handle and must never enter CSI cleanup.
+// The matching PVC identity is already pinned by both source bindings.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct LocalProjectSource {
+    pub pv_name: String,
+    pub pv_uid: String,
+    pub path: String,
+    pub node: String,
+    pub fs_type: Option<String>,
+    pub storage_class: Option<String>,
+}
+
 // Only the Secret reference is durable. Never store its data in the public API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct BlockTransfer {
@@ -393,6 +405,9 @@ pub struct StorageShrinkOperation {
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     recovery_paused: bool,
+    #[schema(ignore)]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) local_source: Option<LocalProjectSource>,
     /// Inclusive numeric ID ceiling actually tested on both project subpaths.
     #[schema(ignore)]
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1141,6 +1156,17 @@ impl StorageShrinkOperation {
         previous: &Self,
         update: ShrinkWorkspaceUpdate,
     ) -> Result<(), StorageError> {
+        if previous.local_source.is_some() && previous.local_source != self.local_source
+            || self.local_source.is_some()
+                && (self.resume
+                    || !self.request.shared_source()
+                    || !self.sources_retained
+                    || self.reclaimable
+                    || self.home.source_volume.is_some()
+                    || self.temporary.source_volume.is_some())
+        {
+            return Err(StorageError::WorkspaceStorageShrinkConflict);
+        }
         if self.project_idmap_max != previous.project_idmap_max
             && !(previous.project_idmap_max.is_none()
                 && self.request.local_project().is_some()
@@ -1495,6 +1521,7 @@ impl StorageShrinkOperation {
         self.move_placement = None;
         self.move_node_selector.clear();
         self.move_source_node_ip = None;
+        self.local_source = None;
         self.block_transfer = None;
         self.move_seeds.clear();
         self.move_seed_complete = false;
@@ -1543,6 +1570,7 @@ impl StorageShrinkOperation {
             paused: None,
             recovery_only: None,
             recovery_paused: false,
+            local_source: None,
             project_idmap_max: None,
             move_cutover_deadline: None,
             scratch_layout_token: None,
@@ -1799,6 +1827,25 @@ impl StorageShrinkOperation {
         {
             return Err(invalid());
         }
+        if let Some(local) = &self.local_source {
+            let same_node = self
+                .request
+                .move_to
+                .as_ref()
+                .is_some_and(|m| m.node_name == local.node);
+            let source = std::path::Path::new(&local.path);
+            let destination = std::path::Path::new(&target.path);
+            if !shared
+                || self.resume
+                || self.home.source_volume.is_some()
+                || local.pv_uid.is_empty()
+                || local.pv_uid == target.pv_uid
+                || local.pv_name == target.pv_name
+                || same_node && (source.starts_with(destination) || destination.starts_with(source))
+            {
+                return Err(invalid());
+            }
+        }
         for (volume, uid) in [
             (&self.home, Some(&target.source_home_uid)),
             (&self.temporary, target.source_temporary_uid.as_ref()),
@@ -1813,12 +1860,18 @@ impl StorageShrinkOperation {
                 continue;
             };
             let source = volume.source.as_ref().ok_or_else(invalid)?;
-            let pv = volume.source_volume.as_ref().ok_or_else(invalid)?;
             if !source.is_valid()
                 || source.claim_uid != *uid
                 || source.namespace != binding.namespace
                 || source.claim_name == binding.claim_name
-                || pv.csi_driver != "topolvm.io"
+            {
+                return Err(invalid());
+            }
+            if self.local_source.is_some() {
+                continue;
+            }
+            let pv = volume.source_volume.as_ref().ok_or_else(invalid)?;
+            if pv.csi_driver != "topolvm.io"
                 || pv.pv_uid.is_empty()
                 || pv.csi_volume_handle.is_empty()
                 || pv.pv_uid == target.pv_uid
