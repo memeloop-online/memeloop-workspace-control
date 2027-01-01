@@ -72,8 +72,10 @@ def capacity_gib(size):
     return {"storage": f"{size}{suffix}"}
 
 
-def static_names(workspace):
-    return f"mwc-project-{workspace}", f"mwc-project-pv-{workspace}"
+def static_names(workspace, filesystem_uuid=None):
+    # Keep each DNS label within 63 characters without truncating either UUID.
+    suffix = f".{filesystem_uuid.hex}" if filesystem_uuid else ""
+    return f"mwc-project-{workspace}{suffix}", f"mwc-project-pv-{workspace}{suffix}"
 
 
 def volume_manifest(node, name, storage_class, capacity, claim_ref, path, fs_type):
@@ -151,6 +153,8 @@ def main():
     parser.add_argument("--namespace", required=True)
     parser.add_argument("--mount", type=Path, required=True)
     parser.add_argument("--filesystem-uuid", type=UUID, required=True)
+    parser.add_argument("--filesystem-suffix", action="store_true",
+                        help="append .<filesystem UUID hex> to both static names")
     parser.add_argument("--range", nargs=2, type=int, required=True)
     parser.add_argument("--workspace", type=UUID, required=True)
     parser.add_argument("--gib", type=int, required=True)
@@ -164,6 +168,8 @@ def main():
     a = parser.parse_args()
     binding = (a.existing_claim, a.claim_uid, a.storage_class)
     existing = any(value is not None for value in binding)
+    if existing and a.filesystem_suffix:
+        parser.error("--filesystem-suffix is only for static provisioning")
     if existing and not all(binding):
         parser.error("--existing-claim, --claim-uid and --storage-class must be supplied together")
     with ThreadPoolExecutor(max_workers=6) as reads:
@@ -176,7 +182,7 @@ def provision(a, reads):
     if existing:
         claim, volume = a.existing_claim, f"pvc-{a.claim_uid}"
     else:
-        claim, volume = static_names(a.workspace)
+        claim, volume = static_names(a.workspace, a.filesystem_uuid if a.filesystem_suffix else None)
     ns = ["--namespace", a.namespace]
 
     def submit_pair():

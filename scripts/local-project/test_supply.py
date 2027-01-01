@@ -33,19 +33,46 @@ class QuotaCommandTest(unittest.TestCase):
 
 
 class ReclaimTest(unittest.TestCase):
+    def test_static_names_preserve_both_uuids(self):
+        workspace = UUID(int=1)
+        default = (f"mwc-project-{workspace}", f"mwc-project-pv-{workspace}")
+        self.assertEqual(provision.static_names(workspace), default)
+        for fs in (UUID(int=2), UUID(int=3)):
+            names = provision.static_names(workspace, fs)
+            self.assertEqual(names, tuple(f"{name}.{fs.hex}" for name in default))
+            for name in names:
+                self.assertLessEqual(len(name), 253)
+                for label in name.split("."):
+                    self.assertLessEqual(len(label), 63)
+
+    def test_retry_cannot_change_static_suffix_after_pv_deletion(self):
+        args = SimpleNamespace(static=True, claim_uid=UUID(int=1), pv_uid=UUID(int=2),
+                               filesystem_uuid=UUID(int=3), filesystem_suffix=True)
+        entry = {"claimUID": str(args.claim_uid), "namespaceUID": "ns", "limits": [1048576, 10000],
+                 "reclaimPV": str(args.pv_uid), "reclaimStatic": True}
+        with self.assertRaisesRegex(SystemExit, "different reclamation filesystem suffix"):
+            reclaim.reclaim(args, None, entry, "ns", None)
+        entry["reclaimFilesystemSuffix"] = args.filesystem_uuid.hex
+        args.filesystem_suffix = False
+        with self.assertRaisesRegex(SystemExit, "different reclamation filesystem suffix"):
+            reclaim.reclaim(args, None, entry, "ns", None)
+
     def test_static_requires_original_classless_binding(self):
         for fs in ("ext4", "xfs"):
-            with self.subTest(fs=fs):
-                self.check_static_binding(fs)
+            for suffixed in (False, True):
+                with self.subTest(fs=fs, suffixed=suffixed):
+                    self.check_static_binding(fs, suffixed)
 
-    def check_static_binding(self, fs):
+    def check_static_binding(self, fs, suffixed):
         workspace = UUID("4975e189-4555-4732-b765-8c57324a9a8b")
         args = SimpleNamespace(workspace=workspace, static=True, storage_class="", node="worker", fs_type=fs,
+                               filesystem_suffix=suffixed, filesystem_uuid=UUID(int=10),
                                namespace="mwc", claim_uid=UUID(int=1), pv_uid=UUID(int=2))
         volume = Path("/srv/projects/.mwc-projects") / str(workspace) / "volume"
-        ref = {"name": f"mwc-project-{workspace}", "namespace": "mwc", "uid": str(args.claim_uid)}
+        suffix = f".{args.filesystem_uuid.hex}" if suffixed else ""
+        ref = {"name": f"mwc-project-{workspace}{suffix}", "namespace": "mwc", "uid": str(args.claim_uid)}
         pv = reclaim.provision.volume_manifest(
-            "worker", f"mwc-project-pv-{workspace}", "", {"storage": "1Gi"}, ref, str(volume), fs)
+            "worker", f"mwc-project-pv-{workspace}{suffix}", "", {"storage": "1Gi"}, ref, str(volume), fs)
         pv["metadata"]["uid"] = str(args.pv_uid)
         pv["status"] = {"phase": "Released"}
         del pv["spec"]["storageClassName"]  # Kubernetes can omit the empty class.
@@ -55,6 +82,7 @@ class ReclaimTest(unittest.TestCase):
         with patch.object(reclaim.provision, "kube", lambda verb, kind, *rest: objects[kind]):
             self.assertEqual(reclaim.check_cluster(args, entry, volume), pv["metadata"])
             for obj, key, value in ((ref, "name", "workspace-data-w-b7658c57324a9a8b-0"),
+                                    (ref, "name", f"mwc-project-{workspace}.{UUID(int=11).hex}"),
                                     (pv["spec"]["local"], "fsType", "ext4" if fs == "xfs" else "xfs"),
                                     (ref, "namespace", "other"), (ref, "uid", str(UUID(int=3))),
                                     (pv["spec"], "storageClassName", "mwc-local-project")):
