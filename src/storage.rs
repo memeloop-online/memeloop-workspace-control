@@ -50,6 +50,7 @@ mod workspace_observation_jobs;
 mod workspace_placement_update;
 mod workspace_scratch_resize;
 mod workspace_settings;
+mod workspace_stopped_update;
 pub(crate) mod workspace_storage_growth;
 pub(crate) use workspace_settings::LIVE_MEMORY_INCREASE;
 pub use workspace_settings::WorkspaceSettingsUpdate;
