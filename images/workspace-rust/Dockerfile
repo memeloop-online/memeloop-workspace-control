@@ -1,5 +1,7 @@
-# linux/amd64 child of the attested Workspace Contract v1 base published from d0a6083.
-FROM ghcr.io/memeloop-online/memeloop-workspace-control-workspace@sha256:93360d7ff4ab3d1c46e87eb156f3ba5c6367b0b5c816491a3f1d00e72aafd379 AS workspace-base
+# Standalone builds use the attested base from main candidate ab0f887. Image
+# CI overrides it with the base built from the same checkout as this image.
+ARG WORKSPACE_BASE_IMAGE=ghcr.io/memeloop-online/memeloop-workspace-control-workspace@sha256:536d04b4472db07142ad412b7ca5cc349103800660248694d36d99c5e6137eb4
+FROM ${WORKSPACE_BASE_IMAGE} AS workspace-base
 
 FROM workspace-base AS toolchain
 RUN apt-get update \
