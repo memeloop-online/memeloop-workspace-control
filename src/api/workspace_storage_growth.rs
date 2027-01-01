@@ -17,15 +17,20 @@ use super::{
         IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, replay_response,
         unix_timestamp,
     },
+    workspace_storage_shrink::authorize,
 };
 use crate::{
     kubernetes::storage_growth::{GrowthError, GrowthVolume, select_claim},
     storage::{
-        IdempotencyDecision, StorageError,
+        IdempotencyDecision, Principal, StorageError,
         workspace_storage_growth::{StorageGrowth, StorageGrowthStatus},
     },
-    workspaces::{MAX_VOLUME_GIB, WorkspaceState},
+    workspaces::{MAX_VOLUME_GIB, Workspace, WorkspaceState},
 };
+
+fn may_manage_all_volumes(actor: &Principal) -> bool {
+    actor.may_manage_system() && !actor.has_template_restriction()
+}
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -55,8 +60,12 @@ pub(super) async fn create(
     Json(request): Json<StorageGrowthRequest>,
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
+    let workspace = state.database.get_workspace(id).await?;
+    if !may_manage_all_volumes(&actor) {
+        if !matches!(request.volume, GrowthVolume::Home) {
+            return Err(ApiError::Forbidden);
+        }
+        authorize(&actor, &workspace, true)?;
     }
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&(id, &request))?;
@@ -78,7 +87,7 @@ pub(super) async fn create(
         IdempotencyDecision::InProgress => return Err(ApiError::IdempotencyInProgress),
         IdempotencyDecision::Reserved => {}
     }
-    let result = enqueue(&state, id, actor.user_id, &request, now).await;
+    let result = enqueue(&state, &workspace, actor.user_id, &request, now).await;
     let status = match result {
         Ok(status) => status,
         Err(error) => {
@@ -106,18 +115,17 @@ pub(super) async fn create(
 
 async fn enqueue(
     state: &AppState,
-    id: Uuid,
+    workspace: &Workspace,
     actor: Uuid,
     request: &StorageGrowthRequest,
     now: i64,
 ) -> Result<StorageGrowthStatus, ApiError> {
-    let workspace = state.database.get_workspace(id).await?;
     if workspace.state != WorkspaceState::Ready
         || workspace.generation != request.expected_generation
     {
         return Err(StorageError::WorkspaceStorageGrowthConflict.into());
     }
-    let previous_gib = request.volume.capacity(&workspace);
+    let previous_gib = request.volume.capacity(workspace);
     if request.capacity_gib <= previous_gib || request.capacity_gib > MAX_VOLUME_GIB {
         return Err(StorageError::InvalidWorkspaceStorageGrowth.into());
     }
@@ -128,7 +136,7 @@ async fn enqueue(
     let claim = select_claim(
         client,
         &state.config.installation_id,
-        &workspace,
+        workspace,
         request.volume,
         request.capacity_gib,
     )
@@ -150,7 +158,13 @@ async fn enqueue(
     };
     Ok(state
         .database
-        .enqueue_storage_growth(id, request.expected_generation, actor, growth, now)
+        .enqueue_storage_growth(
+            workspace.id,
+            request.expected_generation,
+            actor,
+            growth,
+            now,
+        )
         .await?)
 }
 
@@ -166,9 +180,13 @@ pub(super) async fn get(
     Path(id): Path<Uuid>,
 ) -> Result<Json<Option<StorageGrowthStatus>>, ApiError> {
     let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
+    let workspace = state.database.get_workspace(id).await?;
+    let all_volumes = may_manage_all_volumes(&actor);
+    if !all_volumes {
+        authorize(&actor, &workspace, false)?;
     }
-    state.database.get_workspace(id).await?;
-    Ok(Json(state.database.latest_storage_growth(id).await?))
+    let latest = state.database.latest_storage_growth(id).await?;
+    Ok(Json(latest.filter(|job| {
+        all_volumes || matches!(job.volume, GrowthVolume::Home)
+    })))
 }

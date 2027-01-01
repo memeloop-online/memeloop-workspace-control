@@ -1,17 +1,17 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import type { WorkspaceDiagnostic, WorkspaceResponse, WorkspaceRuntimeView } from "./types.ts";
-import { diagnosticActionTarget, diagnosticFactKey, diagnosticTargetLabelKey, primaryDiagnostic, processInspectionAllowed, sshTimeoutRescue, workspacesWithDiagnostics } from "./workspaceDiagnostics.ts";
+import type { WorkspaceDiagnostic, WorkspaceResponse, WorkspaceRuntimeView } from "../types.ts";
+import { canAdjustHomeForFindings, diagnosticFactKey, processInspectionAllowed, sshTimeoutRescue, workspacesWithDiagnostics } from "./findings.ts";
 
-test("the primary diagnostic is the first entry in backend order", () => {
+test("another alert does not hide the storage action; inode exhaustion is distinct", () => {
   const diagnostics: WorkspaceDiagnostic[] = [
     { code: "memory_high", action: "inspect_processes", percent: 96 },
     { code: "home_full", action: "review_storage", percent: 91 },
   ];
-  assert.deepEqual(primaryDiagnostic(diagnostics), diagnostics[0]);
-  assert.equal(primaryDiagnostic([]), null);
-  assert.equal(primaryDiagnostic(undefined), null);
+  assert.equal(canAdjustHomeForFindings(diagnostics), true);
+  assert.equal(canAdjustHomeForFindings([diagnostics[0]]), false);
+  assert.equal(canAdjustHomeForFindings([{ code: "home_inodes_exhausted", action: "review_storage" }]), false);
 });
 
 test("every diagnostic code and action maps to a message key", () => {
@@ -33,11 +33,11 @@ test("only workspaces with at least one diagnostic are flagged", () => {
   ] as WorkspaceResponse[];
   const runtime: Record<string, WorkspaceRuntimeView> = {
     a: { diagnostics: [{ code: "ssh_timeout", action: "retry" }] },
-    b: { diagnostics: [] },
+    b: { diagnostics: [], ssh_endpoint_health: "unavailable" },
     c: {},
     d: { diagnostics: [{ code: "temporary_inodes_exhausted", action: "review_storage" }] },
   } as Record<string, WorkspaceRuntimeView>;
-  assert.deepEqual(workspacesWithDiagnostics(items, runtime).map((item) => item.workspace.id), ["a", "d"]);
+  assert.deepEqual(workspacesWithDiagnostics(items, runtime).map((item) => item.workspace.id), ["a", "b", "d"]);
   assert.deepEqual(workspacesWithDiagnostics(items, {}), []);
 });
 
@@ -48,22 +48,6 @@ test("process inspection requires backend support, connect permission, and unres
   assert.equal(processInspectionAllowed(undefined, true, false), false);
   assert.equal(processInspectionAllowed({ process_inspection_supported: true }, false, false), false);
   assert.equal(processInspectionAllowed({ process_inspection_supported: true }, true, true), false);
-});
-
-test("memory diagnostics fall back to resource settings when process inspection is unavailable", () => {
-  const memory: WorkspaceDiagnostic = { code: "memory_high", action: "inspect_processes", percent: 96 };
-  assert.equal(diagnosticActionTarget(memory, true), "inspect_processes");
-  assert.equal(diagnosticActionTarget(memory, false), "resource_settings");
-  assert.equal(diagnosticActionTarget({ code: "home_full", action: "review_storage", percent: 91 }, true), "resource_settings");
-  assert.equal(diagnosticActionTarget({ code: "container_restarting", action: "view_events" }, true), "view_events");
-  assert.equal(diagnosticActionTarget({ code: "ssh_timeout", action: "retry" }, true), "refresh");
-});
-
-test("every action target maps to a message key", () => {
-  assert.equal(diagnosticTargetLabelKey("inspect_processes"), "diagnosticActionInspectProcesses");
-  assert.equal(diagnosticTargetLabelKey("resource_settings"), "diagnosticActionReviewStorage");
-  assert.equal(diagnosticTargetLabelKey("view_events"), "diagnosticActionViewEvents");
-  assert.equal(diagnosticTargetLabelKey("refresh"), "retryRuntime");
 });
 
 test("ssh timeout rescue explains sampling failure or a view-only snapshot", () => {

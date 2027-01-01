@@ -4,8 +4,8 @@ import type { ApiClient } from "../api";
 import type { IoWaitPercent, WorkspaceProcess, WorkspaceRuntime, WorkspaceRuntimeView } from "../types";
 import { useI18n } from "../i18n";
 import { formatBytes } from "../shared";
-import { diagnosticActionTarget, diagnosticTargetLabelKey, diagnosticFactKey, primaryDiagnostic, sshTimeoutRescue } from "../workspaceDiagnostics";
-import { useWorkspaceStyles } from "./workspaceStyles";
+import { canAdjustHomeForFindings, diagnosticFactKey, sshTimeoutRescue } from "./findings";
+import { useWorkspaceStyles } from "../workspaces/workspaceStyles";
 import { DiagnosticHandoff } from "./DiagnosticHandoff";
 
 interface Props {
@@ -14,19 +14,32 @@ interface Props {
   runtime?: WorkspaceRuntimeView;
   inspect: boolean;
   refresh: () => Promise<void>;
-  events: () => void;
-  settings?: () => void;
+  panelId: string;
   /** Restarts the workspace through the card's usual confirmation flow. */
   restart?: () => void;
-  open: boolean;
-  setOpen: (open: boolean) => void;
+}
+
+export function WorkspaceAlert({ runtime, adjustStorage }: { runtime?: WorkspaceRuntimeView; adjustStorage?: () => void }) {
+  const { t } = useI18n();
+  const findings = runtime?.diagnostics ?? [];
+  const sshTimeout = runtime?.ssh_endpoint_health === "unavailable";
+  if (!findings.length && !sshTimeout) return null;
+  const facts = findings.map(f => t(diagnosticFactKey(f.code), {
+    percent: f.percent == null ? "—" : Math.round(f.percent),
+  }));
+  if (sshTimeout && !findings.some(f => f.code === "ssh_timeout")) facts.push(t("workspaceSshNotResponding"));
+  return <MessageBar intent="warning">
+    <MessageBarBody>{facts.join(" · ")}</MessageBarBody>
+    {adjustStorage && canAdjustHomeForFindings(findings) &&
+      <Button onClick={adjustStorage}>{t("diagnosticAdjustStorage")}</Button>}
+  </MessageBar>;
 }
 
 export function WorkspaceDiagnostics(props: Props) {
   // Inspection changes invalidate process samples and tokens, not the user's handoff.
   return <>
     <RuntimeDiagnostics key={String(props.inspect)} {...props} />
-    {props.open && <DiagnosticHandoff id={props.id} runtime={props.runtime} />}
+    <DiagnosticHandoff id={props.id} runtime={props.runtime} />
   </>;
 }
 
@@ -34,7 +47,7 @@ function waitPercentages({ avg10, avg60, avg300 }: IoWaitPercent) {
   return [avg10, avg60, avg300].map(value => `${value}%`).join(" / ");
 }
 
-function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settings, restart, open, setOpen }: Props) {
+function RuntimeDiagnostics({ api, id, panelId, runtime, inspect, refresh, restart }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const [busy, setBusy] = useState(false);
@@ -51,17 +64,9 @@ function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settin
   const [confirming, setConfirming] = useState<WorkspaceProcess>();
   const [notice, setNotice] = useState("");
   const terminating = useRef(false);
-  const findings = runtime?.diagnostics ?? [];
-  const primary = primaryDiagnostic(findings);
-  const sshTimeout = !runtime?.diagnostics && runtime?.ssh_endpoint_health === "unavailable";
-  // The banner keeps the historical definition; the rescue only needs the
-  // probe result, so coexisting diagnostics cannot make it unreachable.
   const rescueTimeout = runtime?.ssh_endpoint_health === "unavailable";
-  const suggested = primary ? diagnosticActionTarget(primary, inspect) : "refresh";
-  const target = suggested === "resource_settings" && !settings ? "refresh" : suggested;
 
   async function sample(noticeAfter = "") {
-    setOpen(true);
     setConfirming(undefined);
     setBusy(true);
     setError("");
@@ -123,8 +128,7 @@ function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settin
     }
   }
 
-  const run = { inspect_processes: sample, resource_settings: settings ?? recheck, view_events: events, refresh: recheck }[target];
-  const retrySample = inspect && open && !!error;
+  const retrySample = inspect && !!error;
   const hasProcessActions = snapshot?.rows.some(row => !!row.termination_token) ?? false;
   // Retain the previous table after errors, but not its recovery advice.
   const rows = inspect && !error && !busy ? snapshot?.rows.length ?? 0 : 0;
@@ -138,30 +142,11 @@ function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settin
     : reason === "fallback_sample" ? "diagnosticProcessFallback"
     : rescue === "view_only" ? "diagnosticSshTimeoutViewOnly" : null;
   const offerRestart = !!restart && (rescue !== null || reason === "signal_denied");
-  return <>
-    {(primary || sshTimeout) && <MessageBar intent="warning">
-      <MessageBarBody>
-        {sshTimeout ? t("workspaceSshNotResponding") : findings.map(f =>
-          t(diagnosticFactKey(f.code), { percent: f.percent == null ? "—" : Math.round(f.percent) })
-        ).join(" · ")}
-      </MessageBarBody>
-      {!(retrySample && run === sample) && <Button size="small" disabled={busy} onClick={() => void run()}>
-        {t(diagnosticTargetLabelKey(target))}
-      </Button>}
-    </MessageBar>}
+  return <section id={panelId} className={styles.statusPanel} aria-label={t("diagnostics")} aria-live="polite">
     <div className={styles.toolbarGroup}>
-      <Button size="small" appearance="subtle" aria-expanded={open} onClick={() => {
-        setOpen(!open);
-        setConfirming(undefined);
-        if (!open && !busy) void recheck();
-      }}>{t("diagnostics")}</Button>
-      {open && <>
-        {(!primary && !sshTimeout || run !== recheck) && <Button size="small" disabled={busy} onClick={() => void recheck()}>{t("retryRuntime")}</Button>}
-        {inspect && !error && run !== sample && <Button size="small" disabled={busy} onClick={() => void sample()}>{t("diagnosticActionInspectProcesses")}</Button>}
-        <Button size="small" onClick={() => { setConfirming(undefined); events(); }}>{t("diagnosticActionViewEvents")}</Button>
-      </>}
+      {inspect && !error && <Button disabled={busy} onClick={() => void sample()}>{t("diagnosticActionInspectProcesses")}</Button>}
+      <Button disabled={busy} onClick={() => void recheck()}>{t("retryRuntime")}</Button>
     </div>
-    {open && <section className={styles.statusPanel} aria-label={t("diagnostics")} aria-live="polite">
       {busy ? <Spinner size="tiny" label={t("loading")} /> : <Text>
         {t(runtime?.ssh_endpoint_health === "available" ? "sshProbeAvailable" :
           runtime?.ssh_endpoint_health === "unavailable" ? "diagnosticSshTimeout" : "sshProbeUnknown")}
@@ -195,6 +180,5 @@ function RuntimeDiagnostics({ api, id, runtime, inspect, refresh, events, settin
         {advice && <Text>{t(advice)}</Text>}
         {offerRestart && <Button size="small" appearance="primary" disabled={busy} onClick={restart}>{t("restart")}</Button>}
       </div>}
-    </section>}
-  </>;
+  </section>;
 }

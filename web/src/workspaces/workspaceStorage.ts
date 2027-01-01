@@ -1,5 +1,5 @@
 import { parseGiBTarget } from "../shared/volumeSize.ts";
-import type { WorkspaceHomeVolumeBinding, WorkspaceStorageTelemetry } from "../types";
+import type { StorageShrinkOperation, WorkspaceHomeVolumeBinding, WorkspaceStorageTelemetry } from "../types";
 
 /** Match the card's capacity source without using a measurement as a resize target. */
 export function storageCapacityReading(
@@ -8,10 +8,20 @@ export function storageCapacityReading(
 ) {
   const observed = telemetry?.coverage === "exact" || telemetry?.coverage === "stale" ? telemetry.capacity_bytes : null;
   const bytes = observed ?? telemetry?.configured_bytes;
-  if (bytes == null || (observed == null && bytes === requestedGiB * 1024 ** 3)) return null;
+  const requestedBytes = requestedGiB * 1024 ** 3;
+  // An exact reading that repeats the request adds no information. Stale readings
+  // retain their provenance even when the capacity has not changed.
+  if (bytes == null || (bytes === requestedBytes && telemetry?.coverage !== "stale")) return null;
   const label = observed == null ? "configuredCapacity"
     : telemetry?.coverage === "stale" ? "workspaceStorageLastCapacity" : "workspaceStorageCapacity";
   return { label, bytes } as const;
+}
+
+/** Completed volume targets duplicate the current capacity; recovery details stay visible. */
+export function showStorageOperationVolumeDetails(
+  operation: Pick<StorageShrinkOperation, "phase"> | null,
+): boolean {
+  return operation !== null && operation.phase !== "completed" && operation.phase !== "reclaimed";
 }
 
 /** Dynamic single-volume workspaces have no explicit claim bindings. */

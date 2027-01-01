@@ -6,6 +6,8 @@ import {
   formatMoveElapsed,
   moveProgressSegments,
   workspaceMovePhaseLabelKey,
+  workspaceMoveStatusLabelKey,
+  workspaceMoveVisible,
 } from "./moveProgressPresentation.ts";
 
 const size = (bytes: number) => `${bytes} B`;
@@ -46,6 +48,33 @@ test("a queued seed transfer shows the live delta stage labels", () => {
   }
   const seeding: WorkspaceStorageMoveStatus = { phase: "queued", target_node: "worker-2", progress: null };
   assert.equal(workspaceMovePhaseLabelKey(seeding), "workspaceMovePreparing");
+});
+
+test("only a reclaimed migration leaves the current-status display", () => {
+  for (const phase of ["completed", "failed", "reclaiming"] as const) {
+    assert.equal(workspaceMoveVisible({ ...move("verifying"), phase }), true);
+  }
+  assert.equal(workspaceMoveVisible({ ...move("verifying"), phase: "reclaimed" }), false);
+});
+
+test("migration labels retain the source or destination copy context", () => {
+  for (const [phase, key] of [
+    ["resuming", "workspaceMoveResuming"],
+    ["rolling_back", "workspaceMoveRollingBack"],
+    ["completed", "workspaceMoveCompleted"],
+    ["failed", "workspaceMoveFailed"],
+    ["reclaiming", "workspaceMoveReclaiming"],
+  ] as const) {
+    assert.equal(workspaceMovePhaseLabelKey({ ...move("verifying"), phase }), key);
+  }
+});
+
+test("paused migrations and rollbacks keep their manual-recovery labels", () => {
+  assert.equal(workspaceMoveStatusLabelKey({ ...move("home"), paused: true }), "workspaceMovePaused");
+  assert.equal(workspaceMoveStatusLabelKey({
+    ...move("home"), phase: "rolling_back", paused: true,
+  }), "workspaceRollbackPaused");
+  assert.equal(workspaceMoveStatusLabelKey({ ...move("home"), phase: "failed" }), "workspaceMoveFailed");
 });
 
 test("archive samples keep the compressed-total sentence only", () => {

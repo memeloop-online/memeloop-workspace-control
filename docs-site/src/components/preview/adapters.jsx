@@ -85,7 +85,6 @@ export function WorkspacePreview() {
         </Field>
         <WorkspaceStatusCard
           title={selected.name}
-          shortId={selected.id}
           state={selected.status}
           stateLabels={PREVIEW_LABELS.state}
           metadata={<Text>{formatWorkspaceMeta(selected)}</Text>}

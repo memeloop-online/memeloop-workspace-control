@@ -3,7 +3,7 @@ import { Fragment } from "react";
 import { useI18n } from "../i18n";
 import { formatBytes } from "../shared/StorageMeter";
 import type { WorkspaceStorageMoveStatus } from "../types";
-import { moveProgressSegments, workspaceMovePhaseLabelKey } from "./moveProgressPresentation";
+import { moveProgressSegments, workspaceMoveStatusLabelKey, workspaceMoveVisible } from "./moveProgressPresentation";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 export function WorkspaceMoveProgress({ move, ready, sourceReady, expandable }: {
@@ -14,12 +14,12 @@ export function WorkspaceMoveProgress({ move, ready, sourceReady, expandable }: 
 }) {
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
+  if (!workspaceMoveVisible(move)) return null;
   const paused = move.paused === true;
-  const pauseLabel = move.phase === "rolling_back" ? "workspaceRollbackPaused" : "workspaceMovePaused";
   const status = <Badge
     appearance="tint"
     color={paused || move.phase === "failed" ? "danger" : move.phase === "completed" ? "success" : "informative"}
-  >{t(paused ? pauseLabel : workspaceMovePhaseLabelKey(move))}
+  >{t(workspaceMoveStatusLabelKey(move))}
     {paused && expandable && <> · {t("editParameters")} → {t("workspaceStorageSettings")}</>}
   </Badge>;
   const destination = t("workspaceMoveToNode", { node: move.target_node });
