@@ -13,6 +13,7 @@ import {
 import { DismissRegular } from "@fluentui/react-icons";
 
 import type { ApiClient } from "../api";
+import { messageFromError as message } from "../errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useI18n } from "../i18n";
 import type { StoredInjection, WorkspaceTemplate } from "../types";
@@ -197,8 +198,4 @@ export function TemplateInjectionsDialog({
       <ConfirmDialog open={confirmDelete} title={t("delete")} description={t("deleteCredentialConfirm")} confirmLabel={t("delete")} cancelLabel={t("cancel")} busy={saving} danger details={selectedKey && <code>{selectedKey}</code>} onClose={() => setConfirmDelete(false)} onConfirm={() => void remove()} />
     </>
   );
-}
-
-function message(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
 }

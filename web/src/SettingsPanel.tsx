@@ -17,6 +17,7 @@ import {
 } from "@fluentui/react-components";
 
 import type { ApiClient } from "./api";
+import { messageFromError as message } from "./errors";
 import { AdminPanel } from "./OperationsPanel";
 import { Page } from "./design-system/Page";
 import { useI18n } from "./i18n";
@@ -322,9 +323,6 @@ function OrganizationCard({
   </Card>;
 }
 
-function message(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
-}
 
 function customAvatarUrl(value: string | null | undefined): string {
   return value && /^(data:image\/(png|jpeg|webp);base64,)/i.test(value) ? value : "";

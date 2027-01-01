@@ -26,6 +26,7 @@ import { RunLocationsCard } from "./admin/RunLocationsCard";
 import { workspaceStateCounts } from "./admin/workspaceSummary";
 import { AdminCard, SaveButton, useAdminStyles } from "./admin/fluentAdmin";
 import type { ApiClient } from "./api";
+import { messageFromError as message } from "./errors";
 import type { ScalingDraft, SettingsSectionId } from "./settings/schema";
 import { CPU_OVERCOMMIT_RATIO_MAX, CPU_OVERCOMMIT_RATIO_MIN, InvalidCpuOvercommitRatio, JOB_WORKER_CONCURRENCY_MAX, JOB_WORKER_CONCURRENCY_MIN, changedScalingSettings } from "./settings/schema";
 import { ConfirmDialog } from "./components/ConfirmDialog";
@@ -418,9 +419,6 @@ function workspaceStateLabel(state: string, t: (key: "stateProvisioning" | "stat
   return state in labels ? t(labels[state as keyof typeof labels]) : state;
 }
 
-function message(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
-}
 
 class InvalidResourceDraft extends Error {}
 
