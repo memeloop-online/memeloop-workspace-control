@@ -6,7 +6,6 @@ use super::{
     unix_timestamp,
 };
 use crate::{
-    auth::Role,
     storage::{Database, Principal, StorageError},
     workspace_runtime::workspace_short_id_for,
     workspaces::WorkspaceState,
@@ -161,12 +160,7 @@ pub(super) fn can_offer_termination(
     actor: &Principal,
     workspace: &Workspace,
 ) -> bool {
-    enabled
-        && (actor.user_id == workspace.owner_id
-            || actor.system_admin
-            || actor.memberships.iter().any(|m| {
-                m.organization_id == workspace.organization_id && m.role == Role::OrganizationAdmin
-            }))
+    enabled && actor.is_workspace_owner_or_admin(workspace)
 }
 
 fn may_terminate(enabled: bool, actor: &Principal, workspace: &Workspace) -> bool {

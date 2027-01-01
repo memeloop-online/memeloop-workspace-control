@@ -4,7 +4,10 @@ use sqlx::Row;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::auth::{ApiKeyScope, Permission, Role, RoleBinding};
+use crate::{
+    auth::{ApiKeyScope, Permission, Role, RoleBinding},
+    workspaces::Workspace,
+};
 
 use super::{
     ApiKeySummary, Database, StorageError,
@@ -60,6 +63,46 @@ impl Principal {
 
     pub fn may_manage_system(&self) -> bool {
         self.system_admin && self.allows(Permission::ManageSystem, Uuid::nil())
+    }
+
+    pub(crate) fn may_manage_system_unrestricted(&self) -> bool {
+        self.may_manage_system() && !self.has_template_restriction()
+    }
+
+    pub(crate) fn may_manage_members(&self, organization_id: Uuid) -> bool {
+        !self.has_template_restriction() && self.allows(Permission::ManageMembers, organization_id)
+    }
+
+    pub(crate) fn may_manage_templates(&self, organization_id: Option<Uuid>) -> bool {
+        match organization_id {
+            None => self.may_manage_system_unrestricted(),
+            Some(id) => {
+                !self.has_template_restriction() && self.allows(Permission::ManageOrganization, id)
+            }
+        }
+    }
+
+    pub(crate) fn is_workspace_owner_or_admin(&self, workspace: &Workspace) -> bool {
+        self.user_id == workspace.owner_id
+            || self.system_admin
+            || self.memberships.iter().any(|membership| {
+                membership.organization_id == workspace.organization_id
+                    && membership.role == Role::OrganizationAdmin
+            })
+    }
+
+    pub(crate) fn may_read_workspace_storage(&self, workspace: &Workspace) -> bool {
+        self.allows_workspace_storage(workspace, Permission::ReadWorkspace)
+    }
+
+    pub(crate) fn may_change_workspace_storage(&self, workspace: &Workspace) -> bool {
+        self.allows_workspace_storage(workspace, Permission::ChangeWorkspaceState)
+    }
+
+    fn allows_workspace_storage(&self, workspace: &Workspace, permission: Permission) -> bool {
+        self.allows(permission, workspace.organization_id)
+            && self.may_access_workspace_template(workspace.template_id)
+            && self.is_workspace_owner_or_admin(workspace)
     }
 
     pub fn may_use_template(&self, template_id: Uuid) -> bool {
@@ -385,6 +428,46 @@ pub(super) fn as_i64(value: u64) -> Result<i64, StorageError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn membership_and_template_management_require_distinct_scopes_and_roles() {
+        let org = Uuid::now_v7();
+        let other = Uuid::now_v7();
+        let mut actor = Principal {
+            user_id: Uuid::now_v7(),
+            display_name: "test".into(),
+            system_admin: false,
+            memberships: vec![Membership {
+                organization_id: org,
+                role: Role::OrganizationAdmin,
+            }],
+            api_key_scopes: vec![ApiKeyScope::ManageMembers],
+            api_key_expires_at: None,
+            allowed_template_ids: None,
+        };
+        assert!(actor.may_manage_members(org));
+        assert!(!actor.may_manage_members(other));
+        assert!(!actor.may_manage_templates(Some(org)));
+
+        actor.api_key_scopes = vec![ApiKeyScope::ManageOrganization];
+        assert!(!actor.may_manage_members(org));
+        assert!(actor.may_manage_templates(Some(org)));
+        assert!(!actor.may_manage_templates(Some(other)));
+        assert!(!actor.may_manage_templates(None));
+
+        actor.api_key_scopes = vec![ApiKeyScope::ManageSystem];
+        assert!(!actor.may_manage_templates(None));
+        actor.system_admin = true;
+        assert!(actor.may_manage_templates(None));
+        assert!(!actor.may_manage_templates(Some(org)));
+        assert!(!actor.may_manage_members(org));
+
+        actor.api_key_scopes = ApiKeyScope::initial_key_defaults(true);
+        actor.allowed_template_ids = Some(vec![Uuid::now_v7()]);
+        assert!(!actor.may_manage_members(org));
+        assert!(!actor.may_manage_templates(Some(org)));
+        assert!(!actor.may_manage_templates(None));
+    }
 
     #[test]
     fn template_allowlist_distinguishes_unrestricted_empty_and_selected() {

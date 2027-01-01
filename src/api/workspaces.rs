@@ -263,12 +263,11 @@ pub(super) async fn list(
             actor.allowed_template_ids.as_deref(),
         )
         .await?;
+    // Organization read access and the template allowlist already scope this page.
     let maintenance_ids = workspaces
         .items
         .iter()
-        .filter(|workspace| {
-            super::workspace_storage_shrink::authorize(&actor, workspace, false).is_ok()
-        })
+        .filter(|workspace| actor.is_workspace_owner_or_admin(workspace))
         .map(|workspace| workspace.id)
         .collect::<Vec<_>>();
     let storage_operations = state
