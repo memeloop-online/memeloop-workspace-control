@@ -154,7 +154,7 @@ pub enum StorageError {
     WorkspaceStoragePlacementConflict,
     #[error("node pool is enabled or still referenced")]
     NodePoolInUse,
-    #[error("workspace placement can only be changed while stopped and at the expected generation")]
+    #[error("workspace state, generation or running node conflicts with the placement update")]
     WorkspacePlacementUpdateConflict,
     #[error("workspace template was not found or is disabled")]
     TemplateNotFound,

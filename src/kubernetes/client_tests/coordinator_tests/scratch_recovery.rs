@@ -165,6 +165,82 @@ async fn recreated_pending_scratch_replaces_only_inactive_scheduled_pod_and_pres
 }
 
 #[tokio::test]
+async fn only_runtime_recovery_follows_deployed_generation_after_pool_rebind() {
+    for ephemeral in [false, true] {
+        let (mut workspace, mock, coordinator, pod, scratch, home) =
+            stalled_scratch(ephemeral, true);
+        workspace.node_pool = "unified".into();
+        workspace.generation += 1;
+        let mut expected = mock.objects.lock().unwrap().clone();
+        coordinator
+            .recover_scratch_scheduling(&workspace, false)
+            .await
+            .unwrap();
+        assert_eq!(*mock.objects.lock().unwrap(), expected);
+
+        workspace.state = WorkspaceState::Ready;
+        coordinator
+            .recover_scratch_scheduling(&workspace, true)
+            .await
+            .unwrap();
+        assert_eq!(mock.deletes(), std::slice::from_ref(&pod));
+        expected.remove(&pod);
+        assert_eq!(*mock.objects.lock().unwrap(), expected);
+        assert!(mock.exists(&scratch) && mock.exists(&home));
+    }
+}
+
+#[tokio::test]
+async fn runtime_scratch_recovery_rejects_stale_or_mismatched_workloads_after_rebind() {
+    const GENERATION: &str = "workspace.memeloop.dev/generation";
+    for scenario in [
+        "future",
+        "pod-generation",
+        "unobserved",
+        "revision",
+        "owner",
+    ] {
+        let (mut workspace, mock, coordinator, pod, _, _) = stalled_scratch(false, true);
+        workspace.generation += 1;
+        {
+            let mut objects = mock.objects.lock().unwrap();
+            let set = objects
+                .iter_mut()
+                .find(|(path, _)| path.contains("/statefulsets/"))
+                .unwrap()
+                .1;
+            match scenario {
+                "future" => {
+                    let future = json!((workspace.generation + 1).to_string());
+                    set["spec"]["template"]["metadata"]["annotations"][GENERATION] = future.clone();
+                    objects.get_mut(&pod).unwrap()["metadata"]["annotations"][GENERATION] = future;
+                }
+                "pod-generation" => {
+                    objects.get_mut(&pod).unwrap()["metadata"]["annotations"][GENERATION] =
+                        json!(workspace.generation.to_string());
+                }
+                "unobserved" => set["status"]["observedGeneration"] = json!(9),
+                "revision" => set["status"]["updateRevision"] = json!("newer-revision"),
+                "owner" => set["metadata"]["uid"] = json!("replacement-set"),
+                _ => unreachable!(),
+            }
+        }
+        coordinator
+            .recover_scratch_scheduling(&workspace, true)
+            .await
+            .unwrap();
+        assert!(
+            mock.requests
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|(method, _, _)| method == Method::GET),
+            "{scenario}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn scratch_recovery_refuses_active_or_unproven_volume_state() {
     for scenario in [
         "running",

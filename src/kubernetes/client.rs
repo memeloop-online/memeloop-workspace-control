@@ -68,7 +68,7 @@ fn local_shared_class<'a>(
 }
 
 impl KubernetesCoordinator {
-    pub(crate) fn desktop_pod_ready(
+    pub(crate) fn owned_workspace_pod_ready(
         pod: &Pod,
         installation_id: &InstallationId,
         workspace_id: Uuid,
@@ -292,16 +292,15 @@ impl KubernetesCoordinator {
         let retained_revision = observe_applied_generation
             .then(|| retained_memory_revision(&stateful_set))
             .flatten();
-        let Some(applied_generation) =
-            observed_workspace_generation(&stateful_set, expected, retained_revision.is_some())
-        else {
+        let Some(applied_generation) = applied_workspace_generation(
+            &stateful_set,
+            expected,
+            retained_revision.is_some(),
+            workspace.generation,
+            observe_applied_generation,
+        ) else {
             return Ok(false);
         };
-        if applied_generation > workspace.generation
-            || (!observe_applied_generation && applied_generation != workspace.generation)
-        {
-            return Ok(false);
-        }
         if expected == 0 {
             return Ok(stateful_set
                 .status
@@ -384,6 +383,19 @@ pub(super) fn workspace_connection_ready(pod: &Pod) -> bool {
                 status.name == container.name && status.ready == (container.name != "buildkitd")
             })
         })
+}
+
+// Runtime observations follow the deployed template across metadata-only edits.
+// Lifecycle jobs must still wait for their exact requested generation.
+fn applied_workspace_generation(
+    set: &StatefulSet,
+    expected: i32,
+    retain_revision: bool,
+    requested: u64,
+    runtime_observation: bool,
+) -> Option<u64> {
+    observed_workspace_generation(set, expected, retain_revision)
+        .filter(|&applied| applied == requested || (runtime_observation && applied < requested))
 }
 
 fn observed_workspace_generation(
@@ -703,12 +715,12 @@ fn desktop_accepts_only_owned_connection_ready_pods() {
         ]}
     }))
     .unwrap();
-    assert!(KubernetesCoordinator::desktop_pod_ready(
+    assert!(KubernetesCoordinator::owned_workspace_pod_ready(
         &pod,
         &installation,
         id
     ));
-    assert!(!KubernetesCoordinator::desktop_pod_ready(
+    assert!(!KubernetesCoordinator::owned_workspace_pod_ready(
         &pod,
         &installation,
         Uuid::now_v7()
@@ -720,7 +732,7 @@ fn desktop_accepts_only_owned_connection_ready_pods() {
         .as_mut()
         .unwrap()[1]
         .ready = false;
-    assert!(!KubernetesCoordinator::desktop_pod_ready(
+    assert!(!KubernetesCoordinator::owned_workspace_pod_ready(
         &pod,
         &installation,
         id

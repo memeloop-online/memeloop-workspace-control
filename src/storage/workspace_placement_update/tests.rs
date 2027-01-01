@@ -13,6 +13,54 @@ const OLD_IMAGE: &str = "registry.example/workspace@sha256:aaaaaaaaaaaaaaaaaaaaa
 const NEW_IMAGE: &str = "registry.example/workspace@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const NEW_POOL: &str = "haixia";
 
+#[test]
+fn live_pool_requires_actual_labels_and_preserves_manual_selection() {
+    let labels = BTreeMap::from([
+        ("kubernetes.io/hostname".into(), "node-a".into()),
+        ("zone".into(), "east".into()),
+    ]);
+    let mut placement = ResolvedPlacement {
+        required_hosts: vec!["node-a".into(), "node-b".into()],
+        preferred_hosts: vec!["node-b".into()],
+        selector: BTreeMap::from([("zone".into(), "west".into())]),
+    };
+    let manual = ["node-a".to_owned()];
+    let mut choice = WorkspacePlacementChoice {
+        node_pool: Some(NEW_POOL),
+        node_name: Some("node-a"),
+        manual_only_nodes: &manual,
+    };
+    let check =
+        |pool: &ResolvedPlacement, choice| ensure_compatible(pool, choice, &[], Some(&labels));
+    assert!(matches!(
+        check(&placement, choice),
+        Err(StorageError::WorkspaceNodeNotAllowed)
+    ));
+    placement.selector.insert("zone".into(), "east".into());
+    check(&placement, choice).unwrap();
+    choice.node_name = Some("node-b");
+    assert!(check(&placement, choice).is_err());
+    choice.node_name = None;
+    assert!(check(&placement, choice).is_err());
+    choice.manual_only_nodes = &[];
+    check(&placement, choice).unwrap();
+    placement.required_hosts.remove(0);
+    assert!(check(&placement, choice).is_err());
+}
+
+#[test]
+fn live_pool_change_cannot_be_applied_by_an_older_reconcile() {
+    ensure_no_pending_apply(vec![
+        r#"{"runtime_observation":true}"#.into(),
+        r#"{"reason":"injection_changed"}"#.into(),
+    ])
+    .unwrap();
+    assert!(matches!(
+        ensure_no_pending_apply(vec![r#"{"generation":1}"#.into()]),
+        Err(StorageError::WorkspacePlacementUpdateConflict)
+    ));
+}
+
 fn update(
     expected_generation: u64,
     actor_user_id: Uuid,

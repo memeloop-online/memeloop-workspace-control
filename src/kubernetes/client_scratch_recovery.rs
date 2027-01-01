@@ -9,9 +9,9 @@ use kube::{
 };
 
 use super::{
-    KubernetesCoordinator, ReconcileError,
+    KubernetesCoordinator, ReconcileError, applied_workspace_generation,
     claims::{bound_to_claim, pending_without_binding},
-    current_workspace_pod, observed_workspace_generation,
+    current_workspace_pod,
 };
 use crate::{
     workspace_runtime::{WorkspaceResourceNames, WorkspaceRuntimeNames},
@@ -26,7 +26,7 @@ impl KubernetesCoordinator {
     pub(crate) async fn recover_scratch_scheduling(
         &self,
         workspace: &Workspace,
-        restore_missing_claim: bool,
+        runtime_observation: bool,
     ) -> Result<(), ReconcileError> {
         if !matches!(
             workspace.state,
@@ -51,7 +51,7 @@ impl KubernetesCoordinator {
         let Some((scratch_name, ephemeral)) = scratch_claim_name(&pod, names) else {
             return Ok(());
         };
-        let restore_missing_claim = restore_missing_claim && !ephemeral;
+        let restore_missing_claim = runtime_observation && !ephemeral;
         let inactive = inactive_scheduled_pod(&pod);
         let unscheduled = restore_missing_claim
             && pod
@@ -74,9 +74,13 @@ impl KubernetesCoordinator {
         };
         self.builder
             .verify_delete_ownership(&set.metadata, workspace.id)?;
-        if observed_workspace_generation(&set, 1, false) != Some(workspace.generation)
-            || !current_workspace_pod(&set, &pod, workspace.generation, &names.stateful_set, None)
-        {
+        // Recovery can delete a Pod: require an observed set and its exact update revision.
+        let Some(applied) =
+            applied_workspace_generation(&set, 1, false, workspace.generation, runtime_observation)
+        else {
+            return Ok(());
+        };
+        if !current_workspace_pod(&set, &pod, applied, &names.stateful_set, None) {
             return Ok(());
         }
         let claims = Api::<PersistentVolumeClaim>::namespaced(self.client.clone(), namespace);

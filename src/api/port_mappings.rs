@@ -472,7 +472,7 @@ pub(super) async fn mapping_status(
                 .ok()
                 .flatten()
                 .is_some_and(|pod| {
-                    crate::kubernetes::KubernetesCoordinator::desktop_pod_ready(
+                    crate::kubernetes::KubernetesCoordinator::owned_workspace_pod_ready(
                         &pod,
                         &state.config.installation_id,
                         workspace.id,
