@@ -76,7 +76,7 @@ def static_names(workspace):
     return f"mwc-project-{workspace}", f"mwc-project-pv-{workspace}"
 
 
-def volume_manifest(node, name, storage_class, capacity, claim_ref, path):
+def volume_manifest(node, name, storage_class, capacity, claim_ref, path, fs_type):
     selector = {"key": "kubernetes.io/hostname", "operator": "In", "values": [node]}
     return {
         "apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": name},
@@ -84,7 +84,7 @@ def volume_manifest(node, name, storage_class, capacity, claim_ref, path):
             "accessModes": ["ReadWriteOnce"], "volumeMode": "Filesystem",
             "storageClassName": storage_class or "", "capacity": capacity,
             "persistentVolumeReclaimPolicy": "Retain", "claimRef": claim_ref,
-            "local": {"path": path, "fsType": "ext4"},
+            "local": {"path": path, "fsType": fs_type},
             "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [selector]}]}},
         },
     }
@@ -227,7 +227,7 @@ def provision(a, reads):
     prepared = time.monotonic()
     path = str(a.mount / record["relativePath"])
     wanted_volume = volume_manifest(a.node, volume, a.storage_class, capacity,
-                                      {**claim_meta, "uid": claim_uid}, path)
+                                      {**claim_meta, "uid": claim_uid}, path, record["fsType"])
     if existing and not pv:
         # A claim can be deleted or rescheduled during node-side allocation.
         storage = reads.submit(wffc_class_uid, a.storage_class)

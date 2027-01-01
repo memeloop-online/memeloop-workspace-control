@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prepare or verify one shared ext4 project for a local PV."""
+"""Prepare or verify one shared filesystem project for a local PV."""
 
 import argparse
 from contextlib import contextmanager
@@ -81,15 +81,17 @@ def trusted_mount(mount):
 def filesystem(mount):
     info = json.loads(run("findmnt", "-JR", "-M", mount, "-o",
                           "TARGET,FSTYPE,FSROOT,SOURCE,OPTIONS"))["filesystems"]
-    require(len(info) == 1 and info[0]["fstype"] == "ext4" and info[0]["fsroot"] == "/"
-            and {"rw", "prjquota"} <= set(info[0]["options"].split(",")),
-            "expected a writable ext4 mount with prjquota")
+    require(len(info) == 1 and info[0]["fstype"] in ("ext4", "xfs") and info[0]["fsroot"] == "/",
+            "expected an ext4 or XFS filesystem root")
+    options = set(info[0]["options"].split(","))
+    require("rw" in options and options.intersection({"prjquota", "pquota"}),
+            "expected a writable mount with project quota enforcement")
     require(not any(Path(child["target"]).is_relative_to(mount / ".mwc-projects")
                     for child in info[0].get("children", [])), "nested mount in project store")
     source = Path(info[0]["source"])
     require(source.is_block_device() and source.stat().st_rdev == mount.stat().st_dev,
             "mount device mismatch")
-    return str(UUID(run("blkid", "-p", "-s", "UUID", "-o", "value", source)))
+    return str(UUID(run("blkid", "-p", "-s", "UUID", "-o", "value", source))), info[0]["fstype"]
 
 
 def quotas(mount):
@@ -268,7 +270,7 @@ def main():
     slot = root / workspace
     with directory_fd(mount) as fd:
         fcntl.flock(fd, fcntl.LOCK_EX)
-        fs = filesystem(mount)
+        fs, fs_type = filesystem(mount)
         if args.filesystem_uuid:
             require(fs == str(args.filesystem_uuid), "unexpected filesystem UUID")
         device = mount.stat().st_dev
@@ -310,7 +312,7 @@ def main():
         if args.action == "bind" and "claimUID" not in entry:
             entry["claimUID"] = str(args.claim_uid)
             save(slot, entry)
-        print(json.dumps({"filesystemUUID": fs, "workspaceUUID": workspace,
+        print(json.dumps({"filesystemUUID": fs, "fsType": fs_type, "workspaceUUID": workspace,
                           "requiredPodSpec": {"hostUsers": False},
                           "projectID": entry["project"], "capacityKiB": args.kib,
                           "inodeLimit": args.inodes,

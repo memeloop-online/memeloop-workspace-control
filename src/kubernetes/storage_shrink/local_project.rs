@@ -3,6 +3,19 @@
 use super::*;
 use crate::storage::LocalProjectTarget;
 
+const LOCAL_PROJECT_FS_TYPES: [&str; 2] = ["ext4", "xfs"];
+
+fn validate_local_filesystem(fs_type: Option<&str>) -> Result<(), String> {
+    // Kubernetes defaults an omitted local PV fsType to ext4.
+    match fs_type {
+        None => Ok(()),
+        Some(fs_type) if LOCAL_PROJECT_FS_TYPES.contains(&fs_type) => Ok(()),
+        Some(fs_type) => Err(format!(
+            "local project PV filesystem must be ext4 or xfs, found {fs_type}"
+        )),
+    }
+}
+
 impl KubernetesCoordinator {
     pub(crate) async fn adopt_project_target(
         &self,
@@ -148,6 +161,7 @@ pub(super) fn validate_local_pair(
     let pvc = claim.spec.as_ref().ok_or("missing shared claim spec")?;
     let spec = pv.spec.as_ref().ok_or("missing local PV spec")?;
     let local = spec.local.as_ref().ok_or("target is not a local PV")?;
+    validate_local_filesystem(local.fs_type.as_deref())?;
     let capacity = spec
         .capacity
         .as_ref()
@@ -191,7 +205,6 @@ pub(super) fn validate_local_pair(
             .is_some_and(|mode| mode != "Filesystem")
         || spec.csi.is_some()
         || local.path != target.path
-        || local.fs_type.as_deref().is_some_and(|fs| fs != "ext4")
         || reference.uid.as_ref() != Some(&target.claim_uid)
         || reference.name.as_ref() != Some(&target.claim_name)
         || reference.namespace.as_deref() != Some(namespace)
@@ -213,8 +226,7 @@ pub(super) fn validate_local_pair(
 mod tests {
     use super::*;
 
-    #[test]
-    fn local_target_is_bound_retained_and_pinned_in_every_affinity_term() {
+    fn local_pair_fixture() -> (LocalProjectTarget, PersistentVolumeClaim, serde_json::Value) {
         let target = LocalProjectTarget {
             source_home_uid: "h".into(),
             source_temporary_uid: Some("t".into()),
@@ -240,17 +252,28 @@ mod tests {
                 ]}]}}
             }
         });
-        let valid = |value| {
-            validate_local_pair(
-                &claim,
-                &serde_json::from_value(value).unwrap(),
-                &target,
-                "tenant",
-                20 << 30,
-                "east",
-            )
-            .is_ok()
-        };
+        (target, claim, pv)
+    }
+
+    fn validate(
+        target: &LocalProjectTarget,
+        claim: &PersistentVolumeClaim,
+        pv: serde_json::Value,
+    ) -> Result<(), String> {
+        validate_local_pair(
+            claim,
+            &serde_json::from_value(pv).unwrap(),
+            target,
+            "tenant",
+            20 << 30,
+            "east",
+        )
+    }
+
+    #[test]
+    fn local_target_is_bound_retained_and_pinned_in_every_affinity_term() {
+        let (target, claim, pv) = local_pair_fixture();
+        let valid = |value| validate(&target, &claim, value).is_ok();
         assert!(valid(pv.clone()));
         for (pointer, value) in [
             ("/metadata/uid", "other"),
@@ -274,5 +297,25 @@ mod tests {
             .unwrap()
             .push(json!({}));
         assert!(!valid(changed));
+    }
+
+    #[test]
+    fn local_target_accepts_ext4_and_xfs_and_rejects_unsupported_filesystems() {
+        let (target, claim, pv) = local_pair_fixture();
+        for fs_type in [None, Some("ext4"), Some("xfs")] {
+            let mut accepted = pv.clone();
+            if let Some(fs_type) = fs_type {
+                accepted["spec"]["local"]["fsType"] = json!(fs_type);
+            }
+            validate(&target, &claim, accepted).unwrap();
+        }
+        for fs_type in ["", "btrfs", "tmpfs", "EXT4"] {
+            let mut rejected = pv.clone();
+            rejected["spec"]["local"]["fsType"] = json!(fs_type);
+            assert_eq!(
+                validate(&target, &claim, rejected).unwrap_err(),
+                format!("local project PV filesystem must be ext4 or xfs, found {fs_type}")
+            );
+        }
     }
 }
