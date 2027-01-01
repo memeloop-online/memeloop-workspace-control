@@ -126,7 +126,11 @@ start_import() {
   if [[ $# == 0 ]]; then set -- "$helper" import "$operation" "$target_home" "$target_tmp"; fi
   local mounts=()
   if [[ $mode != --xfs-delta || $4 == home ]]; then mounts+=(-v "$temp/target-home:/home-volume"); fi
-  if [[ $mode != --xfs-delta || $4 == temporary ]]; then mounts+=(-v "$temp/target-tmp:/temporary-volume"); fi
+  if [[ $mode != --xfs-delta ]]; then
+    mounts+=(-v "$temp/target-tmp:/temporary-volume")
+  elif [[ $4 == temporary ]]; then
+    mounts+=(-v "$destination:/temporary-volume")
+  fi
   docker run -d --name "$run-import" --network "$run" --read-only "${caps[@]}" \
     -e "MWC_DELTA_QUICK=${quick_delta:-0}" \
     -e "MWC_MOVE_SEED=${seed_delta:-0}" \
@@ -184,8 +188,15 @@ from pathlib import Path
 from unittest.mock import patch
 sys.path.insert(0, "/usr/local/lib/mwc")
 import storage_move as move
+import storage_delta as delta
 
 with tempfile.TemporaryDirectory() as directory:
+    assert delta.rsync_options(delta.seed_mode(directory)) == [
+        opt for opt in delta.OPTIONS if opt != "--checksum"]
+    hidden = Path(directory) / ".partial"
+    hidden.symlink_to("missing")
+    assert "--checksum" in delta.rsync_options(delta.seed_mode(directory))
+    hidden.unlink()
     path = Path(directory) / "file"
     path.write_bytes(b"before")
     nested = Path(directory) / "renamed"
@@ -212,10 +223,18 @@ root = Path(sys.argv[1])
 subprocess.run(["cp", "-p", "--reflink=auto", "--", root / "sparse", root / "sparse-a"], check=True)
 (root / "tree" / "renamed").unlink()
 PY
-    for attempt in full seed quick; do
+    attempts=(full seed quick)
+    if [[ $volume == temporary ]]; then attempts=(full empty seed quick); fi
+    for attempt in "${attempts[@]}"; do
       quick_delta=0 seed_delta=0
       if [[ $attempt == quick ]]; then quick_delta=1; fi
-      if [[ $attempt == seed ]]; then seed_delta=1; fi
+      if [[ $attempt == seed || $attempt == empty ]]; then seed_delta=1; fi
+      if [[ $attempt == empty ]]; then
+        # Keep the original full-delta fixture, then seed and retry on the
+        # same fresh XFS directory, just like a new local project.
+        destination=$temp/target-tmp/fresh-project
+        sudo mkdir -- "$destination"
+      fi
       # Each pass has a fresh change invisible to rsync's size/mtime check.
       sudo python3 - "$directory/same-size-and-mtime" "$attempt" <<'PY'
 import os, sys
@@ -233,6 +252,27 @@ elif sys.argv[2] == "quick":
 PY
       args=("$operation" "$volume" "$source" "$target")
       ip="$(start_import "$delta" import "${args[@]}")"
+      if [[ $attempt == empty ]]; then
+        # Valid credentials and claim IDs are not enough to change the mode
+        # between the probe and the rsync connection.
+        docker run --rm -i --network "$run" --read-only "${caps[@]}" \
+          -v "$temp/export:/tls:ro" --entrypoint python3 "$image" -I - "$ip" "${args[@]}" <<'PY'
+import asyncio, sys
+sys.path.insert(0, "/usr/local/lib/mwc")
+from storage_delta import export_session, negotiate_seed
+
+async def mismatch(peer, operation, volume, source, target):
+    identity = ["MWC-DELTA-SEED-2", volume, operation, source, target]
+    assert await negotiate_seed(peer, identity) == "empty"
+    async with export_session(peer, [*identity, "checksum"]) as (reader, _):
+        assert not await reader.read(1), "importer started hard-link exchange"
+
+asyncio.run(asyncio.wait_for(mismatch(*sys.argv[1:]), 30))
+PY
+        wait_role import 1
+        docker rm "$run-import" >/dev/null
+        ip="$(start_import "$delta" import "${args[@]}")"
+      fi
       if [[ $volume:$attempt == home:full ]]; then
         start_export wrong-role "$ip" "$delta" export "${args[@]}" "$ip"
         wait_role export 1
@@ -251,8 +291,8 @@ PY
       wait_role export 0
       wait_role import 0
       sudo cmp -- "$directory/same-size-and-mtime" "$destination/same-size-and-mtime"
-      if [[ $attempt == quick ]]; then
-        # Independent full comparison in CI only, after the cutover helpers exit.
+      if [[ $attempt != full ]]; then
+        # Independent full comparison in CI only, after the helpers exit.
         sudo setpriv --bounding-set=-sys_admin python3 -B - "${fixture%/*}" "$directory" "$destination" <<'PY'
 import sys
 sys.path.insert(0, sys.argv[1])
@@ -264,14 +304,16 @@ PY
 import json, subprocess, sys
 from pathlib import Path
 directory, op, volume, source, target, attempt, run = sys.argv[1:]
+seed = attempt in ("empty", "seed")
 proofs = []
 for role, uid in (("import", target), ("export", source)):
     receipt = json.loads((Path(directory) / f"{role}.json").read_bytes())
     assert (receipt["kind"], receipt["operation_id"], receipt["role"], receipt["volume"]) == (
         "delta-volume", op, role, volume)
     proof = receipt["proof"]
-    assert receipt.get("proof_kind") == {"full": None, "seed": "seed_metadata", "quick": "seeded_transfer"}[attempt]
-    assert ("seed_metadata_sha256" in proof) == (attempt == "seed")
+    expected_kind = "seed_metadata" if seed else ("seeded_transfer" if attempt == "quick" else None)
+    assert receipt.get("proof_kind") == expected_kind
+    assert ("seed_metadata_sha256" in proof) == seed
     assert ("sha256" in proof) == (attempt == "full")
     assert ("transfer_sha256" in proof) == (attempt == "quick")
     if attempt == "quick":
@@ -290,7 +332,7 @@ for role, uid in (("import", target), ("export", source)):
                     "elapsed_ms", "transferred_bytes", "bytes_per_second", "scanned_entries"}
         assert (record["event"], record["operation_id"], record["role"], record["volume"]) == (
             "storage_delta_progress", op, role, volume)
-        assert record["transfer"] == ("seed" if attempt == "seed" else "switch")
+        assert record["transfer"] == ("seed" if seed else "switch")
         assert type(record["elapsed_ms"]) is int
         assert "bytes_per_second" not in record or record.get("transferred_bytes")
     elapsed = [record["elapsed_ms"] for record in records]
@@ -299,7 +341,10 @@ for role, uid in (("import", target), ("export", source)):
     assert stages[-2:] == ["proof", "completed"], stages
     if role == "import":
         wire_bytes = receipt["rsync_received_bytes"]
-        assert 0 < wire_bytes < 1 << 20, wire_bytes  # 4 MiB of existing incompressible data
+        if attempt == "empty":
+            assert wire_bytes > 3 << 20, wire_bytes  # first copy of 4 MiB incompressible data
+        else:
+            assert 0 < wire_bytes < 1 << 20, wire_bytes
         transferred = [record["transferred_bytes"] for record in records
                        if "transferred_bytes" in record]
         assert transferred == sorted(transferred) and transferred[-1] == wire_bytes
