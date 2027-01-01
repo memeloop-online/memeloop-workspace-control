@@ -11,7 +11,7 @@ use crate::storage::{NodePool, PutNodePool};
 
 use super::super::{
     ApiError, AppState,
-    auth::principal,
+    auth::require_system_admin,
     idempotency::{hash, idempotency_key, json_response, reserve, unix_timestamp},
 };
 
@@ -20,10 +20,7 @@ pub(crate) async fn list(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<NodePool>>, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
+    require_system_admin(&state, &headers).await?;
     Ok(Json(state.database.list_node_pools().await?))
 }
 
@@ -34,10 +31,7 @@ pub(crate) async fn put(
     Path(name): Path<String>,
     Json(command): Json<PutNodePool>,
 ) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
+    let actor = require_system_admin(&state, &headers).await?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&(name.as_str(), &command))?;
     let scope = format!("{}:put-node-pool", actor.user_id);
@@ -81,10 +75,7 @@ pub(crate) async fn delete(
     headers: HeaderMap,
     Path(name): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
+    let actor = require_system_admin(&state, &headers).await?;
     state.database.delete_node_pool(&name).await?;
     state
         .database

@@ -362,6 +362,24 @@ async fn non_system_admin_cannot_change_workspace_cpu_overcommit() {
 }
 
 #[tokio::test]
+async fn missing_workspace_is_hidden_from_members_and_does_not_reserve_the_admin_key() {
+    let (app, _, workspace) = app().await;
+    let missing = uuid::Uuid::nil();
+    for (token, id, expected) in [
+        (MEMBER_TOKEN, missing, StatusCode::FORBIDDEN),
+        (ADMIN_TOKEN, missing, StatusCode::NOT_FOUND),
+        (ADMIN_TOKEN, workspace.id, StatusCode::OK),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(token, id, workspace.generation, "cpu-retry"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
 async fn rejects_unauthenticated_stale_running_and_out_of_range_requests_without_mutation() {
     let (app, database, workspace) = app().await;
     let response = app

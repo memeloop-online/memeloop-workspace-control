@@ -17,7 +17,7 @@ use crate::{
 
 use super::{
     ApiError, AppState,
-    auth::principal,
+    auth::require_system_admin,
     idempotency::{
         IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, replay_response, unix_timestamp,
     },
@@ -57,10 +57,7 @@ pub(super) async fn update(
     Path(workspace_id): Path<Uuid>,
     Json(request): Json<CorrectWorkspaceHomeCapacityRequest>,
 ) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
+    let actor = require_system_admin(&state, &headers).await?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&(workspace_id, &request))?;
     let scope = format!("{}:workspace-home-capacity-correction", actor.user_id);

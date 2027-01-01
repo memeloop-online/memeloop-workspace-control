@@ -17,20 +17,15 @@ use super::{
         IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, replay_response,
         unix_timestamp,
     },
-    workspace_storage_shrink::authorize,
 };
 use crate::{
     kubernetes::storage_growth::{GrowthError, GrowthVolume, select_claim},
     storage::{
-        IdempotencyDecision, Principal, StorageError,
+        IdempotencyDecision, StorageError,
         workspace_storage_growth::{StorageGrowth, StorageGrowthStatus},
     },
     workspaces::{MAX_VOLUME_GIB, Workspace, WorkspaceState},
 };
-
-fn may_manage_all_volumes(actor: &Principal) -> bool {
-    actor.may_manage_system() && !actor.has_template_restriction()
-}
 
 #[derive(Debug, Deserialize, Serialize, ToSchema)]
 #[serde(deny_unknown_fields)]
@@ -61,11 +56,11 @@ pub(super) async fn create(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(id).await?;
-    if !may_manage_all_volumes(&actor) {
-        if !matches!(request.volume, GrowthVolume::Home) {
-            return Err(ApiError::Forbidden);
-        }
-        authorize(&actor, &workspace, true)?;
+    if !actor.may_manage_system_unrestricted()
+        && (!matches!(request.volume, GrowthVolume::Home)
+            || !actor.may_change_workspace_storage(&workspace))
+    {
+        return Err(ApiError::Forbidden);
     }
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&(id, &request))?;
@@ -181,9 +176,9 @@ pub(super) async fn get(
 ) -> Result<Json<Option<StorageGrowthStatus>>, ApiError> {
     let actor = principal(&state, &headers).await?;
     let workspace = state.database.get_workspace(id).await?;
-    let all_volumes = may_manage_all_volumes(&actor);
-    if !all_volumes {
-        authorize(&actor, &workspace, false)?;
+    let all_volumes = actor.may_manage_system_unrestricted();
+    if !all_volumes && !actor.may_read_workspace_storage(&workspace) {
+        return Err(ApiError::Forbidden);
     }
     let latest = state.database.latest_storage_growth(id).await?;
     Ok(Json(latest.filter(|job| {

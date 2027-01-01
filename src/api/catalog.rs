@@ -18,7 +18,7 @@ use crate::{
 
 use super::{
     ApiError, AppState,
-    auth::principal,
+    auth::{principal, require_system_admin},
     idempotency::{
         IDEMPOTENCY_TTL_SECONDS, hash, idempotency_key, json_response, reserve, unix_timestamp,
     },
@@ -48,10 +48,7 @@ pub(super) async fn list_images(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<ImagePolicy>>, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
+    require_system_admin(&state, &headers).await?;
     Ok(Json(state.database.list_image_policies().await?))
 }
 
@@ -61,10 +58,7 @@ pub(super) async fn put_image(
     headers: HeaderMap,
     Json(request): Json<PutImageRequest>,
 ) -> Result<Response, ApiError> {
-    let actor = principal(&state, &headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
+    let actor = require_system_admin(&state, &headers).await?;
     let key = idempotency_key(&headers)?;
     let request_hash = hash(&request)?;
     let scope = format!("{}:put-image-policy", actor.user_id);
@@ -117,12 +111,7 @@ pub(super) async fn create_template(
     Json(command): Json<CreateWorkspaceTemplate>,
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
-    let allowed = command
-        .organization_id
-        .map_or(actor.may_manage_system(), |organization_id| {
-            actor.allows(Permission::ManageOrganization, organization_id)
-        });
-    if !allowed || actor.has_template_restriction() {
+    if !actor.may_manage_templates(command.organization_id) {
         return Err(ApiError::Forbidden);
     }
     let document = parse_template_yaml(&command.yaml)?;
@@ -166,12 +155,7 @@ pub(super) async fn replace_template(
 ) -> Result<Response, ApiError> {
     let actor = principal(&state, &headers).await?;
     let current = state.database.get_workspace_template(template_id).await?;
-    let allowed = current
-        .organization_id
-        .map_or(actor.may_manage_system(), |organization_id| {
-            actor.allows(Permission::ManageOrganization, organization_id)
-        });
-    if !allowed || actor.has_template_restriction() {
+    if !actor.may_manage_templates(current.organization_id) {
         return Err(ApiError::Forbidden);
     }
     let document = parse_template_yaml(&request.yaml)?;
@@ -233,13 +217,7 @@ pub(super) async fn delete_template(
 ) -> Result<StatusCode, ApiError> {
     let actor = principal(&state, &headers).await?;
     let current = state.database.get_workspace_template(template_id).await?;
-    let allowed = current
-        .organization_id
-        .map_or(actor.may_manage_system(), |organization_id| {
-            actor.allows(Permission::ManageOrganization, organization_id)
-        });
-    if !allowed
-        || actor.has_template_restriction()
+    if !actor.may_manage_templates(current.organization_id)
         || (current.template.cluster_access || current.template.prepull_image)
             && !actor.may_manage_system()
     {

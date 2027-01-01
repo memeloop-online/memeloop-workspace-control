@@ -258,6 +258,28 @@ async fn resizes_stopped_workspace_and_records_snapshot_accounting_job_and_audit
 }
 
 #[tokio::test]
+async fn only_admins_receive_not_found_for_missing_scratch_resize_targets() {
+    let (app, _, workspace) = app().await;
+    for (token, expected) in [
+        (MEMBER_TOKEN, StatusCode::FORBIDDEN),
+        (ADMIN_TOKEN, StatusCode::NOT_FOUND),
+    ] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                token,
+                uuid::Uuid::nil(),
+                workspace.generation,
+                5,
+                "scratch-missing",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), expected);
+    }
+}
+
+#[tokio::test]
 async fn rejects_unauthorized_out_of_range_stale_and_running_updates() {
     let (app, _database, workspace) = app().await;
     for (token, generation, value, key, expected) in [

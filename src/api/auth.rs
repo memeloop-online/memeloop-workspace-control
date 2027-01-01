@@ -22,6 +22,17 @@ pub(super) async fn principal(
         .ok_or(ApiError::Unauthorized)
 }
 
+pub(super) async fn require_system_admin(
+    state: &AppState,
+    headers: &HeaderMap,
+) -> Result<Principal, ApiError> {
+    let actor = principal(state, headers).await?;
+    if !actor.may_manage_system_unrestricted() {
+        return Err(ApiError::Forbidden);
+    }
+    Ok(actor)
+}
+
 pub(super) fn bearer(headers: &HeaderMap) -> Result<Option<&str>, ApiError> {
     headers
         .get(header::AUTHORIZATION)
