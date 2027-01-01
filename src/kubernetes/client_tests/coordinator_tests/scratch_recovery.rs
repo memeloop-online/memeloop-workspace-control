@@ -237,10 +237,17 @@ async fn scratch_recovery_refuses_active_or_unproven_volume_state() {
             }
         }
         let before = mock.objects.lock().unwrap().clone();
-        coordinator
+        let result = coordinator
             .recover_scratch_scheduling(&workspace, true)
-            .await
-            .unwrap();
+            .await;
+        if scenario == "home-uid" {
+            assert!(matches!(
+                result,
+                Err(crate::kubernetes::ReconcileError::InvalidHomeVolumeBinding { .. })
+            ));
+        } else {
+            result.unwrap();
+        }
         assert!(mock.deletes().is_empty(), "{scenario}");
         assert_eq!(*mock.objects.lock().unwrap(), before, "{scenario}");
     }
