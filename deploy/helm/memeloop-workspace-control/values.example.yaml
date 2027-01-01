@@ -1,3 +1,5 @@
+# The MWC image pins below are the attested main candidate from ab0f887.
+# Replace them together from the accepted manifest for your target version.
 installationId: public-a
 mode: postgresql
 replicaCount: 3
@@ -5,7 +7,7 @@ replicaCount: 3
 image:
   repository: ghcr.io/memeloop-online/memeloop-workspace-control
   tag: latest
-  digest: sha256:25f62b76f22ae4acab17ce0bd4c87de8afcc24962ed366181a3e7d972e679651
+  digest: sha256:3ec0620766ea08301452adc04fc3714ee4d4a27bb85ac40424a117aad4690b64
 
 database:
   postgresSecretName: mwc-public-a-database
@@ -15,14 +17,15 @@ secrets:
   internalAuthSecretName: mwc-public-a-internal-auth
 
 workspace:
+  # Shared Home + temporary data for new workspaces.
   storageClassName: managed-delete
-  # Topology-aware local CSI class used by the single Pod-owned temporary-storage claim.
+  # Only existing split-volume workspaces use this separate scratch class.
   scratchStorageClassName: local-nvme-scratch
   # Reserve nodes for explicit selection by listing their kubernetes.io/hostname labels.
   manualOnlyNodes: []
   # For heterogeneous GPU nodes, replace {} with the hostname map in the chart README.
   gpuByNode: {}
-  ttydImage: tsl0922/ttyd:1.7.7
+  ttydImage: ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:64d5279a203e0ffc1961286dcf43f829fa85ff5a63573ca2f27b5e6a7b98579c
   buildkitImage: moby/buildkit:v0.33.0-rootless@sha256:80b15f0735e87bab7bf59ec4d695dfb4a7cfb25521cf56dc75d6f256285b63ef
 
 public:
@@ -36,12 +39,10 @@ higress:
   extAuthPluginUrl: oci://higress-registry.cn-hangzhou.cr.aliyuncs.com/plugins/ext-auth@sha256:7179a769128a6db8612242ae4ccc1486d0cf48eacacbf56445c85915d7c9c2bf
 
 jumpHost:
-  # This pinned image predates the drain helper. Upgrade the image before enabling it.
-  drainTimeoutSeconds: 0
   image:
     repository: ghcr.io/memeloop-online/memeloop-workspace-control-ssh-jump
     tag: latest
-    digest: sha256:e4d9c26644aef7764769e4c0ae5ff8b446aa2021d483f50d465118d2b7da4824
+    digest: sha256:76beff393fb49472a036d2b0b8f4c0dad64966fbdc8b55e023e183f74fe774dc
   hostKeySecretName: mwc-public-a-jump-host-key
 
 autoscaling:

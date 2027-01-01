@@ -71,7 +71,8 @@ workspace:
   processInspectionPods: []
   # Allow manual SIGTERM for sampled user processes within the selected scope.
   processTermination: false
-  # Default CSI class for temporary build and cache storage.
+  # Default CSI class for temporary build/cache data on existing split-volume
+  # workspaces. New shared Home + temporary claims use storageClassName instead.
   scratchStorageClassName: mwc-local-scratch
   # Optional same-node TopoLVM class for explicit Start when an unused default
   # scratch claim has insufficient capacity. Capacity objects live in the CSI namespace.

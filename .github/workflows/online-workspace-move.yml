@@ -38,10 +38,14 @@ on:
   pull_request:
     paths:
       - '.github/workflows/online-workspace-move.yml'
+      - 'deploy/helm/memeloop-workspace-control/**'
+      - 'images/storage-shrink/**'
       - 'tests/online-workspace-move/**'
+      - 'tests/runtime-product-vm/topolvm-values.yaml'
       - 'src/jobs/storage_move.rs'
       - 'src/jobs/storage_shrink.rs'
-      - 'src/kubernetes/storage_shrink/move_*.rs'
+      - 'src/kubernetes/client_storage_shrink.rs'
+      - 'src/kubernetes/storage_shrink/**'
 
 permissions:
   contents: read

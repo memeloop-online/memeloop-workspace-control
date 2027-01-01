@@ -327,7 +327,7 @@ jobs:
           grep -A1 'name: MWC_SSH_PUBLIC_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1:2222"'
           grep -A1 'name: MWC_INTERNAL_SSH_HOST' <<<"${rendered_jump}" | grep -q 'value: "10.50.0.1"'
           if grep -q '^kind: TCPRoute' <<<"${rendered_jump}"; then exit 1; fi
-          if grep -q 'mwc-ssh-jump-drain' <<<"${rendered_jump}"; then exit 1; fi
+          grep -Fq 'command: ["/usr/local/bin/mwc-ssh-jump-drain", "600"]' <<<"${rendered_jump}"
           jump_drain() {
             linux-amd64/helm template jump deploy/helm/memeloop-workspace-control \
               --namespace memeloop-workspace-control \
