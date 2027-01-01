@@ -23,6 +23,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DismissRegular } from "@fluentui/react-icons";
 import { useI18n } from "./i18n";
+import { messageFromError as messageOf } from "./errors";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { Page } from "./design-system/Page";
 import { PluginApi } from "./plugins/api";
@@ -309,10 +310,6 @@ function pluginErrorMessage(reason: unknown, t: ReturnType<typeof useI18n>["t"])
 
 function errorCode(reason: unknown): string | undefined {
   return reason instanceof Error && "code" in reason ? String((reason as Error & { code?: string }).code) : undefined;
-}
-
-function messageOf(reason: unknown, fallback: string): string {
-  return reason instanceof Error ? reason.message : fallback;
 }
 
 export type { PluginManifest, PluginConfiguration };

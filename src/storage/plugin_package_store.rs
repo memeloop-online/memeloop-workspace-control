@@ -42,7 +42,8 @@ impl Database {
         &self,
         mut inspection: StorePluginInspection,
     ) -> Result<PluginInstallInspection, StorageError> {
-        validate_package_input(&inspection.plugin_id, &inspection.package_digest)?;
+        super::plugin_store::validate_plugin_id(&inspection.plugin_id)?;
+        super::plugin_store::validate_digest(&inspection.package_digest)?;
         if inspection.source_kind == "url" {
             inspection.source_ref =
                 crate::plugin_distribution::sanitized_source_ref(&inspection.source_ref)
@@ -297,19 +298,5 @@ pub(super) async fn bump_postgres(
 ) -> Result<(), StorageError> {
     sqlx::query("INSERT INTO plugin_catalog_metadata (installation_id, revision) VALUES ($1,1) ON CONFLICT (installation_id) DO UPDATE SET revision = plugin_catalog_metadata.revision + 1")
         .bind(installation).execute(tx).await?;
-    Ok(())
-}
-
-fn validate_package_input(plugin_id: &str, digest: &str) -> Result<(), StorageError> {
-    if plugin_id.is_empty()
-        || plugin_id.len() > 64
-        || !plugin_id
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-        || digest.len() != 64
-        || !digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-    {
-        return Err(StorageError::InvalidPluginConfiguration);
-    }
     Ok(())
 }

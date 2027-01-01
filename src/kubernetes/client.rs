@@ -23,6 +23,8 @@ const FIELD_MANAGER: &str = "memeloop-workspace-control";
 
 #[path = "client_apply.rs"]
 mod apply;
+#[path = "client_claims.rs"]
+mod claims;
 #[path = "client_delete.rs"]
 mod delete;
 #[path = "client_home_volume.rs"]

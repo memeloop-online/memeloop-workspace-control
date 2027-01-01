@@ -1,7 +1,5 @@
 use axum::{http::StatusCode, response::Response};
 
-use crate::storage::Principal;
-
 mod api_keys;
 #[path = "admin/audit.rs"]
 mod audit_api;
@@ -46,18 +44,11 @@ pub(super) use users::{
 
 pub(super) use super::ErrorEnvelope;
 
-use super::{ApiError, AppState, auth::principal, idempotency};
-
-async fn require_system_admin(
-    state: &AppState,
-    headers: &axum::http::HeaderMap,
-) -> Result<Principal, ApiError> {
-    let actor = super::auth::principal(state, headers).await?;
-    if !actor.may_manage_system() || actor.has_template_restriction() {
-        return Err(ApiError::Forbidden);
-    }
-    Ok(actor)
-}
+use super::{
+    ApiError, AppState,
+    auth::{principal, require_system_admin},
+    idempotency,
+};
 
 async fn finish_empty(
     state: &AppState,

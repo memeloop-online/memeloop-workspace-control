@@ -186,15 +186,7 @@ fn validate_dns_label(
     max_length: usize,
     field: &'static str,
 ) -> Result<(), ConfigError> {
-    let valid_edge = |character: char| character.is_ascii_lowercase() || character.is_ascii_digit();
-    let valid_body = |character: char| valid_edge(character) || character == '-';
-
-    if value.is_empty()
-        || value.len() > max_length
-        || !value.chars().all(valid_body)
-        || !value.chars().next().is_some_and(valid_edge)
-        || !value.chars().last().is_some_and(valid_edge)
-    {
+    if value.len() > max_length || !crate::dns::valid_dns_label(value) {
         return Err(ConfigError::InvalidDnsLabel {
             field,
             value: value.to_owned(),
@@ -247,10 +239,7 @@ fn valid_ssh_jump_address(address: &str) -> bool {
         None => address,
     };
     let host = host.strip_suffix('.').unwrap_or(host);
-    host.len() <= 253
-        && host
-            .split('.')
-            .all(|label| validate_dns_label(label, 63, "SSH public host").is_ok())
+    crate::dns::valid_dns_subdomain(host)
 }
 
 pub(crate) fn valid_ssh_host(host: &str) -> bool {

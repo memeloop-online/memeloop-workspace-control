@@ -249,6 +249,9 @@ async fn scratch_recovery_refuses_active_or_unproven_volume_state() {
         "unknown-status",
         "claim-owner",
         "selected-node",
+        "bind-completed",
+        "bound-by-controller",
+        "capacity",
         "bound",
         "immediate",
         "home-uid",
@@ -281,6 +284,14 @@ async fn scratch_recovery_refuses_active_or_unproven_volume_state() {
                     objects.get_mut(&scratch).unwrap()["metadata"]["annotations"] =
                         json!({"volume.kubernetes.io/selected-node":"worker-1"})
                 }
+                "bind-completed" | "bound-by-controller" => {
+                    objects.get_mut(&scratch).unwrap()["metadata"]["annotations"] =
+                        json!({(format!("pv.kubernetes.io/{scenario}")):"yes"})
+                }
+                "capacity" => {
+                    objects.get_mut(&scratch).unwrap()["status"]["capacity"] =
+                        json!({"storage":"10Gi"})
+                }
                 "bound" => {
                     objects.get_mut(&scratch).unwrap()["spec"]["volumeName"] =
                         json!("historical-scratch-volume")
@@ -302,9 +313,17 @@ async fn scratch_recovery_refuses_active_or_unproven_volume_state() {
             }
         }
         let before = mock.objects.lock().unwrap().clone();
-        let _ = coordinator
+        let result = coordinator
             .recover_scratch_scheduling(&workspace, true)
             .await;
+        if scenario == "home-uid" {
+            assert!(matches!(
+                result,
+                Err(crate::kubernetes::ReconcileError::InvalidHomeVolumeBinding { .. })
+            ));
+        } else {
+            result.unwrap();
+        }
         assert!(mock.deletes().is_empty(), "{scenario}");
         assert_eq!(*mock.objects.lock().unwrap(), before, "{scenario}");
     }

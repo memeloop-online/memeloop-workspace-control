@@ -292,15 +292,18 @@ async fn a_ready_workspace_updates_and_restarts_only_when_requested() {
 #[tokio::test]
 async fn non_system_admin_cannot_change_a_workspace_image() {
     let (app, _, workspace) = app().await;
-    let response = app
-        .oneshot(request(
-            MEMBER_TOKEN,
-            workspace.id,
-            workspace.generation,
-            "member-image-update",
-            None,
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    for id in [workspace.id, uuid::Uuid::nil()] {
+        let response = app
+            .clone()
+            .oneshot(request(
+                MEMBER_TOKEN,
+                id,
+                workspace.generation,
+                "member-image-update",
+                None,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
 }

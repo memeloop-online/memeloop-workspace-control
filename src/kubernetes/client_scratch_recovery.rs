@@ -9,7 +9,9 @@ use kube::{
 };
 
 use super::{
-    KubernetesCoordinator, ReconcileError, applied_workspace_generation, current_workspace_pod,
+    KubernetesCoordinator, ReconcileError, applied_workspace_generation,
+    claims::{bound_to_claim, pending_without_binding},
+    current_workspace_pod,
 };
 use crate::{
     workspace_runtime::{WorkspaceResourceNames, WorkspaceRuntimeNames},
@@ -203,8 +205,10 @@ impl KubernetesCoordinator {
                 return Ok(false);
             }
         }
-        if home.metadata.uid.is_none()
-            || home.metadata.deletion_timestamp.is_some()
+        let Some(home_uid) = home.metadata.uid.as_deref() else {
+            return Ok(false);
+        };
+        if home.metadata.deletion_timestamp.is_some()
             || home
                 .metadata
                 .owner_references
@@ -217,9 +221,7 @@ impl KubernetesCoordinator {
             || workspace
                 .home_volume_binding
                 .as_ref()
-                .is_some_and(|binding| {
-                    home.metadata.uid.as_deref() != Some(binding.claim_uid.as_str())
-                })
+                .is_some_and(|binding| home_uid != binding.claim_uid)
         {
             return Ok(false);
         }
@@ -237,20 +239,7 @@ impl KubernetesCoordinator {
             return Ok(false);
         };
         Ok(volume.metadata.uid.is_some()
-            && volume.metadata.deletion_timestamp.is_none()
-            && volume
-                .status
-                .as_ref()
-                .is_some_and(|status| status.phase.as_deref() == Some("Bound"))
-            && volume
-                .spec
-                .as_ref()
-                .and_then(|spec| spec.claim_ref.as_ref())
-                .is_some_and(|reference| {
-                    reference.name.as_deref() == Some(home_name.as_str())
-                        && reference.namespace.as_deref() == Some(workspace.runtime.namespace())
-                        && reference.uid == home.metadata.uid
-                }))
+            && bound_to_claim(&volume, workspace.runtime.namespace(), &home_name, home_uid))
     }
 }
 
@@ -315,25 +304,9 @@ fn empty_recreated_scratch(claim: &PersistentVolumeClaim, pod: &Pod, ephemeral: 
                 .map(String::as_str)
                 == Some("temporary")
         })
-        && claim
-            .metadata
-            .annotations
-            .as_ref()
-            .is_none_or(|annotations| {
-                [
-                    "volume.kubernetes.io/selected-node",
-                    "pv.kubernetes.io/bind-completed",
-                    "pv.kubernetes.io/bound-by-controller",
-                ]
-                .iter()
-                .all(|key| !annotations.contains_key(*key))
-            })
-        && spec.volume_name.is_none()
+        && pending_without_binding(claim)
         && spec.data_source.is_none()
         && spec.data_source_ref.is_none()
-        && claim.status.as_ref().is_some_and(|status| {
-            status.phase.as_deref() == Some("Pending") && status.capacity.is_none()
-        })
 }
 
 fn recovery_home_reference(

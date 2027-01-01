@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::super::{OWNER_INSTALLATION_LABEL, STORAGE_ROLE_LABEL, WORKSPACE_ID_LABEL};
-use super::{KubernetesCoordinator, home_volume_capacity_bytes};
+use super::{KubernetesCoordinator, claims::pod_claim_names, home_volume_capacity_bytes};
 use crate::{
     storage::{StorageShrinkOperation, StorageShrinkVolume, StorageVolumeIdentity},
     workspaces::{Workspace, WorkspaceHomeVolumeBinding},
@@ -502,14 +502,7 @@ impl KubernetesCoordinator {
             .map_err(safe_error)?
             .items
         {
-            if pod.spec.as_ref().is_some_and(|spec| {
-                spec.volumes.iter().flatten().any(|volume| {
-                    volume
-                        .persistent_volume_claim
-                        .as_ref()
-                        .is_some_and(|claim| claim.claim_name == binding.claim_name)
-                })
-            }) {
+            if pod_claim_names(&pod).any(|name| name == binding.claim_name) {
                 return Err("retained claim is still mounted; refusing reclamation".to_owned());
             }
         }
@@ -1308,28 +1301,21 @@ impl KubernetesCoordinator {
                 .as_ref()
                 .and_then(|labels| labels.get(WORKSPACE_ID_LABEL))
                 == Some(&workspace.id.to_string());
-            let mounts_source = pod.spec.as_ref().is_some_and(|spec| {
-                spec.volumes.iter().flatten().any(|volume| {
-                    volume
-                        .persistent_volume_claim
-                        .as_ref()
-                        .is_some_and(|claim| {
-                            [
-                                operation.home.source.as_ref(),
-                                operation.temporary.source.as_ref(),
-                                operation.home.destination.as_ref(),
-                                operation.temporary.destination.as_ref(),
-                            ]
-                            .into_iter()
-                            .flatten()
-                            .any(|binding| binding.claim_name == claim.claim_name)
-                        })
-                })
+            let references_migration_claim = pod_claim_names(&pod).any(|name| {
+                [
+                    operation.home.source.as_ref(),
+                    operation.temporary.source.as_ref(),
+                    operation.home.destination.as_ref(),
+                    operation.temporary.destination.as_ref(),
+                ]
+                .into_iter()
+                .flatten()
+                .any(|binding| binding.claim_name == name)
             });
-            if mounts_source && !owns_workspace {
+            if references_migration_claim && !owns_workspace {
                 return Err("another Pod mounts a migration claim; refusing offline copy".into());
             }
-            if owns_workspace || mounts_source {
+            if owns_workspace || references_migration_claim {
                 return Ok(false);
             }
         }

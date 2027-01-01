@@ -348,7 +348,7 @@ impl WorkspaceTemplateSpec {
         if self
             .runtime_class_name
             .as_deref()
-            .is_some_and(|name| !valid_runtime_class_name(name))
+            .is_some_and(|name| !crate::dns::valid_dns_label(name))
         {
             return Err(TemplateError::RuntimeClass);
         }
@@ -422,32 +422,8 @@ fn valid_workspace_home(value: &str) -> bool {
 }
 
 pub(crate) fn valid_node_pool_name(value: &str) -> bool {
-    value.len() <= 63
-        && !value.is_empty()
-        && value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
-        && value
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'-'
-        })
-}
-
-fn valid_runtime_class_name(value: &str) -> bool {
-    value.len() <= 63
-        && !value.is_empty()
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value.bytes().all(|character| {
-            character.is_ascii_lowercase() || character.is_ascii_digit() || character == b'-'
-        })
+    value.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && crate::dns::valid_dns_label(value)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]

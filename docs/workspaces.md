@@ -221,6 +221,25 @@ methods for Home and legacy separate temporary volumes. Other authorized
 readers receive `null` if there is no job or the latest job is for that
 separate volume.
 
+### What happens when the disk fills up
+
+For a 30 GiB workspace, the storage backend enforces the limit:
+
+| Backend | Boundary | Write at the limit |
+| --- | --- | --- |
+| Local ext4 project | A directory tree with an enforced project quota on a shared filesystem | `EDQUOT` when the project's block or inode quota is exhausted |
+| TopoLVM or Longhorn filesystem volume | The workspace's own filesystem on a block volume | Typically `ENOSPC` when that filesystem runs out of space or inodes |
+
+Remove files inside the workspace to free space. Neither error by itself is
+a Pod eviction request. If the backing disk or thin pool fills first, other
+workspaces on it can also be affected.
+
+For local storage, the operator can select a class by pool or by pool and
+explicit node. A `development/chenhouse` mapping alone does not apply to
+automatic placement in `development`, even when the scheduler picks
+`chenhouse`. Existing claims keep their storage class. The Longhorn option
+uses a separate pool mapping.
+
 ### Node storage
 
 On the standard runtime, container logs and writes outside mounted volumes use
@@ -229,9 +248,7 @@ limits for the workspace or BuildKit containers. These requests do not reduce
 the workspace disk capacity. Existing Pods retain their original settings
 until replaced.
 
-When an ext4 project reaches its space or inode quota, writes to that project
-fail with `EDQUOT`. Free space or remove unneeded files within the workspace
-to resume writing. Node-wide disk pressure can still cause Kubernetes to evict
+Node-wide disk pressure can still cause Kubernetes to evict
 Pods, and a memory limit can cause an out-of-memory kill.
 
 ## Placement and node pools

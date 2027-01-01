@@ -9,11 +9,13 @@ on:
     paths:
       - '.github/workflows/storage-move-xfs.yml'
       - 'images/storage-shrink/**'
+      - 'src/kubernetes/storage_shrink/scratch_layout_regression.py'
   pull_request:
     branches: [main]
     paths:
       - '.github/workflows/storage-move-xfs.yml'
       - 'images/storage-shrink/**'
+      - 'src/kubernetes/storage_shrink/scratch_layout_regression.py'
   workflow_dispatch:
 
 permissions:

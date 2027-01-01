@@ -126,9 +126,9 @@ function nodeVerbs(rendered: ReturnType<typeof renderPublic>) {
 assert.deepEqual(nodeVerbs(namespaced), []);
 assert.throws(() => renderPublic(`serviceAccount.rbacScope=namespace,workspace.clusterAccess=false,${fallback}`),
   /workspace\.scratchFallback requires cluster RBAC/);
-assert.deepEqual(nodeVerbs(noMappings), []);
+assert.deepEqual(nodeVerbs(noMappings), ["get"]);
 assert.deepEqual(nodeVerbs(fallbackOnly), ["get", "list"]);
-assert.deepEqual(nodeVerbs(renderPublic(helper)), ["list"]);
+assert.deepEqual(nodeVerbs(renderPublic(helper)), ["get", "list"]);
 assert.deepEqual(nodeVerbs(renderPublic(helperWithSnat)), ["get", "list"]);
 assert.deepEqual(nodeVerbs(renderPublic(`${helperWithSnat},${fallback}`)), ["get", "list"]);
 const capacityRoles = fallbackOnly.filter((doc) => ["Role", "ClusterRole"].includes(doc.kind)

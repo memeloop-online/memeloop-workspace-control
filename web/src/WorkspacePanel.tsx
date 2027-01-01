@@ -3,30 +3,31 @@ import type { FormEvent } from "react";
 import { Button, Dropdown, Field, Input, MessageBar, MessageBarBody, Option, Spinner, Text } from "@fluentui/react-components";
 import { AddRegular, ChevronLeftRegular, ChevronRightRegular, DismissRegular, SearchRegular } from "@fluentui/react-icons";
 import type { ApiClient } from "./api";
+import { messageFromError as errorMessage } from "./errors";
 import { useI18n } from "./i18n";
 import { canManageSystem, canShrinkWorkspaceStorage, hasApiKeyScope } from "./permissions";
 import { ConfirmDialog } from "./components/ConfirmDialog";
-import { WorkspaceCard } from "./WorkspaceCard";
+import { WorkspaceCard } from "./workspaces/WorkspaceCard";
 import { WorkspaceSettingsDialog } from "./workspaces/WorkspaceSettingsDialog";
+import { actionNeedsConfirmation, type WorkspaceAction } from "./workspaces/workspaceActions";
 import { updateWorkspaceRow, useWorkspaceTransitionRefresh } from "./workspaces/useWorkspaceTransitionRefresh";
 import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
-import { aggregateRuntimeUsage } from "./workspaceMetrics";
 import { workspacesWithDiagnostics } from "./diagnostics/findings";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 import { WorkspaceCreationForm } from "./workspaces/WorkspaceCreationForm";
+import { workspaceResourceOverride } from "./workspaces/workspaceCreation";
 import { availableReferenceKeys, creationReferenceChoices } from "./workspaces/workspaceCreationReferences";
 import type { NodePoolCatalogStatus } from "./forms/WorkspaceLocationPicker";
 import { WorkspaceStats } from "./workspaces/WorkspaceStats";
 import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { Page } from "./design-system/Page";
-import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntimeStatus, WorkspaceRuntimeView, WorkspaceSort, WorkspaceState, WorkspaceTemplate } from "./types";
+import type { AvailableNodePool, CreateWorkspace, OrganizationUsageSummary, Principal, QuotaResources, Resources, StoredInjection, WorkspaceLocationChoice, WorkspaceResponse, WorkspaceRuntimeView, WorkspaceSort, WorkspaceState, WorkspaceTemplate } from "./types";
 
 const PAGE_SIZE = 50;
 const EMPTY_WORKSPACES: WorkspaceResponse[] = [];
-type Action = "start" | "stop" | "restart" | "delete";
-type PendingAction = { item: WorkspaceResponse; action: Action } | null;
-type ActiveAction = { workspaceId: string; action: Action } | null;
+type PendingAction = { item: WorkspaceResponse; action: WorkspaceAction } | null;
+type ActiveAction = { workspaceId: string; action: WorkspaceAction } | null;
 type PageRequest = "initial" | "navigate" | "refresh";
 
 interface Props {
@@ -269,24 +270,12 @@ export function WorkspacePanel(props: Props) {
     if (!templateId) return props.onError(t("chooseTemplateError"));
     const trimmedName = name.trim();
     if (!trimmedName) return props.onError(t("workspaceNameRequired"));
-    const resources = resourceDraft && {
-      cpu_millis: Number(resourceDraft.cpu_millis),
-      memory_mib: Number(resourceDraft.memory_mib),
-      disk_gib: Number(resourceDraft.disk_gib),
-      gpu_count: Number(resourceDraft.gpu_count),
-    };
-    if (resources && selectedTemplate && (
-      Object.values(resourceDraft ?? {}).some((value) => value.trim() === "")
-      || !Object.values(resources).every(Number.isSafeInteger)
-      || resources.cpu_millis < selectedTemplate.pod_requests.cpu_millis
-      || resources.memory_mib < selectedTemplate.pod_requests.memory_mib
-      || resources.disk_gib < 1
-      || resources.gpu_count < 0
-    )) return props.onError(t("workspaceResourcesInvalid"));
+    const { resources, invalid: resourcesInvalid } = workspaceResourceOverride(resourceDraft, selectedTemplate);
+    if (resourcesInvalid) return props.onError(t("workspaceResourcesInvalid"));
     const command: CreateWorkspace = {
       organization_id: props.organizationId, owner_id: props.principal.user_id, name: trimmedName, template_id: templateId,
       ...location,
-      resources: resources && selectedTemplate && !sameResources(resources, selectedTemplate.resources) ? resources : null,
+      resources,
       temporary_storage_gib: 0,
       use_longhorn: useLonghorn,
       organization_injection_refs: explicitInjectionRefs ? availableReferenceKeys(creationReferences.organization, organizationRefs) : null,
@@ -393,13 +382,13 @@ export function WorkspacePanel(props: Props) {
     if (explicit) { setOrganizationRefs([]); setUserRefs([]); }
   }
 
-  function requestAction(item: WorkspaceResponse, action: Action) {
+  function requestAction(item: WorkspaceResponse, action: WorkspaceAction) {
     if (actionBusyRef.current || pendingAction) return;
     if (!actionNeedsConfirmation(action, runtime[item.workspace.id])) return void executeAction(item, action);
     setPendingAction({ item, action });
   }
 
-  async function executeAction(item: WorkspaceResponse, action: Action) {
+  async function executeAction(item: WorkspaceResponse, action: WorkspaceAction) {
     if (actionBusyRef.current) return;
     actionBusyRef.current = true;
     setActionBusy(true);
@@ -511,14 +500,4 @@ export function WorkspacePanel(props: Props) {
   </Page>;
 }
 
-
-
-function currentCpu(runtime: WorkspaceRuntimeStatus | undefined) { return runtime ? aggregateRuntimeUsage(runtime).cpuMillis : null; }
-function actionNeedsConfirmation(action: Action, runtime: WorkspaceRuntimeStatus | undefined) {
-  if (action === "start") return false;
-  if (action === "stop" || action === "restart") return currentCpu(runtime) !== 0;
-  return true;
-}
 function workspaceIdBatches(ids: string[]) { return Array.from({ length: Math.ceil(ids.length / 100) }, (_, index) => ids.slice(index * 100, index * 100 + 100)); }
-function sameResources(left: Resources, right: Resources) { return left.cpu_millis === right.cpu_millis && left.memory_mib === right.memory_mib && left.disk_gib === right.disk_gib && left.gpu_count === right.gpu_count; }
-function errorMessage(error: unknown, fallback: string) { return error instanceof Error ? error.message : fallback; }

@@ -1,6 +1,8 @@
 use super::*;
 use crate::{
-    auth::ApiKeyScope, storage::Membership, templates::WorkspaceTemplateSpec,
+    auth::{ApiKeyScope, Role},
+    storage::Membership,
+    templates::WorkspaceTemplateSpec,
     workspaces::AccessMode,
 };
 

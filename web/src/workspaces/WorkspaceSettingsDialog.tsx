@@ -17,6 +17,7 @@ import {
 import { DismissRegular, SaveRegular } from "@fluentui/react-icons";
 
 import type { ApiClient } from "../api";
+import { messageFromError } from "../errors";
 import { useI18n } from "../i18n";
 import type { AvailableNodePool, WorkspacePlacement, WorkspaceResponse, WorkspaceRuntimeView } from "../types";
 import type { NodePoolCatalogStatus } from "../forms/WorkspaceLocationPicker";
@@ -267,5 +268,5 @@ function messageOf(error: unknown, t: ReturnType<typeof useI18n>["t"]): string {
   const code = (error as { code?: string } | null)?.code;
   if (code === "quota_exceeded") return t("workspaceSettingsQuotaExceeded");
   if (code === "invalid_workspace") return t("workspaceResourcesInvalid");
-  return error instanceof Error ? error.message : t("operationFailed");
+  return messageFromError(error, t("operationFailed"));
 }
