@@ -11,6 +11,7 @@ import {
 
 import type { ApiClient } from "../api";
 import { API_KEY_SCOPES, DEFAULT_USER_SCOPES, SYSTEM_ADMIN_SCOPES } from "../apiKeyScopes";
+import { messageFromError } from "../errors";
 import { useI18n } from "../i18n";
 import type { ApiKeyScope, Principal, Role } from "../types";
 import { AdminToolbar, SaveButton, useAdminStyles } from "./fluentAdmin";
@@ -67,7 +68,7 @@ export function CreateUserForm({ api, principal, organizationId, onCreated, onCa
       setToken("");
       await onCreated();
     } catch (error) {
-      onError(error instanceof Error ? error.message : t("requestFailed"));
+      onError(messageFromError(error, t("requestFailed")));
     } finally {
       setSaving(false);
     }

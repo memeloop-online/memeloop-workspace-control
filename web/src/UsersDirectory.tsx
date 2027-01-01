@@ -35,6 +35,7 @@ import {
   formatTime,
 } from "./adminApiKeyView";
 import type { ApiClient } from "./api";
+import { messageFromError as message } from "./errors";
 import { applyLocalRevocations, getApiKeyStatus, prependCreatedApiKey } from "./apiKeyStatus";
 import { ConfirmDialog } from "./components/ConfirmDialog";
 import { useI18n } from "./i18n";
@@ -445,7 +446,6 @@ function apiKeyColumns({ t, locale, styles, templates, revokingKeyId, revoking, 
   ];
 }
 
-function message(error: unknown, fallback: string) { return error instanceof Error ? error.message : fallback; }
 
 function formatTemplateRestriction(key: ApiKeySummary, templates: WorkspaceTemplate[], t: ReturnType<typeof useI18n>["t"]): string {
   if (key.allowed_template_ids === null) return t("allTemplates");

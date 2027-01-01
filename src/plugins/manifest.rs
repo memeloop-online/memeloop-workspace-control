@@ -133,14 +133,15 @@ fn validate_package(root: &Path, directory: &Path) -> Result<ValidatedPackage, P
     })
 }
 
-fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
-    if manifest.id.is_empty()
-        || manifest.id.len() > 64
-        || !manifest
-            .id
+pub(crate) fn valid_plugin_id(value: &str) -> bool {
+    (1..=64).contains(&value.len())
+        && value
             .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-'))
+}
+
+fn validate_manifest(manifest: &PluginManifest) -> Result<(), PluginError> {
+    if !valid_plugin_id(&manifest.id) {
         return Err(PluginError::invalid("plugin id is invalid"));
     }
     if manifest.name.trim().is_empty()

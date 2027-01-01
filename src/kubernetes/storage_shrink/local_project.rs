@@ -92,12 +92,7 @@ impl KubernetesCoordinator {
             .ok_or("missing shared claim")?;
         let mut recovered = BTreeMap::new();
         for pod in pods {
-            let Some(spec) = &pod.spec else { continue };
-            if !spec.volumes.iter().flatten().any(|v| {
-                v.persistent_volume_claim
-                    .as_ref()
-                    .is_some_and(|c| c.claim_name == binding.claim_name)
-            }) {
+            if !pod_claim_names(&pod).any(|name| name == binding.claim_name) {
                 continue;
             }
             if project_consumer_allowed(operation, &pod) {

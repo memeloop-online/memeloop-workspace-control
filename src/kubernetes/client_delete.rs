@@ -16,7 +16,9 @@ use uuid::Uuid;
 
 use crate::{workspace_runtime::WorkspaceResourceNames, workspaces::Workspace};
 
-use super::{DeleteProgress, KubernetesCoordinator, ReconcileError, ResourceBuilder};
+use super::{
+    DeleteProgress, KubernetesCoordinator, ReconcileError, ResourceBuilder, claims::pod_claim_names,
+};
 
 impl DeleteProgress {
     // Both states block the next phase, but any DELETE accepted in this pass
@@ -276,16 +278,17 @@ impl KubernetesCoordinator {
             return Ok(true);
         }
         let data_pvc = names.data_pvc_ordinal_zero();
+        let scratch_pvc = names.scratch_pvc();
         for pod in pods.list(&ListParams::default()).await?.items {
             if pod.name_any() == target_pod {
                 self.builder
                     .verify_delete_ownership(pod.meta(), workspace_id)?;
                 return Ok(true);
             }
-            if (workspace.home_volume_binding.is_none() && pod_references_pvc(&pod, &data_pvc))
-                || (workspace.scratch_volume_binding.is_none()
-                    && pod_references_pvc(&pod, &names.scratch_pvc()))
-            {
+            if pod_claim_names(&pod).any(|name| {
+                (workspace.home_volume_binding.is_none() && name == data_pvc)
+                    || (workspace.scratch_volume_binding.is_none() && name == scratch_pvc)
+            }) {
                 return Ok(true);
             }
         }
@@ -366,20 +369,6 @@ impl KubernetesCoordinator {
         progress.include(scratch);
         Ok(progress)
     }
-}
-
-fn pod_references_pvc(pod: &Pod, pvc_name: &str) -> bool {
-    pod.spec
-        .as_ref()
-        .and_then(|spec| spec.volumes.as_ref())
-        .is_some_and(|volumes| {
-            volumes.iter().any(|volume| {
-                volume
-                    .persistent_volume_claim
-                    .as_ref()
-                    .is_some_and(|claim| claim.claim_name == pvc_name)
-            })
-        })
 }
 
 async fn delete_owned_if_present<K>(

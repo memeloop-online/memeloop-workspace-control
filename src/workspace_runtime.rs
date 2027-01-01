@@ -187,15 +187,7 @@ impl WorkspaceResourceNames {
 }
 
 fn valid_dns_label(value: &str, max_length: usize) -> Result<(), WorkspaceRuntimeIdentityError> {
-    let valid_edge = |character: char| character.is_ascii_lowercase() || character.is_ascii_digit();
-    if value.is_empty()
-        || value.len() > max_length
-        || !value
-            .chars()
-            .all(|character| valid_edge(character) || character == '-')
-        || !value.chars().next().is_some_and(valid_edge)
-        || !value.chars().last().is_some_and(valid_edge)
-    {
+    if value.len() > max_length || !crate::dns::valid_dns_label(value) {
         return Err(WorkspaceRuntimeIdentityError::InvalidIdentity);
     }
     Ok(())

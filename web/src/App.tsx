@@ -5,6 +5,7 @@ import { ApiClient } from "./api";
 import { BROWSER_SESSION, clearOidcResult, confirmOidc, logoutOidc, oidcResult, readOidcStatus, startOidc, type OidcAction, type OidcStatus } from "./browserAuth.ts";
 import { AppShell, EmptyOrganization, LoadingView, LoginScreen, type AppNotice, type AppView } from "./design-system/AppShell";
 import { darkTheme, lightTheme } from "./design-system/theme";
+import { messageFromError as message } from "./errors";
 import { PortMappingLanding } from "./PortMappingLanding";
 import { bootstrapDestination, clearPendingPortMapping, clearPortMappingHash, parsePortMappingHash, readPendingPortMapping, storePendingPortMapping, type PendingPortMapping } from "./portMappingReturn.ts";
 import { WorkspacePanel } from "./WorkspacePanel";
@@ -473,10 +474,6 @@ export default function App() {
       </AppShell>
     </FluentProvider>
   );
-}
-
-function message(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
 }
 
 function isAuthenticationError(error: unknown): boolean {

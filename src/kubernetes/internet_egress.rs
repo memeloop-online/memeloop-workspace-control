@@ -7,7 +7,7 @@ use std::{
 use ipnet::IpNet;
 use thiserror::Error;
 
-use super::ttyd_mtls::valid_dns_label;
+use crate::dns::valid_dns_label;
 
 /// Operator-provided DNS identity and exceptional blocks for `internet_only` templates.
 ///

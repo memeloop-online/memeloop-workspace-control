@@ -28,6 +28,7 @@ import {
 import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
 import type { FormEvent } from "react";
 import type { ApiClient } from "./api";
+import { messageFromError as message } from "./errors";
 import { AuditRow } from "./audit/AuditRow";
 import { Page } from "./design-system/Page";
 import { useI18n } from "./i18n";
@@ -219,9 +220,6 @@ function AuditDetailsDialog({ record, locale, onClose }: { record: AuditRecord |
   </Dialog>;
 }
 
-function message(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
-}
 
 function metadataText(value: unknown): string {
   if (value === null) return "—";

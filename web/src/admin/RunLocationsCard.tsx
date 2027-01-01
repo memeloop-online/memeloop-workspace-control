@@ -27,6 +27,7 @@ import type { TableColumnDefinition } from "@fluentui/react-components";
 import { AddRegular } from "@fluentui/react-icons";
 
 import type { ApiClient } from "../api";
+import { messageFromError as errorMessage } from "../errors";
 import { ConfirmDialog } from "../components/ConfirmDialog";
 import { useI18n } from "../i18n";
 import type { MessageKey } from "../i18n";
@@ -314,8 +315,4 @@ function parseDraft(draft: LocationDraft): { input: PutNodePoolInput } | { error
       placement: { selector: selector ?? {}, required_hosts: requiredHosts ?? [], preferred_hosts: preferredHosts ?? [] },
     },
   };
-}
-
-function errorMessage(error: unknown, fallback: string) {
-  return error instanceof Error ? error.message : fallback;
 }

@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 use super::{
     KubernetesCoordinator,
     ReconcileError::{self, ScratchFallbackBlocked},
+    claims::{bound_to_claim, pending_without_binding, pod_claim_names},
     home_volume_capacity_bytes,
 };
 use crate::kubernetes::{ResolvedPlacement, STORAGE_ROLE_LABEL, workload};
@@ -728,18 +729,7 @@ fn workload_uses_fallback_claims(
 
 fn pod_uses_fallback_claims(pod: &Pod, ordinal: &str, home: &str, scratch: &str) -> bool {
     pod.metadata.name.as_deref() == Some(ordinal)
-        || pod
-            .spec
-            .as_ref()
-            .and_then(|spec| spec.volumes.as_ref())
-            .into_iter()
-            .flatten()
-            .any(|volume| {
-                volume
-                    .persistent_volume_claim
-                    .as_ref()
-                    .is_some_and(|claim| claim.claim_name == scratch || claim.claim_name == home)
-            })
+        || pod_claim_names(pod).any(|name| name == scratch || name == home)
 }
 
 fn bound_scratch_fallback_home(
@@ -748,22 +738,12 @@ fn bound_scratch_fallback_home(
     home_name: &str,
     home_uid: &str,
 ) -> bool {
-    volume.metadata.deletion_timestamp.is_none()
+    bound_to_claim(volume, namespace, home_name, home_uid)
         && volume
-            .status
+            .spec
             .as_ref()
-            .and_then(|status| status.phase.as_deref())
-            == Some("Bound")
-        && volume.spec.as_ref().is_some_and(|spec| {
-            spec.csi
-                .as_ref()
-                .is_some_and(|csi| csi.driver == "topolvm.io")
-                && spec.claim_ref.as_ref().is_some_and(|claim| {
-                    claim.namespace.as_deref() == Some(namespace)
-                        && claim.name.as_deref() == Some(home_name)
-                        && claim.uid.as_deref() == Some(home_uid)
-                })
-        })
+            .and_then(|spec| spec.csi.as_ref())
+            .is_some_and(|csi| csi.driver == "topolvm.io")
 }
 
 fn requested_scratch(claim: &PersistentVolumeClaim, class: &str, request: u64) -> bool {
@@ -811,27 +791,7 @@ fn recorded_replacement(claim: &PersistentVolumeClaim, plan: &ScratchFallbackPla
 }
 
 fn never_bound_scratch(claim: &PersistentVolumeClaim, class: &str, request: u64) -> bool {
-    requested_scratch(claim, class, request)
-        && claim
-            .metadata
-            .annotations
-            .as_ref()
-            .is_none_or(|annotations| {
-                [
-                    "volume.kubernetes.io/selected-node",
-                    "pv.kubernetes.io/bind-completed",
-                    "pv.kubernetes.io/bound-by-controller",
-                ]
-                .iter()
-                .all(|key| !annotations.contains_key(*key))
-            })
-        && claim
-            .spec
-            .as_ref()
-            .is_some_and(|spec| spec.volume_name.is_none())
-        && claim.status.as_ref().is_some_and(|status| {
-            status.phase.as_deref() == Some("Pending") && status.capacity.is_none()
-        })
+    requested_scratch(claim, class, request) && pending_without_binding(claim)
 }
 
 fn eligible_node_labels<'a>(
@@ -1043,13 +1003,18 @@ mod tests {
             )
         };
         assert!(allowed(&fixture));
-        fixture["metadata"]["annotations"] =
-            json!({"volume.kubernetes.io/selected-node": "haixia"});
-        assert!(!allowed(&fixture));
-        fixture["metadata"]
-            .as_object_mut()
-            .unwrap()
-            .remove("annotations");
+        for key in [
+            "volume.kubernetes.io/selected-node",
+            "pv.kubernetes.io/bind-completed",
+            "pv.kubernetes.io/bound-by-controller",
+        ] {
+            let mut selected = fixture.clone();
+            selected["metadata"]["annotations"] = json!({(key): ""});
+            assert!(!allowed(&selected), "{key}");
+        }
+        let mut allocated = fixture.clone();
+        allocated["status"]["capacity"] = json!({"storage":"10Gi"});
+        assert!(!allowed(&allocated));
         fixture["spec"]["volumeName"] = json!("original-data");
         assert!(!allowed(&fixture));
         fixture["spec"]

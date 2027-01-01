@@ -254,19 +254,14 @@ fn scope_key(organization_id: Option<Uuid>) -> String {
     )
 }
 
-fn validate_plugin_id(value: &str) -> Result<(), StorageError> {
-    if value.is_empty()
-        || value.len() > 64
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-    {
+pub(super) fn validate_plugin_id(value: &str) -> Result<(), StorageError> {
+    if !crate::plugins::valid_plugin_id(value) {
         return Err(StorageError::InvalidPluginConfiguration);
     }
     Ok(())
 }
 
-fn validate_digest(value: &str) -> Result<(), StorageError> {
+pub(super) fn validate_digest(value: &str) -> Result<(), StorageError> {
     if value.len() != 64 || !value.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(StorageError::InvalidPluginConfiguration);
     }
@@ -282,6 +277,16 @@ mod tests {
     use crate::{config::InstallationId, storage::CreateOrganization};
 
     use super::*;
+
+    #[test]
+    fn plugin_identifiers_follow_manifest_rules_not_dns_limits() {
+        assert!(validate_plugin_id(&"a".repeat(64)).is_ok());
+        assert!(validate_plugin_id("0-test-").is_ok());
+        assert!(validate_plugin_id(&"a".repeat(65)).is_err());
+        for invalid in ["", "A", "a.b", "a/b", "a_b"] {
+            assert!(validate_plugin_id(invalid).is_err());
+        }
+    }
 
     #[tokio::test]
     async fn configuration_versions_are_optimistic_and_scoped() {
