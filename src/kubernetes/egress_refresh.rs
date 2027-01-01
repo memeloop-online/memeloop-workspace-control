@@ -224,23 +224,7 @@ pub enum DynamicEgressRefreshError {
 }
 
 fn valid_hostname(hostname: &str) -> bool {
-    hostname.len() <= 253
-        && hostname.contains('.')
-        && hostname.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .bytes()
-                    .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
-                && label
-                    .as_bytes()
-                    .first()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-                && label
-                    .as_bytes()
-                    .last()
-                    .is_some_and(u8::is_ascii_alphanumeric)
-        })
+    hostname.contains('.') && crate::dns::valid_dns_subdomain(hostname)
 }
 
 #[cfg(test)]

@@ -251,7 +251,7 @@ fn storage_classes_by_pool(
     let classes = optional_json_map::<String>(key)?.unwrap_or_default();
     for (target, class) in &classes {
         if !valid_storage_class_target(target, allow_host)
-            || !super::ttyd_mtls::valid_dns_subdomain(class)
+            || !crate::dns::valid_dns_subdomain(class)
         {
             let targets = if allow_host {
                 "pool or pool/hostname"
