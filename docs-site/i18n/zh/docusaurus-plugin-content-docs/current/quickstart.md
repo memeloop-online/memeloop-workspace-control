@@ -112,8 +112,10 @@ kubeconfig 或服务账户，并在**启动服务前**设置：
 export MWC_KUBERNETES_ENABLED=true
 # 先将 images/ttyd-ssh 构建并推送到节点可访问的镜像仓库。
 export MWC_TTYD_IMAGE='registry.example.com/mwc/ttyd-ssh:1'
-export MWC_SCRATCH_STORAGE_CLASS_NAME='local-nvme-scratch'
 ```
+
+Home 与临时数据共享单卷时无需配置临时卷存储类。老双卷部署请保留原有的
+`MWC_SCRATCH_STORAGE_CLASS_NAME`。未配置时，MWC 不会用 Home 或集群默认存储类创建独立临时卷。
 
 ### 通过 API 创建工作区
 

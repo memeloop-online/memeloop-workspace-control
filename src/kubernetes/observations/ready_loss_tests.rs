@@ -150,7 +150,7 @@ fn builder() -> ResourceBuilder {
         jump_host_namespace: "access".into(),
         jump_host_pod_labels: BTreeMap::new(),
         storage_class_name: None,
-        scratch_storage_class_name: "local-scratch".into(),
+        scratch_storage_class_name: Some("local-scratch".into()),
         web_shell_domain: None,
         port_mapping_domain: None,
         higress_gateway_name: "higress".into(),

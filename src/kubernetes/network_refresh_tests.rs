@@ -51,7 +51,7 @@ fn fixture() -> (ResourceBuilder, Workspace) {
             "mwc-ssh-jump".into(),
         )]),
         storage_class_name: None,
-        scratch_storage_class_name: "local-nvme-scratch".to_owned(),
+        scratch_storage_class_name: Some("local-nvme-scratch".to_owned()),
         web_shell_domain: None,
         port_mapping_domain: None,
         higress_gateway_name: "higress".to_owned(),

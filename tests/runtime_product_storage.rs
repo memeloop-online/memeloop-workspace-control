@@ -36,7 +36,7 @@ fn export_actual_rust_storage_cases() {
         jump_host_namespace: "workspace-access".into(),
         jump_host_pod_labels: BTreeMap::new(),
         storage_class_name: Some("mwc-ci-home".into()),
-        scratch_storage_class_name: "mwc-ci-scratch".into(),
+        scratch_storage_class_name: Some("mwc-ci-scratch".into()),
         web_shell_domain: None,
         port_mapping_domain: None,
         higress_gateway_name: "higress-gateway".into(),

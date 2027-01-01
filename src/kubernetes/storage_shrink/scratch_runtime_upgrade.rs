@@ -37,8 +37,9 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &mut StorageShrinkOperation,
     ) -> Result<bool, String> {
+        let primary = self.builder.scratch_class().map_err(safe_error)?;
         let storage = Api::<StorageClass>::all(self.client.clone())
-            .get(&self.builder.scratch_storage_class_name)
+            .get(primary)
             .await
             .map_err(safe_error)?;
         if storage.provisioner != "topolvm.io"
@@ -74,7 +75,7 @@ impl KubernetesCoordinator {
             .as_ref()
             .is_some_and(|volume| {
                 volume.csi_driver == "topolvm.io"
-                    && volume.storage_class_name == self.builder.scratch_storage_class_name
+                    && volume.storage_class_name == primary
                     && storage.parameters.as_ref().and_then(|parameters| {
                         parameters
                             .get("csi.storage.k8s.io/fstype")
@@ -187,6 +188,7 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         operation: &StorageShrinkOperation,
     ) -> Result<Option<String>, String> {
+        let primary = self.builder.scratch_class().map_err(safe_error)?;
         let temporary = &operation.temporary;
         let Some(source) = temporary.source.as_ref() else {
             let mut observed = operation.clone();
@@ -209,7 +211,7 @@ impl KubernetesCoordinator {
             .destination_volume
             .as_ref()
             .ok_or("replacement PV identity is missing")?;
-        if replacement.storage_class_name != self.builder.scratch_storage_class_name {
+        if replacement.storage_class_name != primary {
             return Err(
                 "replacement temporary volume does not use the configured scratch class".to_owned(),
             );

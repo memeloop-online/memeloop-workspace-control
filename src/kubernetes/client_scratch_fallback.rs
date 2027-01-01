@@ -185,7 +185,7 @@ impl KubernetesCoordinator {
         plan: Option<&ScratchFallbackPlan>,
     ) -> Result<ScratchFallbackStep, ReconcileError> {
         use ScratchFallbackStep::*;
-        let (config, request) = self.fallback_request(workspace, plan)?;
+        let (config, primary, request) = self.fallback_request(workspace, plan)?;
         let runtime = self.builder.runtime_names(workspace)?;
         let names = &runtime.resources;
         let claims = Api::<PersistentVolumeClaim>::namespaced(
@@ -200,7 +200,6 @@ impl KubernetesCoordinator {
                 return Ok(if plan.is_some() { Wait } else { Proceed });
             }
         }
-        let primary = &self.builder.scratch_storage_class_name;
         let replacement =
             validate_scratch_fallback_claim(scratch.as_ref(), plan, primary, request)?;
         let home_name = scratch_fallback_home_name(workspace, names);
@@ -219,7 +218,7 @@ impl KubernetesCoordinator {
         }
 
         let (primary_capacity, alternate_capacity) = self
-            .scratch_capacity_on_node(workspace, placement, &home.node, config)
+            .scratch_capacity_on_node(workspace, placement, &home.node, primary, config)
             .await?;
         let primary_insufficient = primary_capacity.is_some_and(|available| available < request);
         let alternate_fits = alternate_capacity.is_some_and(|available| available >= request);
@@ -249,7 +248,7 @@ impl KubernetesCoordinator {
             old_uid,
             requested_bytes: request,
             node: home.node,
-            primary_class: primary.clone(),
+            primary_class: primary.to_owned(),
             storage_class: config.storage_class.clone(),
         }))
     }
@@ -258,18 +257,22 @@ impl KubernetesCoordinator {
         &self,
         workspace: &Workspace,
         plan: Option<&ScratchFallbackPlan>,
-    ) -> Result<(&ScratchFallback, u64), ReconcileError> {
+    ) -> Result<(&ScratchFallback, &str, u64), ReconcileError> {
         let config = self
             .scratch_fallback
             .as_ref()
             .ok_or(ScratchFallbackBlocked(
                 "the fallback is no longer configured",
             ))?;
-        if workspace.scratch_volume_binding.is_some()
-            || self.builder.scratch_storage_class_name == config.storage_class
+        if workspace.scratch_volume_binding.is_some() {
+            return Err(ScratchFallbackBlocked(
+                "the storage choice or configuration changed",
+            ));
+        }
+        let primary = self.builder.scratch_class()?;
+        if primary == config.storage_class
             || plan.is_some_and(|plan| {
-                plan.primary_class != self.builder.scratch_storage_class_name
-                    || plan.storage_class != config.storage_class
+                plan.primary_class != primary || plan.storage_class != config.storage_class
             })
         {
             return Err(ScratchFallbackBlocked(
@@ -289,7 +292,7 @@ impl KubernetesCoordinator {
                 "the requested temporary storage size changed",
             ));
         }
-        Ok((config, request))
+        Ok((config, primary, request))
     }
 
     async fn verify_scratch_fallback_workload(
@@ -445,11 +448,11 @@ impl KubernetesCoordinator {
         workspace: &Workspace,
         placement: &ResolvedPlacement,
         node: &str,
+        primary: &str,
         config: &ScratchFallback,
     ) -> Result<(Option<u64>, Option<u64>), ReconcileError> {
         let nodes = Api::<Node>::all(self.client.clone());
         let classes = Api::<StorageClass>::all(self.client.clone());
-        let primary = &self.builder.scratch_storage_class_name;
         let (worker, preferred, fallback) = tokio::try_join!(
             nodes.get_opt(node),
             classes.get_opt(primary),
@@ -513,7 +516,7 @@ impl KubernetesCoordinator {
             None if alternate_fits => {
                 let runtime = self.builder.runtime_names(workspace)?;
                 let mut replacement = workload::scratch_claim(
-                    &self.builder,
+                    &plan.storage_class,
                     &runtime,
                     &self.builder.labels(workspace.id),
                     workspace,
@@ -523,9 +526,6 @@ impl KubernetesCoordinator {
                     .annotations
                     .get_or_insert_default()
                     .insert(REPLACES_SCRATCH.to_owned(), plan.old_uid.clone());
-                if let Some(spec) = &mut replacement.spec {
-                    spec.storage_class_name = Some(plan.storage_class.clone());
-                }
                 Ok(Create(Box::new(replacement)))
             }
             _ => Err(ScratchFallbackBlocked(

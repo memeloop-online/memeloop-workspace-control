@@ -65,7 +65,7 @@ openssl rand -hex 32 | tr -d '\n' |
 helm upgrade --install "$ns" "deploy/helm/$ns" --namespace "$ns" \
   --set installationId=example,mode=sqlite,jumpHost.enabled=false \
   --set "$images" \
-  --set workspace.storageClassName=local-path,workspace.scratchStorageClassName=local-path \
+  --set workspace.storageClassName=local-path \
   --set secrets.encryptionSecretName=mwc-encryption,secrets.internalAuthSecretName=mwc-internal-auth
 k rollout status statefulset/mwc-example --timeout=4m
 # The pod and Chromium share the issuer on K3s's local pod bridge.

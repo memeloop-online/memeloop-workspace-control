@@ -19,8 +19,8 @@ secrets:
 workspace:
   # Shared Home + temporary data for new workspaces.
   storageClassName: managed-delete
-  # Only existing split-volume workspaces use this separate scratch class.
-  scratchStorageClassName: local-nvme-scratch
+  # Uncomment only for workspaces with a separate temporary PVC.
+  # scratchStorageClassName: local-nvme-scratch
   # Reserve nodes for explicit selection by listing their kubernetes.io/hostname labels.
   manualOnlyNodes: []
   # For heterogeneous GPU nodes, replace {} with the hostname map in the chart README.

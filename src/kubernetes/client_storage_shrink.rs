@@ -1344,7 +1344,7 @@ impl KubernetesCoordinator {
         labels.insert(OPERATION_LABEL.to_owned(), operation.id.to_string());
         labels.insert(STORAGE_ROLE_LABEL.to_owned(), role.to_owned());
         let storage_class = if operation.request.upgrade_scratch_runtime {
-            Some(self.builder.scratch_storage_class_name.as_str())
+            Some(self.builder.scratch_class().map_err(safe_error)?)
         } else {
             spec.storage_class_name.as_deref()
         };

@@ -40,7 +40,6 @@ secrets:
 
 workspace:
   storageClassName: longhorn
-  scratchStorageClassName: longhorn
   ttydImage: ghcr.io/memeloop-online/memeloop-workspace-control-ttyd@sha256:<verified-ttyd-digest>
   buildkitImage: moby/buildkit@sha256:<verified-digest>
 
@@ -48,8 +47,7 @@ jumpHost:
   enabled: false
 ```
 
-Use existing StorageClasses for Home and scratch (the default scratch class
-`mwc-local-scratch` is not created by this chart). Set `sqlite.storageClassName`
+Use an existing StorageClass for the shared workspace PVC. Set `sqlite.storageClassName`
 if the cluster has no default class. The optional `workspace.buildkitImage` must use the rootless Moby BuildKit
 image layout, including `/usr/bin/rootlesskit`, `buildkitd`, and `buildctl`.
 
@@ -202,9 +200,14 @@ these maps as `MWC_SHARED_STORAGE_CLASS_BY_NODE_POOL_JSON` and
 `MWC_LONGHORN_STORAGE_CLASS_BY_NODE_POOL_JSON`. Changing them does not migrate
 existing volumes or replace retained claims.
 
-For workspaces with separate volumes,
-`workspace.scratchStorageClassName` defaults to `mwc-local-scratch` and selects a CSI class for
-regenerable build and cache data, separate from Home. To allow a same-node TopoLVM
+Leave `workspace.scratchStorageClassName` unset for shared PVCs. For legacy split
+volumes, keep the existing class on upgrade. If you relied on the former chart
+default, set `workspace.scratchStorageClassName: mwc-local-scratch` explicitly.
+Without it, operations that provision or recover a separate temporary PVC or
+upgrade its runtime fail with a missing `MWC_SCRATCH_STORAGE_CLASS_NAME` error.
+Neither Home, the cluster default nor the fallback class substitutes for it.
+
+To allow a same-node TopoLVM
 fallback, set `workspace.scratchFallback.storageClassName` to the permitted
 alternative and `workspace.scratchFallback.capacityNamespace` to the namespace
 that publishes its CSI storage capacities. On explicit Start, MWC can replace

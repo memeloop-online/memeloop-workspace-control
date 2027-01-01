@@ -509,7 +509,7 @@ fn builder() -> ResourceBuilder {
             "mwc-ssh-jump".to_owned(),
         )]),
         storage_class_name: Some("managed-delete".to_owned()),
-        scratch_storage_class_name: "local-nvme-scratch".to_owned(),
+        scratch_storage_class_name: Some("local-nvme-scratch".to_owned()),
         web_shell_domain: Some("shell.example.com".to_owned()),
         port_mapping_domain: Some("ports.example.com".to_owned()),
         higress_gateway_name: "higress-gateway".to_owned(),

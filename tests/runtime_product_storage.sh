@@ -1021,7 +1021,23 @@ for enabled in false true; do
  done
  test "$logs_accounted" = true
  find -H "$pod_logs" -type f -printf '%P %s\n' > "$case_out/log-rotation-files.txt"
- test "$(du --summarize --block-size=1 --dereference "$pod_logs" | cut -f1)" -le 100663296
+ # Rotation can split the burst across two logs. The still-open XFS log can
+ # reserve blocks past EOF until kubelet's next rotation (10s monitor period).
+ # Keep the physical 96 MiB limit and record the actual samples, not just sizes.
+ log_limit=100663296
+ log_size="$(awk '{bytes+=$NF} END {print bytes+0}' "$case_out/log-rotation-files.txt")"
+ log_deadline=$((SECONDS+30))
+ while :; do
+  log_bytes="$(du --summarize --block-size=1 --dereference "$pod_logs" | cut -f1)"
+  printf '%s %s\n' "$SECONDS" "$log_bytes" >> "$case_out/log-rotation-allocated.txt"
+  if [ "$log_bytes" -le "$log_limit" ]; then break; fi
+  if [ "$log_size" -gt "$log_limit" ] || [ "$SECONDS" -ge "$log_deadline" ]; then
+   echo "$case_id: rotated logs occupy $log_bytes bytes (initial size $log_size, limit $log_limit)" >&2
+   exit 1
+  fi
+  sleep 1
+  check_identity
+ done
  kube_log_emit 65536 MWC_LOG_PREVIOUS > "$case_out/log-previous-emission.json"
  cri stop "$main_id"
  # Kubelet owns recreation and previous-log bookkeeping; do not delete its log.

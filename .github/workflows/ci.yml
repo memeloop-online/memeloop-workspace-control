@@ -429,6 +429,20 @@ jobs:
               exit 1
             fi
           done
+          if grep -Fq 'MWC_SCRATCH_STORAGE_CLASS_NAME' <<<"${rendered_sqlite_default}"; then
+            echo "shared storage rendered a scratch class by default" >&2
+            exit 1
+          fi
+          rendered_shared=$(linux-amd64/helm template shared \
+            deploy/helm/memeloop-workspace-control \
+            --namespace memeloop-workspace-control \
+            -f deploy/helm/memeloop-workspace-control/values.example.yaml \
+            --set serviceAccount.rbacScope=namespace,workspace.clusterAccess=false \
+            --set workspace.storageClassName=,workspace.scratchStorageClassName=)
+          if grep -Eq 'MWC_SCRATCH_STORAGE_CLASS_NAME|"storageclasses"' <<<"${rendered_shared}"; then
+            echo "empty classes rendered a scratch class or unrestricted StorageClass access" >&2
+            exit 1
+          fi
           grep -q '^  persistentVolumeClaimRetentionPolicy:$' <<<"${rendered_sqlite_default}"
           grep -q '^    whenDeleted: Retain$' <<<"${rendered_sqlite_default}"
           grep -q '^    whenScaled: Retain$' <<<"${rendered_sqlite_default}"
@@ -464,6 +478,7 @@ jobs:
             --set jumpHost.enabled=false \
             --set autoscaling.enabled=false)
           grep -Fq 'resourceNames: ["home","scratch","fast","project","replicated"]' <<<"${rendered_existing_claim}"
+          grep -A1 'name: MWC_SCRATCH_STORAGE_CLASS_NAME' <<<"${rendered_existing_claim}" | grep -Fq 'value: "scratch"'
           grep -Fq 'name: MWC_LONGHORN_STORAGE_CLASS_BY_NODE_POOL_JSON' <<<"${rendered_existing_claim}"
           grep -Fq 'resources: ["pods/resize"]' <<<"${rendered_existing_claim}"
           grep -q '^            claimName: "control-plane-data"$' <<<"${rendered_existing_claim}"
