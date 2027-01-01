@@ -1,6 +1,6 @@
 import { Fragment, useMemo, useState } from "react";
 import { Badge, Button, Caption1, Divider, Spinner, Text, Title3, Tooltip } from "@fluentui/react-components";
-import { ArrowClockwiseRegular, ChevronDownRegular, ChevronUpRegular, DeleteRegular, DesktopRegular, EditRegular, PlayRegular, StopRegular, WindowConsoleRegular } from "@fluentui/react-icons";
+import { ArrowClockwiseRegular, ChevronDownRegular, ChevronUpRegular, DeleteRegular, DesktopRegular, EditRegular, PlayRegular, StopRegular, WindowConsoleRegular, WrenchRegular } from "@fluentui/react-icons";
 import { useI18n } from "./i18n";
 import type { Locale, MessageKey } from "./i18n";
 import type { AvailableNodePool, WorkspaceResponse, WorkspaceRuntimeEvent, WorkspaceRuntimePod, WorkspaceRuntimeStatus, WorkspaceRuntimeView } from "./types";
@@ -19,11 +19,12 @@ import { useWorkspaceStyles } from "./workspaces/workspaceStyles";
 import { containerNameLabelKey, containerStateLabelKey, formatDurationSeconds, startupStageLabelKey } from "./workspaceStartup";
 import { eventPresentationKeys, eventSchedulingPresentationKeys } from "./workspaceEvents";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
-import { WorkspaceDiagnostics } from "./workspaces/WorkspaceDiagnostics";
-import { processInspectionAllowed } from "./workspaceDiagnostics";
+import { WorkspaceAlert, WorkspaceDiagnostics } from "./diagnostics/WorkspaceDiagnostics";
+import { workspaceMoveVisible } from "./workspaces/moveProgressPresentation";
+import { processInspectionAllowed } from "./diagnostics/findings";
 
 type WorkspaceAction = "start" | "stop" | "restart" | "delete";
-type DetailView = "status" | "events";
+type DetailView = "status" | "events" | "diagnostics";
 
 interface Props {
   api: ApiClient;
@@ -34,7 +35,8 @@ interface Props {
   busyAction: WorkspaceAction | null;
   onOpenShell: (id: string) => Promise<void>;
   onRequestRuntime: (id: string) => Promise<void>;
-  onEditSettings: (item: WorkspaceResponse) => void;
+  onEditSettings: () => void;
+  onAdjustStorage?: () => void;
   onError: (message: string) => void;
   canConnect: boolean;
   canChangeState: boolean;
@@ -43,19 +45,20 @@ interface Props {
   templateName?: string;
 }
 
-export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAction, onOpenShell, onRequestRuntime, onEditSettings, onError, canConnect, canChangeState, canDelete, canEditWorkspace, templateName }: Props) {
+export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAction, onOpenShell, onRequestRuntime, onEditSettings, onAdjustStorage, onError, canConnect, canChangeState, canDelete, canEditWorkspace, templateName }: Props) {
   const { locale, t } = useI18n();
   const styles = useWorkspaceStyles();
   const [detailView, setDetailView] = useState<DetailView | null>(null);
-  const [diagnosticsOpen, setDiagnosticsOpen] = useState(false);
   const [eventsLoading, setEventsLoading] = useState(false);
   const [openingDesktop, setOpeningDesktop] = useState(false);
   const workspace = item.workspace;
   const titleId = `workspace-${workspace.id}-title`;
   const statusId = `workspace-${workspace.id}-runtime-status`;
   const eventsId = `workspace-${workspace.id}-event-log`;
+  const diagnosticsId = `workspace-${workspace.id}-diagnostics`;
   const toggleDetail = (view: DetailView) => {
     setDetailView((current) => current === view ? null : view);
+    if (view === "diagnostics" && detailView !== view) void onRequestRuntime(workspace.id);
     if (view === "events" && detailView !== "events" && !eventsLoading) {
       setEventsLoading(true);
       void onRequestRuntime(workspace.id).finally(() => setEventsLoading(false));
@@ -70,17 +73,9 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
   return <WorkspaceStatusCard
     title={workspace.name}
     titleId={titleId}
-    shortId={workspace.short_id}
     state={workspace.state}
     stateLabels={{ [workspace.state]: t(workspaceStateLabelKeys[workspace.state]) }}
-    alert={<WorkspaceDiagnostics key={workspace.id} api={api} runtime={runtime} id={workspace.id}
-      inspect={inspect}
-      open={diagnosticsOpen}
-      setOpen={setDiagnosticsOpen}
-      refresh={() => onRequestRuntime(workspace.id)}
-      events={() => { if (detailView !== "events") toggleDetail("events"); }}
-      settings={canEditWorkspace && (running || stopped) && !transition ? () => onEditSettings(item) : undefined}
-      restart={canChangeState && running && !transition ? () => onAction(item, "restart") : undefined} />}
+    alert={<WorkspaceAlert runtime={runtime} adjustStorage={running && !transition ? onAdjustStorage : undefined} />}
     metadata={<div className={styles.workspaceMetadata}>
       <div className={styles.workspaceContext}>
         {templateName && <dl className={styles.workspaceFacts}>
@@ -105,6 +100,7 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
       <details className={styles.workspaceEnvironmentDetails}>
         <summary>{t("workspaceEnvironmentDetails")}</summary>
         <dl className={styles.workspaceFacts}>
+          <div className={styles.workspaceFact}><dt>{t("workspaceShortId")}</dt><dd><code>{workspace.short_id}</code></dd></div>
           <div className={styles.workspaceFact}><dt>{t("workspaceUser")}</dt><dd><code>{workspace.workspace_user}</code></dd></div>
           <div className={styles.workspaceFact}><dt>{t("image")}</dt><dd><code>{workspace.image}</code></dd></div>
         </dl>
@@ -123,14 +119,21 @@ export function WorkspaceCard({ api, item, runtime, nodePools, busyAction, onAct
           {canChangeState && running && <Button appearance="subtle" icon={<ArrowClockwiseRegular />} onClick={() => onAction(item, "restart")}>{t("restart")}</Button>}
           {canChangeState && (workspace.state === "stopped" || workspace.state === "failed") && <Button appearance="primary" icon={<PlayRegular />} onClick={() => onAction(item, "start")}>{t("start")}</Button>}
         </>}
-        {canEditWorkspace && (running || stopped || item.storage_move) && <Button appearance="subtle" icon={<EditRegular />} onClick={() => onEditSettings(item)}>{t("editParameters")}</Button>}
+        {canChangeState && !busyAction && (workspace.state === "provisioning" || workspace.state === "starting") && <Button appearance="subtle" icon={<StopRegular />} onClick={() => onAction(item, "stop")}>{t("stop")}</Button>}
+        {canEditWorkspace && (running || stopped || item.storage_move && workspaceMoveVisible(item.storage_move)) && <Button appearance="subtle" icon={<EditRegular />} onClick={onEditSettings}>{t("editParameters")}</Button>}
       </div>
       <div className={styles.toolbarGroupEnd}>
+        <Button appearance={detailView === "diagnostics" || runtime?.diagnostics?.length ? "secondary" : "subtle"}
+          icon={<WrenchRegular />} aria-expanded={detailView === "diagnostics"} aria-controls={diagnosticsId}
+          onClick={() => toggleDetail("diagnostics")}>{t("diagnostics")}</Button>
         {runtime && !stopped && <Button appearance={detailView === "status" ? "secondary" : "subtle"} icon={detailView === "status" ? <ChevronUpRegular /> : <ChevronDownRegular />} aria-expanded={detailView === "status"} aria-controls={statusId} onClick={() => toggleDetail("status")}>{t("runtimeStatus")}</Button>}
         {runtime && <Button appearance={detailView === "events" ? "secondary" : "subtle"} icon={detailView === "events" ? <ChevronUpRegular /> : <ChevronDownRegular />} aria-expanded={detailView === "events"} aria-controls={eventsId} onClick={() => toggleDetail("events")}>{t("eventLog")}</Button>}
         {canDelete && !transition && !(workspace.state === "deleting" || workspace.state === "deleted") && <Button appearance="subtle" className={styles.dangerButton} icon={<DeleteRegular />} onClick={() => onAction(item, "delete")}>{t("delete")}</Button>}
       </div>
     </div>
+    {detailView === "diagnostics" && <WorkspaceDiagnostics api={api} runtime={runtime} id={workspace.id} panelId={diagnosticsId}
+      inspect={inspect} refresh={() => onRequestRuntime(workspace.id)}
+      restart={canChangeState && running && !transition ? () => onAction(item, "restart") : undefined} />}
     {runtime && !stopped && detailView === "status" && <RuntimeStatus id={statusId} runtime={runtime} />}
     {detailView === "events" && <EventLog id={eventsId} runtime={runtime} loading={eventsLoading} locale={locale} />}
   </WorkspaceStatusCard>;
@@ -202,7 +205,7 @@ function EventLog({ id, runtime, loading, locale }: { id: string; runtime?: Work
     {startupPods?.map((pod) => <StartupSummary key={pod.name} pod={pod} />)}
     {events === undefined && loading && <Spinner size="tiny" label={t("loading")} />}
     {events?.length === 0 && <Text>{t("noEvents")}</Text>}
-    {events && events.length > 0 && <div className={styles.eventList}>{events.slice(0, 12).map((event) => <EventEntry key={event.id} event={event} locale={locale} />)}</div>}
+    {events && events.length > 0 && <div className={styles.eventList}>{events.map((event) => <EventEntry key={event.id} event={event} locale={locale} />)}</div>}
   </section>;
 }
 

@@ -27,6 +27,7 @@ import { WorkspaceStorageSettings } from "./WorkspaceStorageSettings";
 interface Props {
   api: ApiClient;
   item: WorkspaceResponse | null;
+  storageOnly?: boolean;
   canChangeState: boolean;
   canManageStorage: boolean;
   canMoveStorage: boolean;
@@ -66,7 +67,7 @@ function draftFor(item: WorkspaceResponse): Draft {
  * running. The draft keeps the generation it was based on. Only reloading
  * the draft or saving one of its sections can advance that generation.
  */
-export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageStorage, canMoveStorage, canShrinkStorage, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry, onStorageSettled, onUpdated, onClose }: Props) {
+export function WorkspaceSettingsDialog({ api, item, storageOnly, canChangeState, canManageStorage, canMoveStorage, canShrinkStorage, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry, onStorageSettled, onUpdated, onClose }: Props) {
   const { t } = useI18n();
   const styles = useWorkspaceStyles();
   const workspaceId = item?.workspace.id ?? null;
@@ -79,7 +80,7 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
   const [saveConflict, setSaveConflict] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [memoryObservation, setMemoryObservation] = useState<{ id: string; generation: number; applied: number | null; failed: boolean } | null>(null);
-  const liveResizeEligible = item?.workspace.state === "ready" && item.live_memory_resize_supported === true;
+  const liveResizeEligible = !storageOnly && item?.workspace.state === "ready" && item.live_memory_resize_supported === true;
   const requestedMemory = item?.workspace.resources.memory_mib ?? 0;
   const settingsGeneration = item?.workspace.generation ?? 0;
 
@@ -127,7 +128,9 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
   const gpu = Number(draft.gpu);
   // Pending choices can change in another tab without rolling the Pod generation.
   const savedBuildkit = buildkitTarget(workspace);
-  const buildkitChange = buildkitUpdate(workspace, draft.buildkit ?? savedBuildkit);
+  const selectedBuildkit = draft.buildkit ?? savedBuildkit;
+  const buildkitChange = buildkitUpdate(workspace, selectedBuildkit);
+  const buildkitChangesOnNextStart = ready && selectedBuildkit !== workspace.buildkit;
   const currentMemory = memoryObservation?.id === workspaceId && memoryObservation.generation === settingsGeneration ? memoryObservation : null;
   const appliedMemory = currentMemory?.applied ?? null;
   const resizeFailure = currentMemory?.failed ?? false;
@@ -189,8 +192,9 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
     <Dialog open onOpenChange={(_, data) => { if (!data.open && !busy) onClose(); }}>
       <DialogSurface className={styles.dialogSurface}>
         <DialogBody>
-          <DialogTitle action={<Button appearance="subtle" icon={<DismissRegular />} aria-label={t("cancel")} disabled={busy} onClick={onClose} />}>{t("workspaceSettingsTitle", { name: workspace.name })}</DialogTitle>
+          <DialogTitle action={<Button appearance="subtle" icon={<DismissRegular />} aria-label={t("cancel")} disabled={busy} onClick={onClose} />}>{t(storageOnly ? "workspaceStorageTitle" : "workspaceSettingsTitle", { name: workspace.name })}</DialogTitle>
           <DialogContent className={styles.dialogBody}>
+            {!storageOnly && <>
             {!canChangeState && <Text role="status">{t("workspaceSettingsPermissionRequired")}</Text>}
             <section className={styles.dialogSection} aria-label={t("workspaceGeneralSettings")}>
               <Field label={t("workspaceName")} required validationState={nameInvalid ? "error" : undefined} validationMessage={nameInvalid ? t("workspaceNameRequired") : undefined}>
@@ -230,13 +234,14 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
                 {workspace.buildkit_on_start != null && t("workspaceBuildkitScheduled", { value: t(workspace.buildkit_on_start ? "enabled" : "disabled") })}
               </Caption1>
               <Field hint={t("imageBuildServiceHelp")}>
-                <Checkbox checked={draft.buildkit ?? savedBuildkit} disabled={(!stopped && !ready) || !canChangeState || busy}
+                <Checkbox checked={selectedBuildkit} disabled={(!stopped && !ready) || !canChangeState || busy}
                   onChange={(_, data) => setDraft((current) => ({ ...current, buildkit: data.checked === savedBuildkit ? null : Boolean(data.checked) }))}
                   label={t("imageBuildService")} />
               </Field>
-              {ready && <Caption1 className={styles.summaryLabel}>{t("workspaceBuildkitNextStart")}</Caption1>}
+              {buildkitChangesOnNextStart && <Caption1 className={styles.summaryLabel}>{t("workspaceBuildkitNextStart")}</Caption1>}
             </section>}
-            <WorkspaceStorageSettings key={`${workspace.id}:${storageFormRevision}`} api={api} item={item} runtime={runtime}
+            </>}
+            <WorkspaceStorageSettings key={`${workspace.id}:${storageFormRevision}`} api={api} item={item} runtime={runtime} capacityOnly={storageOnly}
               templatePlacement={templatePlacement} nodePools={nodePools} nodePoolsStatus={nodePoolsStatus}
               onNodePoolsRetry={onNodePoolsRetry} canShrink={canShrinkStorage} canMove={canMoveStorage} canManage={canManageStorage}
               disabled={settingsBusy} stale={stale} expectedGeneration={draftGeneration}
@@ -249,10 +254,10 @@ export function WorkspaceSettingsDialog({ api, item, canChangeState, canManageSt
             {error && <Text role="alert">{error}</Text>}
             {savingSettings && <Spinner size="tiny" label={t("saving")} />}
           </DialogContent>
-          <DialogActions className={styles.dialogActions}>
+          {!storageOnly && <DialogActions className={styles.dialogActions}>
             <Button appearance="secondary" disabled={busy} onClick={onClose}>{t("cancel")}</Button>
             <Button appearance="primary" icon={<SaveRegular />} disabled={!canChangeState || !settingsValid || !settingsChanged || busy || stale} onClick={() => void saveSettings()}>{savingSettings ? t("saving") : t("saveSettings")}</Button>
-          </DialogActions>
+          </DialogActions>}
         </DialogBody>
       </DialogSurface>
     </Dialog>

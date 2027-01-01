@@ -3,7 +3,7 @@ import { Button, Field, Textarea } from "@fluentui/react-components";
 import { useI18n } from "../i18n";
 import type { WorkspaceRuntimeView, WorkspaceStorageTelemetry } from "../types";
 import { ProposalItems, type ProposalItem } from "./ProposalItems";
-import { useWorkspaceStyles } from "./workspaceStyles";
+import { useWorkspaceStyles } from "../workspaces/workspaceStyles";
 
 function storage(value?: WorkspaceStorageTelemetry) {
   return value && { used_bytes: value.used_bytes, capacity_bytes: value.capacity_bytes };

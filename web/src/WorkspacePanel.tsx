@@ -12,7 +12,7 @@ import { updateWorkspaceRow, useWorkspaceTransitionRefresh } from "./workspaces/
 import { previousWorkspaceCursor } from "./workspacePaging";
 import { reserveWebShellWindow } from "./workspaceShell";
 import { aggregateRuntimeUsage } from "./workspaceMetrics";
-import { workspacesWithDiagnostics } from "./workspaceDiagnostics";
+import { workspacesWithDiagnostics } from "./diagnostics/findings";
 import { workspaceStateLabelKeys } from "./workspaceStateLabels";
 import { WorkspaceCreationForm } from "./workspaces/WorkspaceCreationForm";
 import { availableReferenceKeys, creationReferenceChoices } from "./workspaces/workspaceCreationReferences";
@@ -80,7 +80,7 @@ export function WorkspacePanel(props: Props) {
   const [pendingAction, setPendingAction] = useState<PendingAction>(null);
   const [activeAction, setActiveAction] = useState<ActiveAction>(null);
   const [pendingCreate, setPendingCreate] = useState<CreateWorkspace | null>(null);
-  const [settingsTargetId, setSettingsTargetId] = useState<string | null>(null);
+  const [settings, setSettings] = useState<{ id: string; storageOnly: boolean } | null>(null);
   const [actionBusy, setActionBusy] = useState(false);
   const generation = useRef(0);
   const navigationVersion = useRef(0);
@@ -105,7 +105,7 @@ export function WorkspacePanel(props: Props) {
   organizationRef.current = props.organizationId;
   const scopeIsCurrent = loadedScope === scope;
   const workspaces = scopeIsCurrent ? items : EMPTY_WORKSPACES;
-  const settingsItem = settingsTargetId ? workspaces.find((item) => item.workspace.id === settingsTargetId) ?? null : null;
+  const settingsItem = settings ? workspaces.find((item) => item.workspace.id === settings.id) ?? null : null;
   const runtimeKey = workspaces.map(({ workspace }) => `${workspace.id}:${workspace.state}`).join(",");
   activeIdsRef.current = workspaces.map(({ workspace }) => workspace.id);
   const runtimeHasData = Object.keys(runtime).length > 0;
@@ -476,11 +476,23 @@ export function WorkspacePanel(props: Props) {
     <div ref={listAnchorRef} className={styles.list} aria-busy={props.busy || loading}>
       {workspaces.length === 0 && loading && <div className={styles.empty} role="status"><Spinner label={t("loadingWorkspaces")} /></div>}
       {workspaces.length === 0 && !loading && scopeIsCurrent && <div className={styles.empty}>{searchTerm ? t("noMatchingWorkspaces") : t("noWorkspaces")}</div>}
-      {visibleItems.map((item) => <WorkspaceCard key={item.workspace.id} api={props.api} item={item} runtime={runtime[item.workspace.id]} nodePools={nodePools} busyAction={activeAction?.workspaceId === item.workspace.id ? activeAction.action : null} onAction={requestAction} onOpenShell={openShell} onRequestRuntime={refreshRuntime} onError={props.onError} canConnect={canConnect} canChangeState={canChangeState} canDelete={canDelete} canEditWorkspace={canChangeState || canManagePlacementAndTemporaryStorage || canShrinkWorkspaceStorage(props.principal, item.workspace)} onEditSettings={(target) => setSettingsTargetId(target.workspace.id)} templateName={templates.find((template) => template.id === item.workspace.template_id)?.name} />)}
+      {visibleItems.map((item) => {
+        const id = item.workspace.id;
+        const canAdjustStorage = canManagePlacementAndTemporaryStorage || canShrinkWorkspaceStorage(props.principal, item.workspace);
+        return <WorkspaceCard key={id} api={props.api} item={item} runtime={runtime[id]} nodePools={nodePools}
+          busyAction={activeAction?.workspaceId === id ? activeAction.action : null} onAction={requestAction}
+          onOpenShell={openShell} onRequestRuntime={refreshRuntime} onError={props.onError}
+          canConnect={canConnect} canChangeState={canChangeState} canDelete={canDelete}
+          canEditWorkspace={canChangeState || canAdjustStorage}
+          onEditSettings={() => setSettings({ id, storageOnly: false })}
+          onAdjustStorage={canAdjustStorage ? () => setSettings({ id, storageOnly: true }) : undefined}
+          templateName={templates.find((template) => template.id === item.workspace.template_id)?.name} />;
+      })}
     </div>
     <WorkspaceSettingsDialog
       api={props.api}
       item={settingsItem}
+      storageOnly={settings?.storageOnly}
       canChangeState={canChangeState}
       canShrinkStorage={canShrinkSelectedStorage}
       canMoveStorage={canMoveSelectedStorage}
@@ -492,7 +504,7 @@ export function WorkspacePanel(props: Props) {
       onNodePoolsRetry={retryNodePools}
       onStorageSettled={refreshCurrentPage}
       onUpdated={applyWorkspaceUpdate}
-      onClose={() => setSettingsTargetId(null)}
+      onClose={() => setSettings(null)}
     />
     <ConfirmDialog open={pendingAction !== null} title={pendingAction ? t(pendingAction.action) : ""} description={actionDescription} details={pendingAction?.item.workspace.name} confirmLabel={pendingAction ? t(pendingAction.action) : ""} cancelLabel={t("cancel")} busy={actionBusy} danger={pendingAction?.action === "delete"} onClose={() => !actionBusy && setPendingAction(null)} onConfirm={() => pendingAction && void executeAction(pendingAction.item, pendingAction.action)} />
     <ConfirmDialog open={pendingCreate !== null} title={t("submitCreate")} description={t("workspaceHighRiskConfirm")} details={pendingCreate?.name} confirmLabel={t("submitCreate")} cancelLabel={t("cancel")} busy={submitting} danger onClose={() => !submitting && setPendingCreate(null)} onConfirm={() => pendingCreate && void submitCreate(pendingCreate)} />

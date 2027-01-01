@@ -157,11 +157,18 @@ pub(crate) async fn select_claim(
         .spec
         .as_ref()
         .and_then(|spec| spec.storage_class_name.as_deref())
+        .filter(|name| !name.is_empty())
         .ok_or(GrowthError::Unsupported)?;
     let class = Api::<StorageClass>::all(client.clone())
         .get(class_name)
         .await?;
-    if class.allow_volume_expansion != Some(true) || class.provisioner != "topolvm.io" {
+    // Offline-only drivers can leave a mounted PVC in FileSystemResizePending indefinitely.
+    if class.allow_volume_expansion != Some(true)
+        || !matches!(
+            class.provisioner.as_str(),
+            "topolvm.io" | "driver.longhorn.io"
+        )
+    {
         return Err(GrowthError::Unsupported);
     }
     Ok(GrowthClaim {

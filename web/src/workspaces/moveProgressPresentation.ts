@@ -11,6 +11,11 @@ export function isDeltaMoveStage(stage: StorageMoveProgress["stage"]): boolean {
   return stage.startsWith("delta_");
 }
 
+/** Reclamation is the end of the migration's current-status presentation. */
+export function workspaceMoveVisible(move: Pick<WorkspaceStorageMoveStatus, "phase">): boolean {
+  return move.phase !== "reclaimed";
+}
+
 export function workspaceMovePhaseLabelKey(move: WorkspaceStorageMoveStatus): MessageKey {
   if (move.phase === "queued" || move.phase === "copying") {
     switch (move.progress?.stage) {
@@ -28,10 +33,18 @@ export function workspaceMovePhaseLabelKey(move: WorkspaceStorageMoveStatus): Me
     queued: "workspaceMovePreparing",
     copying: "workspaceMoveCopying",
     switching: "workspaceMoveSwitching",
+    resuming: "workspaceMoveResuming",
+    rolling_back: "workspaceMoveRollingBack",
     completed: "workspaceMoveCompleted",
     failed: "workspaceMoveFailed",
+    reclaiming: "workspaceMoveReclaiming",
   };
   return labels[move.phase] ?? storageShrinkPhaseLabelKey(move.phase);
+}
+
+export function workspaceMoveStatusLabelKey(move: WorkspaceStorageMoveStatus): MessageKey {
+  if (move.paused) return move.phase === "rolling_back" ? "workspaceRollbackPaused" : "workspaceMovePaused";
+  return workspaceMovePhaseLabelKey(move);
 }
 
 /** Clock-style elapsed time: m:ss under an hour, then h:mm:ss. */

@@ -2,6 +2,8 @@
 mod managed_capacity;
 #[path = "support/home_pvc_pending.rs"]
 mod pending;
+#[path = "support/storage_growth.rs"]
+mod storage_growth;
 #[path = "support/home_pvc.rs"]
 mod support;
 

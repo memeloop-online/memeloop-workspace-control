@@ -19,13 +19,19 @@ The same resource summary and lifecycle actions adapt to narrow screens:
 
 ## Workspace diagnostics
 
-If SSH stops responding while the workspace shows **Running**, open **Workspaces**
-and select **Diagnostics** on its card. This refreshes runtime data without an
-SSH login. The controller checks for an SSH greeting. A timeout, high memory
-use (at least 95% of the container limit) and disk alerts are separate clues,
-not a diagnosis.
+In **Workspaces**, select **Diagnostics and repair** on the card toolbar to
+refresh runtime data without signing in over SSH. **Event log** is a separate
+button on the same row. Expand **Environment details** to find **Workspace short ID**.
 
-1. Select **View top processes** in Diagnostics or on the memory alert. Each
+On a disk alert, **Adjust capacity** opens **Adjust storage** directly.
+This dialog only changes capacity. For cleanup suggestions, use the workspace
+agent workflow below.
+
+If SSH stops responding while the workspace shows **Running**, check the SSH
+greeting probe. A timeout, high memory use (at least 95% of the container
+limit) and disk alerts are separate clues.
+
+1. In **Diagnostics and repair**, select **View top processes**. Each
    click samples up to five processes by resident memory (RSS). Check the
    name and PID; shared memory can count more than once.
 2. To stop a job you recognize, select **End process → Confirm** on its row.
@@ -42,9 +48,8 @@ were waiting. These are not node disk utilization or proof of which workload
 caused a delay. Missing pressure data does not mean zero wait.
 
 **No “View top processes” button?** Inspection requires a running workspace without
-Restricted SSH, administrator opt-in, and read and connect access. Use
-**Diagnostics → View events** or **Refresh runtime data**. A memory alert
-may offer **Review resource settings** instead.
+Restricted SSH, administrator opt-in, and read and connect access. Select
+**Refresh runtime data** in the panel or **Event log** on the card toolbar.
 
 **No “End process” button?** Administrators must also enable `workspace.processTermination`.
 Only the workspace owner, organization admins and system admins with the above
@@ -61,27 +66,27 @@ the sampling scripts. Eligible rows may include a single-use
 
 ### Optional handoff to a workspace agent
 
-1. Open **Diagnostics → Ask a workspace agent for help → Copy for agent**.
-   Paste into an agent already authorized inside this workspace. Keep Diagnostics
-   open. The request includes workspace and proposal IDs, available SSH, alert
+1. In **Diagnostics and repair**, expand **Let an agent analyze files that can be cleaned up**
+   and select **Copy for agent**. Paste the request into an agent already authorized
+   in this workspace. Keep the panel open. The request includes workspace and proposal IDs, available SSH, alert
    and disk facts, read-only commands and a JSON reply example. It does not
    include the process table, command lines, credentials or event text.
    Copying again keeps the same snapshot and proposal ID, even when runtime
    data refreshes. **Regenerate request** takes the latest snapshot, assigns a
    new ID and clears the reply, selection and confirmation. Old replies no
    longer match.
-2. Paste the agent's JSON reply back into Diagnostics, with or without a Markdown
+2. Paste the agent's JSON reply into the panel, with or without a Markdown
    JSON code fence. Check each numbered target, reason,
    estimated space and recovery advice. These are the agent's estimates, not
    guarantees. An empty `items` array means no cleanup is recommended.
 3. Select only the targets you approve and confirm to generate a list. Review
    the preview before choosing **Copy approval list**. Only the selected item
    numbers and targets accompany the IDs. Return it to the same agent in the
-   same conversation, then refresh Diagnostics to check the result.
+   same conversation, then select **Refresh runtime data** to check the result.
 
 MWC does not contact a model, run pasted commands or grant new permissions.
 Changing the selection or editing the reply invalidates the preview, not copies
-already shared. Closing Diagnostics or leaving the workspace list discards the
+already shared. Closing the panel, switching to **Event log** or leaving the workspace list discards the
 draft. If IDs no longer match, start with a fresh request. If clipboard access
 is blocked, select and copy the displayed text manually.
 
@@ -187,6 +192,36 @@ use the template defaults, an older template with 20 GiB of Home and 10 GiB
 of scratch gives you a single 30 GiB disk. An older client that explicitly
 sends a positive `temporary_storage_gib` adds those GiB to the disk.
 Existing workspaces retain their layout until [migrated](storage-shrink.md).
+
+### Grow Home while running
+
+When the workspace is `ready`, its owner, an administrator of its organization
+or a system administrator can grow Home in place. Enter the **new total** in
+whole GiB: to grow from 30 to 45 GiB, enter `45`, not `15`.
+
+MWC accepts only storage classes with `allowVolumeExpansion: true` and a
+TopoLVM (`topolvm.io`) or Longhorn (`driver.longhorn.io`) CSI provisioner.
+Other provisioners return `422 workspace_storage_growth_unavailable` before
+queuing. The mounted filesystem must also support online growth: the flag
+alone does not guarantee it. MWC does not restart the workspace to remount
+the volume, so a job can wait indefinitely in `FileSystemResizePending`.
+
+MWC reserves the new total against the owner's and organization's configured
+quotas when it queues the request. The template size is a creation default,
+not a growth limit. If quota is exceeded, choose a smaller increase or ask
+for more quota. The displayed capacity changes only after expansion completes.
+
+`POST /api/v1/workspaces/{workspace_id}/storage-growth` takes an `Idempotency-Key`
+and, for example, `{"volume":"home","capacity_gib":45,"expected_generation":3}`.
+Use the current generation. `202` means queued. Use `GET` on the same path
+to check the latest job. POST requires `change_workspace_state`, GET requires
+`read_workspace`, and the key must allow the workspace's template.
+System administrators with unrestricted `manage_system` can also use both
+methods for Home and legacy separate temporary volumes. Other authorized
+readers receive `null` if there is no job or the latest job is for that
+separate volume.
+
+### Node storage
 
 On the standard runtime, container logs and writes outside mounted volumes use
 node storage. MWC sets `ephemeral-storage` requests for scheduling, not fixed

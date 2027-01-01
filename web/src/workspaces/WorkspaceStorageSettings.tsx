@@ -16,13 +16,16 @@ import {
   storageShrinkPhaseLabelKey, storageShrinkReclaimable, storageShrinkResumable,
 } from "./storageShrink";
 import { formatBytesAsGiB } from "./usageSummaryPresentation";
-import { sameStorageClaim, sharedHomeScratchClaim, storageCapacityReading, storageResizeDraft } from "./workspaceStorage";
+import {
+  sameStorageClaim, sharedHomeScratchClaim, showStorageOperationVolumeDetails, storageCapacityReading, storageResizeDraft,
+} from "./workspaceStorage";
 import { useWorkspaceStyles } from "./workspaceStyles";
 
 interface Props {
   api: ApiClient;
   item: WorkspaceResponse;
   runtime?: WorkspaceRuntimeView;
+  capacityOnly?: boolean;
   templatePlacement?: WorkspacePlacement;
   nodePools: AvailableNodePool[];
   nodePoolsStatus: NodePoolCatalogStatus;
@@ -42,7 +45,7 @@ interface Props {
 const GIB = 1024 ** 3;
 
 export function WorkspaceStorageSettings({
-  api, item, runtime, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry,
+  api, item, runtime, capacityOnly, templatePlacement, nodePools, nodePoolsStatus, onNodePoolsRetry,
   canShrink, canMove, canManage, disabled, stale, expectedGeneration, onUpdated, onSettled, onBusyChange, onConflict,
 }: Props) {
   const { t } = useI18n();
@@ -84,9 +87,10 @@ export function WorkspaceStorageSettings({
   const locationChanged = (locationDraft.node_pool ?? placement.default_node_pool) !== workspace.node_pool
     || locationDraft.node_name !== (workspace.node_name ?? undefined);
   const sharedStorage = sharedHomeScratchClaim(workspace);
-  const canStartMove = canMove && !sharedStorage;
+  const canStartMove = !capacityOnly && canMove && !sharedStorage;
   const canStartShrink = canShrink && !sharedStorage;
-  const canSaveLocation = canManage && stopped;
+  const canGrowHome = canManage || canShrink;
+  const canSaveLocation = !capacityOnly && canManage && stopped;
   const moveTo = canStartMove && locationChanged && locationDraft.node_pool && locationDraft.node_name && locationDraft.node_name !== source
     ? { node_pool: locationDraft.node_pool, node_name: locationDraft.node_name }
     : null;
@@ -132,7 +136,7 @@ export function WorkspaceStorageSettings({
   }, [active, api, canManage, canShrink, operationActive, readVersion, workspace.id]);
 
   useEffect(() => {
-    if (!canManage || (!ready && !growthActive)) return;
+    if (!canGrowHome || (!ready && !growthActive)) return;
     let canceled = false;
     let timer: ReturnType<typeof setTimeout>;
     async function poll() {
@@ -141,7 +145,12 @@ export function WorkspaceStorageSettings({
       try {
         const latest = await api.storageGrowth(workspace.id);
         if (canceled || reading !== epoch.current) return;
-        setGrowth(latest);
+        if (latest?.status === "completed" && !growthActive) {
+          // A historical result is not new feedback. Keep a result completed by this session.
+          setGrowth((current) => current?.status === "completed" ? latest : null);
+        } else {
+          setGrowth(latest);
+        }
         if (growthActive && latest?.status === "completed") void refresh.current();
         keepPolling = latest?.status === "pending" || latest?.status === "running";
       } catch {
@@ -151,7 +160,7 @@ export function WorkspaceStorageSettings({
     }
     void poll();
     return () => { canceled = true; clearTimeout(timer); };
-  }, [api, canManage, growthActive, ready, workspace.id]);
+  }, [api, canGrowHome, growthActive, ready, workspace.id]);
 
   async function perform(action: () => Promise<void>) {
     if (writing) return;
@@ -168,7 +177,9 @@ export function WorkspaceStorageSettings({
         || code === "workspace_storage_shrink_conflict" || code === "workspace_storage_growth_conflict") {
         onConflict();
       }
-      setError(failure instanceof Error ? failure.message : t("operationFailed"));
+      setError(failure instanceof Error && "code" in failure && failure.code === "workspace_storage_growth_unavailable"
+        ? t("storageGrowthUnavailable")
+        : failure instanceof Error ? failure.message : t("operationFailed"));
     } finally {
       setWriting(false);
       setReadVersion((version) => version + 1);
@@ -214,7 +225,7 @@ export function WorkspaceStorageSettings({
   const notSwitched = !useListedMove && operation.switched === false && (move?.paused || move?.phase === "failed");
   const runtimeUpgrade = operation?.request.upgrade_scratch_runtime === true;
   const mayManageOperation = operation?.request.move_to ? canMove : runtimeUpgrade ? canManage : canShrink;
-  const canEditFailedRequest = operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && !sharedStorage && mayManageOperation;
+  const canEditFailedRequest = !capacityOnly && operation?.phase === "failed" && !operation.switched && !runtimeUpgrade && !sharedStorage && mayManageOperation;
   const cutoverError = operation && storageMoveCutoverErrorKey(operation);
   const mayResume = operation && mayManageOperation && (operation.request.move_to
     ? recovering && operation.resume && operation.sources_retained && !operation.reclaimable && eligible
@@ -226,21 +237,21 @@ export function WorkspaceStorageSettings({
   // Two independent sources may have moved to a single destination.
   const sharedSource = operation && operation.home.target_gib !== null
     && sameStorageClaim(operation.home.source, operation.temporary.source);
-  const volumeDetails = operation ? [
+  const volumeDetails = operation && showStorageOperationVolumeDetails(operation) ? [
     { label: t(sharedSource ? "workspaceStorage" : "homeStorage"), volume: operation.home },
     ...(sharedSource ? [] : [{ label: t("temporaryStorage"), volume: operation.temporary }]),
   ].filter(({ volume }) => volume.target_gib !== null) : [];
-  function capacityHint(size: number, telemetry?: WorkspaceStorageTelemetry) {
-    const requested = t("workspaceStorageCurrent", { size });
+  function capacityHint(size: number, draft: number, telemetry?: WorkspaceStorageTelemetry) {
+    const requested = !canGrowHome || size !== draft ? t("workspaceStorageCurrent", { size }) : undefined;
     const reading = storageCapacityReading(size, telemetry);
     if (!reading) return requested;
     const displayed = formatBytes(reading.bytes);
+    if (displayed === formatBytes(size * GIB) && telemetry?.coverage !== "stale") return requested;
     const capacity = `${t(reading.label)} ${displayed}`;
-    return displayed === formatBytes(size * GIB) ? capacity : `${capacity} · ${requested}`;
+    return requested ? `${capacity} · ${requested}` : capacity;
   }
-  const homeCapacity = capacityHint(originalHome, runtime?.persistent_storage);
-  const temporaryCapacity = capacityHint(originalTemporary, stopped && !workspace.scratch_volume_binding ? undefined : runtime?.temporary_storage);
-  const canEditCapacity = canManage || canStartShrink;
+  const homeCapacity = capacityHint(originalHome, nextHome, runtime?.persistent_storage);
+  const temporaryCapacity = capacityHint(originalTemporary, nextTemporary, stopped && !workspace.scratch_volume_binding ? undefined : runtime?.temporary_storage);
   const capacityDisabled = busy || recovering || !eligible;
   const manualHosts = new Set(workspace.automatic_excluded_hosts);
   const workspacePools = nodePools.map((pool) => {
@@ -251,20 +262,20 @@ export function WorkspaceStorageSettings({
   const growthDisk = growth?.volume === "home" ? homeLabel : t("temporaryStorage");
 
   return <section className={styles.dialogSection} aria-label={t("workspaceStorageSettings")}>
-    <Text weight="semibold">{t("workspaceStorageSettings")}</Text>
+    {!capacityOnly && <Text weight="semibold">{t("workspaceStorageSettings")}</Text>}
     {(canStartMove || canSaveLocation) && <WorkspaceLocationPicker pools={workspacePools} status={nodePoolsStatus} nodesOnly={!canManage}
       placement={placement} value={locationDraft} disabled={busy || recovering || !eligible}
       onChange={setLocation} onRetry={onNodePoolsRetry} />}
-    {canEditCapacity ? <div className={styles.formGrid}>
+    {canGrowHome ? <div className={styles.formGrid}>
       <Field label={t(sharedStorage ? "workspaceStorageGiB" : "workspaceHomeStorageGiB")} validationState={homeError ? "error" : homeFitWarning ? "warning" : undefined}
         validationMessage={homeError ?? (homeFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
-        hint={sharedStorage ? homeCapacity : `${homeCapacity} · ${t("workspaceHomeStorageHelp")}`}>
+        hint={homeCapacity}>
         <Input type="number" disabled={capacityDisabled} placeholder={String(originalHome)} value={home ?? String(originalHome)}
           contentAfter="GiB" onChange={(_, data) => setHome(data.value)} />
       </Field>
-      {!sharedStorage && <Field label={t("workspaceTemporaryStorageGiB")} validationState={temporaryError ? "error" : temporaryFitWarning ? "warning" : undefined}
+      {!capacityOnly && !sharedStorage && <Field label={t("workspaceTemporaryStorageGiB")} validationState={temporaryError ? "error" : temporaryFitWarning ? "warning" : undefined}
         validationMessage={temporaryError ?? (temporaryFitWarning ? t("workspaceStorageUsageWarning") : undefined)}
-        hint={`${temporaryCapacity} · ${t("workspaceStorageTmpPurpose")}`}>
+        hint={temporaryCapacity}>
         <Input type="number" disabled={capacityDisabled} placeholder={String(originalTemporary)} value={temporary ?? String(originalTemporary)}
           contentAfter="GiB" onChange={(_, data) => setTemporary(data.value)} />
       </Field>}
@@ -272,7 +283,6 @@ export function WorkspaceStorageSettings({
       <Text>{!sharedStorage && `${homeLabel} · `}{homeCapacity}</Text>
       {!sharedStorage && <Text>{t("temporaryStorage")} · {temporaryCapacity}</Text>}
     </>}
-    {!canManage && !moveTo && !active && <Caption1>{t("workspaceStorageContactAdmin")}</Caption1>}
     {moveTo && !recovering && <Caption1>
       {source && <>{source} → </>}{moveTo.node_name}
       {changes.home_gib !== undefined && <> · {homeLabel} {originalHome} → {nextHome} GiB</>}
@@ -307,13 +317,15 @@ export function WorkspaceStorageSettings({
         })}>{t("saveTemporaryStorage")}</Button>}
         {canShrinkInPlace && <Button disabled={changeDisabled || !valid}
           onClick={() => void perform(startMoveOrShrink)}>{t("shrinkStorageSubmit")}</Button>}
-        {canManage && ready && nextHome > originalHome && <Button disabled={changeDisabled || Boolean(homeError)}
+        {canGrowHome && ready && nextHome > originalHome && <Button disabled={changeDisabled || Boolean(homeError)}
           onClick={() => void perform(() => startGrowth("home"))}>{t(sharedStorage ? "storageGrowthAction" : "workspaceGrowHome")}</Button>}
         {canManage && ready && nextTemporary > originalTemporary && <Button disabled={changeDisabled || Boolean(temporaryError)}
           onClick={() => void perform(() => startGrowth("temporary_storage"))}>{t("workspaceGrowTemporary")}</Button>}
       </>}
     </div>}
-    {!moveTo && canManage && stopped && (nextHome > originalHome || (!canSetTemporary && nextTemporary > originalTemporary))
+    {!moveTo && !canManage && nextTemporary > originalTemporary && <Caption1>{t("temporaryGrowthAdmin")}</Caption1>}
+    {!moveTo && stopped && ((canGrowHome && nextHome > originalHome)
+      || (canManage && !canSetTemporary && nextTemporary > originalTemporary))
       && <Caption1>{t("workspaceGrowthNeedsRunning")}</Caption1>}
     {move && <WorkspaceMoveProgress move={move} ready={sshAvailable}
       sourceReady={notSwitched && move.phase === "failed" && operation?.sources_retained} />}
@@ -321,27 +333,28 @@ export function WorkspaceStorageSettings({
       {t("workspaceMoveNotSwitched")}
       {operation?.sources_retained && <> {t("workspaceStorageSourcesRetained")}</>}
     </Text>}
-    {operation && !move && <Text role="status">
+    {operation && !move && operation.phase !== "reclaimed" && <Text role="status">
       {runtimeUpgrade && <>{t("workspaceScratchRuntimeUpgrade")} · </>}
       {t(operation.paused ? "workspaceStorageRecoveryPaused" : storageShrinkPhaseLabelKey(operation.phase))}
     </Text>}
     {volumeDetails.length > 0 && <div className={styles.dialogFacts}>
       {volumeDetails.map(({ label, volume }) => <div className={styles.dialogFact} key={label}>
         <Text weight="semibold">{label} · {volume.target_gib} GiB</Text>
-        {showStorageVolumeStats(operation, volume) && <Caption1>
-          {volume.used_bytes === null ? t("usageNotObserved") : `${t("shrinkStorageUsed")} ${formatBytesAsGiB(volume.used_bytes)} GiB`}
-          {" · "}<Badge appearance="tint" color={volume.verified ? "success" : "informative"}>
+        {showStorageVolumeStats(operation, volume) && (volume.used_bytes !== null || volume.verified) && <Caption1>
+          {volume.used_bytes !== null && <>{`${t("shrinkStorageUsed")} ${formatBytesAsGiB(volume.used_bytes)} GiB`} · </>}
+          <Badge appearance="tint" color={volume.verified ? "success" : "informative"}>
             {t(volume.verified ? "shrinkVolumeVerified" : "shrinkVolumeNotVerified")}
           </Badge>
         </Caption1>}
       </div>)}
     </div>}
-    {operation?.error && <Text role="alert">
+    {operation?.error && operation.phase !== "reclaimed" && <Text role="alert">
       {operation.phase === "completed" && operation.reclaimable && <>{t("shrinkReclaimFailed")} </>}
       {cutoverError ? t(cutoverError) : operation.error}
       {cutoverError && operation.phase === "failed" && operation.sources_retained && <> {t("workspaceStorageSourcesRetained")}</>}
       {cutoverError && canEditFailedRequest && eligible && !changeDisabled && <> {t("workspaceMoveCutoverRetry", { action: t("workspaceEditFailedStorageRequest") })}</>}
     </Text>}
+    {!capacityOnly && <>
     {recovery && operation && <div className={styles.formActions}>
       <Button appearance="primary" disabled={movePauseDisabled} onClick={() => void perform(async () => {
         setOperation(await api.recoverStorageMove(workspace.id, operation.id, false));
@@ -355,10 +368,11 @@ export function WorkspaceStorageSettings({
     {mayResume && operation && <Button disabled={busy} onClick={() => void perform(async () => {
       setOperation(await api.retryStorageShrinkResume(workspace.id, operation.id));
     })}>{t("workspaceStorageContinueRecovery")}</Button>}
-    {operation?.phase === "completed" && operation.sources_retained && <Caption1>
+    {!move && operation?.phase === "completed" && operation.sources_retained && <Caption1>
       {t(mayReclaim ? "shrinkStorageRetained" : "workspaceStorageSourcesRetained")}
     </Caption1>}
     {mayReclaim && <Button appearance="subtle" disabled={busy} onClick={() => setConfirmReclaim(true)}>{t("shrinkStorageReclaim")}</Button>}
+    </>}
     {growth && <Text role={growth.status === "failed" ? "alert" : "status"}>{growthActive
       ? t("storageGrowthPending", { disk: growthDisk, requested: growth.requested_gib })
       : growth.status === "completed" ? t("storageGrowthCompleted", { disk: growthDisk, requested: growth.requested_gib })

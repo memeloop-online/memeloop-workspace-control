@@ -26,7 +26,13 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
   const dynamic = item("dynamic-volume", "stopped");
   dynamic.workspace.storage_policy.temporary_storage_gib = 0;
   const runningSingle = item("running-single", "ready");
+  runningSingle.workspace.short_id = "80c4b3b5ba35c77e";
   runningSingle.workspace.storage_policy.temporary_storage_gib = 0;
+  const runningSingleRuntime = {
+    pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: "available",
+    diagnostics: [{ code: "home_full", action: "review_storage", percent: 91 }],
+    persistent_storage: { used_bytes: 19 * 1024 ** 3, capacity_bytes: 20 * 1024 ** 3, configured_bytes: 20 * 1024 ** 3, coverage: "exact" },
+  };
   const shared = item("shared-volume", "stopped");
   const sharedCsi = item("shared-csi-volume", "stopped");
   for (const { workspace } of [shared, sharedCsi]) {
@@ -102,6 +108,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
             body = { error: { code: "service_unavailable", message: "optional migration details unavailable" } };
           }
         }
+        else if (path === "/api/v1/workspaces/running-single/runtime") body = runningSingleRuntime;
         else if (path === "/api/v1/workspaces/running-single/storage-growth") body = null;
         else if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
           if (growth && finishGrowth) {
@@ -110,10 +117,13 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
           }
           body = growth;
         }
-        else if (path === "/api/v1/workspace-runtimes") body = [{
-          workspace_id: "ready-workspace",
-          runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: sshHealth, node_name: "source-worker" },
-        }];
+        else if (path === "/api/v1/workspace-runtimes") body = [
+          {
+            workspace_id: "ready-workspace",
+            runtime: { pods: [], metrics: [], metrics_available: false, ssh_endpoint_health: sshHealth, node_name: "source-worker" },
+          },
+          { workspace_id: "running-single", runtime: runningSingleRuntime },
+        ];
         else if (path === `/api/v1/organizations/${organizationId}/quota`) body = null;
         else if (path === `/api/v1/organizations/${organizationId}/usage-summary`) body = { total_count: 6, state_counts: { ready: 2, stopped: 4 }, requested: resources, temporary_requested_gib: temporaryRequestedGiB, actual: { cpu_millis: null, memory_mib: null, disk_bytes: null, temporary_bytes: null }, observed_at: null, availability: { cpu: "unknown", memory: "unknown", disk: "unknown", temporary: "unknown" }, coverage: { total_workspaces: 6, eligible_workspaces: 2, template_label_coverage: "complete" } };
         else if (path === "/api/v1/templates") body = [{ ...item("fixture-template", "stopped").workspace, name: "Fixture", enabled: true, placement: currentPlacement }];
@@ -127,7 +137,12 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         const input = request.postDataJSON();
         writes.push({ path, input });
         assert.ok(request.headers()["idempotency-key"]);
-        if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") {
+        if (path === "/api/v1/workspaces/running-single/storage-growth") {
+          assert.equal(input.volume, "home");
+          assert.equal(input.capacity_gib, 21);
+          status = 422;
+          body = { error: { code: "workspace_storage_growth_unavailable", message: "unsupported class" } };
+        } else if (path === "/api/v1/workspaces/ready-workspace/storage-shrink") {
           assert.equal(systemAdmin, false, "the migration is submitted as an organization administrator");
           storageOperation = moving;
           workspaces[0].storage_move = { phase: "queued", target_node: "test-worker", progress: moving.move_progress };
@@ -140,8 +155,10 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
         } else if (path === "/api/v1/workspaces/ready-workspace/storage-growth") {
           assert.equal(input.expected_generation, workspaces[0].workspace.generation);
           if (input.volume === "home") {
-            assert.equal(input.capacity_gib, 24);
-            growth = { id: "fixture-growth", volume: input.volume, previous_gib: 20, requested_gib: 24, status: "pending", rejection: null };
+            const previousGiB = workspaces[0].workspace.resources.disk_gib;
+            assert.equal(input.capacity_gib, previousGiB === 20 ? 24 : 25);
+            if (input.capacity_gib === 25) assert.equal(systemAdmin, false, "an organization administrator can expand Home directly");
+            growth = { id: `fixture-growth-${input.capacity_gib}`, volume: input.volume, previous_gib: previousGiB, requested_gib: input.capacity_gib, status: "pending", rejection: null };
             status = 202;
             body = growth;
           } else {
@@ -231,19 +248,23 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
       assert.equal(await card.getByText(messages.temporaryStorage, { exact: true }).count(), 0);
       await card.getByRole("button", { name: messages.editParameters, exact: true }).click();
       const settings = page.getByRole("dialog");
+      const requested = settings.getByText(messages.workspaceStorageCurrent.replace("{{size}}", size), { exact: true });
       assert.equal(await settings.getByLabel(messages.workspaceStorageGiB, { exact: true }).inputValue(), size);
-      await settings.getByText(messages.workspaceStorageCurrent.replace("{{size}}", size), { exact: true }).waitFor();
+      assert.equal(await requested.count(), 0);
       assert.equal(await settings.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).count(), 0);
       if (workspace === shared.workspace) {
-        await settings.getByText(`${messages.workspaceStorage} · 28 GiB`, { exact: true }).waitFor();
+        await settings.getByText(messages.workspaceMoveCompleted, { exact: true }).waitFor();
+        assert.equal(await settings.getByText(`${messages.workspaceStorage} · 28 GiB`, { exact: true }).count(), 0);
         assert.equal(await settings.getByText(`${messages.temporaryStorage} · 28 GiB`, { exact: true }).count(), 0);
       }
       const disk = settings.getByLabel(messages.workspaceStorageGiB, { exact: true });
       await disk.fill(String(workspace.resources.disk_gib - 1));
+      await requested.waitFor();
       await settings.getByText(messages.workspaceStorageShrinkUnavailable, { exact: true }).waitFor();
       assert.equal(await settings.getByRole("button", { name: messages.shrinkStorageSubmit, exact: true }).count(), 0);
       assert.equal(await settings.getByRole("checkbox", { name: messages.shrinkStorageAutoReclaim, exact: true }).count(), 0);
       await disk.fill(size);
+      await requested.waitFor({ state: "hidden" });
       await settings.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) }).click();
       await page.getByRole("searchbox", { name: messages.workspaceRunLocationSearch }).fill("test-worker");
       await page.getByRole("treeitem", { name: messages.workspaceRunLocationManualNode.replace("{{name}}", "test-worker"), exact: true }).click();
@@ -252,10 +273,42 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
       assert.equal(await settings.getByRole("button", { name: messages.workspaceMoveSubmit.replace("{{node}}", "test-worker"), exact: true }).count(), 0);
       await settings.getByRole("button", { name: messages.cancel, exact: true }).last().click();
     }
-    await page.getByRole("group", { name: "running-single", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
+    const runningSingleCard = page.getByRole("article", { name: "running-single", exact: true });
+    const shortId = runningSingleCard.getByText(runningSingle.workspace.short_id, { exact: true });
+    await shortId.waitFor({ state: "hidden" });
+    const details = runningSingleCard.getByText(messages.workspaceEnvironmentDetails, { exact: true });
+    await details.click();
+    await shortId.waitFor();
+    await details.click();
+    await shortId.waitFor({ state: "hidden" });
+    await runningSingleCard.getByText(messages.diagnosticHomeFull.replace("{{percent}}", "91"), { exact: true }).waitFor();
+    await runningSingleCard.getByRole("group", { name: "running-single", exact: true })
+      .getByRole("button", { name: messages.diagnostics, exact: true }).click();
+    await runningSingleCard.getByText(messages.cleanupTitle, { exact: true }).waitFor();
+    await runningSingleCard.getByRole("button", { name: messages.diagnosticAdjustStorage, exact: true }).click();
+    const directStorage = page.getByRole("dialog");
+    await directStorage.getByRole("heading", { name: messages.workspaceStorageTitle.replace("{{name}}", "running-single"), exact: true }).waitFor();
+    const directCapacity = directStorage.getByLabel(messages.workspaceStorageGiB, { exact: true });
+    assert.equal(await directCapacity.inputValue(), "20");
+    assert.equal(await directStorage.getByText(messages.workspaceStorageCurrent.replace("{{size}}", "20"), { exact: true }).count(), 0);
+    for (const label of [messages.workspaceName, messages.workspaceCpuMillis, messages.workspaceMemoryMiB, messages.workspaceGpuCount]) {
+      assert.equal(await directStorage.getByLabel(label, { exact: true }).count(), 0);
+    }
+    assert.equal(await directStorage.getByRole("checkbox", { name: messages.imageBuildService, exact: true }).count(), 0);
+    assert.equal(await directStorage.getByRole("button", { name: messages.saveSettings, exact: true }).count(), 0);
+    await directCapacity.fill("21");
+    await directStorage.getByText(messages.workspaceStorageCurrent.replace("{{size}}", "20"), { exact: true }).waitFor();
+    await directStorage.getByRole("button", { name: messages.storageGrowthAction, exact: true }).click();
+    await directStorage.getByText(messages.storageGrowthUnavailable, { exact: true }).waitFor();
+    assert.equal(await directCapacity.inputValue(), "21");
+    await directStorage.getByRole("button", { name: messages.cancel, exact: true }).click();
+    await directStorage.waitFor({ state: "hidden" });
+    await runningSingleCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
     const singleDialog = page.getByRole("dialog");
     const capacity = singleDialog.getByLabel(messages.workspaceStorageGiB, { exact: true });
+    assert.equal(await singleDialog.getByText(messages.workspaceStorageCurrent.replace("{{size}}", "20"), { exact: true }).count(), 0);
     await capacity.fill("19");
+    await singleDialog.getByText(messages.workspaceStorageCurrent.replace("{{size}}", "20"), { exact: true }).waitFor();
     await singleDialog.getByText(messages.workspaceStorageShrinkUnavailable, { exact: true }).waitFor();
     assert.equal(await singleDialog.getByRole("button", { name: messages.shrinkStorageSubmit, exact: true }).count(), 0);
     assert.equal(await singleDialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) }).count(), 0);
@@ -269,9 +322,15 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).isDisabled(), true);
     const buildkit = dialog.getByRole("checkbox", { name: messages.imageBuildService, exact: true });
     const scheduled = dialog.getByText(messages.workspaceBuildkitScheduled.replace("{{value}}", messages.enabled));
+    const nextStart = dialog.getByText(messages.workspaceBuildkitNextStart, { exact: true });
     const saveSettings = dialog.getByRole("button", { name: messages.saveSettings, exact: true });
-    await dialog.getByText(messages.workspaceBuildkitNextStart, { exact: true }).waitFor();
+    assert.equal(await nextStart.count(), 0);
     await buildkit.check();
+    await nextStart.waitFor();
+    await buildkit.uncheck();
+    await nextStart.waitFor({ state: "hidden" });
+    await buildkit.check();
+    await nextStart.waitFor();
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("支付工作区");
     await saveSettings.click();
     await dialog.getByText(messages.workspaceSettingsDraftStale, { exact: true }).waitFor();
@@ -285,9 +344,12 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.deepEqual(detailReads, ["ready-workspace"]);
     assert.equal(await dialog.getByLabel(messages.workspaceName, { exact: true }).inputValue(), "ready-workspace");
     assert.equal(await buildkit.isChecked(), false);
+    assert.equal(await nextStart.count(), 0);
     await buildkit.check();
+    await nextStart.waitFor();
     await saveSettings.click();
     await scheduled.waitFor();
+    await nextStart.waitFor();
     await dialog.getByText(messages.workspaceBuildkitCurrent.replace("{{value}}", messages.disabled)).waitFor();
     assert.equal(writes.at(-1).input.buildkit_on_start, true);
     assert.equal(await saveSettings.isDisabled(), true);
@@ -297,6 +359,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal("buildkit_on_start" in writes.at(-1).input, false);
     assert.equal(await buildkit.isChecked(), true);
     await buildkit.uncheck();
+    await nextStart.waitFor({ state: "hidden" });
     await saveSettings.click();
     await scheduled.waitFor({ state: "hidden" });
     assert.equal(writes.at(-1).input.buildkit_on_start, false);
@@ -314,7 +377,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(workspaces[0].workspace.state, "ready");
     await temporaryStorage.fill("12");
     await dialog.getByRole("button", { name: messages.workspaceGrowTemporary, exact: true }).click();
-    await dialog.getByText("unsupported class", { exact: true }).waitFor();
+    await dialog.getByText(messages.storageGrowthUnavailable, { exact: true }).waitFor();
     assert.equal(await temporaryStorage.inputValue(), "12");
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
@@ -339,6 +402,7 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(await dialog.getByLabel(messages.workspaceCpuMillis, { exact: true }).inputValue(), "3000");
     assert.equal(await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).inputValue(), "10");
     assert.equal(await buildkit.isChecked(), true);
+    assert.equal(await nextStart.count(), 0);
     await buildkit.uncheck();
     await dialog.getByLabel(messages.workspaceMemoryMiB, { exact: true }).fill("6144");
     await dialog.getByLabel(messages.workspaceTemporaryStorageGiB, { exact: true }).fill("12");
@@ -487,18 +551,30 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     assert.equal(await stats.getByText(messages.temporaryStorage, { exact: true }).count(), 0);
 
     await page.getByRole("group", { name: "dynamic-volume", exact: true }).getByRole("button", { name: messages.editParameters, exact: true }).click();
-    await dialog.getByText(messages.workspaceStorageContactAdmin, { exact: true }).waitFor();
-    await dialog.getByText(messages.workspaceStorageCurrent.replace("{{size}}", String(dynamic.workspace.resources.disk_gib)), { exact: true }).waitFor();
-    assert.equal(await dialog.getByLabel(messages.workspaceStorageGiB, { exact: true }).count(), 0);
+    const dynamicRequested = dialog.getByText(messages.workspaceStorageCurrent.replace("{{size}}", String(dynamic.workspace.resources.disk_gib)), { exact: true });
+    assert.equal(await dynamicRequested.count(), 0);
+    const dynamicCapacity = dialog.getByLabel(messages.workspaceStorageGiB, { exact: true });
+    assert.equal(await dynamicCapacity.inputValue(), String(dynamic.workspace.resources.disk_gib));
+    await dynamicCapacity.fill("21");
+    await dynamicRequested.waitFor();
+    await dialog.getByText(messages.workspaceGrowthNeedsRunning, { exact: true }).waitFor();
     assert.equal(await dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) }).count(), 0);
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
     await dialog.getByLabel(messages.workspaceName, { exact: true }).fill("unsaved migration rename");
+    await temporaryStorage.fill("15");
+    await dialog.getByText(messages.temporaryGrowthAdmin, { exact: true }).waitFor();
+    await temporaryStorage.fill("10");
     await homeStorage.fill("18");
     assert.equal(await dialog.getByRole("button", { name: messages.shrinkStorageSubmit, exact: true }).isEnabled(), true);
     await homeStorage.fill("25");
-    assert.equal(await dialog.getByRole("button", { name: messages.workspaceGrowHome, exact: true }).count(), 0);
+    finishGrowth = false;
+    await dialog.getByRole("button", { name: messages.workspaceGrowHome, exact: true }).click();
+    await dialog.getByText(messages.storageGrowthPending.replace("{{disk}}", messages.homeStorage).replace("{{requested}}", "25"), { exact: true }).waitFor();
+    finishGrowth = true;
+    await dialog.getByText(messages.storageGrowthCompleted.replace("{{disk}}", messages.homeStorage).replace("{{requested}}", "25"), { exact: true }).waitFor();
+    assert.equal(workspaces[0].workspace.resources.disk_gib, 25);
     const expectedGeneration = workspaces[0].workspace.generation;
     const beforeMove = writes.length;
     const moveLocation = dialog.getByRole("button", { name: new RegExp(`^${messages.workspaceRunLocation}:`) });
@@ -535,8 +611,28 @@ test("workspace settings and mapping editing retain drafts, stable addresses and
     workspaces[0].workspace.resources.disk_gib = 18;
     workspaces[0].workspace.node_pool = "replacement";
     workspaces[0].workspace.node_name = "test-worker";
-    await dialog.getByText(messages.workspaceStorageSourcesRetained, { exact: true }).waitFor();
+    await dialog.getByText(messages.workspaceMoveCompleted, { exact: true }).waitFor();
+    assert.equal(await dialog.getByText(messages.workspaceStorageSourcesRetained, { exact: true }).count(), 0);
+    assert.equal(await dialog.getByText(`${messages.homeStorage} · 18 GiB`, { exact: true }).count(), 0);
+    assert.equal(await dialog.getByText(`${messages.temporaryStorage} · 10 GiB`, { exact: true }).count(), 0);
     assert.equal(await dialog.getByRole("button", { name: messages.shrinkStorageReclaim, exact: true }).count(), 0);
+    await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
+
+    Object.assign(moving, { phase: "reclaimed", sources_retained: false, reclaimable: false });
+    storageOperation = moving;
+    await renamedCard.getByRole("button", { name: messages.editParameters, exact: true }).click();
+    await homeStorage.waitFor();
+    await dialog.getByText(messages.workspaceMoveCompleted, { exact: true }).waitFor({ state: "hidden" });
+    for (const message of [
+      messages.workspaceMoveCompleted,
+      messages.shrinkPhaseReclaimed,
+      messages.workspaceMoveToNode.replace("{{node}}", "test-worker"),
+      messages.workspaceStorageSourcesRetained,
+      `${messages.homeStorage} · 18 GiB`,
+      `${messages.temporaryStorage} · 10 GiB`,
+    ]) {
+      assert.equal(await dialog.getByText(message, { exact: true }).count(), 0);
+    }
     await dialog.getByRole("button", { name: messages.cancel, exact: true }).last().click();
 
     // An organization admin can resume a paused in-place rollback without system access.

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sharedHomeScratchClaim, storageCapacityReading, storageDraftsAfterEdit, storageResizeDraft, syncedHomeFromTotal, syncedStorageTotal, type StorageDrafts } from "./workspaceStorage.ts";
+import { sharedHomeScratchClaim, showStorageOperationVolumeDetails, storageCapacityReading, storageDraftsAfterEdit, storageResizeDraft, syncedHomeFromTotal, syncedStorageTotal, type StorageDrafts } from "./workspaceStorage.ts";
 
 const binding = { namespace: "workspaces", claim_name: "claim-a", claim_uid: "uid-a", capacity_gib: 30 };
 
@@ -50,6 +50,9 @@ test("capacity readings distinguish the card's measured size from the requested 
     { label: "workspaceStorageCapacity", bytes: volume.capacity_bytes });
   assert.deepEqual(storageCapacityReading(42, { ...volume, coverage: "stale" }),
     { label: "workspaceStorageLastCapacity", bytes: volume.capacity_bytes });
+  assert.equal(storageCapacityReading(42, { ...volume, capacity_bytes: volume.configured_bytes, coverage: "exact" }), null);
+  assert.deepEqual(storageCapacityReading(42, { ...volume, capacity_bytes: volume.configured_bytes, coverage: "stale" }),
+    { label: "workspaceStorageLastCapacity", bytes: volume.configured_bytes });
 });
 
 test("without a usable observation the card's configured size is not presented as measured", () => {
@@ -59,6 +62,16 @@ test("without a usable observation the card's configured size is not presented a
   assert.equal(storageCapacityReading(42, { ...volume, coverage: "exact", capacity_bytes: null }), null);
   assert.deepEqual(storageCapacityReading(40, { ...volume, coverage: "disabled" }),
     { label: "configuredCapacity", bytes: volume.configured_bytes });
+});
+
+test("only active or recoverable storage operations show volume details", () => {
+  assert.equal(showStorageOperationVolumeDetails(null), false);
+  assert.equal(showStorageOperationVolumeDetails({ phase: "completed" }), false);
+  assert.equal(showStorageOperationVolumeDetails({ phase: "reclaimed" }), false);
+  assert.equal(showStorageOperationVolumeDetails({ phase: "copying" }), true);
+  assert.equal(showStorageOperationVolumeDetails({ phase: "failed" }), true);
+  assert.equal(showStorageOperationVolumeDetails({ phase: "rolling_back" }), true);
+  assert.equal(showStorageOperationVolumeDetails({ phase: "reclaiming" }), true);
 });
 
 test("dynamic volumes use the storage policy before any claims are bound", () => {

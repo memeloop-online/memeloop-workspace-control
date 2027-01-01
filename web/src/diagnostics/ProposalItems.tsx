@@ -1,5 +1,4 @@
 import { Caption1, Checkbox, makeStyles } from "@fluentui/react-components";
-
 import { useI18n } from "../i18n";
 import { formatBytes } from "../shared";
 
