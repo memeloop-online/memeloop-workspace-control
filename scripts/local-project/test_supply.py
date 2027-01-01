@@ -153,8 +153,9 @@ class SupplyTest(unittest.TestCase):
 
         def output(cmd, **kwargs):
             nonlocal phase
-            if cmd[0] == "hostname":
-                return "10.1.1.1"
+            if cmd == ["ip", "-j", "address", "show"]:
+                return json.dumps([{"addr_info": [{"local": "127.0.0.1", "scope": "host"}]},
+                                   {"addr_info": [{"local": "10.1.1.1", "scope": "global"}]}])
             self.assertEqual((phase, cmd[3]), (0, "allocate"))
             phase = 1
             return json.dumps({"relativePath": "slot/volume"})

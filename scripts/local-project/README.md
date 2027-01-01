@@ -52,7 +52,7 @@ sudo python3 -I project.py apply  "${args[@]}" --kib 100663296 --inodes 500000
 ## 一条命令预配静态 local PV/PVC
 
 `provision.py` 只由管理员在目标节点上以 root 执行，需要同目录的
-`project.py`、`kubectl`、可用的 `KUBECONFIG`，以及已挂载的 ext4 `prjquota`
+`project.py`、`iproute2` 的 `ip`、`kubectl`、可用的 `KUBECONFIG`，以及已挂载的 ext4 `prjquota`
 文件系统。它在分配前核对文件系统 UUID，分配时记录 namespace UID，
 发布 PV 前用 `project.py bind` 锁定 PVC UID。即便删除 PV 和 PVC，也不会
 把保留数据自动交给新 PVC。已由旧工具手动创建的目录不自动接管。
