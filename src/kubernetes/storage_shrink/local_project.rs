@@ -1,7 +1,7 @@
 //! An existing local PV is never provisioned, written as a block device or
 //! reclaimed by the move controller. Its immutable identity lives in the request.
 use super::*;
-use crate::storage::LocalProjectTarget;
+use crate::storage::{LocalProjectSource, LocalProjectTarget};
 
 const LOCAL_PROJECT_FS_TYPES: [&str; 2] = ["ext4", "xfs"];
 
@@ -158,6 +158,69 @@ pub(super) fn validate_local_pair(
     capacity_bytes: u64,
     node: &str,
 ) -> Result<(), String> {
+    if claim.metadata.uid.as_ref() != Some(&target.claim_uid)
+        || claim.metadata.name.as_ref() != Some(&target.claim_name)
+        || pv.metadata.uid.as_ref() != Some(&target.pv_uid)
+        || pv.metadata.name.as_ref() != Some(&target.pv_name)
+        || pv
+            .spec
+            .as_ref()
+            .and_then(|s| s.local.as_ref())
+            .map(|l| &l.path)
+            != Some(&target.path)
+    {
+        return Err("local project PV/PVC identity or path changed".into());
+    }
+    if validate_bound_project(claim, pv, namespace, capacity_bytes)? != node {
+        return Err("local project target node changed".into());
+    }
+    Ok(())
+}
+
+pub(super) fn source_identity(
+    binding: &WorkspaceHomeVolumeBinding,
+    claim: &PersistentVolumeClaim,
+    pv: &PersistentVolume,
+) -> Result<LocalProjectSource, String> {
+    let spec = pv.spec.as_ref().ok_or("missing source PV spec")?;
+    let local = spec.local.as_ref().ok_or("source is not a local PV")?;
+    if claim.metadata.name.as_ref() != Some(&binding.claim_name)
+        || claim.metadata.uid.as_ref() != Some(&binding.claim_uid)
+        || !local.path.starts_with('/')
+        || local
+            .path
+            .split('/')
+            .skip(1)
+            .any(|p| matches!(p, "" | "." | ".."))
+    {
+        return Err("invalid local project source binding or path".into());
+    }
+    let node = validate_bound_project(
+        claim,
+        pv,
+        &binding.namespace,
+        binding.capacity_gib * (1 << 30),
+    )?;
+    Ok(LocalProjectSource {
+        pv_name: pv
+            .metadata
+            .name
+            .clone()
+            .ok_or("source PV name is missing")?,
+        pv_uid: pv.metadata.uid.clone().ok_or("source PV UID is missing")?,
+        path: local.path.clone(),
+        node,
+        fs_type: local.fs_type.clone(),
+        storage_class: spec.storage_class_name.clone(),
+    })
+}
+
+fn validate_bound_project(
+    claim: &PersistentVolumeClaim,
+    pv: &PersistentVolume,
+    namespace: &str,
+    capacity_bytes: u64,
+) -> Result<String, String> {
     let pvc = claim.spec.as_ref().ok_or("missing shared claim spec")?;
     let spec = pv.spec.as_ref().ok_or("missing local PV spec")?;
     let local = spec.local.as_ref().ok_or("target is not a local PV")?;
@@ -172,25 +235,16 @@ pub(super) fn validate_local_pair(
         .claim_ref
         .as_ref()
         .ok_or("local PV has no claim reference")?;
-    let terms = &spec
-        .node_affinity
-        .as_ref()
-        .and_then(|a| a.required.as_ref())
-        .ok_or("local PV requires node affinity")?
-        .node_selector_terms;
     if capacity != capacity_bytes
-        || claim.metadata.uid.as_ref() != Some(&target.claim_uid)
-        || claim.metadata.name.as_ref() != Some(&target.claim_name)
+        || claim.metadata.deletion_timestamp.is_some()
         || claim
             .metadata
             .owner_references
             .as_ref()
             .is_some_and(|owners| !owners.is_empty())
-        || pvc.volume_name.as_ref() != Some(&target.pv_name)
+        || pvc.volume_name != pv.metadata.name
         || pvc.storage_class_name.as_deref().unwrap_or_default()
             != spec.storage_class_name.as_deref().unwrap_or_default()
-        || pv.metadata.uid.as_ref() != Some(&target.pv_uid)
-        || pv.metadata.name.as_ref() != Some(&target.pv_name)
         || pv.metadata.deletion_timestamp.is_some()
         || pv
             .metadata
@@ -204,22 +258,14 @@ pub(super) fn validate_local_pair(
             .as_deref()
             .is_some_and(|mode| mode != "Filesystem")
         || spec.csi.is_some()
-        || local.path != target.path
-        || reference.uid.as_ref() != Some(&target.claim_uid)
-        || reference.name.as_ref() != Some(&target.claim_name)
+        || reference.uid != claim.metadata.uid
+        || reference.name != claim.metadata.name
         || reference.namespace.as_deref() != Some(namespace)
-        || terms.is_empty()
-        || !terms.iter().all(|term| {
-            term.match_expressions.iter().flatten().any(|r| {
-                r.key == "kubernetes.io/hostname"
-                    && r.operator == "In"
-                    && matches!(r.values.as_deref(), Some([value]) if value == node)
-            })
-        })
     {
         return Err("local project PV/PVC identity, retention, path or node changed".into());
     }
-    Ok(())
+    move_discovery::pinned_node(pv, "kubernetes.io/hostname")
+        .ok_or_else(|| "local project PV must be pinned to one node".into())
 }
 
 #[cfg(test)]

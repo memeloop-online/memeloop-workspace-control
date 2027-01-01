@@ -292,13 +292,30 @@ impl KubernetesCoordinator {
         binding: &WorkspaceHomeVolumeBinding,
         claim: &PersistentVolumeClaim,
     ) -> Result<StorageVolumeIdentity, MoveError> {
+        let volume = self.bound_volume(claim).await?;
+        self.csi_identity(binding, claim, &volume).await
+    }
+
+    async fn bound_volume(
+        &self,
+        claim: &PersistentVolumeClaim,
+    ) -> Result<PersistentVolume, MoveError> {
         let claim_spec = claim.spec.as_ref().ok_or("claim spec is missing")?;
         let pv_name = claim_spec
             .volume_name
             .as_ref()
             .ok_or("source PV name is missing")?;
         let volumes = Api::<PersistentVolume>::all(self.client.clone());
-        let volume = volumes.get(pv_name).await.map_err(MoveError::Observe)?;
+        volumes.get(pv_name).await.map_err(MoveError::Observe)
+    }
+
+    async fn csi_identity(
+        &self,
+        binding: &WorkspaceHomeVolumeBinding,
+        claim: &PersistentVolumeClaim,
+        volume: &PersistentVolume,
+    ) -> Result<StorageVolumeIdentity, MoveError> {
+        let claim_spec = claim.spec.as_ref().ok_or("claim spec is missing")?;
         let spec = volume.spec.as_ref().ok_or("PV spec is missing")?;
         let csi = spec
             .csi
@@ -314,7 +331,10 @@ impl KubernetesCoordinator {
             return Err("CSI driver does not match the source storage class".into());
         }
         let mut identity = StorageVolumeIdentity {
-            pv_name: pv_name.clone(),
+            pv_name: claim_spec
+                .volume_name
+                .clone()
+                .ok_or("source PV name is missing")?,
             pv_uid: volume.metadata.uid.clone().ok_or("PV UID is missing")?,
             csi_driver: csi.driver.clone(),
             csi_volume_handle: csi.volume_handle.clone(),
@@ -322,7 +342,7 @@ impl KubernetesCoordinator {
             longhorn_namespace: None,
             longhorn_volume_uid: None,
         };
-        validate_pv_identity(&volume, binding, &identity)?;
+        validate_pv_identity(volume, binding, &identity)?;
         if csi.driver == "driver.longhorn.io" {
             let namespace = std::env::var("MWC_LONGHORN_NAMESPACE")
                 .unwrap_or_else(|_| "longhorn-system".to_owned());
@@ -670,6 +690,10 @@ impl KubernetesCoordinator {
         operation: &mut StorageShrinkOperation,
         include_sources: bool,
     ) -> Result<(), String> {
+        // Both ends are administrator-managed retained projects.
+        if operation.local_source.is_some() {
+            return Ok(());
+        }
         let project = operation.request.local_project().is_some();
         let claims = Api::<PersistentVolumeClaim>::namespaced(
             self.client.clone(),
@@ -764,7 +788,16 @@ impl KubernetesCoordinator {
                             .and_then(|status| status.phase.as_deref())
                             == Some("Bound"))
                 {
-                    *identity = Some(self.shrink_volume_identity(workspace, binding).await?);
+                    // A failed discovery may not have journaled the local source yet.
+                    let claim = self.observe_shrink_claim(workspace, binding, true).await?;
+                    let volume = self.bound_volume(&claim).await?;
+                    if !destination
+                        && project
+                        && volume.spec.as_ref().is_some_and(|s| s.local.is_some())
+                    {
+                        continue;
+                    }
+                    *identity = Some(self.csi_identity(binding, &claim, &volume).await?);
                 }
             }
         }
@@ -1000,7 +1033,7 @@ impl KubernetesCoordinator {
             .ok_or("Home source claim was not found")?;
         let claim = self.shrink_claim(workspace, home, true).await?;
         let mut transfer = None;
-        if operation.home.source_volume.is_none() {
+        if operation.home.source_volume.is_none() && operation.local_source.is_none() {
             if moving && operation.resume && operation.home.destination.is_none() {
                 transfer = claim
                     .metadata
@@ -1009,8 +1042,17 @@ impl KubernetesCoordinator {
                     .and_then(|a| a.get("workspace.memeloop.dev/block-transfer"))
                     .cloned();
             }
-            operation.home.source_volume =
-                Some(self.volume_identity_for_claim(home, &claim).await?);
+            let pv = self.bound_volume(&claim).await?;
+            if operation.request.shared_source()
+                && pv.spec.as_ref().is_some_and(|s| s.local.is_some())
+            {
+                if operation.resume {
+                    return Err("stop the workspace before migrating a local project source".into());
+                }
+                operation.local_source = Some(local_project::source_identity(home, &claim, &pv)?);
+            } else {
+                operation.home.source_volume = Some(self.csi_identity(home, &claim, &pv).await?);
+            }
         }
         operation.original_home_gib = home.capacity_gib;
         if moving {
@@ -1023,12 +1065,11 @@ impl KubernetesCoordinator {
         {
             return Err("Home target is not smaller than actual source capacity".to_owned());
         }
-        if workspace.template.storage_policy.temporary_storage_gib == 0
-            && operation.request.shared_source()
+        if operation.request.shared_source()
+            && (workspace.template.storage_policy.temporary_storage_gib == 0
+                || operation.local_source.is_some())
         {
-            // Dynamic single-volume workspaces have no scratch PVC. Pin the
-            // same observed source for both roles; project adoption checks
-            // both requested UIDs against it before any copy or stop.
+            // An explicit local pair already has both PVC bindings and no CSI identity.
             if operation.temporary.source.is_none() {
                 operation.temporary.source = Some(home.clone());
                 operation.temporary.source_volume = operation.home.source_volume.clone();

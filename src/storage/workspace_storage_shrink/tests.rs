@@ -843,6 +843,101 @@ async fn stopped_root_home_cutover_charges_one_disk_and_retains_home_until_confi
 }
 
 #[tokio::test]
+async fn stopped_project_cutover_pins_local_source_without_authorizing_reclaim() {
+    use ShrinkWorkspaceUpdate as Update;
+    use StorageShrinkPhase as Phase;
+
+    let (db, original, mut op) = project_move_fixture(Some(0), false).await;
+    // First cutover creates explicit shared bindings. The second moves that
+    // retained project again on the same node, without changing workspace ID.
+    for round in 0..2 {
+        if round == 1 {
+            let moved = db.get_workspace(original.id).await.unwrap();
+            let mut request = op.request.clone();
+            request.expected_generation = moved.generation;
+            let target = request
+                .move_to
+                .as_mut()
+                .unwrap()
+                .local_project
+                .as_mut()
+                .unwrap();
+            target.source_home_uid = target.claim_uid.clone();
+            target.source_temporary_uid = Some(target.claim_uid.clone());
+            target.claim_uid = Uuid::now_v7().to_string();
+            target.claim_name = "xfs".into();
+            target.pv_name = "pv-xfs".into();
+            target.pv_uid = "xfs-uid".into();
+            target.path = "/data4/volume".into();
+            let mut dest = binding("xfs", 80);
+            dest.claim_uid = target.claim_uid.clone();
+            complete_fixture_jobs(&db, 12).await;
+            op = db
+                .enqueue_storage_shrink(original.id, request, op.actor_user_id, 13)
+                .await
+                .unwrap();
+            assert_eq!(op.home.source, moved.home_volume_binding);
+            assert_eq!(op.temporary.source, op.home.source);
+            op.home.destination = Some(dest.clone());
+            op.temporary.destination = Some(dest);
+            op.temporary.target_gib = Some(80);
+        }
+        op.home.source_volume = None;
+        op.temporary.source_volume = None;
+        op.local_source = Some(LocalProjectSource {
+            pv_name: if round == 0 { "old" } else { "local" }.into(),
+            pv_uid: if round == 0 { "old-uid" } else { "local-uid" }.into(),
+            node: "east-one".into(),
+            path: if round == 0 {
+                "/old/volume"
+            } else {
+                "/projects/a"
+            }
+            .into(),
+            fs_type: Some("ext4".into()),
+            storage_class: None,
+        });
+        op.project_idmap_max = Some(65535);
+        op.validate_project_bindings().unwrap();
+        let mut alias = op.clone();
+        alias.local_source.as_mut().unwrap().path =
+            op.request.local_project().unwrap().path.clone();
+        assert!(alias.validate_project_bindings().is_err());
+        db.save_storage_shrink(&op, Update::None).await.unwrap();
+        let mut drift = op.clone();
+        drift.local_source.as_mut().unwrap().pv_uid = "changed".into();
+        assert!(db.save_storage_shrink(&drift, Update::None).await.is_err());
+        op.phase = Phase::Copying;
+        db.save_storage_shrink(&op, Update::Stopped).await.unwrap();
+        op.home.verified = true;
+        op.home.digest = Some("a".repeat(64));
+        op.phase = Phase::Switching;
+        db.save_storage_shrink(&op, Update::None).await.unwrap();
+        op.switched = true;
+        op.phase = Phase::Resuming;
+        db.save_storage_shrink(&op, Update::Switch).await.unwrap();
+        op.phase = Phase::Completed;
+        db.save_storage_shrink(&op, Update::None).await.unwrap();
+        let saved = db
+            .latest_storage_shrink(original.id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.local_source, op.local_source);
+        assert!(saved.sources_retained && !saved.reclaimable);
+        assert!(
+            db.confirm_storage_shrink(original.id, op.id, op.actor_user_id, MOVE_ACCESS, 15)
+                .await
+                .is_err()
+        );
+        let moved = db.get_workspace(original.id).await.unwrap();
+        assert_eq!(moved.state, WorkspaceState::Stopped);
+        assert_eq!(moved.home_volume_binding, op.home.destination);
+        assert_eq!(moved.scratch_volume_binding, moved.home_volume_binding);
+    }
+}
+
+#[tokio::test]
 async fn dynamic_project_move_keeps_scratch_implicit_until_verified_cutover() {
     use ShrinkWorkspaceUpdate as Update;
     use StorageShrinkPhase as Phase;

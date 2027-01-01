@@ -664,7 +664,8 @@ impl WorkspaceReconcileHandler {
         }
         let mut finished = operation.clone();
         finished.phase = StorageShrinkPhase::Completed;
-        finished.reclaimable = !operation.request.upgrade_scratch_runtime;
+        finished.reclaimable =
+            !operation.request.upgrade_scratch_runtime && operation.local_source.is_none();
         if finished.request.reclaim_source {
             finished.phase = StorageShrinkPhase::Reclaiming;
         }
